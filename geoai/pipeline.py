@@ -1292,7 +1292,7 @@ class Pipeline:
         Raises:
             ValueError: If neither *items* nor *input_dir* is provided.
         """
-        start_time = time.time()
+        start_time = time.perf_counter()
         result = PipelineResult()
 
         if items is None and input_dir is None:
@@ -1312,7 +1312,7 @@ class Pipeline:
 
         if not items:
             logger.warning("No items to process")
-            result.total_duration = time.time() - start_time
+            result.total_duration = time.perf_counter() - start_time
             return result
 
         if output_dir:
@@ -1360,7 +1360,7 @@ class Pipeline:
             if self._checkpoint:
                 self._checkpoint.save()
 
-        result.total_duration = time.time() - start_time
+        result.total_duration = time.perf_counter() - start_time
         if self._checkpoint:
             result.checkpoint_path = self._checkpoint.checkpoint_path
 

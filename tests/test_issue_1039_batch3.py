@@ -1178,19 +1178,35 @@ class TestDownloadAndFtwFixes(unittest.TestCase):
                 a.href = f"{a.href}?sig=fresh_{len(seen_hrefs)}"
             return signed
 
+        import requests as _requests
+
+        call_counts = {}
+
+        def fake_get(url, *args, **kwargs):
+            # Simulate SAS expiry (403) once on B04 so worker must refresh
+            if "B04.tif" in url and call_counts.get("B04", 0) == 0:
+                call_counts["B04"] = 1
+                err_resp = MagicMock()
+                err_resp.status_code = 403
+                err_resp.raise_for_status.side_effect = _requests.HTTPError(
+                    "403 Forbidden", response=err_resp
+                )
+                return err_resp
+            return resp
+
         with tempfile.TemporaryDirectory() as tmp:
             with (
                 patch("geoai.download.pc.sign", side_effect=fake_sign) as mock_sign,
-                patch("geoai.download.requests.get", return_value=resp),
+                patch("geoai.download.requests.get", side_effect=fake_get),
             ):
                 results = pc_stac_download(
                     [item2, item1], output_dir=tmp, max_workers=1
                 )
 
-            # Each of the 3 assets in item1 + 1 failing asset in item2 signed on start
-            self.assertEqual(mock_sign.call_count, 4)
+            # 1 failing sign on item2 + 1 initial sign on item1 + 1 refresh on 403
+            self.assertEqual(mock_sign.call_count, 3)
             # Every sign call received the original unsigned href (never double-signed)
-            self.assertEqual(seen_hrefs, ["https://example.com/B02.tif"] * 3)
+            self.assertEqual(seen_hrefs, ["https://example.com/B02.tif"] * 2)
             # Transient signing failure on item2 did not abort item1
             self.assertEqual(results["scene_err"], {})
             self.assertEqual(set(results["scene_abc"].keys()), {"B02", "B03", "B04"})

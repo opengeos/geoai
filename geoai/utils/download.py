@@ -161,7 +161,38 @@ def download_file(
                             f"Zip archive uncompressed size ({total_uncompressed} bytes) "
                             f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
                         )
-                zip_ref.extractall(dest)
+                # Stream-extract while tracking actual decompressed bytes to defend
+                # against archives with forged central-directory file_size headers.
+                actual_extracted = 0
+                for info in zip_ref.infolist():
+                    member = info.filename
+                    member_path = os.path.realpath(os.path.join(dest, member))
+                    if member_path == dest_real and (
+                        member in (".", "./") or member.endswith("/")
+                    ):
+                        continue
+                    if info.is_dir():
+                        os.makedirs(member_path, exist_ok=True)
+                        continue
+                    os.makedirs(os.path.dirname(member_path), exist_ok=True)
+                    with (
+                        zip_ref.open(info, "r") as src_f,
+                        open(member_path, "wb") as dst_f,
+                    ):
+                        while True:
+                            chunk = src_f.read(65536)
+                            if not chunk:
+                                break
+                            actual_extracted += len(chunk)
+                            if (
+                                max_uncompressed_bytes is not None
+                                and actual_extracted > max_uncompressed_bytes
+                            ):
+                                raise ValueError(
+                                    f"Zip archive extracted size ({actual_extracted} bytes) "
+                                    f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
+                                )
+                            dst_f.write(chunk)
             logger.info("Extracted to: %s", extract_dir)
         return extract_dir
 

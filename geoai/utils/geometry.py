@@ -199,8 +199,10 @@ def regularization(
 
     # If input was a GeoDataFrame, preserve attribute columns, index, and CRS
     if is_gdf:
+        geom_col = building_polygons.geometry.name
         result_gdf = building_polygons.iloc[kept_indices].copy()
-        result_gdf = result_gdf.set_geometry(regularized_buildings)
+        result_gdf[geom_col] = regularized_buildings
+        result_gdf = result_gdf.set_geometry(geom_col)
         return result_gdf
     else:
         return regularized_buildings
@@ -305,8 +307,10 @@ def hybrid_regularization(
 
     # Return in same format as input, preserving original attribute columns
     if is_gdf:
+        geom_col = building_polygons.geometry.name
         result_gdf = building_polygons.copy()
-        result_gdf = result_gdf.set_geometry(results)
+        result_gdf[geom_col] = results
+        result_gdf = result_gdf.set_geometry(geom_col)
         return result_gdf
     else:
         return results
@@ -406,8 +410,10 @@ def adaptive_regularization(
 
     # Return in same format as input, preserving original attribute columns
     if is_gdf:
+        geom_col = building_polygons.geometry.name
         result_gdf = building_polygons.copy()
-        result_gdf = result_gdf.set_geometry(results)
+        result_gdf[geom_col] = results
+        result_gdf = result_gdf.set_geometry(geom_col)
         return result_gdf
     else:
         return results
