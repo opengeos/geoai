@@ -55,6 +55,14 @@ from .geometry import (
     regularization,
     regularize,
 )
+from .normalization import (
+    NORMALIZATION_STATS_FILENAME,
+    apply_normalization,
+    compute_raster_normalization_stats,
+    load_normalization_stats,
+    resolve_normalization_stats,
+    save_normalization_stats,
+)
 from .raster import (
     RasterMetadata,
     batch_vector_to_raster,
@@ -247,6 +255,12 @@ __all__ = [
     "predict_torchgeo_segmentation_batch",
     "plot_torchgeo_segmentation_predictions",
     "train_torchgeo_segmentation_model",
+    "NORMALIZATION_STATS_FILENAME",
+    "compute_raster_normalization_stats",
+    "save_normalization_stats",
+    "load_normalization_stats",
+    "apply_normalization",
+    "resolve_normalization_stats",
     "spatial_train_val_test_split",
     "validate_training_dataset",
     "write_cog",

@@ -95,6 +95,7 @@ nav = [
     { "spatial_split_and_dataset_audit" = "examples/spatial_split_and_dataset_audit.md" },
     { "STAC_agents" = "examples/STAC_agents.md" },
     { "stac_aoi_and_pipeline_workflows" = "examples/stac_aoi_and_pipeline_workflows.md" },
+    { "streaming_tiled_inference" = "examples/streaming_tiled_inference.md" },
     { "super_resolution" = "examples/super_resolution.md" },
     { "tessera" = "examples/tessera.md" },
     { "text_prompt_segmentation" = "examples/text_prompt_segmentation.md" },

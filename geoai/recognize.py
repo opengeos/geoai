@@ -57,6 +57,46 @@ except ImportError:
 
 from .timm_train import TimmClassifier
 
+_ModelCheckpointBase = ModelCheckpoint if LIGHTNING_AVAILABLE else object
+
+
+class _NormalizationModelCheckpoint(_ModelCheckpointBase):
+    """Module-scope ModelCheckpoint subclass that publishes normalization.json."""
+
+    def __init__(
+        self,
+        *args: Any,
+        normalization_stats: Optional[Dict[str, Any]] = None,
+        save_normalization: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._normalization_stats = normalization_stats
+        self._save_normalization = bool(save_normalization)
+
+    def _save_checkpoint(self, trainer: Any, filepath: str) -> None:
+        super()._save_checkpoint(trainer, filepath)
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            save_normalization_stats,
+        )
+
+        abs_ckpt = os.path.abspath(filepath)
+        # Always record a per-checkpoint normalization contract (including explicit
+        # None) so reruns without stats never inherit a stale directory sidecar
+        # while older checkpoints in the same directory keep their own contracts.
+        save_normalization_stats(
+            {"normalization_stats": self._normalization_stats},
+            f"{abs_ckpt}.normalization.json",
+        )
+        if self._normalization_stats is not None and self._save_normalization:
+            ckpt_dir = os.path.dirname(abs_ckpt)
+            save_normalization_stats(
+                self._normalization_stats,
+                os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
+            )
+
+
 # File extensions recognized as GeoTIFF (loaded with rasterio)
 _GEOTIFF_EXTENSIONS = {".tif", ".tiff"}
 
@@ -79,6 +119,7 @@ class ImageDataset(Dataset):
         transform: Optional[Callable] = None,
         image_size: int = 64,
         in_channels: Optional[int] = None,
+        normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     ):
         """Initialize ImageDataset.
 
@@ -92,7 +133,11 @@ class ImageDataset(Dataset):
                 are inferred from the file (3 for standard images, all bands
                 for GeoTIFF). When specified, images are padded or truncated
                 to match.
+            normalization_stats: Optional multi-band normalization stats dict
+                or path to ``normalization.json``.
         """
+        from .utils.normalization import resolve_normalization_stats
+
         if len(image_paths) != len(labels):
             raise ValueError(
                 f"Number of images ({len(image_paths)}) must match "
@@ -104,6 +149,7 @@ class ImageDataset(Dataset):
         self.transform = transform
         self.image_size = image_size
         self.in_channels = in_channels
+        self.normalization_stats = resolve_normalization_stats(normalization_stats)
 
     def __len__(self) -> int:
         return len(self.image_paths)
@@ -127,7 +173,10 @@ class ImageDataset(Dataset):
             )
         img = Image.open(path).convert("RGB")
         img = img.resize((self.image_size, self.image_size), Image.BILINEAR)
-        arr = np.array(img, dtype=np.float32) / 255.0  # (H, W, 3)
+        arr = np.array(img, dtype=np.float32)  # (H, W, 3)
+        if self.normalization_stats is None:
+            # Preserve legacy [0, 1] scaling when explicit stats are omitted.
+            arr = arr / 255.0
         arr = arr.transpose(2, 0, 1)  # (3, H, W)
         return arr
 
@@ -150,7 +199,111 @@ class ImageDataset(Dataset):
             )
         with rasterio.open(path) as src:
             # Read all bands: shape (C, H, W)
-            arr = src.read().astype(np.float32)
+            raw_arr = src.read()
+            nodata_mask: Optional[np.ndarray] = None
+            if self.normalization_stats is not None:
+                nodatavals = getattr(src, "nodatavals", None)
+                src_nd_fallback = getattr(src, "nodata", None)
+                mask = (
+                    ~np.isfinite(raw_arr)
+                    if np.issubdtype(raw_arr.dtype, np.floating)
+                    else np.zeros(raw_arr.shape, dtype=bool)
+                )
+                for b_i in range(raw_arr.shape[0]):
+                    b_nd = (
+                        nodatavals[b_i]
+                        if nodatavals is not None and b_i < len(nodatavals)
+                        else src_nd_fallback
+                    )
+                    if b_nd is None:
+                        b_nd = src_nd_fallback
+                    if b_nd is not None:
+                        try:
+                            is_nan = bool(np.isnan(b_nd))
+                        except (TypeError, ValueError):
+                            is_nan = False
+                        if not is_nan:
+                            mask[b_i] |= raw_arr[b_i] == b_nd
+                if np.any(mask):
+                    nodata_mask = mask
+
+        if self.normalization_stats is not None:
+            # Keep float64 precision through optional resizing and use
+            # validity-weighted interpolation so NoData never contaminates
+            # adjacent valid pixels and high-dynamic-range bands stay exact.
+            arr64 = raw_arr.astype(np.float64, copy=True)
+            if arr64.shape[1] != self.image_size or arr64.shape[2] != self.image_size:
+                if nodata_mask is not None:
+                    valid_w = (~nodata_mask).astype(np.float64)
+                    arr64[nodata_mask] = 0.0
+                else:
+                    valid_w = None
+
+                try:
+                    import scipy.ndimage as _ndi
+
+                    zoom_factors = (
+                        1.0,
+                        float(self.image_size) / float(arr64.shape[1]),
+                        float(self.image_size) / float(arr64.shape[2]),
+                    )
+                    if valid_w is not None:
+                        num = _ndi.zoom(arr64, zoom=zoom_factors, order=1)
+                        den = _ndi.zoom(valid_w, zoom=zoom_factors, order=1)
+                        nd_out = _ndi.zoom(
+                            nodata_mask.astype(np.uint8),
+                            zoom=zoom_factors,
+                            order=0,
+                        ).astype(bool) | (den <= 1e-6)
+                        arr64 = np.where(
+                            den > 1e-6, num / np.where(den > 1e-6, den, 1.0), np.nan
+                        )
+                        arr64[nd_out] = np.nan
+                    else:
+                        arr64 = _ndi.zoom(arr64, zoom=zoom_factors, order=1)
+                except ImportError:
+                    # Pure-NumPy float64 bilinear fallback with validity weighting
+                    in_h, in_w = arr64.shape[1], arr64.shape[2]
+                    ys = np.linspace(0.0, max(in_h - 1, 0), self.image_size)
+                    xs = np.linspace(0.0, max(in_w - 1, 0), self.image_size)
+                    y0 = np.floor(ys).astype(np.int64)
+                    x0 = np.floor(xs).astype(np.int64)
+                    y1 = np.minimum(y0 + 1, in_h - 1)
+                    x1 = np.minimum(x0 + 1, in_w - 1)
+                    wy = (ys - y0)[None, :, None]
+                    wx = (xs - x0)[None, None, :]
+
+                    def _bilin(a: np.ndarray) -> np.ndarray:
+                        tl = a[:, y0[:, None], x0[None, :]]
+                        tr = a[:, y0[:, None], x1[None, :]]
+                        bl = a[:, y1[:, None], x0[None, :]]
+                        br = a[:, y1[:, None], x1[None, :]]
+                        return (
+                            tl * (1.0 - wy) * (1.0 - wx)
+                            + tr * (1.0 - wy) * wx
+                            + bl * wy * (1.0 - wx)
+                            + br * wy * wx
+                        )
+
+                    if valid_w is not None:
+                        num = _bilin(arr64)
+                        den = _bilin(valid_w)
+                        y_nn = np.round(ys).astype(np.int64)
+                        x_nn = np.round(xs).astype(np.int64)
+                        nd_out = nodata_mask[:, y_nn[:, None], x_nn[None, :]] | (
+                            den <= 1e-6
+                        )
+                        arr64 = np.where(
+                            den > 1e-6, num / np.where(den > 1e-6, den, 1.0), np.nan
+                        )
+                        arr64[nd_out] = np.nan
+                    else:
+                        arr64 = _bilin(arr64)
+            elif nodata_mask is not None:
+                arr64[nodata_mask] = np.nan
+            return arr64
+
+        arr = raw_arr.astype(np.float32)
 
         # Resize if needed (use scipy for float-aware resizing, PIL fallback)
         if arr.shape[1] != self.image_size or arr.shape[2] != self.image_size:
@@ -183,11 +336,8 @@ class ImageDataset(Dataset):
                     channels.append(band_resized * (bmax - bmin) + bmin)
                 arr = np.stack(channels, axis=0)
 
-        # Normalize to [0, 1].
-        # Values in (0, 1] are assumed already normalized.
-        # Values > 1 and <= 255 are treated as uint8-range.
-        # Values > 255 are rescaled by the per-array maximum.
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        # Legacy [0, 1] scaling when explicit normalization stats are not provided.
         arr_max = float(arr.max()) if arr.size > 0 else 0.0
         if arr_max > 1.0:
             arr = arr / 255.0 if arr_max <= 255.0 else arr / arr_max
@@ -228,6 +378,10 @@ class ImageDataset(Dataset):
             arr = self._load_standard_image(path)
 
         arr = self._adjust_channels(arr)
+        if self.normalization_stats is not None:
+            from .utils.normalization import apply_normalization
+
+            arr = apply_normalization(arr, self.normalization_stats, channel_first=True)
 
         image = torch.from_numpy(arr)
         label = torch.tensor(self.labels[idx], dtype=torch.long)
@@ -361,6 +515,8 @@ def train_image_classifier(
     devices: str = "auto",
     patience: int = 10,
     extensions: Optional[List[str]] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Train an image classifier on an ImageFolder-style dataset.
@@ -444,15 +600,34 @@ def train_image_classifier(
         f"Split: {len(train_paths)} train, {len(val_paths)} val, {len(test_paths)} test"
     )
 
+    # Resolve normalization stats once so all splits and the sidecar share one snapshot.
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
     # Create datasets
     train_dataset = ImageDataset(
-        train_paths, train_labels, image_size=image_size, in_channels=in_channels
+        train_paths,
+        train_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=resolved_norm_stats,
     )
     val_dataset = ImageDataset(
-        val_paths, val_labels, image_size=image_size, in_channels=in_channels
+        val_paths,
+        val_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=resolved_norm_stats,
     )
     test_dataset = ImageDataset(
-        test_paths, test_labels, image_size=image_size, in_channels=in_channels
+        test_paths,
+        test_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=resolved_norm_stats,
     )
 
     # Create data loaders
@@ -487,8 +662,9 @@ def train_image_classifier(
     model_dir = os.path.join(output_dir, "models")
     os.makedirs(model_dir, exist_ok=True)
 
-    # Callbacks
-    checkpoint_callback = ModelCheckpoint(
+    # Callbacks: publish normalization.json only when a checkpoint is actually written
+    # so a failed rerun never clobbers an existing checkpoint's sidecar.
+    checkpoint_callback = _NormalizationModelCheckpoint(
         dirpath=model_dir,
         filename=f"{model_name}_{{epoch:02d}}_{{val_acc:.4f}}",
         monitor="val_acc",
@@ -496,6 +672,8 @@ def train_image_classifier(
         save_top_k=1,
         save_last=True,
         verbose=True,
+        normalization_stats=resolved_norm_stats,
+        save_normalization=save_normalization,
     )
     early_stop_callback = EarlyStopping(
         monitor="val_acc",
@@ -559,6 +737,7 @@ def predict_images(
     batch_size: int = 32,
     num_workers: int = 4,
     device: Optional[str] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
 ) -> Dict[str, Any]:
     """Run inference on a list of images.
 
@@ -584,7 +763,11 @@ def predict_images(
 
     dummy_labels = [0] * len(image_paths)
     dataset = ImageDataset(
-        image_paths, dummy_labels, image_size=image_size, in_channels=in_channels
+        image_paths,
+        dummy_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=normalization_stats,
     )
     loader = DataLoader(
         dataset,
@@ -921,13 +1104,18 @@ def push_classifier_to_hub(
     commit_message: Optional[str] = None,
     private: bool = False,
     token: Optional[str] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
 ) -> Optional[str]:
     """Push a trained image classifier to Hugging Face Hub.
 
-    Uploads the model weights (``model.pth``) and a ``config.json`` file
+    Uploads the model weights (``model.pth``), a ``config.json`` file
     containing the architecture name, number of classes, input channels, and
-    class name list to the specified Hub repository.  The repository is created
-    automatically if it does not already exist.
+    class name list, and any associated normalization statistics
+    (``normalization.json`` and ``config["normalization_stats"]``) to the
+    specified Hub repository. When ``normalization_stats`` is omitted, a
+    sibling ``normalization.json`` sidecar next to ``model_path`` is
+    auto-discovered and uploaded so :func:`predict_images_from_hub` restores
+    the exact training normalization contract.
 
     Args:
         model_path (str): Path to the trained Lightning checkpoint (``.ckpt``).
@@ -945,6 +1133,10 @@ def push_classifier_to_hub(
             ``False``.
         token (str, optional): Hugging Face API token with write access.  If
             ``None``, the token stored by ``huggingface-cli login`` is used.
+        normalization_stats (dict or str, optional): Explicit normalization
+            statistics dict or path to ``normalization.json``. When ``None``,
+            automatically loads a sibling ``normalization.json`` next to
+            ``model_path`` if present.
 
     Returns:
         str: URL of the uploaded repository on Hugging Face Hub, or None
@@ -963,6 +1155,37 @@ def push_classifier_to_hub(
     import tempfile
 
     from .timm_train import TimmClassifier
+    from .utils.normalization import (
+        NORMALIZATION_STATS_FILENAME,
+        load_normalization_stats,
+        resolve_normalization_stats,
+        save_normalization_stats,
+    )
+
+    resolved_norm: Optional[Dict[str, Any]] = None
+    if normalization_stats is not None:
+        resolved_norm = resolve_normalization_stats(normalization_stats)
+    else:
+        abs_model_path = os.path.abspath(model_path)
+        per_ckpt_norm = f"{abs_model_path}.normalization.json"
+        if os.path.isfile(per_ckpt_norm):
+            with open(per_ckpt_norm, "r", encoding="utf-8") as fh:
+                contract = json.load(fh)
+            if isinstance(contract, dict) and "normalization_stats" in contract:
+                cfg_norm = contract["normalization_stats"]
+                resolved_norm = (
+                    resolve_normalization_stats(cfg_norm)
+                    if cfg_norm is not None
+                    else None
+                )
+            elif isinstance(contract, dict):
+                resolved_norm = resolve_normalization_stats(contract)
+        else:
+            sibling_norm = os.path.join(
+                os.path.dirname(abs_model_path), NORMALIZATION_STATS_FILENAME
+            )
+            if os.path.isfile(sibling_norm):
+                resolved_norm = load_normalization_stats(sibling_norm)
 
     # Load Lightning checkpoint and extract the raw timm model
     lightning_model = TimmClassifier.load_from_checkpoint(
@@ -974,13 +1197,15 @@ def push_classifier_to_hub(
     model = lightning_model.model
     model.eval()
 
-    # Build configuration dict
+    # Build configuration dict (always record normalization_stats explicitly so
+    # replacing a normalized Hub model with an unnormalized one clears the contract)
     config: Dict[str, Any] = {
         "model_name": model_name,
         "num_classes": num_classes,
         "in_channels": in_channels,
         "class_names": class_names,
         "model_type": "timm_classifier",
+        "normalization_stats": resolved_norm,
     }
 
     # Create Hub repository (no-op if it already exists)
@@ -1000,12 +1225,28 @@ def push_classifier_to_hub(
         with open(config_path, "w") as f:
             json.dump(config, f, indent=2)
 
-        api.upload_folder(
-            folder_path=tmpdir,
-            repo_id=repo_id,
-            commit_message=commit_message,
-            token=token,
-        )
+        # Save companion normalization.json when normalization stats are present
+        upload_kwargs: Dict[str, Any] = {
+            "folder_path": tmpdir,
+            "repo_id": repo_id,
+            "commit_message": commit_message,
+            "token": token,
+        }
+        if resolved_norm is not None:
+            save_normalization_stats(
+                resolved_norm, os.path.join(tmpdir, NORMALIZATION_STATS_FILENAME)
+            )
+        else:
+            import inspect
+
+            try:
+                sig = inspect.signature(api.upload_folder)
+                if "delete_patterns" in sig.parameters:
+                    upload_kwargs["delete_patterns"] = [NORMALIZATION_STATS_FILENAME]
+            except (TypeError, ValueError):
+                pass
+
+        api.upload_folder(**upload_kwargs)
 
     url = f"https://huggingface.co/{repo_id}"
     logger.info(f"Model successfully pushed to: {url}")
@@ -1018,11 +1259,13 @@ def predict_images_from_hub(
     image_size: int = 224,
     device: Optional[str] = None,
     token: Optional[str] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run inference using a classifier downloaded from Hugging Face Hub.
 
-    Downloads ``model.pth`` and ``config.json`` from the specified Hub
-    repository, reconstructs the timm model, and calls
+    Downloads ``model.pth``, ``config.json``, and (when published)
+    ``normalization.json`` from the specified Hub repository, reconstructs the
+    timm model, restores the training normalization stats, and calls
     :func:`predict_images` internally.
 
     Args:
@@ -1033,6 +1276,10 @@ def predict_images_from_hub(
             ``None``.
         token (str, optional): Hugging Face API token for private repositories.
             If ``None``, the token stored by ``huggingface-cli login`` is used.
+        normalization_stats (dict or str, optional): Optional override for
+            normalization statistics. When ``None``, restores stats from the
+            Hub repository's ``config.json`` or ``normalization.json`` if
+            published.
 
     Returns:
         dict: Result dictionary from :func:`predict_images`, augmented with a
@@ -1056,6 +1303,12 @@ def predict_images_from_hub(
         logger.error("timm is required. Install it with: pip install timm")
         return None
 
+    from .utils.normalization import (
+        NORMALIZATION_STATS_FILENAME,
+        load_normalization_stats,
+        resolve_normalization_stats,
+    )
+
     logger.info("Downloading model from %s...", repo_id)
     model_path = hf_hub_download(repo_id=repo_id, filename="model.pth", token=token)
     config_path = hf_hub_download(repo_id=repo_id, filename="config.json", token=token)
@@ -1067,6 +1320,24 @@ def predict_images_from_hub(
     num_classes = config.get("num_classes", 10)
     in_channels = config.get("in_channels", 3)
     class_names = config.get("class_names", None)
+
+    resolved_norm: Optional[Dict[str, Any]] = None
+    if normalization_stats is not None:
+        resolved_norm = resolve_normalization_stats(normalization_stats)
+    elif "normalization_stats" in config:
+        # Honor explicit marker in config.json (including None) before legacy fallback.
+        cfg_norm = config["normalization_stats"]
+        resolved_norm = (
+            resolve_normalization_stats(cfg_norm) if cfg_norm is not None else None
+        )
+    else:
+        try:
+            norm_path = hf_hub_download(
+                repo_id=repo_id, filename=NORMALIZATION_STATS_FILENAME, token=token
+            )
+            resolved_norm = load_normalization_stats(norm_path)
+        except Exception:
+            resolved_norm = None
 
     # Reconstruct model and load weights
     model = timm.create_model(
@@ -1103,6 +1374,7 @@ def predict_images_from_hub(
         image_size=image_size,
         in_channels=in_channels,
         device=device,
+        normalization_stats=resolved_norm,
     )
     result["class_names"] = class_names
     return result

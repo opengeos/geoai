@@ -196,6 +196,9 @@ _LAZY_SYMBOL_MAP = {
     "d4_forward": ("inference", None),
     "d4_inverse": ("inference", None),
     "d4_tta_forward": ("inference", None),
+    "TiledRasterPredictor": ("inference", None),
+    "stream_predict_geotiff": ("inference", None),
+    "rank_uncertain_tiles": ("inference", None),
     # --- geoai.segment ---
     "BoundingBox": ("segment", None),
     "DetectionResult": ("segment", None),
@@ -313,6 +316,10 @@ _LAZY_SYMBOL_MAP = {
     "predict_torchgeo_segmentation_batch": ("utils", None),
     "plot_torchgeo_segmentation_predictions": ("utils", None),
     "train_torchgeo_segmentation_model": ("utils", None),
+    "compute_raster_normalization_stats": ("utils", None),
+    "save_normalization_stats": ("utils", None),
+    "load_normalization_stats": ("utils", None),
+    "apply_normalization": ("utils", None),
     "spatial_train_val_test_split": ("utils", None),
     "validate_training_dataset": ("utils", None),
     "write_cog": ("utils", None),
@@ -410,6 +417,7 @@ _LAZY_SYMBOL_MAP = {
     # --- geoai.onnx ---
     "ONNXGeoModel": ("onnx", None),
     "export_to_onnx": ("onnx", None),
+    "export_pytorch_to_onnx": ("onnx", None),
     "onnx_semantic_segmentation": ("onnx", None),
     "onnx_image_classification": ("onnx", None),
     # --- geoai.moondream ---

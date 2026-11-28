@@ -38,6 +38,41 @@ except ImportError:
 
 _MetricBase = Metric if LIGHTNING_AVAILABLE else nn.Module
 _LightningBase = pl.LightningModule if LIGHTNING_AVAILABLE else nn.Module
+_ModelCheckpointBase = ModelCheckpoint if LIGHTNING_AVAILABLE else object
+
+
+class _NormalizationModelCheckpoint(_ModelCheckpointBase):
+    """Module-scope ModelCheckpoint subclass that publishes normalization.json."""
+
+    def __init__(
+        self,
+        *args: Any,
+        normalization_stats: Optional[Dict[str, Any]] = None,
+        save_normalization: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._normalization_stats = normalization_stats
+        self._save_normalization = bool(save_normalization)
+
+    def _save_checkpoint(self, trainer: Any, filepath: str) -> None:
+        super()._save_checkpoint(trainer, filepath)
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            save_normalization_stats,
+        )
+
+        abs_ckpt = os.path.abspath(filepath)
+        save_normalization_stats(
+            {"normalization_stats": self._normalization_stats},
+            f"{abs_ckpt}.normalization.json",
+        )
+        if self._normalization_stats is not None and self._save_normalization:
+            ckpt_dir = os.path.dirname(abs_ckpt)
+            save_normalization_stats(
+                self._normalization_stats,
+                os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
+            )
 
 
 from geoai._torch_io import _clear_incompatible_nodata, _safe_torch_load
@@ -379,6 +414,7 @@ class SegmentationDataset(Dataset):
         mask_paths: List[str],
         transform: Optional[Callable] = None,
         num_channels: Optional[int] = None,
+        normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     ):
         """
         Initialize SegmentationDataset.
@@ -388,11 +424,17 @@ class SegmentationDataset(Dataset):
             mask_paths (List[str]): List of paths to mask files.
             transform (callable, optional): Transform to apply to images and masks.
             num_channels (int, optional): Number of channels to use. If None, uses all.
+            normalization_stats (dict or str, optional): Optional multi-band
+                normalization statistics dict or path to ``normalization.json``
+                produced by :func:`geoai.utils.compute_raster_normalization_stats`.
         """
+        from .utils.normalization import resolve_normalization_stats
+
         self.image_paths = image_paths
         self.mask_paths = mask_paths
         self.transform = transform
         self.num_channels = num_channels
+        self.normalization_stats = resolve_normalization_stats(normalization_stats)
 
         if len(image_paths) != len(mask_paths):
             raise ValueError("Number of images must match number of masks")
@@ -405,8 +447,42 @@ class SegmentationDataset(Dataset):
 
         # Load image
         with rasterio.open(self.image_paths[idx]) as src:
-            image = src.read()  # Shape: (C, H, W)
+            raw_image = src.read()  # Shape: (C, H, W)
+            src_nodata_mask: Optional[np.ndarray] = None
+            if self.normalization_stats is not None:
+                nodatavals = getattr(src, "nodatavals", None)
+                src_nd_fallback = getattr(src, "nodata", None)
+                n_check = (
+                    min(raw_image.shape[0], self.num_channels)
+                    if self.num_channels is not None
+                    else raw_image.shape[0]
+                )
+                mask = (
+                    ~np.isfinite(raw_image[:n_check])
+                    if np.issubdtype(raw_image.dtype, np.floating)
+                    else np.zeros(
+                        (n_check, raw_image.shape[1], raw_image.shape[2]), dtype=bool
+                    )
+                )
+                for b_i in range(n_check):
+                    b_nd = (
+                        nodatavals[b_i]
+                        if nodatavals is not None and b_i < len(nodatavals)
+                        else src_nd_fallback
+                    )
+                    if b_nd is None:
+                        b_nd = src_nd_fallback
+                    if b_nd is not None:
+                        try:
+                            is_nan = bool(np.isnan(b_nd))
+                        except (TypeError, ValueError):
+                            is_nan = False
+                        if not is_nan:
+                            mask[b_i] |= raw_image[b_i] == b_nd
+                if np.any(mask):
+                    src_nodata_mask = mask
 
+            image = raw_image
             # Handle channel selection
             if self.num_channels is not None and image.shape[0] != self.num_channels:
                 if image.shape[0] > self.num_channels:
@@ -414,16 +490,34 @@ class SegmentationDataset(Dataset):
                 else:
                     # Pad with zeros if needed
                     padded = np.zeros(
-                        (self.num_channels, image.shape[1], image.shape[2])
+                        (self.num_channels, image.shape[1], image.shape[2]),
+                        dtype=image.dtype,
                     )
                     padded[: image.shape[0]] = image
                     image = padded
+                    if src_nodata_mask is not None:
+                        padded_mask = np.zeros(
+                            (self.num_channels, image.shape[1], image.shape[2]),
+                            dtype=bool,
+                        )
+                        padded_mask[: src_nodata_mask.shape[0]] = src_nodata_mask
+                        src_nodata_mask = padded_mask
 
-            # Normalize to [0, 1]
-            if image.max() > 1.0:
-                image = image / 255.0
+            # Apply explicit multi-sensor normalization stats when provided,
+            # otherwise preserve legacy [0, 1] scaling.
+            if self.normalization_stats is not None:
+                from .utils.normalization import apply_normalization
 
-            image = image.astype(np.float32)
+                image = apply_normalization(
+                    image, self.normalization_stats, channel_first=True
+                )
+                if src_nodata_mask is not None:
+                    image = image.copy()
+                    image[src_nodata_mask] = 0.0
+            else:
+                if image.max() > 1.0:
+                    image = image / 255.0
+                image = image.astype(np.float32)
 
         # Load mask
         with rasterio.open(self.mask_paths[idx]) as src:
@@ -469,6 +563,8 @@ def train_timm_segmentation(
     use_timm_model: bool = False,
     timm_model_name: Optional[str] = None,
     ignore_index: Optional[int] = -100,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> TimmSegmentationModel:
     """
@@ -508,6 +604,18 @@ def train_timm_segmentation(
         ignore_index (int, optional): Mask value to ignore in the default loss
             and the IoU metrics (e.g. 255 for nodata). None disables it.
             Defaults to -100.
+        normalization_stats (dict or str, optional): Normalization statistics
+            dict or path to ``normalization.json`` describing the preprocessing
+            applied by ``train_dataset`` (and ``val_dataset``). For
+            :class:`SegmentationDataset` instances, this is validated against
+            the dataset's ``normalization_stats`` (or derived from it when
+            omitted) so the published sidecar always matches training inputs.
+            For custom ``Dataset`` subclasses that do not expose a
+            ``normalization_stats`` attribute, passing ``normalization_stats``
+            attests that the dataset applies the same preprocessing.
+        save_normalization (bool): If True and resolved normalization stats are
+            available, write ``normalization.json`` alongside saved checkpoints.
+            Defaults to True.
         **kwargs: Additional arguments for PyTorch Lightning Trainer.
 
     Returns:
@@ -518,17 +626,59 @@ def train_timm_segmentation(
             "PyTorch Lightning is required. Install it with: pip install lightning"
         )
 
-    # Create output directory
-    os.makedirs(output_dir, exist_ok=True)
-    model_dir = os.path.join(output_dir, "models")
-    os.makedirs(model_dir, exist_ok=True)
+    # Resolve and validate normalization stats against dataset preprocessing
+    # before creating models or writing any files.
+    resolved_norm = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm = resolve_normalization_stats(normalization_stats)
+
+    if isinstance(train_dataset, SegmentationDataset):
+        ds_norm = train_dataset.normalization_stats
+        if resolved_norm is not None:
+            if ds_norm is None:
+                raise ValueError(
+                    "normalization_stats was passed to train_timm_segmentation, "
+                    "but train_dataset (SegmentationDataset) was constructed "
+                    "without normalization_stats. Pass normalization_stats when "
+                    "creating train_dataset so training inputs match the saved "
+                    "metadata."
+                )
+            if ds_norm != resolved_norm:
+                raise ValueError(
+                    "normalization_stats passed to train_timm_segmentation does "
+                    "not match train_dataset.normalization_stats."
+                )
+        elif ds_norm is not None:
+            resolved_norm = ds_norm
+
+        if val_dataset is not None and isinstance(val_dataset, SegmentationDataset):
+            if val_dataset.normalization_stats != ds_norm:
+                raise ValueError(
+                    "train_dataset and val_dataset have mismatched "
+                    "normalization_stats."
+                )
+    else:
+        ds_norm = getattr(train_dataset, "normalization_stats", None)
+        if (
+            resolved_norm is not None
+            and ds_norm is not None
+            and ds_norm != resolved_norm
+        ):
+            raise ValueError(
+                "normalization_stats passed to train_timm_segmentation does "
+                "not match train_dataset.normalization_stats."
+            )
+        if resolved_norm is None and isinstance(ds_norm, dict):
+            resolved_norm = ds_norm
 
     # Convert class weights to tensor if provided
     weight_tensor = None
     if class_weights is not None:
         weight_tensor = torch.tensor(class_weights, dtype=torch.float32)
 
-    # Create model
+    # Create model before creating or modifying output directory artifacts
     model = TimmSegmentationModel(
         encoder_name=encoder_name,
         architecture=architecture,
@@ -544,6 +694,11 @@ def train_timm_segmentation(
         timm_model_name=timm_model_name,
         ignore_index=ignore_index,
     )
+
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    model_dir = os.path.join(output_dir, "models")
+    os.makedirs(model_dir, exist_ok=True)
 
     # Create data loaders
     train_loader = DataLoader(
@@ -564,11 +719,11 @@ def train_timm_segmentation(
             pin_memory=True,
         )
 
-    # Set up callbacks
+    # Set up callbacks: publish normalization.json only when a checkpoint is
+    # actually written so failed setup never clobbers an existing sidecar.
     callbacks = []
 
-    # Model checkpoint
-    checkpoint_callback = ModelCheckpoint(
+    checkpoint_callback = _NormalizationModelCheckpoint(
         dirpath=model_dir,
         filename=f"{encoder_name}_{architecture}_{{epoch:02d}}_{{val_loss:.4f}}",
         monitor=monitor_metric,
@@ -576,6 +731,8 @@ def train_timm_segmentation(
         save_top_k=save_top_k,
         save_last=True,
         verbose=True,
+        normalization_stats=resolved_norm,
+        save_normalization=save_normalization,
     )
     callbacks.append(checkpoint_callback)
 
@@ -671,6 +828,8 @@ def predict_segmentation(
     num_workers: int = 4,
     device: Optional[str] = None,
     return_probabilities: bool = False,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    num_channels: Optional[int] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """
     Make predictions on images using a trained segmentation model.
@@ -682,6 +841,12 @@ def predict_segmentation(
         num_workers: Number of data loading workers.
         device: Device to use ('cuda', 'cpu', etc.). Auto-detected if None.
         return_probabilities: If True, return both predictions and probabilities.
+        normalization_stats: Optional normalization stats dict or path to
+            ``normalization.json``.
+        num_channels: Optional number of input channels to select (matching
+            training). When ``None``, reuses ``model.hparams.in_channels`` if
+            ``model`` is a :class:`TimmSegmentationModel`; otherwise reads all
+            bands.
 
     Returns:
         predictions: Array of predicted segmentation masks.
@@ -690,9 +855,26 @@ def predict_segmentation(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
+    effective_num_channels = num_channels
+    if effective_num_channels is None and isinstance(model, TimmSegmentationModel):
+        hparams = getattr(model, "hparams", None)
+        if hparams is not None and "in_channels" in hparams:
+            effective_num_channels = int(hparams["in_channels"])
+
     # Create dummy masks for dataset
     dummy_masks = image_paths  # Use image paths as placeholders
-    dataset = SegmentationDataset(image_paths, dummy_masks)
+    dataset = SegmentationDataset(
+        image_paths,
+        dummy_masks,
+        num_channels=effective_num_channels,
+        normalization_stats=resolved_norm_stats,
+    )
 
     loader = DataLoader(
         dataset,
@@ -764,6 +946,8 @@ def train_timm_segmentation_model(
     train_transforms: Optional[Callable] = None,
     val_transforms: Optional[Callable] = None,
     ignore_index: Optional[int] = -100,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> torch.nn.Module:
     """
@@ -893,12 +1077,21 @@ def train_timm_segmentation_model(
         logger.info(f"Training samples: {len(train_images)}")
         logger.info(f"Validation samples: {len(val_images)}")
 
+    # Resolve normalization stats once so train, val, and the sidecar share
+    # the exact same snapshot even if a path is updated on disk.
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
     # Create datasets
     train_dataset = SegmentationDataset(
         image_paths=train_images,
         mask_paths=train_labels,
         num_channels=num_channels,
         transform=train_transforms,
+        normalization_stats=resolved_norm_stats,
     )
 
     val_dataset = SegmentationDataset(
@@ -906,6 +1099,7 @@ def train_timm_segmentation_model(
         mask_paths=val_labels,
         num_channels=num_channels,
         transform=val_transforms,
+        normalization_stats=resolved_norm_stats,
     )
 
     if device is None:
@@ -944,6 +1138,8 @@ def train_timm_segmentation_model(
         use_timm_model=use_timm_model,
         timm_model_name=timm_model_name,
         ignore_index=ignore_index,
+        normalization_stats=resolved_norm_stats,
+        save_normalization=save_normalization,
         **kwargs,
     )
 
@@ -971,6 +1167,7 @@ def timm_semantic_segmentation(
     probability_path: Optional[str] = None,
     probability_threshold: Optional[float] = None,
     save_class_probabilities: bool = False,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -1004,8 +1201,15 @@ def timm_semantic_segmentation(
         save_class_probabilities (bool): If True and probability_path is provided,
             save individual per-class probability files in addition to the
             multi-band probability raster.
+        normalization_stats (dict or str, optional): Optional per-band normalization
+            statistics dict or path to ``normalization.json``. When None,
+            automatically checks ``<model_path>.normalization.json`` (honoring an
+            explicit ``None`` contract) and then a sibling ``normalization.json``
+            next to ``model_path``; falls back to legacy ``/ 255.0`` scaling when
+            no sidecar is present.
         **kwargs: Additional arguments.
     """
+    import json
     import rasterio
     from rasterio.windows import Window
 
@@ -1090,6 +1294,39 @@ def timm_semantic_segmentation(
 
     model.eval()
     model = model.to(device)
+
+    # Resolve normalization stats once before the tile loop
+    from .utils.normalization import (
+        NORMALIZATION_STATS_FILENAME,
+        apply_normalization,
+        load_normalization_stats,
+        resolve_normalization_stats,
+    )
+
+    resolved_norm_stats: Optional[Dict[str, Any]] = None
+    if normalization_stats is not None:
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+    else:
+        abs_model_path = os.path.abspath(model_path)
+        per_ckpt_norm = f"{abs_model_path}.normalization.json"
+        if os.path.isfile(per_ckpt_norm):
+            with open(per_ckpt_norm, "r", encoding="utf-8") as fh:
+                contract = json.load(fh)
+            if isinstance(contract, dict) and "normalization_stats" in contract:
+                cfg_norm = contract["normalization_stats"]
+                resolved_norm_stats = (
+                    resolve_normalization_stats(cfg_norm)
+                    if cfg_norm is not None
+                    else None
+                )
+            elif isinstance(contract, dict):
+                resolved_norm_stats = resolve_normalization_stats(contract)
+        else:
+            sibling_norm = os.path.join(
+                os.path.dirname(abs_model_path), NORMALIZATION_STATS_FILENAME
+            )
+            if os.path.isfile(sibling_norm):
+                resolved_norm_stats = load_normalization_stats(sibling_norm)
 
     # Read input raster
     with rasterio.open(input_path) as src:
@@ -1190,22 +1427,68 @@ def timm_semantic_segmentation(
                     window = Window(
                         col_start, row_start, col_end - col_start, row_end - row_start
                     )
-                    img = src.read(window=window)
+                    raw_img = src.read(window=window)
 
-                    # Handle channel selection
+                    # Handle channel selection and build source NoData mask before padding
+                    src_nodata_mask: Optional[np.ndarray] = None
+                    if resolved_norm_stats is not None:
+                        src_c = min(raw_img.shape[0], num_channels)
+                        nodatavals = getattr(src, "nodatavals", None)
+                        src_nd_fallback = getattr(src, "nodata", None)
+                        nd_mask = np.zeros(
+                            (num_channels, raw_img.shape[1], raw_img.shape[2]),
+                            dtype=bool,
+                        )
+                        if np.issubdtype(raw_img.dtype, np.floating):
+                            nd_mask[:src_c] |= ~np.isfinite(raw_img[:src_c])
+                        for b_i in range(src_c):
+                            b_nd = (
+                                nodatavals[b_i]
+                                if nodatavals is not None and b_i < len(nodatavals)
+                                else src_nd_fallback
+                            )
+                            if b_nd is None:
+                                b_nd = src_nd_fallback
+                            if b_nd is not None:
+                                try:
+                                    is_nan = bool(np.isnan(b_nd))
+                                except (TypeError, ValueError):
+                                    is_nan = False
+                                if not is_nan:
+                                    if np.issubdtype(raw_img.dtype, np.floating):
+                                        nd_mask[b_i] |= raw_img[
+                                            b_i
+                                        ] == raw_img.dtype.type(b_nd)
+                                    else:
+                                        nd_mask[b_i] |= raw_img[b_i] == b_nd
+                        if bool(np.any(nd_mask)):
+                            src_nodata_mask = nd_mask
+
+                    img = raw_img
                     if img.shape[0] > num_channels:
                         img = img[:num_channels]
                     elif img.shape[0] < num_channels:
-                        padded = np.zeros((num_channels, img.shape[1], img.shape[2]))
+                        padded = np.zeros(
+                            (num_channels, img.shape[1], img.shape[2]),
+                            dtype=img.dtype,
+                        )
                         padded[: img.shape[0]] = img
                         img = padded
 
-                    # Normalize
-                    if img.max() > 1.0:
-                        img = img / 255.0
-                    img = img.astype(np.float32)
+                    # Normalize before spatial edge padding
+                    if resolved_norm_stats is not None:
+                        img = apply_normalization(
+                            img, resolved_norm_stats, channel_first=True
+                        )
+                        if src_nodata_mask is not None:
+                            img = img.copy()
+                            img[src_nodata_mask] = 0.0
+                    else:
+                        if img.max() > 1.0:
+                            img = img / 255.0
+                        img = img.astype(np.float32)
 
-                    # Pad if necessary
+                    # Pad edge windows if necessary
                     h, w = img.shape[1], img.shape[2]
                     if h < window_size or w < window_size:
                         padded = np.zeros(

@@ -1031,6 +1031,8 @@ def train_segmentation_landcover(
     boundary_alpha: float = 1.0,
     background_class: int = 0,
     training_callback: Optional[callable] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> torch.nn.Module:
     """Train a semantic segmentation model with landcover-specific enhancements.
@@ -1262,6 +1264,8 @@ def train_segmentation_landcover(
             else False
         ),
         training_callback=training_callback,
+        normalization_stats=normalization_stats,
+        save_normalization=save_normalization,
         **kwargs,
     )
     return model
@@ -1352,6 +1356,8 @@ def _train_with_custom_iou(
     background_class: int,
     ignore_index: Union[int, bool],
     training_callback: Optional[callable],
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs,
 ) -> torch.nn.Module:
     """
@@ -1389,6 +1395,115 @@ def _train_with_custom_iou(
 
     # Create output directory
     os.makedirs(output_dir, exist_ok=True)
+
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
+    def _save_checkpoint_with_sidecar(payload: Any, ckpt_path: str) -> None:
+        """Validate, stage, and publish checkpoint and normalization sidecars together."""
+        import json
+        import tempfile
+        from .utils.normalization import NORMALIZATION_STATS_FILENAME
+
+        def _json_default(obj: Any) -> Any:
+            if isinstance(obj, np.ndarray):
+                return obj.tolist()
+            if isinstance(obj, np.generic):
+                return obj.item()
+            raise TypeError(
+                f"Object of type {type(obj).__name__} is not JSON serializable"
+            )
+
+        abs_ckpt = os.path.abspath(ckpt_path)
+        per_ckpt_json = f"{abs_ckpt}.normalization.json"
+        shared_json = os.path.join(output_dir, NORMALIZATION_STATS_FILENAME)
+
+        # Serialize JSON payloads before touching any files on disk
+        contract_str = json.dumps(
+            {"normalization_stats": resolved_norm_stats},
+            indent=2,
+            default=_json_default,
+        )
+        shared_str = (
+            json.dumps(resolved_norm_stats, indent=2, default=_json_default)
+            if resolved_norm_stats is not None and save_normalization
+            else None
+        )
+
+        staged_pairs: List[Tuple[str, str]] = []
+        backup_pairs: List[Tuple[str, str]] = []
+        fresh_dsts: List[str] = []
+        bak_dir: Optional[str] = None
+        try:
+            fd_ckpt, tmp_ckpt = tempfile.mkstemp(
+                dir=output_dir, prefix=".ckpt.", suffix=".tmp"
+            )
+            os.close(fd_ckpt)
+            staged_pairs.append((tmp_ckpt, abs_ckpt))
+            torch.save(payload, tmp_ckpt)
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=output_dir,
+                prefix=".norm.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_contract = fh.name
+                fh.write(contract_str)
+            staged_pairs.append((tmp_contract, per_ckpt_json))
+
+            if shared_str is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=output_dir,
+                    prefix=".norm_shared.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_shared = fh.name
+                    fh.write(shared_str)
+                staged_pairs.append((tmp_shared, shared_json))
+
+            bak_dir = tempfile.mkdtemp(dir=output_dir, prefix=".ckpt_bak.")
+            for idx_p, (src_p, dst_p) in enumerate(staged_pairs):
+                if os.path.lexists(dst_p):
+                    bak_p = os.path.join(bak_dir, f"bak_{idx_p}")
+                    backup_pairs.append((dst_p, bak_p))
+                    os.replace(dst_p, bak_p)
+                else:
+                    fresh_dsts.append(dst_p)
+                os.replace(src_p, dst_p)
+        except BaseException:
+            for dst_p in reversed(fresh_dsts):
+                if os.path.lexists(dst_p):
+                    try:
+                        os.remove(dst_p)
+                    except OSError:
+                        pass
+            for dst_p, bak_p in reversed(backup_pairs):
+                if os.path.lexists(bak_p):
+                    try:
+                        os.replace(bak_p, dst_p)
+                    except OSError:
+                        pass
+            raise
+        finally:
+            for src_p, _ in staged_pairs:
+                if os.path.lexists(src_p):
+                    try:
+                        os.remove(src_p)
+                    except OSError:
+                        pass
+            if bak_dir is not None and os.path.isdir(bak_dir):
+                import shutil
+
+                shutil.rmtree(bak_dir, ignore_errors=True)
 
     # Get image and label files
     image_extensions = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
@@ -1443,11 +1558,19 @@ def _train_with_custom_iou(
 
     # Simple dataset class for sparse labels training
     class SparseLabelsDataset(Dataset):
-        def __init__(self, image_files, label_files, num_channels, target_size=None):
+        def __init__(
+            self,
+            image_files,
+            label_files,
+            num_channels,
+            target_size=None,
+            norm_stats=None,
+        ):
             self.image_files = image_files
             self.label_files = label_files
             self.num_channels = num_channels
             self.target_size = target_size
+            self.norm_stats = norm_stats
 
         def __len__(self):
             return len(self.image_files)
@@ -1455,9 +1578,36 @@ def _train_with_custom_iou(
         def __getitem__(self, idx):
             # Load image
             img_path = self.image_files[idx]
+            src_nodata_mask = None
             if img_path.lower().endswith((".tif", ".tiff")):
                 with rasterio.open(img_path) as src:
-                    image = src.read()[: self.num_channels]  # (C, H, W)
+                    raw_image = src.read()[: self.num_channels]  # (C, H, W)
+                    if self.norm_stats is not None:
+                        nodatavals = getattr(src, "nodatavals", None)
+                        src_nd_fallback = getattr(src, "nodata", None)
+                        mask = (
+                            ~np.isfinite(raw_image)
+                            if np.issubdtype(raw_image.dtype, np.floating)
+                            else np.zeros(raw_image.shape, dtype=bool)
+                        )
+                        for b_i in range(raw_image.shape[0]):
+                            b_nd = (
+                                nodatavals[b_i]
+                                if nodatavals is not None and b_i < len(nodatavals)
+                                else src_nd_fallback
+                            )
+                            if b_nd is None:
+                                b_nd = src_nd_fallback
+                            if b_nd is not None:
+                                try:
+                                    is_nan = bool(np.isnan(b_nd))
+                                except (TypeError, ValueError):
+                                    is_nan = False
+                                if not is_nan:
+                                    mask[b_i] |= raw_image[b_i] == b_nd
+                        if np.any(mask):
+                            src_nodata_mask = mask
+                    image = raw_image
             else:
                 with Image.open(img_path) as img:
                     image = np.array(img)
@@ -1476,10 +1626,18 @@ def _train_with_custom_iou(
                 with Image.open(label_path) as lbl:
                     label = np.array(lbl)
 
-            # Normalize image to 0-1
-            image = image.astype(np.float32)
-            if image.max() > 1.0:
-                image = image / 255.0
+            # Apply explicit normalization stats or legacy 0-1 scaling
+            if self.norm_stats is not None:
+                from .utils.normalization import apply_normalization
+
+                image = apply_normalization(image, self.norm_stats, channel_first=True)
+                if src_nodata_mask is not None:
+                    image = image.copy()
+                    image[src_nodata_mask] = 0.0
+            else:
+                image = image.astype(np.float32)
+                if image.max() > 1.0:
+                    image = image / 255.0
 
             # Resize tensors with F.interpolate so 1-band and >4-band rasters work
             image_tensor = torch.from_numpy(image)
@@ -1487,12 +1645,34 @@ def _train_with_custom_iou(
 
             if self.target_size is not None:
                 target_h, target_w = self.target_size
-                image_tensor = F.interpolate(
-                    image_tensor.unsqueeze(0),
-                    size=(target_h, target_w),
-                    mode="bilinear",
-                    align_corners=False,
-                ).squeeze(0)
+                if src_nodata_mask is not None and self.norm_stats is not None:
+                    # Validity-weighted bilinear resize prevents zeroed NoData pixels
+                    # from diluting adjacent valid normalized values.
+                    valid_w = torch.from_numpy((~src_nodata_mask).astype(np.float32))
+                    resized_num = F.interpolate(
+                        image_tensor.unsqueeze(0),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                    resized_w = F.interpolate(
+                        valid_w.unsqueeze(0),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                    image_tensor = torch.where(
+                        resized_w > 1e-6,
+                        resized_num / resized_w.clamp_min(1e-6),
+                        torch.zeros_like(resized_num),
+                    )
+                else:
+                    image_tensor = F.interpolate(
+                        image_tensor.unsqueeze(0),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
                 label_tensor = (
                     F.interpolate(
                         label_tensor.unsqueeze(0).unsqueeze(0).float(),
@@ -1508,9 +1688,19 @@ def _train_with_custom_iou(
 
     # Create datasets
     train_dataset = SparseLabelsDataset(
-        train_imgs, train_labels, num_channels, target_size
+        train_imgs,
+        train_labels,
+        num_channels,
+        target_size,
+        norm_stats=resolved_norm_stats,
     )
-    val_dataset = SparseLabelsDataset(val_imgs, val_labels, num_channels, target_size)
+    val_dataset = SparseLabelsDataset(
+        val_imgs,
+        val_labels,
+        num_channels,
+        target_size,
+        norm_stats=resolved_norm_stats,
+    )
 
     # Create data loaders
     if num_workers is None:
@@ -1859,11 +2049,15 @@ def _train_with_custom_iou(
         if val_iou > best_iou:
             best_iou = val_iou
             logger.info("New best model! %s", iou_display)
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
+            best_ckpt_path = os.path.join(output_dir, "best_model.pth")
+            _save_checkpoint_with_sidecar(model.state_dict(), best_ckpt_path)
 
         # Save checkpoint every 10 epochs if not save_best_only
         if not save_best_only and ((epoch + 1) % 10 == 0 or epoch == num_epochs - 1):
-            torch.save(
+            epoch_ckpt_path = os.path.join(
+                output_dir, f"checkpoint_epoch_{epoch+1}.pth"
+            )
+            _save_checkpoint_with_sidecar(
                 {
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
@@ -1879,7 +2073,7 @@ def _train_with_custom_iou(
                     "val_ious": val_ious,
                     "validation_iou_mode": validation_iou_mode,
                 },
-                os.path.join(output_dir, f"checkpoint_epoch_{epoch+1}.pth"),
+                epoch_ckpt_path,
             )
 
     # Mode-agnostic display labels
