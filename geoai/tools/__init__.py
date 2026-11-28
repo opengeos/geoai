@@ -56,7 +56,10 @@ _LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries"}
 # `import geoai.tools` stays lazy while `from geoai.tools import *` omits
 # integrations whose required top-level dependencies are absent.
 _SUBMODULE_REQUIRED_DEPS = {
+    "multiclean": ("numpy", "rasterio"),
+    "cloudmask": ("numpy", "rasterio"),
     "sr": ("torch", "omegaconf", "rasterio", "requests"),
+    "timeseries": ("numpy", "rasterio"),
 }
 
 

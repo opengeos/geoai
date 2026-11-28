@@ -234,8 +234,11 @@ def clean_raster(
         np.issubdtype(cleaned.dtype, np.floating) and np.isnan(cleaned).any()
     ):
         info = np.iinfo(orig_dtype)
-        nodata_is_exact_int = isinstance(nodata, (int, np.integer)) or (
-            not nodata_is_nan and np.isfinite(nodata) and float(nodata).is_integer()
+        nodata_is_exact_int = nodata is not None and (
+            isinstance(nodata, (int, np.integer))
+            or (
+                not nodata_is_nan and np.isfinite(nodata) and float(nodata).is_integer()
+            )
         )
         nodata_fits_int = nodata is None or (
             nodata_is_exact_int and info.min <= nodata <= info.max
