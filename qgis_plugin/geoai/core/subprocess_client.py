@@ -53,6 +53,11 @@ class PersistentSubprocessClient:
         self._lock = threading.RLock()
         self._abort_lock = threading.Lock()
         self._aborted = False
+        self._active_task_id: Optional[str] = None
+
+    def set_monitor_task_id(self, task_id: Optional[str]) -> None:
+        """Associate subsequent worker requests on this client with ``task_id``."""
+        self._active_task_id = task_id
 
     def reset_abort(self) -> None:
         """Clear cancellation state before explicitly starting a new session."""
@@ -232,7 +237,12 @@ class PersistentSubprocessClient:
                 pass
             self._stderr_path = None
 
-    def _request(self, payload: Dict[str, Any], timeout: Optional[int] = None):
+    def _request(
+        self,
+        payload: Dict[str, Any],
+        timeout: Optional[int] = None,
+        task_id: Optional[str] = None,
+    ):
         with self._lock:
             if self._is_aborted():
                 raise SubprocessAbortedError(
@@ -241,12 +251,17 @@ class PersistentSubprocessClient:
             if not self._is_running():
                 self.initialize()
             try:
-                return self._request_locked(payload, timeout=timeout)
+                return self._request_locked(payload, timeout=timeout, task_id=task_id)
             except TimeoutError:
                 self.close()
                 raise
 
-    def _request_locked(self, payload: Dict[str, Any], timeout: Optional[int] = None):
+    def _request_locked(
+        self,
+        payload: Dict[str, Any],
+        timeout: Optional[int] = None,
+        task_id: Optional[str] = None,
+    ):
         if self._is_aborted():
             raise SubprocessAbortedError(
                 f"{self._WORKER_LABEL} worker request cancelled"
@@ -257,6 +272,15 @@ class PersistentSubprocessClient:
         proc = self.process
         if proc is None or proc.stdin is None or proc.stdout is None:
             raise RuntimeError(f"{self._WORKER_LABEL} worker pipes are not available")
+
+        # Bind telemetry task identity once before dispatching the request so
+        # later calls to set_monitor_task_id() only affect subsequent requests.
+        try:
+            from .processing_monitor import get_current_task_id
+
+            bound_task_id = task_id or get_current_task_id() or self._active_task_id
+        except Exception:
+            bound_task_id = task_id or self._active_task_id
 
         try:
             proc.stdin.write(json.dumps(payload) + "\n")
@@ -295,6 +319,18 @@ class PersistentSubprocessClient:
                     line = _next_line()
                     continue
                 if response.get("type") == "heartbeat":
+                    line = _next_line()
+                    continue
+                if response.get("type") == "metrics":
+                    if bound_task_id:
+                        try:
+                            from .processing_monitor import get_processing_monitor
+
+                            get_processing_monitor().update_worker_metrics(
+                                bound_task_id, response
+                            )
+                        except Exception:
+                            pass  # nosec B110
                     line = _next_line()
                     continue
                 break

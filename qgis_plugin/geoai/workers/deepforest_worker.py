@@ -16,12 +16,16 @@ from typing import Any
 try:
     from .worker_common import (
         HeartbeatThread as _HeartbeatThread,
+        emit_metrics_event as _emit_metrics_event,
         init_heartbeat_stream as _init_heartbeat_stream,
+        reset_worker_peak_metrics as _reset_worker_peak_metrics,
     )
 except ImportError:
     from worker_common import (
         HeartbeatThread as _HeartbeatThread,
+        emit_metrics_event as _emit_metrics_event,
         init_heartbeat_stream as _init_heartbeat_stream,
+        reset_worker_peak_metrics as _reset_worker_peak_metrics,
     )
 
 _PROTO_STDOUT = sys.stdout
@@ -547,11 +551,14 @@ def main() -> int:
             continue
 
         try:
+            _reset_worker_peak_metrics()
             hb = _HeartbeatThread(interval=30.0).start()
             try:
                 result = _dispatch(req)
             finally:
                 hb.stop()
+            if req.get("action") != "shutdown":
+                _emit_metrics_event(stream=_PROTO_STDOUT)
             _send_ok(result)
             if req.get("action") == "shutdown":
                 return 0

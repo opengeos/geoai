@@ -5,14 +5,39 @@ from __future__ import annotations
 import logging
 import math
 import sys
+import threading
 import time
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_TASK_CONTEXT = threading.local()
+
+
+def set_current_task_id(task_id: Optional[str]) -> None:
+    """Bind a monitor task ID to the current worker thread."""
+    _ACTIVE_TASK_CONTEXT.task_id = task_id
+
+
+def get_current_task_id() -> Optional[str]:
+    """Return the monitor task ID bound to the current thread, if any."""
+    return getattr(_ACTIVE_TASK_CONTEXT, "task_id", None)
+
+
+@contextmanager
+def task_context(task_id: Optional[str]) -> Iterator[None]:
+    """Context manager binding ``task_id`` to the current worker thread."""
+    previous = get_current_task_id()
+    set_current_task_id(task_id)
+    try:
+        yield
+    finally:
+        set_current_task_id(previous)
 
 
 class TaskStatus(str, Enum):
@@ -28,7 +53,7 @@ class TaskStatus(str, Enum):
 
 @dataclass(frozen=True)
 class GPUMetrics:
-    """Best-effort CUDA metrics in bytes."""
+    """Best-effort CUDA/MPS/worker metrics in bytes (plus optional worker RAM)."""
 
     available: bool
     device_name: Optional[str] = None
@@ -37,6 +62,8 @@ class GPUMetrics:
     peak_allocated_bytes: Optional[int] = None
     unavailable_reason: Optional[str] = None
     total_bytes: Optional[int] = None
+    ram_mb: Optional[float] = None
+    source: str = "local"
 
 
 @dataclass
@@ -143,6 +170,32 @@ def get_gpu_metrics() -> GPUMetrics:
         return GPUMetrics(False, unavailable_reason="GPU metrics unavailable")
 
 
+def _mb_to_bytes(value: Any) -> Optional[int]:
+    """Convert a finite megabyte measurement to integer bytes, or None."""
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or numeric < 0:
+        return None
+    return int(round(numeric * 1024.0 * 1024.0))
+
+
+def _coerce_float(value: Any) -> Optional[float]:
+    """Convert a finite numeric value to float, or None."""
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
 class ProcessingMonitor:
     """Task registry used by worker signal handlers and the Qt UI timer.
 
@@ -152,49 +205,283 @@ class ProcessingMonitor:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         """Initialize the monitor with a monotonic elapsed-time clock."""
         self._clock = clock
+        self._lock = threading.RLock()
         self._tasks: Dict[str, ProcessingTask] = {}
         self._listeners: List[Callable[[], None]] = []
+        self._cancel_callbacks: Dict[str, Callable[[], None]] = {}
 
     def add_listener(self, listener: Callable[[], None]) -> None:
         """Register a callback invoked after monitor state changes."""
-        if listener not in self._listeners:
-            self._listeners.append(listener)
+        with self._lock:
+            if listener not in self._listeners:
+                self._listeners.append(listener)
 
     def remove_listener(self, listener: Callable[[], None]) -> None:
         """Remove a previously registered state-change callback."""
-        if listener in self._listeners:
-            self._listeners.remove(listener)
+        with self._lock:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
 
     def _notify(self) -> None:
         """Notify a snapshot of the registered listeners."""
-        for listener in tuple(self._listeners):
+        with self._lock:
+            listeners = tuple(self._listeners)
+        for listener in listeners:
             listener()
+
+    def register_cancel_callback(
+        self, task_id: str, callback: Callable[[], None]
+    ) -> bool:
+        """Register a cooperative cancellation callback for an active task.
+
+        Returns:
+            True if the callback was registered, False if the task does not
+            exist, is already in a terminal state, or ``callback`` is not
+            callable.
+        """
+        registered = False
+        with self._lock:
+            if task_id in self._tasks and callable(callback):
+                task = self._tasks[task_id]
+                if task.status not in (
+                    TaskStatus.COMPLETED,
+                    TaskStatus.FAILED,
+                    TaskStatus.CANCELLED,
+                ):
+                    self._cancel_callbacks[task_id] = callback
+                    registered = True
+        if registered:
+            self._notify()
+        return registered
+
+    def unregister_cancel_callback(self, task_id: str) -> None:
+        """Remove any registered cancellation callback for a task."""
+        with self._lock:
+            self._cancel_callbacks.pop(task_id, None)
+
+    def has_cancel_callback(self, task_id: str) -> bool:
+        """Return True if a cancel callback is registered for ``task_id``."""
+        with self._lock:
+            return task_id in self._cancel_callbacks
+
+    def is_cancellable(self, task_id: str) -> bool:
+        """Return True when ``task_id`` is active and has a cancel callback."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return False
+            return (
+                task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+                and task_id in self._cancel_callbacks
+            )
+
+    def cancel_task(self, task_id: str) -> bool:
+        """Invoke a task's cancel callback and mark the task cancelled.
+
+        When no cancel callback has been registered yet, the task is marked
+        ``CANCELLED`` while holding ``self._lock`` so a concurrent registration
+        immediately observes the cancelled state and avoids launching a worker.
+
+        Args:
+            task_id: Task identifier to cancel.
+
+        Returns:
+            True if the task was active and cancelled, False otherwise.
+        """
+        needs_local_gpu = False
+        task_ref: Optional[ProcessingTask] = None
+        task_name = ""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
+                return False
+            callback = self._cancel_callbacks.pop(task_id, None)
+            if callback is None:
+                task.status = TaskStatus.CANCELLED
+                task.ended_at = self._clock()
+                task.ended_timestamp = datetime.now()
+                task.update_elapsed()
+                needs_local_gpu = task.gpu is None or task.gpu.source != "worker"
+                task_ref = task
+                task_name = task.name
+
+        if callback is None:
+            if needs_local_gpu:
+                sampled_gpu = get_gpu_metrics()
+                with self._lock:
+                    if (
+                        self._tasks.get(task_id) is task_ref
+                        and task_ref is not None
+                        and task_ref.status == TaskStatus.CANCELLED
+                        and (task_ref.gpu is None or task_ref.gpu.source != "worker")
+                    ):
+                        task_ref.gpu = sampled_gpu
+            logger.info("AI task cancelled: %s (%s)", task_name, task_id)
+            self._notify()
+            return True
+
+        try:
+            callback()
+        except Exception as exc:
+            logger.warning("Cancel callback failed for task %s: %s", task_id, exc)
+
+        self.cancel(task_id)
+        return True
+
+    def cancel_active_task(self) -> Optional[str]:
+        """Cancel the most recent active cancellable task (or active task).
+
+        Returns:
+            The cancelled task ID, or None if no active task exists.
+        """
+        target_id: Optional[str] = None
+        with self._lock:
+            active_tasks = [
+                task
+                for task in self._tasks.values()
+                if task.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+            ]
+            cancellable = [
+                task for task in active_tasks if task.task_id in self._cancel_callbacks
+            ]
+            candidates = cancellable or active_tasks
+            if candidates:
+                running = [t for t in candidates if t.status == TaskStatus.RUNNING]
+                target_id = (running or candidates)[-1].task_id
+        if target_id is None:
+            return None
+        return target_id if self.cancel_task(target_id) else None
+
+    def update_worker_metrics(
+        self, task_id: Optional[Any], metrics: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Update GPU VRAM and worker RAM telemetry from a worker metrics event.
+
+        Args:
+            task_id: Target task ID, None to use the thread-local bound task ID,
+                or a metrics dict when called with one argument (requires a
+                thread-local bound task ID). Unbound telemetry is ignored rather
+                than misattributed to an unrelated running task.
+            metrics: Dictionary with optional ``device``, ``vram_allocated_mb``,
+                ``vram_reserved_mb``, ``vram_peak_mb``, ``vram_total_mb``, and
+                ``ram_mb`` keys.
+        """
+        if isinstance(task_id, dict) and metrics is None:
+            metrics = task_id
+            task_id = None
+        if not isinstance(metrics, dict):
+            return
+
+        effective_task_id = (
+            str(task_id) if task_id is not None else get_current_task_id()
+        )
+        if not effective_task_id:
+            return
+
+        with self._lock:
+            task = self._tasks.get(effective_task_id)
+            if task is None or task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
+                return
+
+            device = str(metrics.get("device") or "CPU")
+            allocated = _mb_to_bytes(metrics.get("vram_allocated_mb"))
+            reserved = _mb_to_bytes(metrics.get("vram_reserved_mb"))
+            peak = _mb_to_bytes(metrics.get("vram_peak_mb"))
+            total = _mb_to_bytes(metrics.get("vram_total_mb"))
+            ram_mb = _coerce_float(metrics.get("ram_mb"))
+
+            prev = task.gpu
+            if (
+                prev is not None
+                and prev.source == "worker"
+                and prev.peak_allocated_bytes is not None
+            ):
+                peak_candidates = [prev.peak_allocated_bytes]
+                if peak is not None:
+                    peak_candidates.append(peak)
+                if allocated is not None:
+                    peak_candidates.append(allocated)
+                peak = max(peak_candidates)
+            elif peak is None:
+                peak = allocated
+
+            has_gpu_device = device.upper() != "CPU" or any(
+                v is not None for v in (allocated, reserved, total)
+            )
+            if has_gpu_device:
+                task.gpu = GPUMetrics(
+                    available=True,
+                    device_name=device,
+                    allocated_bytes=allocated,
+                    reserved_bytes=reserved,
+                    peak_allocated_bytes=peak,
+                    total_bytes=total,
+                    ram_mb=ram_mb,
+                    source="worker",
+                )
+            else:
+                task.gpu = GPUMetrics(
+                    available=False,
+                    device_name=device,
+                    unavailable_reason="CPU worker",
+                    ram_mb=ram_mb,
+                    source="worker",
+                )
+
+        self._notify()
 
     def submit(self, task_id: str, name: str) -> ProcessingTask:
         """Register a queued task and return its initial snapshot."""
-        task = ProcessingTask(task_id=task_id, name=name, status=TaskStatus.QUEUED)
-        self._tasks[task_id] = task
+        with self._lock:
+            task = ProcessingTask(task_id=task_id, name=name, status=TaskStatus.QUEUED)
+            self._tasks[task_id] = task
         logger.info("AI task submitted: %s (%s)", name, task_id)
         self._notify()
         return task
 
     def start(self, task_id: str) -> None:
         """Mark a registered task as running."""
-        if task_id not in self._tasks:
-            return
-        task = self._tasks[task_id]
-        if task.status in (
-            TaskStatus.COMPLETED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        ):
-            return
-        task.status = TaskStatus.RUNNING
-        task.started_at = self._clock()
-        task.started_timestamp = datetime.now()
-        self._reset_gpu_peak_metrics(task_id)
-        task.gpu = get_gpu_metrics()
-        logger.info("AI task started: %s (%s)", task.name, task_id)
+        needs_local_gpu = False
+        task_ref: Optional[ProcessingTask] = None
+        task_name = ""
+        with self._lock:
+            if task_id not in self._tasks:
+                return
+            task = self._tasks[task_id]
+            if task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
+                return
+            task.status = TaskStatus.RUNNING
+            task.started_at = self._clock()
+            task.started_timestamp = datetime.now()
+            self._reset_gpu_peak_metrics(task_id)
+            needs_local_gpu = task.gpu is None or task.gpu.source != "worker"
+            task_ref = task
+            task_name = task.name
+
+        if needs_local_gpu:
+            sampled_gpu = get_gpu_metrics()
+            with self._lock:
+                if (
+                    self._tasks.get(task_id) is task_ref
+                    and task_ref is not None
+                    and task_ref.status == TaskStatus.RUNNING
+                    and (task_ref.gpu is None or task_ref.gpu.source != "worker")
+                ):
+                    task_ref.gpu = sampled_gpu
+
+        logger.info("AI task started: %s (%s)", task_name, task_id)
         self._notify()
 
     def _reset_gpu_peak_metrics(self, task_id: str) -> None:
@@ -224,32 +511,38 @@ class ProcessingMonitor:
         self, task_id: str, message: str = "", percent: Optional[float] = None
     ) -> None:
         """Update a registered task's progress message and percentage."""
-        if task_id not in self._tasks:
-            return
-        task = self._tasks[task_id]
-        if task.status in (
-            TaskStatus.COMPLETED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        ):
-            return
-        if percent is not None:
-            try:
-                percent_value = float(percent)
-            except (TypeError, ValueError):
-                logger.warning("Ignoring invalid progress for task %s", task_id)
+        log_percent: Optional[int] = None
+        task_name = ""
+        with self._lock:
+            if task_id not in self._tasks:
                 return
-            if not math.isfinite(percent_value):
-                logger.warning("Ignoring non-finite progress for task %s", task_id)
+            task = self._tasks[task_id]
+            if task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
                 return
-            percent = max(0, min(100, round(percent_value)))
-            task.progress = percent
-            if task._last_progress == percent and not message:
-                return
-            task._last_progress = percent
-        task.progress_message = message
-        if percent is not None and percent in (0, 100):
-            logger.info("AI task progress: %s (%d%%)", task.name, percent)
+            if percent is not None:
+                try:
+                    percent_value = float(percent)
+                except (TypeError, ValueError):
+                    logger.warning("Ignoring invalid progress for task %s", task_id)
+                    return
+                if not math.isfinite(percent_value):
+                    logger.warning("Ignoring non-finite progress for task %s", task_id)
+                    return
+                rounded = max(0, min(100, round(percent_value)))
+                task.progress = rounded
+                if task._last_progress == rounded and not message:
+                    return
+                task._last_progress = rounded
+                if rounded in (0, 100):
+                    log_percent = rounded
+                    task_name = task.name
+            task.progress_message = message
+        if log_percent is not None:
+            logger.info("AI task progress: %s (%d%%)", task_name, log_percent)
         self._notify()
 
     def complete(self, task_id: str) -> None:
@@ -258,72 +551,103 @@ class ProcessingMonitor:
 
     def cancel(self, task_id: str) -> None:
         """Cancel a registered task, ignoring stale task IDs."""
-        if task_id not in self._tasks:
-            return
         self._finish(task_id, TaskStatus.CANCELLED)
 
     def fail(self, task_id: str, error: BaseException | str) -> None:
         """Record an error and mark a registered task as failed."""
-        if task_id not in self._tasks:
-            return
-        task = self._tasks[task_id]
-        if task.status in (
-            TaskStatus.COMPLETED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        ):
-            return
         error_text = str(error)
         if isinstance(error, BaseException):
-            task.error_details = "".join(
+            error_details = "".join(
                 traceback.format_exception(type(error), error, error.__traceback__)
             )
         else:
-            task.error_details = error_text
-        logger.error("AI task failed: %s (%s): %s", task.name, task_id, error)
+            error_details = error_text
         summary_lines = error_text.splitlines()
         summary_text = summary_lines[0] if summary_lines else ""
         category = classify_error(summary_text if isinstance(error, str) else error)
-        task.error_summary = f"{category}: {summary_text}" if summary_text else category
+        error_summary = f"{category}: {summary_text}" if summary_text else category
+
+        with self._lock:
+            if task_id not in self._tasks:
+                return
+            task = self._tasks[task_id]
+            if task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
+                return
+            task.error_details = error_details
+            task.error_summary = error_summary
+            task_name = task.name
+        logger.error("AI task failed: %s (%s): %s", task_name, task_id, error)
         self._finish(task_id, TaskStatus.FAILED)
 
     def _finish(self, task_id: str, status: TaskStatus) -> None:
         """Apply a terminal status to a registered task."""
-        if task_id not in self._tasks:
-            return
-        task = self._tasks[task_id]
-        if task.status in (
-            TaskStatus.COMPLETED,
-            TaskStatus.FAILED,
-            TaskStatus.CANCELLED,
-        ):
-            return
-        task.status = status
-        task.ended_at = self._clock()
-        task.ended_timestamp = datetime.now()
-        task.update_elapsed()
-        task.gpu = get_gpu_metrics()
-        logger.info("AI task %s: %s (%s)", status.value.lower(), task.name, task_id)
+        needs_local_gpu = False
+        task_ref: Optional[ProcessingTask] = None
+        task_name = ""
+        with self._lock:
+            if task_id not in self._tasks:
+                return
+            task = self._tasks[task_id]
+            if task.status in (
+                TaskStatus.COMPLETED,
+                TaskStatus.FAILED,
+                TaskStatus.CANCELLED,
+            ):
+                return
+            task.status = status
+            task.ended_at = self._clock()
+            task.ended_timestamp = datetime.now()
+            task.update_elapsed()
+            needs_local_gpu = task.gpu is None or task.gpu.source != "worker"
+            task_ref = task
+            self._cancel_callbacks.pop(task_id, None)
+            task_name = task.name
+
+        if needs_local_gpu:
+            sampled_gpu = get_gpu_metrics()
+            with self._lock:
+                if (
+                    self._tasks.get(task_id) is task_ref
+                    and task_ref is not None
+                    and task_ref.status == status
+                    and (task_ref.gpu is None or task_ref.gpu.source != "worker")
+                ):
+                    task_ref.gpu = sampled_gpu
+
+        logger.info("AI task %s: %s (%s)", status.value.lower(), task_name, task_id)
         self._notify()
 
     def snapshot(self) -> List[ProcessingTask]:
         """Return current task snapshots with refreshed elapsed times."""
-        now = self._clock()
-        for task in self._tasks.values():
-            task.update_elapsed(now)
-        return list(self._tasks.values())
+        with self._lock:
+            now = self._clock()
+            for task in self._tasks.values():
+                task.update_elapsed(now)
+            return list(self._tasks.values())
 
     def get(self, task_id: str) -> Optional[ProcessingTask]:
         """Return a task by ID, or None when it is not registered."""
-        return self._tasks.get(task_id)
+        with self._lock:
+            return self._tasks.get(task_id)
 
     def clear_finished(self) -> None:
         """Remove tasks in terminal states from the registry."""
-        self._tasks = {
-            key: task
-            for key, task in self._tasks.items()
-            if task.status in (TaskStatus.IDLE, TaskStatus.QUEUED, TaskStatus.RUNNING)
-        }
+        with self._lock:
+            self._tasks = {
+                key: task
+                for key, task in self._tasks.items()
+                if task.status
+                in (TaskStatus.IDLE, TaskStatus.QUEUED, TaskStatus.RUNNING)
+            }
+            self._cancel_callbacks = {
+                key: cb
+                for key, cb in self._cancel_callbacks.items()
+                if key in self._tasks
+            }
         self._notify()
 
 

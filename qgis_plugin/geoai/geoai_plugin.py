@@ -29,6 +29,7 @@ class GeoAIPlugin:
         self.actions = []
         self.menu = None
         self.toolbar = None
+        self.provider = None
 
         # Dock widgets (lazy loaded)
         self._moondream_dock = None
@@ -103,8 +104,26 @@ class GeoAIPlugin:
             no_role = QAction.NoRole
         action.setMenuRole(no_role)
 
+    def initProcessing(self):
+        """Register the GeoAI Processing provider with QGIS."""
+        if self.provider is not None:
+            return
+        try:
+            from qgis.core import QgsApplication
+
+            from .processing.provider import GeoAIProcessingProvider
+
+            registry = QgsApplication.processingRegistry()
+            if registry is not None:
+                candidate = GeoAIProcessingProvider()
+                if registry.addProvider(candidate):
+                    self.provider = candidate
+        except Exception:
+            self.provider = None
+
     def initGui(self):
         """Create the menu entries and toolbar icons inside the QGIS GUI."""
+        self.initProcessing()
         self._remove_toolbars_by_object_name()
         self._remove_menus_by_title()
         # Create menu
@@ -376,7 +395,18 @@ class GeoAIPlugin:
                 self._remove_menu(menu)
 
     def unload(self):
-        """Remove the plugin menu item and icon from QGIS GUI."""
+        """Remove the plugin menu item, processing provider, and icon from QGIS."""
+        if self.provider is not None:
+            try:
+                from qgis.core import QgsApplication
+
+                registry = QgsApplication.processingRegistry()
+                if registry is not None:
+                    registry.removeProvider(self.provider)
+            except Exception:
+                pass  # nosec B110
+            self.provider = None
+
         # Stop install worker cooperatively if running
         if self._deps_install_worker:
             worker = self._deps_install_worker
