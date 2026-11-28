@@ -82,9 +82,9 @@ def calc_iou(
 
     # Convert to numpy if torch tensor
     if isinstance(ground_truth, torch.Tensor):
-        ground_truth = ground_truth.cpu().numpy()
+        ground_truth = ground_truth.detach().cpu().numpy()
     if isinstance(prediction, torch.Tensor):
-        prediction = prediction.cpu().numpy()
+        prediction = prediction.detach().cpu().numpy()
 
     # Ensure inputs have the same shape
     if ground_truth.shape != prediction.shape:
@@ -92,13 +92,19 @@ def calc_iou(
             f"Shape mismatch: ground_truth {ground_truth.shape} vs prediction {prediction.shape}"
         )
 
+    valid_mask = ground_truth != ignore_index if ignore_index is not None else None
+
     # Binary segmentation
     if num_classes is None:
-        ground_truth = ground_truth.astype(bool)
-        prediction = prediction.astype(bool)
+        if valid_mask is not None:
+            gt_valid = ground_truth[valid_mask].astype(bool)
+            pred_valid = prediction[valid_mask].astype(bool)
+        else:
+            gt_valid = ground_truth.astype(bool)
+            pred_valid = prediction.astype(bool)
 
-        intersection = np.logical_and(ground_truth, prediction).sum()
-        union = np.logical_or(ground_truth, prediction).sum()
+        intersection = np.logical_and(gt_valid, pred_valid).sum()
+        union = np.logical_or(gt_valid, pred_valid).sum()
 
         if union == 0:
             return 1.0 if intersection == 0 else 0.0
@@ -116,9 +122,12 @@ def calc_iou(
                 iou_per_class.append(np.nan)
                 continue
 
-            # Create binary masks for current class
-            gt_class = (ground_truth == class_idx).astype(bool)
-            pred_class = (prediction == class_idx).astype(bool)
+            # Create binary masks for current class (excluding ignored pixels)
+            gt_class = ground_truth == class_idx
+            pred_class = prediction == class_idx
+            if valid_mask is not None:
+                gt_class = np.logical_and(gt_class, valid_mask)
+                pred_class = np.logical_and(pred_class, valid_mask)
 
             intersection = np.logical_and(gt_class, pred_class).sum()
             union = np.logical_or(gt_class, pred_class).sum()
@@ -208,9 +217,9 @@ def calc_f1_score(
 
     # Convert to numpy if torch tensor
     if isinstance(ground_truth, torch.Tensor):
-        ground_truth = ground_truth.cpu().numpy()
+        ground_truth = ground_truth.detach().cpu().numpy()
     if isinstance(prediction, torch.Tensor):
-        prediction = prediction.cpu().numpy()
+        prediction = prediction.detach().cpu().numpy()
 
     # Ensure inputs have the same shape
     if ground_truth.shape != prediction.shape:
@@ -218,22 +227,23 @@ def calc_f1_score(
             f"Shape mismatch: ground_truth {ground_truth.shape} vs prediction {prediction.shape}"
         )
 
+    valid_mask = ground_truth != ignore_index if ignore_index is not None else None
+
     # Binary segmentation
     if num_classes is None:
-        ground_truth = ground_truth.astype(bool)
-        prediction = prediction.astype(bool)
+        if valid_mask is not None:
+            gt_valid = ground_truth[valid_mask].astype(bool)
+            pred_valid = prediction[valid_mask].astype(bool)
+        else:
+            gt_valid = ground_truth.astype(bool)
+            pred_valid = prediction.astype(bool)
 
         # Calculate True Positives, False Positives, False Negatives
-        tp = np.logical_and(ground_truth, prediction).sum()
-        fp = np.logical_and(~ground_truth, prediction).sum()
-        fn = np.logical_and(ground_truth, ~prediction).sum()
+        tp = np.logical_and(gt_valid, pred_valid).sum()
+        fp = np.logical_and(~gt_valid, pred_valid).sum()
+        fn = np.logical_and(gt_valid, ~pred_valid).sum()
 
-        # Calculate precision and recall
-        precision = (tp + smooth) / (tp + fp + smooth)
-        recall = (tp + smooth) / (tp + fn + smooth)
-
-        # Calculate F1 score
-        f1 = 2 * (precision * recall) / (precision + recall + smooth)
+        f1 = (2 * tp + smooth) / (2 * tp + fp + fn + smooth)
         return float(f1)
 
     # Multi-class segmentation
@@ -246,25 +256,23 @@ def calc_f1_score(
                 f1_per_class.append(np.nan)
                 continue
 
-            # Create binary masks for current class
-            gt_class = (ground_truth == class_idx).astype(bool)
-            pred_class = (prediction == class_idx).astype(bool)
+            # Create binary masks for current class (excluding ignored pixels)
+            gt_class = ground_truth == class_idx
+            pred_class = prediction == class_idx
+            if valid_mask is not None:
+                gt_class = np.logical_and(gt_class, valid_mask)
+                pred_class = np.logical_and(pred_class, valid_mask)
 
             # Calculate True Positives, False Positives, False Negatives
             tp = np.logical_and(gt_class, pred_class).sum()
             fp = np.logical_and(~gt_class, pred_class).sum()
             fn = np.logical_and(gt_class, ~pred_class).sum()
 
-            # Calculate precision and recall
-            precision = (tp + smooth) / (tp + fp + smooth)
-            recall = (tp + smooth) / (tp + fn + smooth)
-
-            # Calculate F1 score
             if tp + fp + fn == 0:
                 # If class is not present in both gt and pred
                 f1_per_class.append(np.nan)
             else:
-                f1 = 2 * (precision * recall) / (precision + recall + smooth)
+                f1 = (2 * tp + smooth) / (2 * tp + fp + fn + smooth)
                 f1_per_class.append(f1)
 
         return np.array(f1_per_class)

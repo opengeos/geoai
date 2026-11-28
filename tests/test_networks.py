@@ -74,5 +74,5 @@ def test_simplify_road_network_requires_neatnet(monkeypatch):
     original_import = __import__("builtins").__import__
     monkeypatch.setattr("builtins.__import__", fake_import)
 
-    with pytest.raises(ImportError, match="pip install geoai-py\[networks\]"):
+    with pytest.raises(ImportError, match=r"pip install geoai-py\[networks\]"):
         simplify_road_network(gpd.GeoDataFrame(geometry=[]))

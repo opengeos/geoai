@@ -219,7 +219,7 @@ class CatalogTools:
                     result_df["id"]
                     .astype(str)
                     .str.lower()
-                    .str.contains(keyword_lower, na=False)
+                    .str.contains(keyword_lower, na=False, regex=False)
                 )
 
             # Search in title
@@ -228,7 +228,7 @@ class CatalogTools:
                     result_df["title"]
                     .astype(str)
                     .str.lower()
-                    .str.contains(keyword_lower, na=False)
+                    .str.contains(keyword_lower, na=False, regex=False)
                 )
 
             # Search in keywords
@@ -237,7 +237,7 @@ class CatalogTools:
                     result_df["keywords"]
                     .astype(str)
                     .str.lower()
-                    .str.contains(keyword_lower, na=False)
+                    .str.contains(keyword_lower, na=False, regex=False)
                 )
 
             # Search in description
@@ -246,7 +246,7 @@ class CatalogTools:
                     result_df["description"]
                     .astype(str)
                     .str.lower()
-                    .str.contains(keyword_lower, na=False)
+                    .str.contains(keyword_lower, na=False, regex=False)
                 )
 
             result_df = result_df[mask]
@@ -257,7 +257,7 @@ class CatalogTools:
                 result_df["type"]
                 .astype(str)
                 .str.lower()
-                .str.contains(dataset_type.lower(), na=False)
+                .str.contains(dataset_type.lower(), na=False, regex=False)
             ]
 
         # Filter by provider
@@ -266,7 +266,7 @@ class CatalogTools:
                 result_df["provider"]
                 .astype(str)
                 .str.lower()
-                .str.contains(provider.lower(), na=False)
+                .str.contains(provider.lower(), na=False, regex=False)
             ]
 
         # Filter by temporal range

@@ -98,7 +98,7 @@ from .utils.validation import (
     validate_confidence_threshold,
 )
 
-logger = logging.getLogger("geoai-mcp-server")
+logger = logging.getLogger("geoai_mcp.server")
 
 # Defer directory creation out of module import time.
 # Tests may still patch ``geoai_mcp_server.server.config`` directly.
@@ -406,7 +406,8 @@ async def segment_objects_with_prompts(
 ) -> dict[str, Any]:
     """Segment objects in satellite/aerial imagery using text prompts.
 
-    Uses foundation models (GroundedSAM, SAM, CLIPSeg) to find and segment
+    Uses text-prompted foundation models (GroundedSAM or CLIPSeg; use
+    ``auto_segment_image`` for promptless SAM/SAM2) to find and segment
     objects matching natural language descriptions. Ideal for extracting
     buildings, roads, vegetation, water bodies, and other features.
 
@@ -627,57 +628,39 @@ async def segment_objects_with_prompts(
                         if isinstance(written_raster, str)
                         else str(target_raster)
                     )
-                    return [final_path], 0
+                    count = 0
+                    try:
+                        import numpy as np
+                        import rasterio
+                        from scipy import ndimage
+
+                        with rasterio.open(final_path) as src:
+                            masked = src.read(1, masked=True)
+                            binary = np.asarray(
+                                (~np.ma.getmaskarray(masked)) & (masked.data > 0),
+                                dtype=np.uint8,
+                            )
+                            if binary.any():
+                                _, num_components = ndimage.label(binary)
+                                count = int(num_components)
+                    except Exception:
+                        raster_count = _count_raster_instances(Path(final_path))
+                        count = raster_count if raster_count is not None else 0
+                    return [final_path], count
 
             output_files, num_objects = await _run_blocking(_run_clipseg)
 
         else:
-            # SAM / SAM2 automatic segmentation
-            sam_module = _get_geoai_module("sam")
-            utils_module = (
-                _get_geoai_module("utils")
-                if input_data.output_format != OutputFormat.GEOTIFF
-                else None
+            raise InputValidationError(
+                message=(
+                    f"Model '{input_data.model.value}' does not support text prompts. "
+                    "Use model='grounded_sam' or 'clipseg' for text-prompted segmentation, "
+                    "or call auto_segment_image for promptless SAM/SAM2 segmentation."
+                ),
+                parameter_name="model",
+                received_value=input_data.model.value,
+                expected="grounded_sam or clipseg",
             )
-            sam_model_id = (
-                "facebook/sam2.1-hiera-large"
-                if input_data.model == SegmentationModel.SAM2
-                else "facebook/sam-vit-huge"
-            )
-
-            def _run_sam():
-                with tempfile.TemporaryDirectory(
-                    dir=str(output_path.parent), prefix=".sam_tmp_"
-                ) as tmp_dir:
-                    raster_target = (
-                        output_path
-                        if input_data.output_format == OutputFormat.GEOTIFF
-                        else Path(tmp_dir) / "sam_mask.tif"
-                    )
-                    segmenter = sam_module.SamGeo(model=sam_model_id, automatic=True)
-                    segmenter.generate(
-                        source=str(full_input_path),
-                        output=str(raster_target),
-                    )
-                    seg_masks = getattr(segmenter, "masks", None)
-                    mask_count = (
-                        len(seg_masks)
-                        if seg_masks is not None and hasattr(seg_masks, "__len__")
-                        else 0
-                    )
-
-                    if input_data.output_format != OutputFormat.GEOTIFF:
-                        gdf = utils_module.raster_to_vector(
-                            str(raster_target),
-                            str(output_path),
-                        )
-                        count = len(gdf) if hasattr(gdf, "__len__") else mask_count
-                    else:
-                        raster_count = _count_raster_instances(raster_target)
-                        count = raster_count if raster_count is not None else mask_count
-                    return [str(output_path)], count
-
-            output_files, num_objects = await _run_blocking(_run_sam)
 
         processing_time = time.time() - start_time
 
@@ -2254,8 +2237,14 @@ async def extract_features_with_foundation_model(
                         if hasattr(features, "detach")
                         else np.asarray(features)
                     )
-                    with open(output_path, "wb") as fh:
-                        np.save(fh, arr)
+                    with _get_path_lock(output_path):
+                        with tempfile.TemporaryDirectory(
+                            dir=str(output_path.parent), prefix=".geoai_npy_"
+                        ) as tmp_dir:
+                            tmp_npy = Path(tmp_dir) / output_path.name
+                            with open(tmp_npy, "wb") as fh:
+                                np.save(fh, arr)
+                            _atomic_publish_file(tmp_npy, output_path)
                     return arr
 
                 arr = await _run_blocking(_extract_dinov3)
@@ -2356,8 +2345,14 @@ async def extract_features_with_foundation_model(
                         )
 
                 arr = np.concatenate(latents, axis=0)
-                with open(output_path, "wb") as fh:
-                    np.save(fh, arr)
+                with _get_path_lock(output_path):
+                    with tempfile.TemporaryDirectory(
+                        dir=str(output_path.parent), prefix=".geoai_npy_"
+                    ) as tmp_dir:
+                        tmp_npy = Path(tmp_dir) / output_path.name
+                        with open(tmp_npy, "wb") as fh:
+                            np.save(fh, arr)
+                        _atomic_publish_file(tmp_npy, output_path)
                 return arr
 
             arr = await _run_blocking(_extract_prithvi)
@@ -2729,39 +2724,87 @@ async def clean_segmentation_results(
                     result_gdf = result_gdf.to_crs(metric_crs)
                     reprojected = True
 
+            modified_indices: set = set()
+
             if operation in ("all", "remove_noise") and len(result_gdf) > 0:
                 result_gdf = result_gdf[result_gdf.geometry.area >= min_size].copy()
                 objects_removed = original_count - len(result_gdf)
 
             if operation in ("all", "fill_holes") and len(result_gdf) > 0:
-                result_gdf["geometry"] = result_gdf.geometry.buffer(0)
+                from shapely.geometry import MultiPolygon, Polygon
+                from shapely.ops import unary_union
+
+                def _needs_repair_or_fill(geom) -> bool:
+                    if geom is None or geom.is_empty:
+                        return False
+                    if not geom.is_valid:
+                        return True
+                    if isinstance(geom, Polygon):
+                        return len(geom.interiors) > 0
+                    if isinstance(geom, MultiPolygon):
+                        return any(len(p.interiors) > 0 for p in geom.geoms)
+                    return False
+
+                def _fill_polygon_holes(geom):
+                    if geom is None or geom.is_empty:
+                        return geom
+                    if not geom.is_valid:
+                        geom = geom.buffer(0)
+                    if isinstance(geom, Polygon):
+                        return Polygon(geom.exterior)
+                    if isinstance(geom, MultiPolygon):
+                        filled = [Polygon(p.exterior) for p in geom.geoms]
+                        return unary_union(filled)
+                    return geom.buffer(0)
+
+                hole_mask = result_gdf.geometry.apply(_needs_repair_or_fill)
+                modified_indices.update(result_gdf.index[hole_mask].tolist())
+                result_gdf["geometry"] = result_gdf.geometry.apply(_fill_polygon_holes)
 
             if operation in ("all", "smooth") and len(result_gdf) > 0:
-                result_gdf["geometry"] = result_gdf.geometry.simplify(1.0)
-                objects_modified += len(result_gdf)
+                prev_geoms = result_gdf.geometry.copy()
+                smoothed = result_gdf.geometry.simplify(1.0)
+                changed = [
+                    idx
+                    for idx, old_g, new_g in zip(result_gdf.index, prev_geoms, smoothed)
+                    if old_g is not None
+                    and new_g is not None
+                    and not old_g.equals_exact(new_g, 0)
+                ]
+                modified_indices.update(changed)
+                result_gdf["geometry"] = smoothed
 
-            saved_by_regularize = False
-            if (regularize_buildings or operation == "regularize") and len(
-                result_gdf
-            ) > 0:
-                utils_module = _get_geoai_module("utils")
-                if reprojected and original_crs is not None:
-                    result_gdf = result_gdf.to_crs(original_crs)
-                    reprojected = False
-                reg_gdf = utils_module.regularize(
-                    result_gdf,
-                    output_path=str(output_path),
-                )
-                if reg_gdf is not None:
-                    result_gdf = reg_gdf
-                    objects_modified += len(result_gdf)
-                saved_by_regularize = output_path.exists()
+            objects_modified = len(modified_indices)
 
-            if reprojected and original_crs is not None:
-                result_gdf = result_gdf.to_crs(original_crs)
+            with _get_path_lock(output_path):
+                with tempfile.TemporaryDirectory(
+                    dir=str(output_path.parent), prefix=".geoai_clean_"
+                ) as tmp_dir:
+                    staged_out = Path(tmp_dir) / output_path.name
+                    saved_by_regularize = False
+                    if (regularize_buildings or operation == "regularize") and len(
+                        result_gdf
+                    ) > 0:
+                        utils_module = _get_geoai_module("utils")
+                        if reprojected and original_crs is not None:
+                            result_gdf = result_gdf.to_crs(original_crs)
+                            reprojected = False
+                        reg_gdf = utils_module.regularize(
+                            result_gdf,
+                            output_path=str(staged_out),
+                        )
+                        if reg_gdf is not None:
+                            result_gdf = reg_gdf
+                            objects_modified = max(objects_modified, len(result_gdf))
+                        saved_by_regularize = staged_out.exists()
 
-            if not saved_by_regularize:
-                result_gdf.to_file(str(output_path))
+                    if reprojected and original_crs is not None:
+                        result_gdf = result_gdf.to_crs(original_crs)
+
+                    if not saved_by_regularize:
+                        result_gdf.to_file(str(staged_out))
+
+                    _move_vector_file(staged_out, output_path, cfg)
 
             return original_count, len(result_gdf), objects_removed, objects_modified
 
@@ -3159,6 +3202,12 @@ def main():
     global config
     config = load_config()
     setup_logging(config)
+    config_errors = config.validate()
+    if config_errors:
+        for err in config_errors:
+            logger.critical("Configuration error: %s", err)
+            print(f"Configuration error: {err}", file=sys.stderr)
+        raise SystemExit(1)
 
     logger.info("Starting GeoAI MCP Server...")
     logger.info(f"Input directory: {config.input_dir}")

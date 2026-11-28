@@ -119,26 +119,53 @@ def predict_classification(
     if not os.path.isfile(model_path):
         raise FileNotFoundError(f"Model file not found: {model_path}")
 
-    from geoai.timm_train import TimmClassifier, predict_with_timm
+    from geoai.recognize import predict_images
+    from geoai.timm_train import TimmClassifier
 
     load_kwargs: Dict[str, Any] = {"in_channels": in_channels}
     if num_classes is not None:
         load_kwargs["num_classes"] = num_classes
 
     model = TimmClassifier.load_from_checkpoint(model_path, **load_kwargs)
-    result = predict_with_timm(
+    result = predict_images(
         model=model,
         image_paths=[image_path],
-        return_probabilities=True,
+        class_names=class_names,
+        image_size=image_size,
+        in_channels=in_channels,
+        num_workers=0,
     )
 
     output: Dict[str, Any] = {
         "image": image_path,
         "model": model_path,
         "image_size": image_size,
+        "in_channels": in_channels,
     }
 
-    if isinstance(result, tuple) and len(result) == 2:
+    if isinstance(result, dict):
+        preds = result.get("predictions")
+        probs = result.get("probabilities")
+        pred_list = (
+            preds.tolist()
+            if hasattr(preds, "tolist")
+            else (list(preds) if preds is not None else [])
+        )
+        prob_list = (
+            probs.tolist()
+            if hasattr(probs, "tolist")
+            else (list(probs) if probs is not None else [])
+        )
+        output["predictions"] = pred_list
+        output["probabilities"] = prob_list
+        pred_classes = result.get("predicted_classes")
+        if pred_classes:
+            output["predicted_class"] = pred_classes[0]
+        elif class_names and pred_list:
+            idx = int(pred_list[0])
+            if 0 <= idx < len(class_names):
+                output["predicted_class"] = class_names[idx]
+    elif isinstance(result, tuple) and len(result) == 2:
         preds, probs = result
         pred_list = preds.tolist() if hasattr(preds, "tolist") else list(preds)
         prob_list = probs.tolist() if hasattr(probs, "tolist") else list(probs)

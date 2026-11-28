@@ -4,6 +4,7 @@ This module provides tools for remote sensing regression tasks like predicting N
 biomass, temperature, or other continuous values at the pixel level.
 """
 
+import inspect
 import logging
 import os
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -235,6 +236,10 @@ class _PooledRegressionMetric(_MetricBase):
         dtype = self.sum_sq_err.dtype
         preds_flat = preds.detach().reshape(-1).to(dtype)
         targets_flat = targets.detach().reshape(-1).to(dtype)
+        valid = torch.isfinite(targets_flat)
+        if not torch.all(valid):
+            preds_flat = preds_flat[valid]
+            targets_flat = targets_flat[valid]
         batch_n = targets_flat.numel()
         if batch_n == 0:
             return
@@ -415,13 +420,62 @@ class PixelRegressionModel(_LightningBase):
     def forward(self, x):
         return self.model(x).squeeze(1)  # Remove channel dim: (B, 1, H, W) -> (B, H, W)
 
+    def _compute_masked_loss(
+        self, preds: torch.Tensor, targets: torch.Tensor
+    ) -> torch.Tensor:
+        """Compute loss on finite (non-NoData) target pixels."""
+        valid = torch.isfinite(targets)
+        if torch.all(valid):
+            return self.loss_fn(preds, targets)
+        if not torch.any(valid):
+            # Graph-connected zero that stays 0.0 even if preds contain NaN/Inf
+            return preds.reshape(-1)[:0].sum()
+        if isinstance(
+            self.loss_fn,
+            (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss),
+        ):
+            return self.loss_fn(preds[valid], targets[valid])
+
+        # Mask-aware custom loss interface: pass mask=valid when supported.
+        # For nn.Module instances, inspect .forward rather than inherited __call__.
+        safe_targets = torch.where(valid, targets, preds.detach())
+        try:
+            sig_target = (
+                self.loss_fn.forward
+                if isinstance(self.loss_fn, nn.Module)
+                else self.loss_fn
+            )
+            sig = inspect.signature(sig_target)
+            accepts_mask = "mask" in sig.parameters
+        except (TypeError, ValueError):
+            accepts_mask = False
+        if accepts_mask:
+            loss = self.loss_fn(preds, safe_targets, mask=valid)
+            return loss[valid].mean() if loss.shape == valid.shape else loss
+
+        # Elementwise custom losses work directly on masked 1D tensors so the
+        # mean denominator excludes NoData pixels; spatial losses (e.g., SSIM)
+        # that require 2D/4D inputs fall back to the shape-preserving path.
+        try:
+            return self.loss_fn(preds[valid], targets[valid])
+        except (ValueError, RuntimeError, IndexError):
+            loss = self.loss_fn(preds, safe_targets)
+            return loss[valid].mean() if loss.shape == valid.shape else loss
+
     def _compute_metrics(
         self, preds: torch.Tensor, targets: torch.Tensor
     ) -> Dict[str, torch.Tensor]:
         """Compute pixel-wise regression metrics."""
-        # Flatten for metrics computation
+        # Flatten for metrics computation and exclude NaN/Inf NoData targets
         preds_flat = preds.reshape(-1)
         targets_flat = targets.reshape(-1)
+        valid = torch.isfinite(targets_flat)
+        if not torch.all(valid):
+            preds_flat = preds_flat[valid]
+            targets_flat = targets_flat[valid]
+        if targets_flat.numel() == 0:
+            zero = torch.tensor(0.0, dtype=preds.dtype, device=preds.device)
+            return {"mse": zero, "rmse": zero, "mae": zero, "r2": zero}
 
         # MSE and RMSE
         mse = torch.mean((preds_flat - targets_flat) ** 2)
@@ -452,7 +506,7 @@ class PixelRegressionModel(_LightningBase):
     def training_step(self, batch, batch_idx):
         x, y = batch
         preds = self(x)
-        loss = self.loss_fn(preds, y)
+        loss = self._compute_masked_loss(preds, y)
 
         self.train_rmse.update(preds, y)
         self.train_r2.update(preds, y)
@@ -467,7 +521,7 @@ class PixelRegressionModel(_LightningBase):
     def validation_step(self, batch, batch_idx):
         x, y = batch
         preds = self(x)
-        loss = self.loss_fn(preds, y)
+        loss = self._compute_masked_loss(preds, y)
 
         self.val_rmse.update(preds, y)
         self.val_mae.update(preds, y)
@@ -484,7 +538,7 @@ class PixelRegressionModel(_LightningBase):
     def test_step(self, batch, batch_idx):
         x, y = batch
         preds = self(x)
-        loss = self.loss_fn(preds, y)
+        loss = self._compute_masked_loss(preds, y)
 
         self.test_rmse.update(preds, y)
         self.test_mae.update(preds, y)
@@ -581,10 +635,12 @@ class PixelRegressionDataset(Dataset):
             else:
                 image = src.read()
             src_nodata = src.nodata
+            src_dtype = str(image.dtype)
 
-        # Load target
+        # Load target (compute NoData mask in original dtype before float32 cast
+        # so large integers that round in float32 are not misclassified as NoData)
         with rasterio.open(self.target_paths[idx]) as src:
-            target = src.read(self.target_band)
+            raw_target = src.read(self.target_band)
             if self.target_nodata is not None:
                 tgt_nodata = self.target_nodata
             else:
@@ -596,20 +652,28 @@ class PixelRegressionDataset(Dataset):
                     tgt_nodata = nodatavals[band_index]
                 if tgt_nodata is None:
                     tgt_nodata = src.nodata
+        nodata_mask = None
         if tgt_nodata is not None:
-            target = np.where(target == tgt_nodata, np.nan, target)
+            if not (isinstance(tgt_nodata, float) and np.isnan(tgt_nodata)):
+                nodata_mask = raw_target == tgt_nodata
+        target = raw_target.astype(np.float32)
+        if nodata_mask is not None:
+            target = np.where(nodata_mask, np.nan, target)
 
         # Clean input NaN/NoData consistently with predict_raster before normalization
         image, _ = _clean_input_nodata(image, src_nodata)
-        target = np.nan_to_num(target, nan=0.0)
 
-        # Normalize input
+        # Normalize input using source dtype so 8-bit imagery is scaled by 255.0
+        # instead of 10000.0 while 16-bit surface reflectance stays scaled by 10000.0.
         if self.normalize_input:
-            data_max = np.abs(image).max()
-            if data_max <= 1.5:
-                image = np.clip(image, 0, 1)
+            if src_dtype == "uint8":
+                image = np.clip(image, 0, 255) / 255.0
             else:
-                image = np.clip(image, 0, 10000) / 10000.0
+                data_max = np.abs(image).max() if image.size > 0 else 0.0
+                if data_max <= 1.5:
+                    image = np.clip(image, 0, 1)
+                else:
+                    image = np.clip(image, 0, 10000) / 10000.0
 
         if self.image_mean is not None and self.image_std is not None:
             mean, std = _prepare_normalization_stats(
@@ -1187,13 +1251,17 @@ def predict_raster(
                     padded[:, : tile.shape[1], : tile.shape[2]] = tile
                     tile = padded
 
-                # Normalize
+                # Normalize using selected band dtype consistently with PixelRegressionDataset
                 tile = np.nan_to_num(tile, nan=0.0)
-                data_max = np.abs(tile).max()
-                if data_max <= 1.5:
-                    tile = np.clip(tile, 0, 1)
+                src_dtype = str(raw_tile.dtype)
+                if src_dtype == "uint8":
+                    tile = np.clip(tile, 0, 255) / 255.0
                 else:
-                    tile = np.clip(tile, 0, 10000) / 10000.0
+                    data_max = np.abs(tile).max() if tile.size > 0 else 0.0
+                    if data_max <= 1.5:
+                        tile = np.clip(tile, 0, 1)
+                    else:
+                        tile = np.clip(tile, 0, 10000) / 10000.0
 
                 if image_mean is not None and image_std is not None:
                     mean, std = _prepare_normalization_stats(

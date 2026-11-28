@@ -110,7 +110,7 @@ def get_device() -> "torch.device":
     import torch
 
     env_device = os.environ.get("GEOAI_DEVICE", "").strip()
-    if env_device:
+    if env_device and env_device.lower() != "auto":
         try:
             device = torch.device(env_device)
         except (RuntimeError, ValueError, TypeError) as e:

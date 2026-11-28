@@ -63,7 +63,7 @@ cli-anything-geoai detect run image.tif -m model.pth -n 5 -ov detections.geojson
 cli-anything-geoai change detect before.tif after.tif -o changes.tif
 
 # Download NAIP imagery
-cli-anything-geoai data download naip --bbox "-84.0,35.9,-83.9,36.0" -o naip.tif
+cli-anything-geoai data download naip --bbox "-84.0,35.9,-83.9,36.0" -o ./naip_output/
 
 # Search satellite imagery
 cli-anything-geoai data search --bbox "-84.0,35.9,-83.9,36.0" -c sentinel-2-l2a

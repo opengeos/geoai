@@ -232,13 +232,15 @@ class TestMCPGeoAIContracts:
                 )
             )
 
-        assert res_sam["success"] is True
-        assert res_sam2["success"] is True
+        assert res_sam["success"] is False
+        assert "does not support text prompts" in res_sam["message"]
+        assert res_sam2["success"] is False
+        assert "does not support text prompts" in res_sam2["message"]
         assert res_auto["success"] is True
-        assert len(sam_init.calls) == 3
-        assert len(sam_generate.calls) == 3
+        assert len(sam_init.calls) == 1
+        assert len(sam_generate.calls) == 1
         assert len(clean_mask.calls) == 1
-        assert len(r2v.calls) == 2
+        assert len(r2v.calls) == 1
 
     def test_grounded_sam_clipseg_and_detect_contract(
         self, sample_geotiff, temp_output_dir
