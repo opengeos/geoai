@@ -132,7 +132,9 @@ def _qgis_plugin_import_context():
     qgis_pyqt.QtGui = qtgui
 
     try:
-        for key in [k for k in list(sys.modules) if k == "geoai" or k.startswith("geoai.")]:
+        for key in [
+            k for k in list(sys.modules) if k == "geoai" or k.startswith("geoai.")
+        ]:
             sys.modules.pop(key, None)
         sys.modules["qgis"] = qgis_mod
         sys.modules["qgis.PyQt"] = qgis_pyqt
@@ -251,9 +253,7 @@ def test_workflows_pin_third_party_actions_and_enable_uv_cache():
         encoding="utf-8"
     )
     assert "openjournals/openjournals-draft-action@master" not in draft_pdf
-    assert re.search(
-        r"openjournals/openjournals-draft-action@[0-9a-f]{40}", draft_pdf
-    )
+    assert re.search(r"openjournals/openjournals-draft-action@[0-9a-f]{40}", draft_pdf)
 
     docker_pub = (REPO_ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(
         encoding="utf-8"
@@ -393,14 +393,20 @@ def test_moondream_no_import_verbosity_mutation_and_custom_repo_trust_opt_in():
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             MoondreamGeo(device="cpu")
-        assert fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"] is True
+        assert (
+            fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"]
+            is True
+        )
         assert not [w for w in caught if issubclass(w.category, UserWarning)]
 
         # Unpinned custom repo disables trust_remote_code by default and warns
         fake_auto_model.reset_mock()
         with pytest.warns(UserWarning, match="trust_remote_code=True"):
             MoondreamGeo(model_name="other-org/custom-moondream", device="cpu")
-        assert fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"] is False
+        assert (
+            fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"]
+            is False
+        )
 
         # Explicit trust_remote_code=True opt-in is respected
         fake_auto_model.reset_mock()
@@ -410,7 +416,10 @@ def test_moondream_no_import_verbosity_mutation_and_custom_repo_trust_opt_in():
                 device="cpu",
                 trust_remote_code=True,
             )
-        assert fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"] is True
+        assert (
+            fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"]
+            is True
+        )
 
 
 # ===========================================================================
@@ -478,7 +487,9 @@ def test_qgis_python_and_uv_managers_fail_closed_when_asset_missing_from_known_s
         assert not unregistered_uv.exists()
 
         # Python 3.14 falls back cleanly to verified 3.13.1 asset in KNOWN_SHA256
-        with patch.object(python_manager, "get_qgis_python_version", return_value=(3, 14)):
+        with patch.object(
+            python_manager, "get_qgis_python_version", return_value=(3, 14)
+        ):
             assert python_manager.get_target_standalone_python_version() == (3, 13)
             assert python_manager.get_python_full_version() == "3.13.1"
             url = python_manager.get_download_url()
@@ -494,7 +505,9 @@ def test_qgis_venv_manager_tls_retry_requires_explicit_opt_in(monkeypatch):
         monkeypatch.setattr(
             venv_manager,
             "_run_pip_install",
-            lambda **kw: (calls.append(kw["cmd"]) or venv_manager._PipResult(0, "ok", "")),
+            lambda **kw: (
+                calls.append(kw["cmd"]) or venv_manager._PipResult(0, "ok", "")
+            ),
         )
 
         ssl_err = venv_manager._PipResult(1, "", "CERTIFICATE_VERIFY_FAILED")

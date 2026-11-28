@@ -50,9 +50,7 @@ GITHUB_REPO = "opengeos/geoai"
 GITHUB_BRANCH = "main"
 PLUGIN_PATH = "qgis_plugin/geoai"
 METADATA_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{PLUGIN_PATH}/metadata.txt"
-LATEST_RELEASE_API_URL = (
-    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-)
+LATEST_RELEASE_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 ZIP_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/{GITHUB_BRANCH}.zip"
 DOWNLOAD_TIMEOUT_SECONDS = 60
 
@@ -110,9 +108,7 @@ def _http_get_bytes(
     validated_url = _validate_https_url(url)
     if _is_qgis_network_available():
         return _fetch_bytes_via_qgis(validated_url, headers=headers)
-    target = (
-        Request(validated_url, headers=headers) if headers else validated_url
-    )
+    target = Request(validated_url, headers=headers) if headers else validated_url
     # Scheme validated as https:// above.
     with urlopen(target, timeout=timeout) as response:  # nosec B310
         return response.read()
@@ -203,9 +199,7 @@ def _resolve_release_assets(
             sha_url = sha_asset_urls.get(name)
             if sha_url:
                 try:
-                    sha_text = _http_get_bytes(sha_url, timeout=timeout).decode(
-                        "utf-8"
-                    )
+                    sha_text = _http_get_bytes(sha_url, timeout=timeout).decode("utf-8")
                     parsed = _parse_sha256_text(sha_text, name)
                     if parsed:
                         sha256_by_url[validated] = parsed
