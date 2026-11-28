@@ -994,6 +994,19 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
 
         return None
 
+    def _invoke_and_extract_search_payload(
+        self, prompt: str
+    ) -> tuple[Any, Optional[Dict[str, Any]]]:
+        """Invoke the agent for one turn and extract only current-turn search results."""
+        # Hold references so snapshotted ids cannot be reused if messages are trimmed.
+        prev_messages = list(getattr(self, "messages", []))
+        prev_ids = {id(m) for m in prev_messages}
+        result = self(prompt)
+        search_payload = self._extract_search_items_payload(
+            result, prev_message_ids=prev_ids
+        )
+        return result, search_payload
+
     def ask(self, prompt: str) -> str:
         """Send a single-turn prompt to the agent.
 
@@ -1003,15 +1016,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
         Returns:
             The agent's response as a string (JSON format for search queries).
         """
-        # Use strands' built-in __call__ method which now supports multiple calls
-        # Hold references so snapshotted ids cannot be reused if messages are trimmed.
-        prev_messages = list(getattr(self, "messages", []))
-        prev_ids = {id(m) for m in prev_messages}
-        result = self(prompt)
-
-        search_payload = self._extract_search_items_payload(
-            result, prev_message_ids=prev_ids
-        )
+        result, search_payload = self._invoke_and_extract_search_payload(prompt)
         if search_payload is not None:
             if "error" in search_payload:
                 return json.dumps({"error": search_payload["error"]}, indent=2)
@@ -1057,15 +1062,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             >>> print(item['id'])
             >>> print(item['assets'][0]['key'])    # or 'title'
         """
-        # Use strands' built-in __call__ method which now supports multiple calls
-        # Hold references so snapshotted ids cannot be reused if messages are trimmed.
-        prev_messages = list(getattr(self, "messages", []))
-        prev_ids = {id(m) for m in prev_messages}
-        result = self(prompt)
-
-        search_payload = self._extract_search_items_payload(
-            result, prev_message_ids=prev_ids
-        )
+        _, search_payload = self._invoke_and_extract_search_payload(prompt)
         if search_payload is not None:
             if "error" in search_payload:
                 logger.error("Search error: %s", search_payload["error"])

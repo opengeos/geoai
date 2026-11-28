@@ -2734,9 +2734,11 @@ async def clean_segmentation_results(
                 from shapely.geometry import MultiPolygon, Polygon
                 from shapely.ops import unary_union
 
-                def _has_holes(geom) -> bool:
+                def _needs_repair_or_fill(geom) -> bool:
                     if geom is None or geom.is_empty:
                         return False
+                    if not geom.is_valid:
+                        return True
                     if isinstance(geom, Polygon):
                         return len(geom.interiors) > 0
                     if isinstance(geom, MultiPolygon):
@@ -2746,6 +2748,8 @@ async def clean_segmentation_results(
                 def _fill_polygon_holes(geom):
                     if geom is None or geom.is_empty:
                         return geom
+                    if not geom.is_valid:
+                        geom = geom.buffer(0)
                     if isinstance(geom, Polygon):
                         return Polygon(geom.exterior)
                     if isinstance(geom, MultiPolygon):
@@ -2753,7 +2757,7 @@ async def clean_segmentation_results(
                         return unary_union(filled)
                     return geom.buffer(0)
 
-                hole_mask = result_gdf.geometry.apply(_has_holes)
+                hole_mask = result_gdf.geometry.apply(_needs_repair_or_fill)
                 modified_indices.update(result_gdf.index[hole_mask].tolist())
                 result_gdf["geometry"] = result_gdf.geometry.apply(_fill_polygon_holes)
 

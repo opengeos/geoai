@@ -436,10 +436,16 @@ class PixelRegressionModel(_LightningBase):
         ):
             return self.loss_fn(preds[valid], targets[valid])
 
-        # Mask-aware custom loss interface: pass mask=valid when supported
+        # Mask-aware custom loss interface: pass mask=valid when supported.
+        # For nn.Module instances, inspect .forward rather than inherited __call__.
         safe_targets = torch.where(valid, targets, preds.detach())
         try:
-            sig = inspect.signature(self.loss_fn)
+            sig_target = (
+                self.loss_fn.forward
+                if isinstance(self.loss_fn, nn.Module)
+                else self.loss_fn
+            )
+            sig = inspect.signature(sig_target)
             accepts_mask = "mask" in sig.parameters
         except (TypeError, ValueError):
             accepts_mask = False
