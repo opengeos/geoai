@@ -143,8 +143,28 @@ def _task_train_instance_segmentation_model(params: Dict[str, Any]) -> Dict[str,
 def _task_export_geotiff_tiles(params: Dict[str, Any]) -> Dict[str, Any]:
     from geoai.utils.training import export_geotiff_tiles
 
+    export_params = dict(params)
+    in_class_layer = export_params.pop("in_class_layer", None)
+    in_class_where = export_params.pop("in_class_where", None)
+    in_class_data = export_params.get("in_class_data")
+
     _progress("Exporting tiles...")
-    _run_with_progress(lambda: export_geotiff_tiles(**params))
+    if in_class_data and (in_class_layer or in_class_where):
+        import geopandas as gpd
+
+        read_kwargs: Dict[str, Any] = {}
+        if in_class_layer:
+            read_kwargs["layer"] = in_class_layer
+        if in_class_where:
+            read_kwargs["where"] = in_class_where
+        with _temp_dir_ignore_cleanup_errors() as tmp_dir:
+            filtered_path = os.path.join(tmp_dir, "selected_labels.gpkg")
+            gdf = gpd.read_file(in_class_data, **read_kwargs)
+            gdf.to_file(filtered_path, driver="GPKG")
+            export_params["in_class_data"] = filtered_path
+            _run_with_progress(lambda: export_geotiff_tiles(**export_params))
+    else:
+        _run_with_progress(lambda: export_geotiff_tiles(**export_params))
     return {"output_dir": params["out_folder"]}
 
 
@@ -176,20 +196,36 @@ def _task_regularize_buildings(params: Dict[str, Any]) -> Dict[str, Any]:
     input_path = params["input_path"]
     output_path = params["output_path"]
     layer = params.get("layer")
+    where = params.get("where")
     reg_kwargs = {
         k: v
         for k, v in params.items()
-        if k not in ("input_path", "output_path", "layer")
+        if k not in ("input_path", "output_path", "layer", "where")
     }
     _progress("Regularizing building footprints...")
 
     def _run():
         data: Any = input_path
-        if layer:
+        if layer or where:
             import geopandas as gpd
 
-            data = gpd.read_file(input_path, layer=layer)
-        return regularize(data=data, output_path=output_path, **reg_kwargs)
+            read_kwargs: Dict[str, Any] = {}
+            if layer:
+                read_kwargs["layer"] = layer
+            if where:
+                read_kwargs["where"] = where
+            data = gpd.read_file(input_path, **read_kwargs)
+        try:
+            return regularize(data=data, output_path=output_path, **reg_kwargs)
+        except ImportError as exc:
+            if "buildingregulariser" in str(exc).lower():
+                raise ImportError(
+                    "Building regularization requires the optional "
+                    "'buildingregulariser' package in the GeoAI virtual "
+                    "environment. Install it with: pip install buildingregulariser "
+                    "(or pip install 'geoai-py[building]')."
+                ) from exc
+            raise
 
     _run_with_progress(_run)
     return {"output_path": output_path}

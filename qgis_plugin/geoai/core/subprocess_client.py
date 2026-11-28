@@ -273,6 +273,15 @@ class PersistentSubprocessClient:
         if proc is None or proc.stdin is None or proc.stdout is None:
             raise RuntimeError(f"{self._WORKER_LABEL} worker pipes are not available")
 
+        # Bind telemetry task identity once before dispatching the request so
+        # later calls to set_monitor_task_id() only affect subsequent requests.
+        try:
+            from .processing_monitor import get_current_task_id
+
+            bound_task_id = task_id or get_current_task_id() or self._active_task_id
+        except Exception:
+            bound_task_id = task_id or self._active_task_id
+
         try:
             proc.stdin.write(json.dumps(payload) + "\n")
             proc.stdin.flush()
@@ -313,21 +322,15 @@ class PersistentSubprocessClient:
                     line = _next_line()
                     continue
                 if response.get("type") == "metrics":
-                    try:
-                        from .processing_monitor import (
-                            get_current_task_id,
-                            get_processing_monitor,
-                        )
+                    if bound_task_id:
+                        try:
+                            from .processing_monitor import get_processing_monitor
 
-                        effective_task_id = (
-                            task_id or get_current_task_id() or self._active_task_id
-                        )
-                        if effective_task_id:
                             get_processing_monitor().update_worker_metrics(
-                                effective_task_id, response
+                                bound_task_id, response
                             )
-                    except Exception:
-                        pass  # nosec B110
+                        except Exception:
+                            pass  # nosec B110
                     line = _next_line()
                     continue
                 break

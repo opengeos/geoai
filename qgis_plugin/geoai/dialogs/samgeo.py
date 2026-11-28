@@ -1903,11 +1903,39 @@ class SamGeoDockWidget(QDockWidget):
         existing = getattr(self, "_operation_worker", None)
         return existing is not None and existing.isRunning()
 
+    def _invalidate_aborted_sam(self, aborted_sam):
+        """Invalidate ``self.sam`` and image/mask state if it was aborted.
+
+        Preserves any replacement model loaded meanwhile.
+        """
+        if aborted_sam is None or self.sam is not aborted_sam:
+            return
+        self.sam = None
+        self.current_image_path = None
+        self.current_layer = None
+        self.current_source_path = None
+        self._set_tiled_result(None)
+        self._image_state_stale = False
+        self._last_prompt = None
+        if hasattr(aborted_sam, "close") and callable(getattr(aborted_sam, "close")):
+            _retire_client_in_background(aborted_sam)
+        if hasattr(self, "model_status"):
+            self.model_status.setText("Model: Not loaded (reload required)")
+            self.model_status.setStyleSheet("color: gray;")
+        if hasattr(self, "image_status"):
+            self.image_status.setText("Image: Not set")
+            self.image_status.setStyleSheet("color: gray;")
+
     def _sam_cancel_callback(self):
-        """Return the persistent SamGeo client's abort hook when available."""
+        """Return an abort hook for the active persistent SamGeo client."""
         sam = getattr(self, "sam", None)
         if sam is not None and hasattr(sam, "abort") and callable(sam.abort):
-            return sam.abort
+
+            def _abort_sam(_sam=sam):
+                self._last_aborted_sam = _sam
+                _sam.abort()
+
+            return _abort_sam
         return None
 
     def _dispatch_with_progress(
@@ -1962,12 +1990,34 @@ class SamGeoDockWidget(QDockWidget):
             return False
 
         worker = SamGeoOperationWorker(func)
+        cancel_triggered = threading.Event()
+        self._last_aborted_sam = None
+
+        wrapped_cancel = None
+        if cancel_callback is not None:
+
+            def _wrapped_cancel(_cb=cancel_callback):
+                cancel_triggered.set()
+                _cb()
+
+            wrapped_cancel = _wrapped_cancel
+
+        def _cleanup_aborted_sam():
+            aborted_sam = getattr(self, "_last_aborted_sam", None)
+            if aborted_sam is not None:
+                self._last_aborted_sam = None
+                self._invalidate_aborted_sam(aborted_sam)
 
         def _on_finished(result):
             if getattr(self, "_operation_worker", None) is not worker:
                 return
             self._operation_worker = None
             self.progress_bar.setVisible(False)
+            if cancel_triggered.is_set():
+                _cleanup_aborted_sam()
+                if on_cancelled:
+                    on_cancelled()
+                return
             try:
                 on_done(result)
             except Exception as exc:
@@ -1981,12 +2031,18 @@ class SamGeoDockWidget(QDockWidget):
                 return
             self._operation_worker = None
             self.progress_bar.setVisible(False)
+            if cancel_triggered.is_set():
+                _cleanup_aborted_sam()
+                if on_cancelled:
+                    on_cancelled()
+                return
             if on_error:
                 on_error(msg)
             else:
                 self.show_error(msg)
 
         def _on_cancelled():
+            _cleanup_aborted_sam()
             if getattr(self, "_operation_worker", None) is not worker:
                 return
             self._operation_worker = None
@@ -2012,7 +2068,7 @@ class SamGeoDockWidget(QDockWidget):
             task_name,
             prefix="samgeo",
             monitor=getattr(self, "_processing_monitor", None),
-            cancel_callback=cancel_callback,
+            cancel_callback=wrapped_cancel,
             on_cancelled=_on_cancelled,
         )
         worker.start()

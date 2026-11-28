@@ -115,8 +115,9 @@ class GeoAIPlugin:
 
             registry = QgsApplication.processingRegistry()
             if registry is not None:
-                self.provider = GeoAIProcessingProvider()
-                registry.addProvider(self.provider)
+                candidate = GeoAIProcessingProvider()
+                if registry.addProvider(candidate):
+                    self.provider = candidate
         except Exception:
             self.provider = None
 

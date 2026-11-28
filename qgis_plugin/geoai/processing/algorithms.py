@@ -16,7 +16,7 @@ try:
 except ImportError:
     _qgis_core = None
 
-from ..core.geoai_task_subprocess import run_geoai_task
+from ..core.geoai_task_subprocess import TaskCancelledError, run_geoai_task
 from ..core.processing_monitor import get_processing_monitor
 
 _PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
@@ -234,20 +234,43 @@ def _parse_progress_percent(message: str) -> Optional[float]:
     return None
 
 
-def _split_layer_uri(source: str) -> Tuple[str, Optional[str]]:
-    """Split a QGIS layer URI into ``(file_path, layer_name)``."""
+def _parse_layer_uri(source: str) -> Tuple[str, Optional[str], Optional[str]]:
+    """Split a QGIS layer URI into ``(file_path, layer_name, subset_sql)``."""
     if not source:
-        return "", None
+        return "", None, None
     parts = source.split("|")
     path = parts[0]
     layer_name: Optional[str] = None
+    subset_sql: Optional[str] = None
     for part in parts[1:]:
-        if part.startswith("layername="):
+        if part.startswith("layername=") and layer_name is None:
             value = part[len("layername=") :].strip()
             if value:
                 layer_name = value
-            break
+        elif part.startswith("subset=") and subset_sql is None:
+            value = part[len("subset=") :].strip()
+            if value:
+                subset_sql = value
+    return path, layer_name, subset_sql
+
+
+def _split_layer_uri(source: str) -> Tuple[str, Optional[str]]:
+    """Split a QGIS layer URI into ``(file_path, layer_name)``."""
+    path, layer_name, _subset = _parse_layer_uri(source)
     return path, layer_name
+
+
+def _extract_layer_subset(layer: Any, uri_subset: Optional[str]) -> Optional[str]:
+    """Return the active QGIS subset expression from ``layer`` or its URI."""
+    subset_fn = getattr(layer, "subsetString", None)
+    if callable(subset_fn):
+        try:
+            raw = subset_fn()
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        except Exception:
+            pass  # nosec B110
+    return uri_subset
 
 
 def _strip_layer_uri(source: str) -> str:
@@ -326,28 +349,35 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
 
     def _resolve_vector_source(
         self, parameters: Dict[str, Any], param_name: str, context: Any
-    ) -> Tuple[str, Optional[str]]:
+    ) -> Tuple[str, Optional[str], Optional[str]]:
         layer = self.parameterAsVectorLayer(parameters, param_name, context)
         if layer is not None and hasattr(layer, "source"):
-            return _split_layer_uri(str(layer.source()))
+            path, layer_name, uri_subset = _parse_layer_uri(str(layer.source()))
+            return path, layer_name, _extract_layer_subset(layer, uri_subset)
         if isinstance(layer, str):
-            return _split_layer_uri(layer)
-        return _split_layer_uri(self.parameterAsString(parameters, param_name, context))
+            return _parse_layer_uri(layer)
+        return _parse_layer_uri(self.parameterAsString(parameters, param_name, context))
 
     def _resolve_vector_path(
         self, parameters: Dict[str, Any], param_name: str, context: Any
     ) -> str:
         return self._resolve_vector_source(parameters, param_name, context)[0]
 
+    def _resolve_map_layer_source(
+        self, parameters: Dict[str, Any], param_name: str, context: Any
+    ) -> Tuple[str, Optional[str], Optional[str]]:
+        layer = self.parameterAsLayer(parameters, param_name, context)
+        if layer is not None and hasattr(layer, "source"):
+            path, layer_name, uri_subset = _parse_layer_uri(str(layer.source()))
+            return path, layer_name, _extract_layer_subset(layer, uri_subset)
+        if isinstance(layer, str):
+            return _parse_layer_uri(layer)
+        return _parse_layer_uri(self.parameterAsString(parameters, param_name, context))
+
     def _resolve_map_layer_path(
         self, parameters: Dict[str, Any], param_name: str, context: Any
     ) -> str:
-        layer = self.parameterAsLayer(parameters, param_name, context)
-        if layer is not None and hasattr(layer, "source"):
-            return _strip_layer_uri(str(layer.source()))
-        if isinstance(layer, str):
-            return _strip_layer_uri(layer)
-        return _strip_layer_uri(self.parameterAsString(parameters, param_name, context))
+        return self._resolve_map_layer_source(parameters, param_name, context)[0]
 
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
@@ -395,6 +425,7 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
             or cancel_event.is_set()
             or (feedback is not None and feedback.isCanceled())
         ):
+            monitor.unregister_cancel_callback(task_id)
             monitor.cancel(task_id)
             return {}
         monitor.start(task_id)
@@ -433,10 +464,12 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
                 task_id=task_id,
             )
         except Exception as exc:
-            is_canceled = cancel_event.is_set() or (
-                feedback is not None and feedback.isCanceled()
+            is_canceled = (
+                isinstance(exc, TaskCancelledError)
+                or cancel_event.is_set()
+                or (feedback is not None and feedback.isCanceled())
             )
-            if is_canceled or "cancelled" in str(exc).lower():
+            if is_canceled:
                 monitor.cancel(task_id)
                 if feedback is not None and hasattr(feedback, "pushInfo"):
                     feedback.pushInfo("GeoAI task cancelled.")
@@ -1068,7 +1101,7 @@ class GeoAIVectorRegularizationAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
-        input_path, layer_name = self._resolve_vector_source(
+        input_path, layer_name, subset_sql = self._resolve_vector_source(
             parameters, self.INPUT, context
         )
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
@@ -1094,6 +1127,8 @@ class GeoAIVectorRegularizationAlgorithm(_BaseGeoAIAlgorithm):
         }
         if layer_name:
             params["layer"] = layer_name
+        if subset_sql:
+            params["where"] = subset_sql
         return self._TASK_ACTION, params
 
     def _format_outputs(
@@ -1146,7 +1181,9 @@ class GeoAIMaskToVectorAlgorithm(_BaseGeoAIAlgorithm):
         self.addParameter(
             QgsProcessingParameterNumber(
                 self.SIMPLIFY_TOLERANCE,
-                self.tr("Simplification tolerance (0 disables)"),
+                self.tr(
+                    "Simplification tolerance (0 disables; used when Orthogonalize is off)"
+                ),
                 type=_number_type("Double"),
                 defaultValue=0.0,
                 minValue=0.0,
@@ -1186,6 +1223,11 @@ class GeoAIMaskToVectorAlgorithm(_BaseGeoAIAlgorithm):
         use_ortho = self.parameterAsBool(parameters, self.ORTHOGONALIZE, context)
 
         if use_ortho:
+            if simplify_val > 0:
+                raise QgsProcessingException(
+                    "SIMPLIFY_TOLERANCE is not supported when ORTHOGONALIZE is "
+                    "enabled; set SIMPLIFY_TOLERANCE to 0 and adjust EPSILON instead."
+                )
             params: Dict[str, Any] = {
                 "mask_path": mask_path,
                 "output_path": output_path,
@@ -1320,7 +1362,9 @@ class GeoAIExportTrainingTilesAlgorithm(_BaseGeoAIAlgorithm):
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
         in_raster = self._resolve_raster_path(parameters, self.INPUT_RASTER, context)
-        in_labels = self._resolve_map_layer_path(parameters, self.INPUT_LABELS, context)
+        in_labels, labels_layer, labels_subset = self._resolve_map_layer_source(
+            parameters, self.INPUT_LABELS, context
+        )
         out_folder = self.parameterAsString(parameters, self.OUTPUT_FOLDER, context)
         fmt_idx = self.parameterAsEnum(parameters, self.METADATA_FORMAT, context)
         metadata_format = (
@@ -1346,6 +1390,10 @@ class GeoAIExportTrainingTilesAlgorithm(_BaseGeoAIAlgorithm):
             ),
             "metadata_format": metadata_format,
         }
+        if labels_layer:
+            params["in_class_layer"] = labels_layer
+        if labels_subset:
+            params["in_class_where"] = labels_subset
         return self._TASK_ACTION, params
 
     def _format_outputs(

@@ -353,6 +353,7 @@ def test_all_algorithms_dispatch_expected_worker_actions(
 def test_algorithm_cancellation_propagates_to_subprocess_and_monitor(
     monkeypatch, isolated_monitor
 ):
+    worker_started = threading.Event()
     cancel_observed = threading.Event()
     recorded_task_id = {}
 
@@ -360,21 +361,22 @@ def test_algorithm_cancellation_propagates_to_subprocess_and_monitor(
         action, params, progress_callback=None, cancel_event=None, task_id=None
     ):
         recorded_task_id["id"] = task_id
+        worker_started.set()
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if cancel_event is not None and cancel_event.is_set():
                 cancel_observed.set()
-                raise RuntimeError("Task cancelled")
+                raise gts.TaskCancelledError("Task cancelled")
             time.sleep(0.02)
         return {"output_path": params["output_path"]}
 
     monkeypatch.setattr(alg_mod, "run_geoai_task", fake_run)
     feedback = _FakeFeedback()
 
-    # Cancel from feedback after a brief delay
+    # Wait until fake_run has started before cancelling feedback.
     def _trigger_cancel():
-        time.sleep(0.08)
-        feedback.cancel()
+        if worker_started.wait(timeout=2.0):
+            feedback.cancel()
 
     threading.Thread(target=_trigger_cancel, daemon=True).start()
 
@@ -1146,3 +1148,369 @@ def test_all_seven_panels_wire_into_processing_monitor(dialog_filename):
     assert (
         "monitor_qthread_worker" in source or "_monitor_worker" in source
     ), f"{dialog_filename} must register workers with ProcessingMonitor"
+
+
+def test_worker_error_with_cancelled_in_path_is_not_misclassified(
+    monkeypatch, isolated_monitor
+):
+    monkeypatch.setattr(
+        alg_mod,
+        "run_geoai_task",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            FileNotFoundError("No such file: /data/cancelled/image.tif")
+        ),
+    )
+    alg = GeoAISemanticSegmentationAlgorithm()
+    alg.initAlgorithm()
+
+    with pytest.raises(alg_mod.QgsProcessingException, match="cancelled/image.tif"):
+        alg.processAlgorithm(
+            {
+                "INPUT": "/data/cancelled/image.tif",
+                "MODEL_PATH": "/tmp/m.pth",
+                "OUTPUT": "/tmp/out.tif",
+            },
+            context=None,
+            feedback=_FakeFeedback(),
+        )
+
+    tasks = isolated_monitor.snapshot()
+    assert len(tasks) == 1
+    assert tasks[0].status == TaskStatus.FAILED
+
+
+def test_metrics_callback_mutation_does_not_corrupt_monitor_metrics(isolated_monitor):
+    task_id = "isolated-metrics-dict"
+    isolated_monitor.submit(task_id, "Metrics isolation")
+    isolated_monitor.start(task_id)
+
+    def mutating_cb(payload):
+        payload.pop("vram_allocated_mb", None)
+        payload["device"] = "CORRUPTED"
+        raise RuntimeError("display bug")
+
+    gts._forward_worker_metrics(
+        {"device": "NVIDIA L4", "vram_allocated_mb": 1024.0},
+        task_id=task_id,
+        metrics_callback=mutating_cb,
+    )
+    task = isolated_monitor.get(task_id)
+    assert task.gpu is not None
+    assert task.gpu.device_name == "NVIDIA L4"
+    assert task.gpu.allocated_bytes == 1024 * 1024 * 1024
+
+
+def test_subprocess_client_binds_task_id_before_request_inflight_change(
+    monkeypatch, tmp_path, isolated_monitor
+):
+    from geoai.core.subprocess_client import PersistentSubprocessClient
+
+    isolated_monitor.submit("task-a", "A")
+    isolated_monitor.start("task-a")
+    isolated_monitor.submit("task-b", "B")
+    isolated_monitor.start("task-b")
+
+    client = PersistentSubprocessClient(tmp_path / "dummy_worker.py")
+    client.set_monitor_task_id("task-a")
+    fake_proc = SimpleNamespace(
+        poll=lambda: None,
+        stdin=io.StringIO(),
+        stdout=io.StringIO(),
+    )
+    client.process = fake_proc
+
+    responses = [
+        json.dumps(
+            {
+                "type": "metrics",
+                "device": "NVIDIA RTX 4090",
+                "vram_allocated_mb": 512.0,
+            }
+        ),
+        json.dumps({"type": "ok", "result": {"ok": True}}),
+    ]
+    call_idx = {"i": 0}
+
+    def fake_read(_timeout):
+        idx = call_idx["i"]
+        call_idx["i"] += 1
+        if idx == 0:
+            # Simulate another thread rebinding client for subsequent requests
+            # while task-a's request is already in flight.
+            client.set_monitor_task_id("task-b")
+        return responses[idx]
+
+    monkeypatch.setattr(client, "_read_response_line", fake_read)
+    assert client._request_locked({"action": "predict"}) == {"ok": True}
+    assert isolated_monitor.get("task-a").gpu.device_name == "NVIDIA RTX 4090"
+    assert (
+        isolated_monitor.get("task-b").gpu is None
+        or isolated_monitor.get("task-b").gpu.source != "worker"
+    )
+    client.process = None
+
+
+def test_plugin_init_processing_ignores_rejected_provider(monkeypatch):
+    import qgis.core
+
+    registry = MagicMock()
+    registry.addProvider.return_value = False
+    monkeypatch.setattr(
+        qgis.core.QgsApplication, "processingRegistry", lambda: registry
+    )
+
+    iface = _FakeIface()
+    plugin = GeoAIPlugin(iface)
+    try:
+        plugin.initProcessing()
+        assert plugin.provider is None
+
+        # Retry succeeds once duplicate is removed
+        registry.addProvider.return_value = True
+        plugin.initProcessing()
+        assert isinstance(plugin.provider, GeoAIProcessingProvider)
+    finally:
+        plugin.unload()
+        iface.mainWindow().close()
+
+
+def test_regularize_preserves_subset_filter_and_export_preserves_gpkg_layer(
+    monkeypatch,
+):
+    seen = {}
+
+    def fake_run(action, params, **_kw):
+        seen["action"] = action
+        seen["params"] = params
+        if action == "export_geotiff_tiles":
+            return {"output_dir": params["out_folder"]}
+        return {"output_path": params["output_path"]}
+
+    monkeypatch.setattr(alg_mod, "run_geoai_task", fake_run)
+
+    # 1. Regularize preserves both layername and subsetString
+    reg_alg = GeoAIVectorRegularizationAlgorithm()
+    reg_alg.initAlgorithm()
+    filtered_layer = SimpleNamespace(
+        source=lambda: "/tmp/city.gpkg|layername=buildings",
+        subsetString=lambda: "district = 1",
+    )
+    reg_alg.processAlgorithm(
+        {"INPUT": filtered_layer, "OUTPUT": "/tmp/out.gpkg"},
+        context=None,
+        feedback=_FakeFeedback(),
+    )
+    assert seen["params"]["input_path"] == "/tmp/city.gpkg"
+    assert seen["params"]["layer"] == "buildings"
+    assert seen["params"]["where"] == "district = 1"
+
+    # 2. Mask-to-vector rejects ORTHOGONALIZE=True with nonzero SIMPLIFY_TOLERANCE
+    m2v_alg = GeoAIMaskToVectorAlgorithm()
+    m2v_alg.initAlgorithm()
+    with pytest.raises(alg_mod.QgsProcessingException, match="SIMPLIFY_TOLERANCE"):
+        m2v_alg.processAlgorithm(
+            {
+                "INPUT": "/tmp/mask.tif",
+                "ORTHOGONALIZE": True,
+                "SIMPLIFY_TOLERANCE": 5.0,
+                "OUTPUT": "/tmp/mask.gpkg",
+            },
+            context=None,
+            feedback=_FakeFeedback(),
+        )
+
+    # 3. Export training tiles preserves GeoPackage label layer selector
+    exp_alg = GeoAIExportTrainingTilesAlgorithm()
+    exp_alg.initAlgorithm()
+    label_layer = SimpleNamespace(
+        source=lambda: "/tmp/labels.gpkg|layername=buildings",
+        subsetString=lambda: "",
+    )
+    exp_alg.processAlgorithm(
+        {
+            "INPUT_RASTER": "/tmp/img.tif",
+            "INPUT_LABELS": label_layer,
+            "OUTPUT_FOLDER": "/tmp/tiles",
+        },
+        context=None,
+        feedback=_FakeFeedback(),
+    )
+    assert seen["action"] == "export_geotiff_tiles"
+    assert seen["params"]["in_class_data"] == "/tmp/labels.gpkg"
+    assert seen["params"]["in_class_layer"] == "buildings"
+
+
+def test_export_geotiff_tiles_worker_extracts_selected_gpkg_layer(
+    monkeypatch, tmp_path
+):
+    calls = {}
+
+    class FakeGDF:
+        def to_file(self, path, driver=None):
+            calls["to_file"] = (path, driver)
+            pathlib.Path(path).write_text("dummy", encoding="utf-8")
+
+    fake_gpd = types.ModuleType("geopandas")
+    fake_gpd.read_file = lambda path, **kw: (
+        calls.setdefault("read_file", (path, kw)),
+        FakeGDF(),
+    )[1]
+    fake_training = types.ModuleType("geoai.utils.training")
+    fake_training.export_geotiff_tiles = lambda **kw: calls.setdefault("export", kw)
+
+    monkeypatch.setitem(sys.modules, "geopandas", fake_gpd)
+    monkeypatch.setitem(sys.modules, "geoai.utils.training", fake_training)
+    monkeypatch.setattr(geoai_task_worker, "_emit", lambda _m: None)
+
+    out_dir = str(tmp_path / "tiles")
+    res = geoai_task_worker._task_export_geotiff_tiles(
+        {
+            "in_raster": "/tmp/img.tif",
+            "out_folder": out_dir,
+            "in_class_data": "/tmp/labels.gpkg",
+            "in_class_layer": "buildings",
+        }
+    )
+    assert res == {"output_dir": out_dir}
+    assert calls["read_file"] == ("/tmp/labels.gpkg", {"layer": "buildings"})
+    assert calls["export"]["in_class_data"].endswith("selected_labels.gpkg")
+    assert "in_class_layer" not in calls["export"]
+
+
+def test_clear_finished_after_cancel_still_recovers_and_releases_bridge(
+    isolated_monitor,
+):
+    restored = []
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowWorker(QThread):
+        finished = pyqtSignal(str)
+        error = pyqtSignal(str)
+        progress = pyqtSignal(str)
+
+        def cancel(self):
+            release.set()
+
+        def run(self):
+            started.set()
+            release.wait(timeout=2.0)
+
+    parent = QObject()
+    worker = SlowWorker()
+    task_id = monitor_qthread_worker(
+        parent,
+        worker,
+        "Clear-after-cancel task",
+        prefix="clear-test",
+        monitor=isolated_monitor,
+        on_cancelled=lambda: restored.append(True),
+    )
+    bridge = worker._processing_monitor_bridge
+
+    worker.start()
+    assert started.wait(timeout=2.0)
+
+    # Cancel then immediately clear finished history before the thread finishes.
+    assert isolated_monitor.cancel_task(task_id) is True
+    isolated_monitor.clear_finished()
+    assert isolated_monitor.get(task_id) is None
+
+    assert worker.wait(2000)
+    for _ in range(50):
+        QApplication.processEvents()
+        if restored:
+            break
+
+    assert restored == [True]
+    assert bridge._on_cancelled is None
+    worker.deleteLater()
+
+
+def test_reset_worker_peak_metrics_resets_cuda_and_skips_cpu(monkeypatch):
+    reset_calls = []
+    fake_cuda = SimpleNamespace(
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        reset_peak_memory_stats=lambda: reset_calls.append(1),
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=fake_cuda))
+    worker_common.reset_worker_peak_metrics()
+    assert reset_calls == [1]
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    worker_common.reset_worker_peak_metrics()
+    assert reset_calls == [1]
+
+
+def test_deepforest_and_moondream_cancel_suppresses_error_and_invalidates_client():
+    from geoai.core.subprocess_client import SubprocessAbortedError
+    from geoai.dialogs.deepforest_panel import (
+        DeepForestDockWidget,
+        DeepForestPredictWorker,
+    )
+    from geoai.dialogs.moondream import MoondreamDockWidget, MoondreamWorker
+
+    # DeepForest: cancel suppresses SubprocessAbortedError and invalidates client
+    aborted_df = SimpleNamespace(
+        abort=lambda: None,
+        close=lambda: None,
+        predict_subprocess=lambda **_kw: (_ for _ in ()).throw(
+            SubprocessAbortedError("aborted")
+        ),
+    )
+    df_worker = DeepForestPredictWorker(aborted_df, "/tmp/img.tif", "Single Image")
+    df_errors = []
+    df_worker.error.connect(df_errors.append)
+    df_worker.cancel()
+    df_worker.run()
+    assert df_errors == []
+
+    df_panel = SimpleNamespace(
+        predict_worker=df_worker,
+        deepforest=aborted_df,
+        progress_bar=SimpleNamespace(setVisible=lambda _v: None),
+        model_status=SimpleNamespace(
+            setText=lambda _t: None, setStyleSheet=lambda _s: None
+        ),
+        predict_btn=SimpleNamespace(setEnabled=lambda _v: None),
+        predict_status_label=SimpleNamespace(
+            setText=lambda _t: None, setStyleSheet=lambda _s: None
+        ),
+    )
+    DeepForestDockWidget._on_prediction_cancelled(df_panel, df_worker, aborted_df)
+    assert df_panel.deepforest is None
+
+    # Moondream: cancel suppresses SubprocessAbortedError and invalidates client
+    aborted_md = SimpleNamespace(
+        abort=lambda: None,
+        close=lambda: None,
+        caption=lambda *_a, **_kw: (_ for _ in ()).throw(
+            SubprocessAbortedError("aborted")
+        ),
+    )
+    md_worker = MoondreamWorker(aborted_md, "Caption", "/tmp/img.tif")
+    md_errors = []
+    md_worker.error.connect(md_errors.append)
+    md_worker.cancel()
+    md_worker.run()
+    assert md_errors == []
+
+    run_btn_state = []
+    md_panel = SimpleNamespace(
+        worker=md_worker,
+        moondream=aborted_md,
+        current_image_path="/tmp/img.tif",
+        progress_bar=SimpleNamespace(
+            setRange=lambda _a, _b: None,
+            setValue=lambda _v: None,
+            setFormat=lambda _f: None,
+        ),
+        model_status=SimpleNamespace(
+            setText=lambda _t: None, setStyleSheet=lambda _s: None
+        ),
+        run_btn=SimpleNamespace(setEnabled=run_btn_state.append),
+    )
+    MoondreamDockWidget._on_analysis_cancelled(md_panel, md_worker, aborted_md)
+    assert md_panel.moondream is None
+    assert run_btn_state == [False]

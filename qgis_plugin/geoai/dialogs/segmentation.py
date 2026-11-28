@@ -523,7 +523,12 @@ class _MonitorSignalBridge(QObject):
         self._monitor = monitor
         self._task_id = task_id
         self._on_cancelled = on_cancelled
+        self._was_cancelled = False
         self._cancel_notified = False
+
+    def mark_cancelled(self):
+        """Record cancellation independently of removable monitor task history."""
+        self._was_cancelled = True
 
     @pyqtSlot()
     def started(self):
@@ -557,13 +562,19 @@ class _MonitorSignalBridge(QObject):
 
     @pyqtSlot()
     def thread_finished(self):
-        """Invoke the panel recovery hook once a cancelled worker thread stops."""
-        if self._on_cancelled is None or self._cancel_notified:
-            return
-        task = self._monitor.get(self._task_id)
-        if task is not None and task.status == TaskStatus.CANCELLED:
-            self._cancel_notified = True
-            self._on_cancelled()
+        """Run cancellation recovery if needed and release bridge references."""
+        callback = self._on_cancelled
+        self._on_cancelled = None
+        try:
+            if callback is not None and not self._cancel_notified:
+                task = self._monitor.get(self._task_id)
+                if self._was_cancelled or (
+                    task is not None and task.status == TaskStatus.CANCELLED
+                ):
+                    self._cancel_notified = True
+                    callback()
+        finally:
+            self.deleteLater()
 
 
 class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
@@ -609,8 +620,14 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
         task_id = f"segmentation-{uuid.uuid4().hex}"
         monitor = self._processing_monitor
         monitor.submit(task_id, task_name)
+        bridge = _MonitorSignalBridge(monitor, task_id, self, on_cancelled=on_cancelled)
         if hasattr(worker, "cancel") and callable(getattr(worker, "cancel")):
-            monitor.register_cancel_callback(task_id, worker.cancel)
+
+            def _wrapped_cancel(_cb=worker.cancel, _bridge=bridge):
+                _bridge.mark_cancelled()
+                _cb()
+
+            monitor.register_cancel_callback(task_id, _wrapped_cancel)
         orig_run = getattr(worker, "run", None)
         if callable(orig_run) and not getattr(worker, "_monitor_run_wrapped", False):
 
@@ -620,7 +637,6 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
 
             worker.run = _monitored_run
             worker._monitor_run_wrapped = True
-        bridge = _MonitorSignalBridge(monitor, task_id, self, on_cancelled=on_cancelled)
         worker.started.connect(bridge.started)
         if progress_signal is None:
             progress_signal = worker.progress
@@ -629,7 +645,7 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             epoch_progress_signal.connect(bridge.epoch_progress)
         worker.finished.connect(bridge.finished)
         worker.exception.connect(bridge.exception)
-        if on_cancelled is not None and isinstance(worker, QThread):
+        if isinstance(worker, QThread):
             QThread.finished.__get__(worker, QThread).connect(bridge.thread_finished)
         worker._processing_monitor_bridge = bridge
         worker._processing_monitor_task_id = task_id

@@ -560,10 +560,22 @@ class DeepForestPredictWorker(QThread):
         self.dataloader_strategy = dataloader_strategy
         self.score_threshold = score_threshold
         self.batch_size = batch_size
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        """Request cooperative cancellation and abort a subprocess model if active."""
+        self._cancel_event.set()
+        if self.model is not None and hasattr(self.model, "abort"):
+            try:
+                self.model.abort()
+            except Exception:
+                pass
 
     def run(self):
         """Run prediction in background."""
         try:
+            if self._cancel_event.is_set():
+                return
             if hasattr(self.model, "predict_subprocess") and callable(
                 getattr(self.model, "predict_subprocess")
             ):
@@ -578,6 +590,8 @@ class DeepForestPredictWorker(QThread):
                     score_threshold=self.score_threshold,
                     batch_size=self.batch_size,
                 )
+                if self._cancel_event.is_set():
+                    return
                 pred_mode = payload.get("pred_mode", "single")
                 preds_payload = payload.get("predictions") or {}
                 records = preds_payload.get("records") or []
@@ -599,7 +613,8 @@ class DeepForestPredictWorker(QThread):
                     # unavailable so predictions can still be displayed.
                     result = _RecordsFrame(records, columns)
 
-                self.finished.emit(result, pred_mode)
+                if not self._cancel_event.is_set():
+                    self.finished.emit(result, pred_mode)
                 return
 
             from PIL import Image
@@ -718,10 +733,12 @@ class DeepForestPredictWorker(QThread):
             ):
                 result = result[result.score >= self.score_threshold]
 
-            self.finished.emit(result, pred_mode)
+            if not self._cancel_event.is_set():
+                self.finished.emit(result, pred_mode)
 
         except Exception as e:
-            self.error.emit(str(e))
+            if not self._cancel_event.is_set():
+                self.error.emit(str(e))
 
     def _predict_image_on_cpu(self, image_path: str):
         """Run ``predict_image`` with the model temporarily on CPU.
@@ -1924,6 +1941,7 @@ class DeepForestDockWidget(QDockWidget):
         self.predict_worker.error.connect(self._on_prediction_error)
         self.predict_worker.progress.connect(self._on_prediction_progress)
         predict_worker = self.predict_worker
+        aborted_model = self.deepforest
         monitor_qthread_worker(
             self,
             predict_worker,
@@ -1931,20 +1949,35 @@ class DeepForestDockWidget(QDockWidget):
             prefix="deepforest",
             monitor=self._processing_monitor,
             cancel_callback=(
-                self.deepforest.abort
-                if self.deepforest is not None and hasattr(self.deepforest, "abort")
+                predict_worker.cancel
+                if aborted_model is not None and hasattr(aborted_model, "abort")
                 else None
             ),
-            on_cancelled=lambda w=predict_worker: self._on_prediction_cancelled(w),
+            on_cancelled=lambda w=predict_worker, m=aborted_model: (
+                self._on_prediction_cancelled(w, m)
+            ),
         )
         predict_worker.start()
 
-    def _on_prediction_cancelled(self, worker):
-        """Restore prediction controls after monitor cancellation stops."""
+    def _on_prediction_cancelled(self, worker, aborted_model=None):
+        """Restore prediction controls and invalidate an aborted client."""
         if getattr(self, "predict_worker", None) is not worker:
             return
         self.predict_worker = None
         self.progress_bar.setVisible(False)
+        if (
+            aborted_model is not None
+            and self.deepforest is aborted_model
+            and hasattr(aborted_model, "abort")
+        ):
+            self.deepforest = None
+            if hasattr(aborted_model, "close") and callable(
+                getattr(aborted_model, "close")
+            ):
+                _retire_client_in_background(aborted_model)
+            if hasattr(self, "model_status"):
+                self.model_status.setText("Model: Not loaded (reload required)")
+                self.model_status.setStyleSheet("color: gray;")
         self.predict_btn.setEnabled(True)
         self.predict_status_label.setText("Prediction cancelled")
         self.predict_status_label.setStyleSheet("color: gray;")

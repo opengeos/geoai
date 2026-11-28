@@ -11,6 +11,29 @@ from typing import Any, Dict, Optional
 # Duplicate the original stdout fd so heartbeats reach the parent process even
 # while redirect_stdout temporarily redirects sys.stdout to sys.stderr.
 _HEARTBEAT_STREAM: Optional[Any] = None
+_STREAM_WRITE_LOCK = threading.Lock()
+
+
+def reset_worker_peak_metrics() -> None:
+    """Reset CUDA peak memory stats before a persistent worker request.
+
+    Safely no-ops when PyTorch, CUDA, or CUDA initialization is unavailable.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return
+    try:
+        cuda = getattr(torch, "cuda", None)
+        if cuda is None or not cuda.is_available():
+            return
+        is_init = getattr(cuda, "is_initialized", None)
+        if is_init is not None and not is_init():
+            return
+        reset_fn = getattr(cuda, "reset_peak_memory_stats", None)
+        if callable(reset_fn):
+            reset_fn()
+    except Exception:
+        pass  # nosec B110
 
 
 def collect_worker_metrics() -> Dict[str, Any]:
@@ -124,8 +147,9 @@ def emit_metrics_event(
     target = stream if stream is not None else (_HEARTBEAT_STREAM or sys.stdout)
     if target is not None:
         try:
-            target.write(json.dumps(payload) + "\n")
-            target.flush()
+            with _STREAM_WRITE_LOCK:
+                target.write(json.dumps(payload) + "\n")
+                target.flush()
         except Exception:
             pass  # nosec B110
     return payload
@@ -181,8 +205,9 @@ class HeartbeatThread:
             if target is None:
                 continue
             try:
-                target.write(json.dumps({"type": "heartbeat"}) + "\n")
-                target.flush()
+                with _STREAM_WRITE_LOCK:
+                    target.write(json.dumps({"type": "heartbeat"}) + "\n")
+                    target.flush()
                 if self._emit_metrics:
                     emit_metrics_event(stream=target)
             except Exception:

@@ -43,7 +43,12 @@ class MonitorSignalBridge(QObject):
         self._monitor = monitor
         self._task_id = task_id
         self._on_cancelled = on_cancelled
+        self._was_cancelled = False
         self._cancel_notified = False
+
+    def mark_cancelled(self) -> None:
+        """Record cancellation independently of removable monitor task history."""
+        self._was_cancelled = True
 
     @pyqtSlot()
     def started(self) -> None:
@@ -76,13 +81,19 @@ class MonitorSignalBridge(QObject):
 
     @pyqtSlot()
     def thread_finished(self) -> None:
-        """Invoke the panel's cancellation-recovery hook once a cancelled thread stops."""
-        if self._on_cancelled is None or self._cancel_notified:
-            return
-        task = self._monitor.get(self._task_id)
-        if task is not None and task.status == TaskStatus.CANCELLED:
-            self._cancel_notified = True
-            self._on_cancelled()
+        """Run cancellation recovery if needed and release bridge references."""
+        callback = self._on_cancelled
+        self._on_cancelled = None
+        try:
+            if callback is not None and not self._cancel_notified:
+                task = self._monitor.get(self._task_id)
+                if self._was_cancelled or (
+                    task is not None and task.status == TaskStatus.CANCELLED
+                ):
+                    self._cancel_notified = True
+                    callback()
+        finally:
+            self.deleteLater()
 
 
 def monitor_qthread_worker(
@@ -125,13 +136,20 @@ def monitor_qthread_worker(
     task_id = f"{prefix}-{uuid.uuid4().hex}"
     mon.submit(task_id, task_name)
 
+    bridge = MonitorSignalBridge(mon, task_id, parent, on_cancelled=on_cancelled)
+
     if cancel_callback is None:
         if hasattr(worker, "cancel") and callable(getattr(worker, "cancel")):
             cancel_callback = worker.cancel
         elif hasattr(worker, "abort") and callable(getattr(worker, "abort")):
             cancel_callback = worker.abort
     if cancel_callback is not None:
-        mon.register_cancel_callback(task_id, cancel_callback)
+
+        def _wrapped_cancel(_cb=cancel_callback, _bridge=bridge) -> None:
+            _bridge.mark_cancelled()
+            _cb()
+
+        mon.register_cancel_callback(task_id, _wrapped_cancel)
 
     orig_run = getattr(worker, "run", None)
     if callable(orig_run) and not getattr(worker, "_monitor_run_wrapped", False):
@@ -143,7 +161,6 @@ def monitor_qthread_worker(
         worker.run = _monitored_run
         worker._monitor_run_wrapped = True
 
-    bridge = MonitorSignalBridge(mon, task_id, parent, on_cancelled=on_cancelled)
     started_sig = getattr(worker, "started", None)
     if started_sig is not None:
         started_sig.connect(bridge.started)
@@ -170,7 +187,7 @@ def monitor_qthread_worker(
     elif error_sig is not None:
         error_sig.connect(bridge.error)
 
-    if on_cancelled is not None and isinstance(worker, QThread):
+    if isinstance(worker, QThread):
         QThread.finished.__get__(worker, QThread).connect(bridge.thread_finished)
 
     worker._processing_monitor_bridge = bridge

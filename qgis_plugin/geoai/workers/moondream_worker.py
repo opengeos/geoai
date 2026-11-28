@@ -20,12 +20,14 @@ try:
         HeartbeatThread as _HeartbeatThread,
         emit_metrics_event as _emit_metrics_event,
         init_heartbeat_stream as _init_heartbeat_stream,
+        reset_worker_peak_metrics as _reset_worker_peak_metrics,
     )
 except ImportError:
     from worker_common import (
         HeartbeatThread as _HeartbeatThread,
         emit_metrics_event as _emit_metrics_event,
         init_heartbeat_stream as _init_heartbeat_stream,
+        reset_worker_peak_metrics as _reset_worker_peak_metrics,
     )
 
 _STATE = {
@@ -248,6 +250,7 @@ def main() -> int:
             continue
 
         try:
+            _reset_worker_peak_metrics()
             hb = _HeartbeatThread(interval=30.0).start()
             try:
                 result = _dispatch(req)

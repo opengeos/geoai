@@ -178,10 +178,22 @@ class MoondreamWorker(QThread):
         self.source_path = source_path
         self.prompt = prompt
         self.caption_length = caption_length
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        """Request cooperative cancellation and abort the subprocess client."""
+        self._cancel_event.set()
+        if self.moondream is not None and hasattr(self.moondream, "abort"):
+            try:
+                self.moondream.abort()
+            except Exception:
+                pass
 
     def run(self):
         """Execute the Moondream operation."""
         try:
+            if self._cancel_event.is_set():
+                return
             if self.mode == "Caption":
                 self.progress.emit(f"Generating {self.caption_length} caption...")
                 result = self.moondream.caption(
@@ -189,7 +201,8 @@ class MoondreamWorker(QThread):
                     length=self.caption_length,
                     stream=False,
                 )
-                self.finished.emit({"type": "caption", "result": result})
+                if not self._cancel_event.is_set():
+                    self.finished.emit({"type": "caption", "result": result})
 
             elif self.mode == "Query":
                 self.progress.emit(f"Processing query: {self.prompt}")
@@ -198,9 +211,10 @@ class MoondreamWorker(QThread):
                     source=self.source_path,
                     stream=False,
                 )
-                self.finished.emit(
-                    {"type": "query", "result": result, "question": self.prompt}
-                )
+                if not self._cancel_event.is_set():
+                    self.finished.emit(
+                        {"type": "query", "result": result, "question": self.prompt}
+                    )
 
             elif self.mode == "Detect":
                 self.progress.emit(f"Detecting: {self.prompt}")
@@ -208,9 +222,14 @@ class MoondreamWorker(QThread):
                     self.source_path,
                     self.prompt,
                 )
-                self.finished.emit(
-                    {"type": "detect", "result": result, "object_type": self.prompt}
-                )
+                if not self._cancel_event.is_set():
+                    self.finished.emit(
+                        {
+                            "type": "detect",
+                            "result": result,
+                            "object_type": self.prompt,
+                        }
+                    )
 
             elif self.mode == "Point":
                 self.progress.emit(f"Locating: {self.prompt}")
@@ -218,12 +237,18 @@ class MoondreamWorker(QThread):
                     self.source_path,
                     self.prompt,
                 )
-                self.finished.emit(
-                    {"type": "point", "result": result, "description": self.prompt}
-                )
+                if not self._cancel_event.is_set():
+                    self.finished.emit(
+                        {
+                            "type": "point",
+                            "result": result,
+                            "description": self.prompt,
+                        }
+                    )
 
         except Exception as e:
-            self.error.emit(str(e))
+            if not self._cancel_event.is_set():
+                self.error.emit(str(e))
 
 
 class MoondreamDockWidget(QDockWidget):
@@ -730,6 +755,7 @@ class MoondreamDockWidget(QDockWidget):
         self.worker.error.connect(self.on_analysis_error)
         self.worker.progress.connect(self.on_analysis_progress)
         analysis_worker = self.worker
+        aborted_client = self.moondream
         monitor_qthread_worker(
             self,
             analysis_worker,
@@ -737,23 +763,40 @@ class MoondreamDockWidget(QDockWidget):
             prefix="moondream",
             monitor=self._processing_monitor,
             cancel_callback=(
-                self.moondream.abort
-                if self.moondream is not None and hasattr(self.moondream, "abort")
+                analysis_worker.cancel
+                if aborted_client is not None and hasattr(aborted_client, "abort")
                 else None
             ),
-            on_cancelled=lambda w=analysis_worker: self._on_analysis_cancelled(w),
+            on_cancelled=lambda w=analysis_worker, c=aborted_client: (
+                self._on_analysis_cancelled(w, c)
+            ),
         )
         analysis_worker.start()
 
-    def _on_analysis_cancelled(self, worker):
-        """Restore analysis controls after monitor cancellation stops."""
+    def _on_analysis_cancelled(self, worker, aborted_client=None):
+        """Restore controls and invalidate an aborted Moondream client."""
         if getattr(self, "worker", None) is not worker:
             return
         self.worker = None
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("Cancelled")
-        self.run_btn.setEnabled(True)
+        if (
+            aborted_client is not None
+            and self.moondream is aborted_client
+            and hasattr(aborted_client, "abort")
+        ):
+            self.moondream = None
+            if hasattr(aborted_client, "close") and callable(
+                getattr(aborted_client, "close")
+            ):
+                _retire_client_in_background(aborted_client)
+            if hasattr(self, "model_status"):
+                self.model_status.setText("Model not loaded (reload required)")
+                self.model_status.setStyleSheet("color: gray;")
+        self.run_btn.setEnabled(
+            self.moondream is not None and bool(self.current_image_path)
+        )
 
     def on_analysis_progress(self, message: str):
         """Handle progress updates from worker."""

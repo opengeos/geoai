@@ -21,6 +21,10 @@ ProgressCallback = Optional[Callable[[str], None]]
 MetricsCallback = Optional[Callable[[Dict[str, Any]], None]]
 
 
+class TaskCancelledError(RuntimeError):
+    """Raised when a geoai task subprocess is cooperatively cancelled."""
+
+
 def _forward_worker_metrics(
     metrics: Dict[str, Any],
     task_id: Optional[str] = None,
@@ -29,7 +33,7 @@ def _forward_worker_metrics(
     """Forward a worker ``metrics`` event to optional callback and monitor."""
     if metrics_callback is not None:
         try:
-            metrics_callback(metrics)
+            metrics_callback(dict(metrics))
         except Exception:
             pass  # nosec B110
     try:
@@ -101,7 +105,7 @@ def run_geoai_task(
         The task's result.
     """
     if cancel_event is not None and cancel_event.is_set():
-        raise RuntimeError("Task cancelled")
+        raise TaskCancelledError("Task cancelled")
 
     if not venv_exists():
         raise RuntimeError("GeoAI virtual environment not found. Install dependencies.")
@@ -177,7 +181,7 @@ def run_geoai_task(
         final_result = None
         for raw_line in proc.stdout:
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("Task cancelled")
+                raise TaskCancelledError("Task cancelled")
 
             line = raw_line.strip()
             if not line:
@@ -221,7 +225,7 @@ def run_geoai_task(
                 raise RuntimeError(error_msg)
 
         if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError("Task cancelled")
+            raise TaskCancelledError("Task cancelled")
 
         returncode = proc.wait()
         if returncode != 0:
