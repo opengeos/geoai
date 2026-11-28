@@ -8,9 +8,26 @@ and supports optional model loading via TerraTorch
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Union
+import math
+import os
+from abc import ABC, abstractmethod
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    _TORCH_AVAILABLE = True
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    _TORCH_AVAILABLE = False
+
+_ModuleBase: type = nn.Module if _TORCH_AVAILABLE else object
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +37,15 @@ __all__ = [
     "get_foundation_model_info",
     "check_terratorch_available",
     "load_foundation_model",
+    "GeoFoundationBackbone",
+    "DINOv3BackboneAdapter",
+    "PrithviBackboneAdapter",
+    "UniverSatBackboneAdapter",
+    "TerraTorchBackboneAdapter",
+    "TimmBackboneAdapter",
+    "LoRALinear",
+    "inject_lora",
+    "FoundationSegmenter",
 ]
 
 # ---------------------------------------------------------------------------
@@ -660,38 +686,1184 @@ def check_terratorch_available() -> bool:
         return True
 
 
-def load_foundation_model(name: str, pretrained: bool = True, **kwargs: Any) -> Any:
-    """Load a foundation model backbone via TerraTorch.
+def _require_torch(component: str) -> None:
+    """Raise ImportError when PyTorch is unavailable."""
+    if not _TORCH_AVAILABLE:
+        raise ImportError(
+            f"PyTorch is required for {component}. Install it with: pip install torch"
+        )
 
-    Downloads pre-trained weights from HuggingFace and returns a
-    ``torch.nn.Module`` ready for inference or fine-tuning. Requires
-    ``terratorch >= 1.0`` (``pip install geoai-py[terratorch]``) and is limited to
-    models whose ``terratorch_supported`` flag is ``True``.
+
+def _infer_patch_size(model: Any, default: int = 16) -> int:
+    """Best-effort inference of a backbone's spatial patch size or stride."""
+    patch_embed = getattr(model, "patch_embed", None)
+    if patch_embed is not None:
+        ps = getattr(patch_embed, "patch_size", None)
+        if isinstance(ps, int):
+            return int(ps)
+        if isinstance(ps, (tuple, list)) and len(ps) > 0:
+            return int(ps[-1])
+    ps = getattr(model, "patch_size", None)
+    if isinstance(ps, int):
+        return int(ps)
+    if isinstance(ps, (tuple, list)) and len(ps) > 0:
+        return int(ps[-1])
+    feature_info = getattr(model, "feature_info", None)
+    if feature_info is not None and hasattr(feature_info, "reduction"):
+        try:
+            reductions = feature_info.reduction()
+            if reductions:
+                return int(reductions[-1])
+        except Exception:
+            pass
+    return int(default)
+
+
+def _infer_embed_dim(
+    model: Any,
+    in_channels: int = 3,
+    default_size: int = 64,
+) -> int:
+    """Best-effort inference of a backbone's output feature dimension."""
+    feature_info = getattr(model, "feature_info", None)
+    if feature_info is not None and hasattr(feature_info, "channels"):
+        try:
+            channels = feature_info.channels()
+            if channels:
+                return int(channels[-1])
+        except Exception:
+            pass
+
+    out_channels = getattr(model, "out_channels", None)
+    if isinstance(out_channels, (list, tuple)) and len(out_channels) > 0:
+        return int(out_channels[-1])
+    if isinstance(out_channels, int):
+        return int(out_channels)
+
+    for attr in ("embed_dim", "num_features", "hidden_size"):
+        val = getattr(model, attr, None)
+        if isinstance(val, int) and val > 0:
+            return int(val)
+
+    # Last resort: run a tiny dummy tensor through the module
+    if _TORCH_AVAILABLE and isinstance(model, nn.Module):
+        was_training = model.training
+        try:
+            model.eval()
+            device = next(
+                (p.device for p in model.parameters()),
+                torch.device("cpu"),
+            )
+            with torch.no_grad():
+                dummy = torch.zeros(
+                    1, in_channels, default_size, default_size, device=device
+                )
+                if hasattr(model, "forward_features"):
+                    out = model.forward_features(dummy)
+                else:
+                    out = model(dummy)
+            if isinstance(out, dict):
+                for key in (
+                    "x_norm_patchtokens",
+                    "tokens",
+                    "features",
+                    "last_hidden_state",
+                ):
+                    if key in out:
+                        out = out[key]
+                        break
+            if isinstance(out, (list, tuple)):
+                out = out[-1]
+            if isinstance(out, torch.Tensor):
+                if out.ndim == 4:
+                    return int(out.shape[1])
+                if out.ndim in (2, 3):
+                    return int(out.shape[-1])
+        except Exception:
+            pass
+        finally:
+            if was_training:
+                model.train()
+
+    raise ValueError(
+        "Unable to infer 'embed_dim' from the supplied backbone. "
+        "Please pass embed_dim explicitly."
+    )
+
+
+def _tokens_to_spatial(
+    features: "torch.Tensor",
+    input_height: int,
+    input_width: int,
+    patch_size: int,
+    embed_dim: Optional[int] = None,
+    num_prefix_tokens: Optional[int] = None,
+) -> "torch.Tensor":
+    """Convert backbone outputs into a 4D spatial feature map ``(B, D, H', W')``."""
+    if features.ndim == 4:
+        if embed_dim is not None:
+            if features.shape[1] == embed_dim:
+                return features
+            if features.shape[-1] == embed_dim:
+                return features.permute(0, 3, 1, 2).contiguous()
+        return features
+
+    if features.ndim == 2:
+        return features.unsqueeze(-1).unsqueeze(-1)
+
+    if features.ndim == 3:
+        bsz, num_tokens, dim = features.shape
+        h_p = max(1, input_height // max(1, patch_size))
+        w_p = max(1, input_width // max(1, patch_size))
+        expected = h_p * w_p
+
+        if num_tokens == expected:
+            patch_tokens = features
+        elif (
+            num_prefix_tokens is not None and num_tokens - num_prefix_tokens == expected
+        ):
+            patch_tokens = features[:, num_prefix_tokens:, :]
+        elif num_tokens > expected:
+            patch_tokens = features[:, num_tokens - expected :, :]
+        else:
+            side = int(math.isqrt(num_tokens))
+            if side * side == num_tokens:
+                patch_tokens = features
+                h_p = w_p = side
+            elif num_tokens > 1 and int(math.isqrt(num_tokens - 1)) ** 2 == (
+                num_tokens - 1
+            ):
+                side = int(math.isqrt(num_tokens - 1))
+                patch_tokens = features[:, 1:, :]
+                h_p = w_p = side
+            else:
+                patch_tokens = features
+                h_p = 1
+                w_p = num_tokens
+
+        return patch_tokens.transpose(1, 2).reshape(bsz, dim, h_p, w_p).contiguous()
+
+    raise ValueError(
+        f"Expected 2D, 3D, or 4D feature tensor, got shape {tuple(features.shape)}"
+    )
+
+
+class GeoFoundationBackbone(_ModuleBase, ABC):
+    """Abstract base interface for unified geospatial foundation model backbones.
+
+    All concrete adapters expose standardized metadata properties and return
+    dense 4D spatial feature maps of shape ``(B, embed_dim, H', W')`` from
+    :meth:`extract_features` and :meth:`forward`.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        embed_dim: int,
+        patch_size: int = 16,
+        in_channels: int = 3,
+    ) -> None:
+        _require_torch(self.__class__.__name__)
+        super().__init__()
+        self._model_name = str(model_name)
+        self._embed_dim = int(embed_dim)
+        self._patch_size = int(patch_size)
+        self._in_channels = int(in_channels)
+
+    @property
+    def embed_dim(self) -> int:
+        """Output channel dimension of extracted spatial feature maps."""
+        return self._embed_dim
+
+    @property
+    def patch_size(self) -> int:
+        """Effective spatial patch size or downsampling stride."""
+        return self._patch_size
+
+    @property
+    def in_channels(self) -> int:
+        """Expected number of input image channels."""
+        return self._in_channels
+
+    @property
+    def model_name(self) -> str:
+        """Identifier of the underlying foundation model."""
+        return self._model_name
+
+    @abstractmethod
+    def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Extract dense spatial features of shape ``(B, D, H', W')``.
+
+        Args:
+            x: Input image tensor of shape ``(B, C, H, W)`` (or backend-specific
+                multi-temporal / multi-modal input).
+
+        Returns:
+            Spatial feature map tensor of shape ``(B, embed_dim, H', W')``.
+        """
+
+    def forward(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Forward pass delegating to :meth:`extract_features`."""
+        return self.extract_features(x)
+
+    def freeze(self) -> "GeoFoundationBackbone":
+        """Freeze all backbone parameters (sets ``requires_grad = False``)."""
+        for param in self.parameters():
+            param.requires_grad = False
+        return self
+
+    def unfreeze(self) -> "GeoFoundationBackbone":
+        """Unfreeze all backbone parameters (sets ``requires_grad = True``)."""
+        for param in self.parameters():
+            param.requires_grad = True
+        return self
+
+    def num_parameters(self, trainable_only: bool = False) -> int:
+        """Return total or trainable parameter count."""
+        if trainable_only:
+            return sum(p.numel() for p in self.parameters() if p.requires_grad)
+        return sum(p.numel() for p in self.parameters())
+
+
+class TimmBackboneAdapter(GeoFoundationBackbone):
+    """Generic adapter wrapping a ``timm`` encoder or custom ``nn.Module``.
+
+    Provides a lightweight fallback backbone adapter that works offline with
+    any ``timm`` architecture (``pretrained=False``) or user-supplied
+    ``torch.nn.Module``.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "resnet18",
+        model: Optional["nn.Module"] = None,
+        pretrained: bool = True,
+        in_channels: int = 3,
+        embed_dim: Optional[int] = None,
+        patch_size: Optional[int] = None,
+        features_only: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        _require_torch("TimmBackboneAdapter")
+        if model is None:
+            try:
+                import timm
+            except ImportError as exc:
+                raise ImportError(
+                    "timm is required for TimmBackboneAdapter when no model instance "
+                    "is provided. Install it with: pip install timm"
+                ) from exc
+
+            create_kwargs: Dict[str, Any] = {
+                "pretrained": pretrained,
+                "in_chans": in_channels,
+                "features_only": features_only,
+                **kwargs,
+            }
+            if not features_only:
+                create_kwargs.setdefault("num_classes", 0)
+            backbone = timm.create_model(model_name, **create_kwargs)
+        else:
+            backbone = model
+
+        resolved_patch = (
+            patch_size
+            if patch_size is not None
+            else _infer_patch_size(backbone, default=16)
+        )
+        resolved_dim = (
+            embed_dim
+            if embed_dim is not None
+            else _infer_embed_dim(backbone, in_channels=in_channels)
+        )
+        super().__init__(
+            model_name=model_name,
+            embed_dim=resolved_dim,
+            patch_size=resolved_patch,
+            in_channels=in_channels,
+        )
+        self.backbone = backbone
+        self.features_only = features_only
+
+    def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Extract spatial feature maps ``(B, D, H', W')``."""
+        height, width = int(x.shape[-2]), int(x.shape[-1])
+        if self.features_only:
+            out = self.backbone(x)
+        elif hasattr(self.backbone, "forward_features"):
+            out = self.backbone.forward_features(x)
+        else:
+            out = self.backbone(x)
+
+        if isinstance(out, dict):
+            for key in (
+                "x_norm_patchtokens",
+                "features",
+                "tokens",
+                "last_hidden_state",
+            ):
+                if key in out:
+                    out = out[key]
+                    break
+        if isinstance(out, (list, tuple)):
+            out = out[-1]
+
+        prefix = getattr(self.backbone, "num_prefix_tokens", None)
+        return _tokens_to_spatial(
+            out,
+            input_height=height,
+            input_width=width,
+            patch_size=self.patch_size,
+            embed_dim=self.embed_dim,
+            num_prefix_tokens=prefix,
+        )
+
+
+class DINOv3BackboneAdapter(GeoFoundationBackbone):
+    """Adapter wrapping DINOv3 or timm ViT backbones into ``(B, D, H', W')``."""
+
+    def __init__(
+        self,
+        model_name: str = "dinov3_vitl16",
+        model: Optional["nn.Module"] = None,
+        pretrained: bool = True,
+        weights_path: Optional[str] = None,
+        in_channels: int = 3,
+        embed_dim: Optional[int] = None,
+        patch_size: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
+        _require_torch("DINOv3BackboneAdapter")
+        if model is None:
+            backbone = self._build_default_backbone(
+                model_name=model_name,
+                pretrained=pretrained,
+                weights_path=weights_path,
+                in_channels=in_channels,
+                **kwargs,
+            )
+        else:
+            backbone = model
+
+        resolved_patch = (
+            patch_size
+            if patch_size is not None
+            else _infer_patch_size(backbone, default=16)
+        )
+        resolved_dim = (
+            embed_dim
+            if embed_dim is not None
+            else _infer_embed_dim(backbone, in_channels=in_channels)
+        )
+        super().__init__(
+            model_name=model_name,
+            embed_dim=resolved_dim,
+            patch_size=resolved_patch,
+            in_channels=in_channels,
+        )
+        self.backbone = backbone
+
+    @staticmethod
+    def _build_default_backbone(
+        model_name: str,
+        pretrained: bool,
+        weights_path: Optional[str],
+        in_channels: int,
+        **kwargs: Any,
+    ) -> "nn.Module":
+        """Load a DINOv3 backbone via DINOv3Segmenter or timm."""
+        if weights_path is not None or model_name.startswith("dinov3_"):
+            try:
+                from .dinov3_finetune import DINOv3Segmenter
+
+                return DINOv3Segmenter._load_backbone(model_name, weights_path)
+            except Exception as exc:
+                logger.debug(
+                    "DINOv3 hub loader failed for '%s' (%s); falling back to timm.",
+                    model_name,
+                    exc,
+                )
+
+        try:
+            import timm
+        except ImportError as exc:
+            raise ImportError(
+                "Loading DINOv3 backbones requires timm or a local DINOv3 setup. "
+                "Install timm with: pip install timm"
+            ) from exc
+
+        return timm.create_model(
+            model_name,
+            pretrained=pretrained,
+            in_chans=in_channels,
+            num_classes=0,
+            **kwargs,
+        )
+
+    def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Extract dense patch feature maps ``(B, D, H', W')``."""
+        height, width = int(x.shape[-2]), int(x.shape[-1])
+        if hasattr(self.backbone, "get_intermediate_layers"):
+            layers = self.backbone.get_intermediate_layers(x, n=1, reshape=True)
+            out = layers[-1]
+        elif hasattr(self.backbone, "forward_features"):
+            out = self.backbone.forward_features(x)
+        else:
+            out = self.backbone(x)
+
+        if isinstance(out, dict):
+            for key in ("x_norm_patchtokens", "x_prenorm", "tokens", "features"):
+                if key in out:
+                    out = out[key]
+                    break
+        if isinstance(out, (list, tuple)):
+            out = out[-1]
+
+        prefix = getattr(self.backbone, "num_prefix_tokens", None)
+        return _tokens_to_spatial(
+            out,
+            input_height=height,
+            input_width=width,
+            patch_size=self.patch_size,
+            embed_dim=self.embed_dim,
+            num_prefix_tokens=prefix,
+        )
+
+
+class PrithviBackboneAdapter(GeoFoundationBackbone):
+    """Adapter wrapping Prithvi EO 2.0 models or processors into ``(B, D, H', W')``."""
+
+    def __init__(
+        self,
+        model_name: str = "Prithvi-EO-2.0-300M-TL",
+        model: Optional["nn.Module"] = None,
+        processor: Optional[Any] = None,
+        pretrained: bool = True,
+        in_channels: int = 6,
+        num_frames: int = 1,
+        embed_dim: Optional[int] = None,
+        patch_size: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
+        _require_torch("PrithviBackboneAdapter")
+        if processor is not None:
+            raw_model = getattr(processor, "model", processor)
+            model_name = getattr(processor, "model_name", model_name)
+        elif model is not None:
+            raw_model = model
+        else:
+            from .prithvi import PrithviViT, load_prithvi_model
+
+            if pretrained:
+                loaded = load_prithvi_model(model_name=model_name, **kwargs)
+                raw_model = loaded[0] if isinstance(loaded, tuple) else loaded
+            else:
+                vit_kwargs = dict(kwargs)
+                vit_patch = patch_size if patch_size is not None else 16
+                vit_kwargs.setdefault("img_size", 224)
+                vit_kwargs.setdefault("embed_dim", embed_dim or 768)
+                vit_kwargs.setdefault("depth", 12)
+                vit_kwargs.setdefault("num_heads", 12)
+                raw_model = PrithviViT(
+                    in_chans=in_channels,
+                    num_frames=num_frames,
+                    patch_size=(1, vit_patch, vit_patch),
+                    **vit_kwargs,
+                )
+
+        encoder = getattr(raw_model, "encoder", raw_model)
+        resolved_in_chans = int(getattr(encoder, "in_chans", in_channels))
+        resolved_patch = (
+            patch_size
+            if patch_size is not None
+            else _infer_patch_size(encoder, default=16)
+        )
+        resolved_dim = (
+            embed_dim
+            if embed_dim is not None
+            else _infer_embed_dim(encoder, in_channels=resolved_in_chans)
+        )
+        super().__init__(
+            model_name=model_name,
+            embed_dim=resolved_dim,
+            patch_size=resolved_patch,
+            in_channels=resolved_in_chans,
+        )
+        self.backbone = encoder
+        self.num_frames = int(getattr(encoder, "num_frames", num_frames))
+
+    def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Extract spatial features from 4D ``(B, C, H, W)`` or 5D ``(B, C, T, H, W)`` input."""
+        if x.ndim == 4:
+            x_in = x.unsqueeze(2)
+            num_t = 1
+        elif x.ndim == 5:
+            x_in = x
+            num_t = int(x.shape[2])
+        else:
+            raise ValueError(
+                f"PrithviBackboneAdapter expects 4D or 5D tensor, got shape {tuple(x.shape)}"
+            )
+
+        height, width = int(x_in.shape[-2]), int(x_in.shape[-1])
+        try:
+            out = self.backbone(x_in, mask_ratio=0.0)
+        except TypeError:
+            if hasattr(self.backbone, "forward_features"):
+                out = self.backbone.forward_features(x_in)
+            else:
+                out = self.backbone(x_in)
+
+        if isinstance(out, (list, tuple)):
+            out = out[0]
+
+        if out.ndim == 3 and num_t > 1:
+            bsz, num_tokens, dim = out.shape
+            h_p = max(1, height // max(1, self.patch_size))
+            w_p = max(1, width // max(1, self.patch_size))
+            expected_all = num_t * h_p * w_p
+            if num_tokens >= expected_all:
+                patch_tokens = out[:, num_tokens - expected_all :, :]
+                patch_tokens = patch_tokens.reshape(bsz, num_t, h_p, w_p, dim).mean(
+                    dim=1
+                )
+                return patch_tokens.permute(0, 3, 1, 2).contiguous()
+
+        return _tokens_to_spatial(
+            out,
+            input_height=height,
+            input_width=width,
+            patch_size=self.patch_size,
+            embed_dim=self.embed_dim,
+            num_prefix_tokens=1,
+        )
+
+
+class UniverSatBackboneAdapter(GeoFoundationBackbone):
+    """Adapter wrapping UniverSat multi-modal encoders into ``(B, D, H', W')``."""
+
+    def __init__(
+        self,
+        model_name: str = "g-astruc/UniverSat",
+        model: Optional["nn.Module"] = None,
+        modality: str = "s2",
+        pretrained: bool = True,
+        size: str = "base",
+        in_channels: int = 3,
+        embed_dim: Optional[int] = None,
+        patch_size: int = 16,
+        physical_patch_size: float = 40.0,
+        output_grid: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
+        _require_torch("UniverSatBackboneAdapter")
+        if model is None:
+            from .universat import load_universat_model
+
+            backbone = load_universat_model(
+                pretrained=pretrained,
+                size=size,
+                model_name_or_path=model_name,
+                eval_mode=False,
+                **kwargs,
+            )
+        else:
+            backbone = model
+
+        resolved_dim = (
+            embed_dim
+            if embed_dim is not None
+            else _infer_embed_dim(backbone, in_channels=in_channels)
+        )
+        super().__init__(
+            model_name=model_name,
+            embed_dim=resolved_dim,
+            patch_size=patch_size,
+            in_channels=in_channels,
+        )
+        self.backbone = backbone
+        self.modality = modality
+        self.physical_patch_size = physical_patch_size
+        self.output_grid = output_grid
+
+    def extract_features(
+        self, x: Union["torch.Tensor", Dict[str, "torch.Tensor"]]
+    ) -> "torch.Tensor":
+        """Extract dense spatial features ``(B, D, H', W')`` from tensor or modality dict."""
+        if isinstance(x, dict):
+            batch = x
+            first_tensor = next(
+                v for k, v in x.items() if not str(k).endswith("_dates")
+            )
+            height, width = int(first_tensor.shape[-2]), int(first_tensor.shape[-1])
+        else:
+            height, width = int(x.shape[-2]), int(x.shape[-1])
+            batch = {self.modality: x}
+
+        if hasattr(self.backbone, "encode"):
+            grid = self.output_grid
+            if grid is None and height == width and height >= self.patch_size:
+                grid = max(1, height // self.patch_size)
+            out = self.backbone.encode(
+                batch,
+                patch_size=self.physical_patch_size,
+                output_grid=grid,
+            )
+        else:
+            out = self.backbone(x)
+
+        if isinstance(out, dict):
+            for key in ("tokens", "features", "embeddings", "last_hidden_state"):
+                if key in out:
+                    out = out[key]
+                    break
+        if isinstance(out, (list, tuple)):
+            out = out[-1]
+
+        return _tokens_to_spatial(
+            out,
+            input_height=height,
+            input_width=width,
+            patch_size=self.patch_size,
+            embed_dim=self.embed_dim,
+        )
+
+
+class TerraTorchBackboneAdapter(GeoFoundationBackbone):
+    """Adapter wrapping TerraTorch backbones into ``(B, D, H', W')``."""
+
+    def __init__(
+        self,
+        model_name: str = "prithvi_eo_v2_300",
+        model: Optional["nn.Module"] = None,
+        pretrained: bool = True,
+        in_channels: int = 6,
+        embed_dim: Optional[int] = None,
+        patch_size: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
+        _require_torch("TerraTorchBackboneAdapter")
+        if model is None:
+            if not check_terratorch_available():
+                raise ImportError(
+                    "TerraTorch is required for TerraTorchBackboneAdapter. "
+                    "Install it with: pip install geoai-py[terratorch]"
+                )
+            backbone_key = model_name
+            if model_name in FOUNDATION_MODELS and FOUNDATION_MODELS[model_name].get(
+                "terratorch_key"
+            ):
+                backbone_key = FOUNDATION_MODELS[model_name]["terratorch_key"]
+
+            try:
+                import terratorch.models.backbones  # noqa: F401
+                from terratorch.models.backbones.registry import BACKBONE_REGISTRY
+
+                backbone = BACKBONE_REGISTRY.build(
+                    backbone_key, pretrained=pretrained, **kwargs
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"TerraTorch failed to build backbone '{backbone_key}' for "
+                    f"model '{model_name}': {exc}."
+                ) from exc
+        else:
+            backbone = model
+
+        resolved_patch = (
+            patch_size
+            if patch_size is not None
+            else _infer_patch_size(backbone, default=16)
+        )
+        resolved_dim = (
+            embed_dim
+            if embed_dim is not None
+            else _infer_embed_dim(backbone, in_channels=in_channels)
+        )
+        super().__init__(
+            model_name=model_name,
+            embed_dim=resolved_dim,
+            patch_size=resolved_patch,
+            in_channels=in_channels,
+        )
+        self.backbone = backbone
+
+    def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Extract spatial feature map ``(B, D, H', W')`` from a TerraTorch backbone."""
+        height, width = int(x.shape[-2]), int(x.shape[-1])
+        out = self.backbone(x)
+        if isinstance(out, (list, tuple)):
+            out = out[-1]
+        if isinstance(out, dict):
+            for key in ("features", "tokens", "last_hidden_state"):
+                if key in out:
+                    out = out[key]
+                    break
+        return _tokens_to_spatial(
+            out,
+            input_height=height,
+            input_width=width,
+            patch_size=self.patch_size,
+            embed_dim=self.embed_dim,
+        )
+
+
+# ===========================================================================
+# Lightweight LoRA & Backbone-Agnostic FoundationSegmenter
+# ===========================================================================
+
+_DEFAULT_LORA_TARGETS: Tuple[str, ...] = (
+    "qkv",
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "out_proj",
+    "proj",
+    "fc1",
+    "fc2",
+)
+
+
+class LoRALinear(_ModuleBase):
+    """Low-Rank Adaptation wrapper for an ``nn.Linear`` projection layer.
+
+    Freezes the wrapped ``original`` linear layer and learns low-rank matrices
+    ``lora_A`` and ``lora_B`` such that::
+
+        out = original(x) + (x @ lora_A.T @ lora_B.T) * (alpha / rank)
+    """
+
+    def __init__(
+        self,
+        original: "nn.Linear",
+        rank: int = 4,
+        alpha: Optional[float] = None,
+    ) -> None:
+        _require_torch("LoRALinear")
+        if rank <= 0:
+            raise ValueError(f"LoRA rank must be positive, got {rank}")
+        super().__init__()
+        self.original = original
+        self.rank = int(rank)
+        self.alpha = float(alpha) if alpha is not None else float(rank)
+        self.in_features = int(original.in_features)
+        self.out_features = int(original.out_features)
+
+        device = original.weight.device
+        dtype = original.weight.dtype
+        self.lora_A = nn.Parameter(
+            torch.empty(self.rank, self.in_features, device=device, dtype=dtype)
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros(self.out_features, self.rank, device=device, dtype=dtype)
+        )
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+        for param in self.original.parameters():
+            param.requires_grad = False
+
+    def forward(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Apply base linear projection plus scaled low-rank update."""
+        base_out = self.original(x)
+        lora_out = F.linear(F.linear(x, self.lora_A), self.lora_B)
+        return base_out + lora_out * (self.alpha / self.rank)
+
+
+def inject_lora(
+    module: "nn.Module",
+    rank: int = 4,
+    alpha: Optional[float] = None,
+    target_modules: Optional[Sequence[str]] = None,
+) -> int:
+    """Replace targeted ``nn.Linear`` layers inside ``module`` with :class:`LoRALinear`.
 
     Args:
-        name: Registry key for the model (e.g. ``"prithvi-eo-2.0-300m"``).
-            Use :func:`list_foundation_models` with ``terratorch_only=True``
-            to discover loadable models.
-        pretrained: If True (default), download and load pre-trained weights
-            from HuggingFace. Set to False to get a randomly initialised
-            backbone with the correct architecture.
-        **kwargs: Additional keyword arguments forwarded to the TerraTorch
-            backbone constructor (e.g. ``num_frames``, ``in_chans``).
+        module: Root module to adapt in place.
+        rank: Low-rank bottleneck dimension.
+        alpha: Scaling factor (defaults to ``rank``).
+        target_modules: Sequence of module name suffixes to match. If ``None``,
+            matches standard attention/MLP projections and falls back to all
+            ``nn.Linear`` layers when none of the standard suffixes appear.
 
     Returns:
-        A ``torch.nn.Module`` backbone loaded from the TerraTorch registry.
+        Number of ``nn.Linear`` layers wrapped with :class:`LoRALinear`.
+    """
+    _require_torch("inject_lora")
+    if rank <= 0:
+        raise ValueError(f"LoRA rank must be positive, got {rank}")
+
+    linear_entries: List[Tuple[str, "nn.Linear"]] = []
+    for name, submod in list(module.named_modules()):
+        if isinstance(submod, nn.Linear) and not name.endswith(".original"):
+            linear_entries.append((name, submod))
+
+    if target_modules is not None:
+        targets = tuple(target_modules)
+        selected = [
+            (name, submod)
+            for name, submod in linear_entries
+            if any(
+                name == t or name.endswith(f".{t}") or name.endswith(t) for t in targets
+            )
+        ]
+    else:
+        selected = [
+            (name, submod)
+            for name, submod in linear_entries
+            if any(name == t or name.endswith(f".{t}") for t in _DEFAULT_LORA_TARGETS)
+        ]
+        if not selected:
+            selected = linear_entries
+
+    replaced = 0
+    for name, submod in selected:
+        if not name:
+            continue
+        parts = name.split(".")
+        parent: Any = module
+        for part in parts[:-1]:
+            parent = getattr(parent, part)
+        setattr(parent, parts[-1], LoRALinear(submod, rank=rank, alpha=alpha))
+        replaced += 1
+
+    return replaced
+
+
+class _FPNSegmentationHead(_ModuleBase):
+    """Lightweight multi-scale FPN-style segmentation decoder head."""
+
+    def __init__(self, embed_dim: int, num_classes: int, hidden_dim: int = 256) -> None:
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv2d(embed_dim, hidden_dim, kernel_size=1, bias=False),
+            nn.BatchNorm2d(hidden_dim),
+            nn.GELU(),
+        )
+        self.up1 = nn.Sequential(
+            nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(hidden_dim),
+            nn.GELU(),
+        )
+        self.up2 = nn.Sequential(
+            nn.Conv2d(
+                hidden_dim, hidden_dim // 2, kernel_size=3, padding=1, bias=False
+            ),
+            nn.BatchNorm2d(hidden_dim // 2),
+            nn.GELU(),
+        )
+        self.classifier = nn.Conv2d(hidden_dim // 2, num_classes, kernel_size=1)
+
+    def forward(self, x: "torch.Tensor") -> "torch.Tensor":
+        feat = self.proj(x)
+        h, w = int(feat.shape[-2]), int(feat.shape[-1])
+        feat = F.interpolate(
+            feat, size=(h * 2, w * 2), mode="bilinear", align_corners=False
+        )
+        feat = self.up1(feat)
+        feat = F.interpolate(
+            feat, size=(h * 4, w * 4), mode="bilinear", align_corners=False
+        )
+        feat = self.up2(feat)
+        return self.classifier(feat)
+
+
+class FoundationSegmenter(_ModuleBase):
+    """Backbone-agnostic semantic segmenter with optional LoRA adaptation.
+
+    Accepts any :class:`GeoFoundationBackbone`, a foundation model name
+    resolvable via :func:`load_foundation_model`, or a custom ``nn.Module``.
+    """
+
+    def __init__(
+        self,
+        backbone: Union[GeoFoundationBackbone, str, "nn.Module"],
+        num_classes: int = 2,
+        head_type: str = "conv",
+        hidden_dim: int = 256,
+        use_lora: bool = True,
+        lora_rank: int = 4,
+        lora_alpha: Optional[float] = None,
+        lora_target_modules: Optional[Sequence[str]] = None,
+        freeze_backbone: bool = True,
+        pretrained: bool = True,
+        backend: Optional[str] = None,
+        **backbone_kwargs: Any,
+    ) -> None:
+        _require_torch("FoundationSegmenter")
+        super().__init__()
+
+        if num_classes < 1:
+            raise ValueError(f"num_classes must be >= 1, got {num_classes}")
+
+        head_key = head_type.lower()
+        if head_key not in ("linear", "conv", "fpn"):
+            raise ValueError(
+                f"Unknown head_type '{head_type}'. Expected one of: 'linear', 'conv', 'fpn'."
+            )
+
+        if isinstance(backbone, GeoFoundationBackbone):
+            resolved_backbone = backbone
+        elif isinstance(backbone, str):
+            loaded = load_foundation_model(
+                backbone,
+                pretrained=pretrained,
+                backend=backend,
+                wrap=True,
+                **backbone_kwargs,
+            )
+            if isinstance(loaded, GeoFoundationBackbone):
+                resolved_backbone = loaded
+            else:
+                resolved_backbone = TimmBackboneAdapter(
+                    model_name=backbone,
+                    model=loaded,
+                    **backbone_kwargs,
+                )
+        elif isinstance(backbone, nn.Module):
+            resolved_backbone = TimmBackboneAdapter(
+                model_name=backbone.__class__.__name__,
+                model=backbone,
+                **backbone_kwargs,
+            )
+        else:
+            raise TypeError(
+                "backbone must be a GeoFoundationBackbone, model name string, "
+                f"or torch.nn.Module; got {type(backbone)}"
+            )
+
+        self.backbone: GeoFoundationBackbone = resolved_backbone
+        self.num_classes = int(num_classes)
+        self.head_type = head_key
+        self.use_lora = bool(use_lora)
+        self.lora_rank = int(lora_rank)
+        self.lora_alpha = (
+            float(lora_alpha) if lora_alpha is not None else float(lora_rank)
+        )
+
+        if freeze_backbone or self.use_lora:
+            self.backbone.freeze()
+
+        self.num_lora_layers = 0
+        if self.use_lora:
+            self.num_lora_layers = inject_lora(
+                self.backbone,
+                rank=self.lora_rank,
+                alpha=self.lora_alpha,
+                target_modules=lora_target_modules,
+            )
+
+        embed_dim = self.backbone.embed_dim
+        if head_key == "linear":
+            self.decoder: nn.Module = nn.Conv2d(
+                embed_dim, self.num_classes, kernel_size=1
+            )
+        elif head_key == "conv":
+            self.decoder = nn.Sequential(
+                nn.Conv2d(embed_dim, hidden_dim, kernel_size=3, padding=1, bias=False),
+                nn.BatchNorm2d(hidden_dim),
+                nn.GELU(),
+                nn.Conv2d(hidden_dim, hidden_dim, kernel_size=3, padding=1, bias=False),
+                nn.BatchNorm2d(hidden_dim),
+                nn.GELU(),
+                nn.Conv2d(hidden_dim, self.num_classes, kernel_size=1),
+            )
+        else:
+            self.decoder = _FPNSegmentationHead(
+                embed_dim=embed_dim,
+                num_classes=self.num_classes,
+                hidden_dim=hidden_dim,
+            )
+
+    def forward(self, x: "torch.Tensor") -> "torch.Tensor":
+        """Run backbone feature extraction, segmentation head, and upsampling."""
+        target_size = (int(x.shape[-2]), int(x.shape[-1]))
+        features = self.backbone.extract_features(x)
+        logits = self.decoder(features)
+        if tuple(logits.shape[-2:]) != target_size:
+            logits = F.interpolate(
+                logits, size=target_size, mode="bilinear", align_corners=False
+            )
+        return logits
+
+    def lora_state_dict(self) -> Dict[str, "torch.Tensor"]:
+        """Return a state dictionary containing only LoRA adapter parameters."""
+        return {
+            name: tensor.detach().cpu().clone()
+            for name, tensor in self.state_dict().items()
+            if ".lora_A" in name or ".lora_B" in name
+        }
+
+    def save_lora_weights(self, path: str, include_decoder: bool = True) -> str:
+        """Save LoRA adapter weights (and optionally the decoder head) safely.
+
+        Args:
+            path: Destination checkpoint path.
+            include_decoder: If True (default), also persist the segmentation
+                decoder head parameters so inference can be restored completely.
+
+        Returns:
+            The saved file path.
+        """
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        payload: Dict[str, Any] = {
+            "lora_state_dict": self.lora_state_dict(),
+            "metadata": {
+                "model_name": self.backbone.model_name,
+                "num_classes": self.num_classes,
+                "head_type": self.head_type,
+                "lora_rank": self.lora_rank,
+                "lora_alpha": self.lora_alpha,
+            },
+        }
+        if include_decoder:
+            payload["decoder_state_dict"] = {
+                k: v.detach().cpu().clone()
+                for k, v in self.decoder.state_dict().items()
+            }
+        torch.save(payload, path)
+        return path
+
+    def load_lora_weights(
+        self,
+        path: str,
+        map_location: Any = "cpu",
+        strict: bool = False,
+    ) -> Dict[str, List[str]]:
+        """Load LoRA adapter weights safely via ``_safe_torch_load``.
+
+        Args:
+            path: Path to a checkpoint written by :meth:`save_lora_weights`.
+            map_location: Device mapping forwarded to ``torch.load``.
+            strict: If True, raise if any expected LoRA keys are missing or
+                unexpected keys are present.
+
+        Returns:
+            Dictionary with ``"missing_keys"`` and ``"unexpected_keys"``.
+        """
+        from ._torch_io import _safe_torch_load
+
+        checkpoint = _safe_torch_load(path, map_location=map_location)
+        if not isinstance(checkpoint, dict):
+            raise ValueError(
+                f"Expected a checkpoint dict from {path!r}, got {type(checkpoint)}"
+            )
+
+        if "lora_state_dict" in checkpoint:
+            lora_sd = checkpoint["lora_state_dict"]
+            decoder_sd = checkpoint.get("decoder_state_dict")
+        else:
+            lora_sd = checkpoint
+            decoder_sd = None
+
+        current_sd = self.state_dict()
+        expected_lora_keys = {k for k in current_sd if ".lora_A" in k or ".lora_B" in k}
+        missing_keys = sorted(expected_lora_keys - set(lora_sd.keys()))
+        unexpected_keys = sorted(set(lora_sd.keys()) - set(current_sd.keys()))
+
+        if strict and (missing_keys or unexpected_keys):
+            raise RuntimeError(
+                f"LoRA checkpoint mismatch: missing={missing_keys}, "
+                f"unexpected={unexpected_keys}"
+            )
+
+        with torch.no_grad():
+            for key, tensor in lora_sd.items():
+                if key in current_sd:
+                    current_sd[key].copy_(tensor.to(current_sd[key].device))
+
+        if decoder_sd is not None:
+            dec_result = self.decoder.load_state_dict(decoder_sd, strict=strict)
+            missing_keys.extend(f"decoder.{k}" for k in dec_result.missing_keys)
+            unexpected_keys.extend(f"decoder.{k}" for k in dec_result.unexpected_keys)
+
+        return {
+            "missing_keys": missing_keys,
+            "unexpected_keys": unexpected_keys,
+        }
+
+
+def load_foundation_model(
+    name: str,
+    pretrained: bool = True,
+    backend: Optional[str] = None,
+    wrap: bool = False,
+    **kwargs: Any,
+) -> Any:
+    """Load a foundation model backbone via TerraTorch or a native adapter.
+
+    Downloads pre-trained weights from HuggingFace (when ``pretrained=True``)
+    and returns a ``torch.nn.Module`` ready for inference or fine-tuning.
+    When ``backend`` is specified (one of ``"timm"``, ``"dinov3"``,
+    ``"prithvi"``, ``"universat"``, ``"terratorch"``) or ``wrap=True``, a
+    unified :class:`GeoFoundationBackbone` adapter is returned. Prefix syntax
+    such as ``"timm:resnet18"`` or ``"dinov3:dinov3_vitl16"`` is also
+    supported.
+
+    Args:
+        name: Registry key for the model (e.g. ``"prithvi-eo-2.0-300m"``),
+            or a backend-specific model identifier when ``backend`` or a
+            ``"<backend>:<model_name>"`` prefix is used.
+        pretrained: If True (default), download and load pre-trained weights.
+            Set to False to get a randomly initialised backbone with the
+            correct architecture.
+        backend: Optional explicit backend adapter name: ``"timm"``,
+            ``"dinov3"``, ``"prithvi"``, ``"universat"``, or ``"terratorch"``.
+        wrap: If True, return a :class:`GeoFoundationBackbone` adapter even
+            when loading through the default TerraTorch registry path.
+        **kwargs: Additional keyword arguments forwarded to the backend
+            constructor (e.g. ``num_frames``, ``in_chans``, ``in_channels``).
+
+    Returns:
+        A ``torch.nn.Module`` backbone (or :class:`GeoFoundationBackbone` when
+        using an adapter backend or ``wrap=True``).
 
     Raises:
-        ValueError: If ``name`` is not in the registry.
-        NotImplementedError: If the model does not yet have TerraTorch support.
-        ImportError: If TerraTorch is not installed.
-        RuntimeError: If the TerraTorch backbone build fails.
+        ValueError: If ``name`` is not in the registry or ``backend`` is unknown.
+        NotImplementedError: If the model does not yet have loader support.
+        ImportError: If the required backend package (such as TerraTorch) is
+            not installed.
+        RuntimeError: If the backend backbone build fails.
 
     Example:
         >>> import geoai
         >>> model = geoai.load_foundation_model("prithvi-eo-2.0-300m")
-        >>> print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
+        >>> backbone = geoai.load_foundation_model("resnet18", backend="timm", pretrained=False)
     """
+    resolved_backend = backend.lower() if backend is not None else None
+    resolved_name = name
+
+    if resolved_backend is None and ":" in name:
+        prefix, rest = name.split(":", 1)
+        if prefix.lower() in ("timm", "dinov3", "prithvi", "universat", "terratorch"):
+            resolved_backend = prefix.lower()
+            resolved_name = rest
+
+    if resolved_backend is not None:
+        if resolved_backend == "timm":
+            return TimmBackboneAdapter(
+                model_name=resolved_name, pretrained=pretrained, **kwargs
+            )
+        if resolved_backend == "dinov3":
+            return DINOv3BackboneAdapter(
+                model_name=resolved_name, pretrained=pretrained, **kwargs
+            )
+        if resolved_backend == "prithvi":
+            return PrithviBackboneAdapter(
+                model_name=resolved_name, pretrained=pretrained, **kwargs
+            )
+        if resolved_backend == "universat":
+            return UniverSatBackboneAdapter(
+                model_name=resolved_name, pretrained=pretrained, **kwargs
+            )
+        if resolved_backend == "terratorch":
+            return TerraTorchBackboneAdapter(
+                model_name=resolved_name, pretrained=pretrained, **kwargs
+            )
+        raise ValueError(
+            f"Unknown backend '{backend}'. Valid options: "
+            "timm, dinov3, prithvi, universat, terratorch"
+        )
+
     if name not in FOUNDATION_MODELS:
         available = ", ".join(sorted(FOUNDATION_MODELS.keys()))
         raise ValueError(
@@ -701,6 +1873,12 @@ def load_foundation_model(name: str, pretrained: bool = True, **kwargs: Any) -> 
     info = FOUNDATION_MODELS[name]
 
     if not info["terratorch_supported"]:
+        if name == "universat":
+            return UniverSatBackboneAdapter(
+                model_name=info.get("huggingface_id") or "g-astruc/UniverSat",
+                pretrained=pretrained,
+                **kwargs,
+            )
         ref = info["huggingface_id"] or info["code_url"] or "see paper"
         raise NotImplementedError(
             f"'{name}' ({info['name']}) does not yet have TerraTorch support. "
@@ -716,11 +1894,13 @@ def load_foundation_model(name: str, pretrained: bool = True, **kwargs: Any) -> 
     backbone_key = info["terratorch_key"]
 
     try:
-        import terratorch.models.backbones  # noqa: F401 — triggers registry decoration
+        import terratorch.models.backbones  # noqa: F401
         from terratorch.models.backbones.registry import BACKBONE_REGISTRY
 
         model = BACKBONE_REGISTRY.build(backbone_key, pretrained=pretrained, **kwargs)
         logger.info("Loaded '%s' via TerraTorch backbone key '%s'.", name, backbone_key)
+        if wrap:
+            return TerraTorchBackboneAdapter(model_name=name, model=model)
         return model
     except Exception as exc:
         raise RuntimeError(

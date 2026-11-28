@@ -69,6 +69,28 @@ DETECT_PROMPT_TEMPLATE = (
     "If no objects are found, respond with []."
 )
 
+COMPARE_PROMPT_TEXT = (
+    "Compare the two satellite/aerial images captured at two different times "
+    "(first image is T1 Before, second image is T2 After). Describe all notable "
+    "changes in land cover, structures, vegetation, water bodies, or infrastructure."
+)
+
+COMPARE_JSON_SCHEMA_INSTRUCTION = (
+    "Respond ONLY with a valid JSON object matching this exact schema: "
+    '{"summary": "<concise description of changes>", '
+    '"changes_detected": true, '
+    '"change_types": ["construction", "deforestation"], '
+    '"severity": "none|low|moderate|high", '
+    '"confidence": 0.85}.'
+)
+
+COMPARE_PROMPT_JSON = (
+    "Compare the two satellite/aerial images captured at two different times "
+    "(first image is T1 Before, second image is T2 After) and analyze any "
+    "land cover, structural, vegetation, water, or infrastructure changes. "
+    + COMPARE_JSON_SCHEMA_INSTRUCTION
+)
+
 
 def check_vllm_available() -> bool:
     """Check whether vLLM is installed in the current environment.
@@ -296,18 +318,30 @@ class VLLMGeo:
             normalized = np.zeros_like(data, dtype=np.float32)
             for i in range(data.shape[0]):
                 band = data[i].astype(np.float32)
-                p2, p98 = np.percentile(band, [2, 98])
+                finite = band[np.isfinite(band)]
+                if finite.size == 0:
+                    normalized[i] = 0.0
+                    continue
+                p2, p98 = np.percentile(finite, [2, 98])
+                band_clean = np.nan_to_num(band, nan=p2, posinf=p98, neginf=p2)
                 if p98 > p2:
-                    normalized[i] = np.clip((band - p2) / (p98 - p2) * 255, 0, 255)
+                    normalized[i] = np.clip(
+                        (band_clean - p2) / (p98 - p2) * 255, 0, 255
+                    )
                 else:
-                    normalized[i] = np.clip(band, 0, 255)
+                    normalized[i] = np.clip(band_clean, 0, 255)
         else:
             data = data.astype(np.float32)
-            p2, p98 = np.percentile(data, [2, 98])
-            if p98 > p2:
-                normalized = np.clip((data - p2) / (p98 - p2) * 255, 0, 255)
+            finite = data[np.isfinite(data)]
+            if finite.size == 0:
+                normalized = np.zeros_like(data, dtype=np.float32)
             else:
-                normalized = np.clip(data, 0, 255)
+                p2, p98 = np.percentile(finite, [2, 98])
+                data_clean = np.nan_to_num(data, nan=p2, posinf=p98, neginf=p2)
+                if p98 > p2:
+                    normalized = np.clip((data_clean - p2) / (p98 - p2) * 255, 0, 255)
+                else:
+                    normalized = np.clip(data_clean, 0, 255)
 
         return normalized.astype(np.uint8)
 
@@ -333,26 +367,35 @@ class VLLMGeo:
         self,
         prompt: str,
         image: Optional[Image.Image] = None,
+        images: Optional[List[Image.Image]] = None,
     ) -> List[Dict[str, Any]]:
-        """Build OpenAI-style chat messages with optional image content.
+        """Build OpenAI-style chat messages with optional single or multiple images.
 
         Args:
             prompt: Text prompt.
-            image: Optional PIL image to attach.
+            image: Optional single PIL image to attach.
+            images: Optional list of PIL images to attach in order.
 
         Returns:
             List of message dictionaries.
         """
-        if image is None:
+        img_list: List[Image.Image] = []
+        if images is not None:
+            img_list.extend(images)
+        elif image is not None:
+            img_list.append(image)
+
+        if not img_list:
             content: Union[str, List[Dict[str, Any]]] = prompt
         else:
             content = [
                 {
                     "type": "image_url",
-                    "image_url": {"url": self._encode_image_base64(image)},
-                },
-                {"type": "text", "text": prompt},
+                    "image_url": {"url": self._encode_image_base64(img)},
+                }
+                for img in img_list
             ]
+            content.append({"type": "text", "text": prompt})
         return [{"role": "user", "content": content}]
 
     def _chat(
@@ -361,6 +404,7 @@ class VLLMGeo:
         image: Optional[Image.Image] = None,
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
+        images: Optional[List[Image.Image]] = None,
         **kwargs: Any,
     ) -> str:
         """Run a single chat completion in server or offline mode.
@@ -370,6 +414,7 @@ class VLLMGeo:
             image: Optional PIL image.
             max_tokens: Maximum tokens to generate (overrides default).
             temperature: Sampling temperature (overrides default).
+            images: Optional list of PIL images for multi-image chat messages.
             **kwargs: Additional sampling parameters.
 
         Returns:
@@ -378,7 +423,7 @@ class VLLMGeo:
         Raises:
             RuntimeError: If the request or generation fails.
         """
-        messages = self._build_messages(prompt, image)
+        messages = self._build_messages(prompt, image=image, images=images)
         max_tokens = max_tokens if max_tokens is not None else self.max_tokens
         temperature = temperature if temperature is not None else self.temperature
 
@@ -1067,10 +1112,249 @@ class VLLMGeo:
             for tile in tiles
         )
 
+    @staticmethod
+    def _create_side_by_side_image(
+        img_t1: Image.Image,
+        img_t2: Image.Image,
+        label_t1: str = "T1 (Before)",
+        label_t2: str = "T2 (After)",
+        header_height: int = 24,
+        divider_width: int = 4,
+    ) -> Image.Image:
+        """Composite T1 and T2 side by side with labeled headers."""
+        from PIL import ImageDraw
+
+        w1, h1 = img_t1.size
+        w2, h2 = img_t2.size
+        panel_h = max(h1, h2)
+        total_w = w1 + divider_width + w2
+        total_h = panel_h + header_height
+
+        canvas = Image.new("RGB", (total_w, total_h), color=(24, 24, 24))
+        canvas.paste(img_t1, (0, header_height))
+        canvas.paste(img_t2, (w1 + divider_width, header_height))
+
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle(
+            [w1, 0, w1 + divider_width - 1, total_h - 1],
+            fill=(255, 255, 255),
+        )
+        draw.text((6, 6), label_t1, fill=(255, 255, 255))
+        draw.text((w1 + divider_width + 6, 6), label_t2, fill=(255, 255, 255))
+        return canvas
+
+    @staticmethod
+    def _parse_compare_json(text: str) -> Optional[Dict[str, Any]]:
+        """Parse a JSON object from VLM output, stripping optional markdown fences."""
+        cleaned = text.strip()
+        fence_match = re.search(
+            r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE
+        )
+        candidate = fence_match.group(1).strip() if fence_match else cleaned
+
+        for snippet in (candidate,):
+            try:
+                parsed = json.loads(snippet)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+
+        brace_match = re.search(r"\{[\s\S]*\}", candidate)
+        if brace_match:
+            try:
+                parsed = json.loads(brace_match.group(0))
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+
+        return None
+
+    @staticmethod
+    def _extract_shared_geo_metadata(
+        meta1: Optional[Dict[str, Any]],
+        meta2: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Extract CRS and shared/individual geospatial bounds from T1/T2 metadata."""
+        geo_info: Dict[str, Any] = {}
+        crs1 = meta1.get("crs") if meta1 else None
+        crs2 = meta2.get("crs") if meta2 else None
+        bounds1 = meta1.get("bounds") if meta1 else None
+        bounds2 = meta2.get("bounds") if meta2 else None
+
+        if crs1 is None and crs2 is None and bounds1 is None and bounds2 is None:
+            return geo_info
+
+        if crs1 is not None:
+            geo_info["crs"] = crs1
+        elif crs2 is not None:
+            geo_info["crs"] = crs2
+
+        if bounds1 is not None:
+            geo_info["bounds_t1"] = tuple(bounds1)
+        if bounds2 is not None:
+            geo_info["bounds_t2"] = tuple(bounds2)
+
+        if bounds1 is not None and bounds2 is not None:
+            if crs1 == crs2:
+                left = max(bounds1.left, bounds2.left)
+                bottom = max(bounds1.bottom, bounds2.bottom)
+                right = min(bounds1.right, bounds2.right)
+                top = min(bounds1.top, bounds2.top)
+                if left < right and bottom < top:
+                    geo_info["bounds"] = (left, bottom, right, top)
+                else:
+                    geo_info["bounds"] = tuple(bounds1)
+            else:
+                geo_info["bounds"] = tuple(bounds1)
+        elif bounds1 is not None:
+            geo_info["bounds"] = tuple(bounds1)
+        elif bounds2 is not None:
+            geo_info["bounds"] = tuple(bounds2)
+
+        return geo_info
+
+    def compare(
+        self,
+        image_t1: Union[str, Image.Image, np.ndarray],
+        image_t2: Union[str, Image.Image, np.ndarray],
+        prompt: Optional[str] = None,
+        output_format: str = "text",
+        resize_to_match: bool = True,
+        side_by_side: bool = False,
+        bands: Optional[List[int]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Analyze visual changes between paired T1 (before) and T2 (after) images.
+
+        Loads T1 and T2 from file paths (including float32/multispectral GeoTIFFs
+        with percentile normalization, PNG, JPEG) or PIL/NumPy images, and queries
+        the VLM using either a multi-image chat message or a labeled side-by-side
+        composite image.
+
+        Args:
+            image_t1: Before (T1) image source (file path, PIL Image, or ndarray).
+            image_t2: After (T2) image source (file path, PIL Image, or ndarray).
+            prompt: Optional custom comparison prompt.
+            output_format: Output mode, either ``"text"`` (default) or ``"json"``.
+            resize_to_match: If True (default), resize T2 to match T1 dimensions
+                when their pixel sizes differ.
+            side_by_side: If True, composite T1 and T2 into a single labeled
+                ``T1 | T2`` image for single-image VLM servers. If False (default),
+                send both images in a single multi-image OpenAI vision message.
+            bands: Optional 1-indexed band list for GeoTIFF inputs.
+            **kwargs: Additional sampling parameters forwarded to ``_chat``.
+
+        Returns:
+            Dictionary containing ``"analysis"`` (str for text, parsed dict or
+            raw text fallback for JSON), ``"raw_text"``, ``"output_format"``,
+            ``"side_by_side"``, and geospatial metadata (``"crs"``, ``"bounds"``,
+            ``"bounds_t1"``, ``"bounds_t2"``) when inputs are GeoTIFFs.
+        """
+        fmt = output_format.lower()
+        if fmt not in ("text", "json"):
+            raise ValueError(
+                f"Unknown output_format '{output_format}'. Expected 'text' or 'json'."
+            )
+
+        img1, meta1 = self.load_image(image_t1, bands=bands)
+        img2, meta2 = self.load_image(image_t2, bands=bands)
+        img1 = img1.convert("RGB")
+        img2 = img2.convert("RGB")
+
+        if resize_to_match and img1.size != img2.size:
+            resample = (
+                Image.Resampling.BILINEAR
+                if hasattr(Image, "Resampling")
+                else Image.BILINEAR
+            )
+            img2 = img2.resize(img1.size, resample=resample)
+
+        if prompt is None:
+            effective_prompt = (
+                COMPARE_PROMPT_JSON if fmt == "json" else COMPARE_PROMPT_TEXT
+            )
+        elif fmt == "json":
+            effective_prompt = f"{prompt}\n\n{COMPARE_JSON_SCHEMA_INSTRUCTION}"
+        else:
+            effective_prompt = prompt
+
+        if side_by_side:
+            composite = self._create_side_by_side_image(img1, img2)
+            effective_prompt = (
+                "The image shows two panels side by side: Left is T1 (Before) "
+                "and Right is T2 (After). " + effective_prompt
+            )
+            raw_answer = self._chat(effective_prompt, image=composite, **kwargs)
+        else:
+            raw_answer = self._chat(effective_prompt, images=[img1, img2], **kwargs)
+
+        result: Dict[str, Any] = {
+            "raw_text": raw_answer,
+            "output_format": fmt,
+            "side_by_side": bool(side_by_side),
+        }
+
+        if fmt == "json":
+            parsed = self._parse_compare_json(raw_answer)
+            if parsed is not None:
+                result["analysis"] = parsed
+                result["parsed"] = True
+                for key in (
+                    "summary",
+                    "changes_detected",
+                    "change_types",
+                    "severity",
+                    "confidence",
+                ):
+                    if key in parsed:
+                        result[key] = parsed[key]
+            else:
+                logger.warning(
+                    "Could not parse structured JSON from VLM compare response; "
+                    "falling back to raw text."
+                )
+                result["analysis"] = raw_answer
+                result["parsed"] = False
+        else:
+            result["analysis"] = raw_answer
+
+        geo_meta = self._extract_shared_geo_metadata(meta1, meta2)
+        if geo_meta:
+            result.update(geo_meta)
+
+        return result
+
 
 # ----------------------------------------------------------------------
 # Convenience functions
 # ----------------------------------------------------------------------
+
+
+def vllm_compare(
+    image_t1: Union[str, Image.Image, np.ndarray],
+    image_t2: Union[str, Image.Image, np.ndarray],
+    model_id: str = DEFAULT_MODEL,
+    base_url: str = DEFAULT_BASE_URL,
+    prompt: Optional[str] = None,
+    output_format: str = "text",
+    resize_to_match: bool = True,
+    side_by_side: bool = False,
+    bands: Optional[List[int]] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Convenience function to compare two images for changes via vLLM."""
+    processor = VLLMGeo(model_id=model_id, base_url=base_url, **kwargs)
+    return processor.compare(
+        image_t1,
+        image_t2,
+        prompt=prompt,
+        output_format=output_format,
+        resize_to_match=resize_to_match,
+        side_by_side=side_by_side,
+        bands=bands,
+    )
 
 
 def vllm_caption(

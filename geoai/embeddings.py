@@ -31,7 +31,7 @@ import logging
 import os
 import uuid
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -56,6 +56,7 @@ __all__ = [
     "embedding_to_geotiff",
     "EMBEDDING_DATASETS",
     "download_google_satellite_embedding",
+    "GeoEmbeddingIndex",
 ]
 
 # ---------------------------------------------------------------------------
@@ -1547,3 +1548,806 @@ def download_google_satellite_embedding(
         output_files.append(output_path)
 
     return output_files
+
+
+# ===========================================================================
+# Spatial-Embedding Search (GeoEmbeddingIndex)
+# ===========================================================================
+
+
+class GeoEmbeddingIndex:
+    """Spatial and semantic vector index for geospatial embeddings.
+
+    Combines geospatial geometry filtering (bounding box, polygon intersection,
+    CRS alignment) and attribute filtering with vector similarity search
+    (cosine, L2, dot product) backed by NumPy, optional FAISS, or optional
+    DuckDB, with GeoParquet persistence.
+
+    Args:
+        embeddings: Optional initial embedding matrix of shape ``(N, D)``.
+        geometries: Optional sequence of Shapely geometries matching ``embeddings``.
+        ids: Optional sequence of unique item identifiers.
+        metadata: Optional metadata as a DataFrame, list of dicts, or dict of sequences.
+        crs: Coordinate reference system for geometries. Defaults to ``"EPSG:4326"``.
+        normalize: If True (default), L2-normalize stored embedding vectors.
+        backend: Vector search backend. One of ``"auto"``, ``"numpy"``,
+            ``"faiss"``, or ``"duckdb"``. Falls back gracefully to ``"numpy"``
+            when an optional backend is not installed.
+    """
+
+    _VALID_BACKENDS = frozenset({"auto", "numpy", "faiss", "duckdb"})
+    _VALID_METRICS = frozenset({"cosine", "l2", "euclidean", "dot", "ip"})
+
+    def __init__(
+        self,
+        embeddings: Optional[Any] = None,
+        geometries: Optional[Sequence[Any]] = None,
+        ids: Optional[Sequence[Any]] = None,
+        metadata: Optional[
+            Union[pd.DataFrame, List[Dict[str, Any]], Dict[str, Sequence[Any]]]
+        ] = None,
+        crs: Any = "EPSG:4326",
+        normalize: bool = True,
+        backend: str = "auto",
+    ) -> None:
+        backend_key = backend.lower()
+        if backend_key not in self._VALID_BACKENDS:
+            valid = ", ".join(sorted(self._VALID_BACKENDS))
+            raise ValueError(f"Unknown backend '{backend}'. Valid options: {valid}")
+
+        self.requested_backend = backend_key
+        self.backend = self._resolve_backend(backend_key)
+        self.normalize = bool(normalize)
+        self.crs = crs
+        self._dim: Optional[int] = None
+        self._embeddings: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._gdf: Optional[Any] = None
+        self._faiss_cache: Dict[str, Any] = {}
+
+        if embeddings is not None:
+            if geometries is None:
+                raise ValueError(
+                    "geometries must be provided when initializing with embeddings."
+                )
+            self.add(
+                embeddings=embeddings,
+                geometries=geometries,
+                ids=ids,
+                metadata=metadata,
+                crs=crs,
+            )
+
+    @staticmethod
+    def _resolve_backend(backend: str) -> str:
+        """Resolve requested backend with graceful fallback to NumPy."""
+        if backend == "numpy":
+            return "numpy"
+        if backend == "auto":
+            try:
+                import faiss  # noqa: F401
+
+                return "faiss"
+            except ImportError:
+                return "numpy"
+        if backend == "faiss":
+            try:
+                import faiss  # noqa: F401
+
+                return "faiss"
+            except ImportError:
+                logger.warning(
+                    "FAISS is not installed; falling back to 'numpy' backend for "
+                    "GeoEmbeddingIndex."
+                )
+                return "numpy"
+        if backend == "duckdb":
+            try:
+                import duckdb  # noqa: F401
+
+                return "duckdb"
+            except ImportError:
+                logger.warning(
+                    "DuckDB is not installed; falling back to 'numpy' backend for "
+                    "GeoEmbeddingIndex."
+                )
+                return "numpy"
+        return "numpy"
+
+    @staticmethod
+    def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
+        """L2-normalize rows of a 2D array while leaving zero vectors unchanged."""
+        arr = np.asarray(vectors, dtype=np.float32)
+        norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+        out = np.zeros_like(arr, dtype=np.float32)
+        nonzero = norms > 1e-12
+        np.divide(arr, norms, out=out, where=nonzero)
+        return out
+
+    @staticmethod
+    def _to_embedding_matrix(embeddings: Any) -> np.ndarray:
+        """Convert embeddings input into a contiguous 2D float32 array."""
+        if isinstance(embeddings, torch.Tensor):
+            arr = embeddings.detach().cpu().numpy()
+        else:
+            arr = np.asarray(embeddings)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"Expected 2D embeddings array of shape (N, D), got shape {arr.shape}"
+            )
+        return np.ascontiguousarray(arr, dtype=np.float32)
+
+    @property
+    def dim(self) -> Optional[int]:
+        """Embedding vector dimensionality, or None if the index is empty."""
+        return self._dim
+
+    def __len__(self) -> int:
+        return 0 if self._gdf is None else len(self._gdf)
+
+    def __repr__(self) -> str:
+        return (
+            f"GeoEmbeddingIndex(count={len(self)}, dim={self._dim}, "
+            f"crs={self.crs!r}, backend={self.backend!r})"
+        )
+
+    def add(
+        self,
+        embeddings: Any,
+        geometries: Sequence[Any],
+        ids: Optional[Sequence[Any]] = None,
+        metadata: Optional[
+            Union[pd.DataFrame, List[Dict[str, Any]], Dict[str, Sequence[Any]]]
+        ] = None,
+        crs: Any = "EPSG:4326",
+    ) -> "GeoEmbeddingIndex":
+        """Add embeddings, geometries, and optional metadata to the index.
+
+        Args:
+            embeddings: Array or tensor of shape ``(N, D)``.
+            geometries: Sequence of ``N`` Shapely geometries.
+            ids: Optional sequence of ``N`` item identifiers.
+            metadata: Optional metadata table (DataFrame, list of dicts, or dict).
+            crs: CRS of ``geometries``. Reprojected automatically to the index
+                CRS when adding to a non-empty index with a different CRS.
+
+        Returns:
+            ``self`` for method chaining.
+        """
+        import geopandas as gpd
+
+        emb = self._to_embedding_matrix(embeddings)
+        n_items, dim = emb.shape
+        if n_items == 0:
+            return self
+
+        geom_list = list(geometries)
+        if len(geom_list) != n_items:
+            raise ValueError(
+                f"Number of geometries ({len(geom_list)}) must match number of "
+                f"embeddings ({n_items})."
+            )
+
+        if self._dim is not None and dim != self._dim:
+            raise ValueError(
+                f"Embedding dimension mismatch: index expects {self._dim}, got {dim}."
+            )
+
+        if self.normalize:
+            emb = self._l2_normalize(emb)
+
+        start_idx = len(self)
+        if ids is None:
+            id_list: List[Any] = [f"item_{start_idx + i}" for i in range(n_items)]
+        else:
+            id_list = list(ids)
+            if len(id_list) != n_items:
+                raise ValueError(
+                    f"Number of ids ({len(id_list)}) must match number of "
+                    f"embeddings ({n_items})."
+                )
+
+        if metadata is None:
+            meta_df = pd.DataFrame(index=range(n_items))
+        elif isinstance(metadata, pd.DataFrame):
+            meta_df = metadata.reset_index(drop=True).copy()
+        else:
+            meta_df = pd.DataFrame(metadata).reset_index(drop=True)
+
+        if len(meta_df) != n_items:
+            raise ValueError(
+                f"Metadata row count ({len(meta_df)}) must match number of "
+                f"embeddings ({n_items})."
+            )
+
+        for reserved in ("geometry", "id"):
+            if reserved in meta_df.columns:
+                meta_df = meta_df.drop(columns=[reserved])
+
+        incoming_crs = crs if crs is not None else self.crs
+        geom_series = gpd.GeoSeries(geom_list, crs=incoming_crs)
+
+        if self._gdf is None:
+            if self.crs is None and incoming_crs is not None:
+                self.crs = incoming_crs
+            elif (
+                self.crs is not None
+                and incoming_crs is not None
+                and str(geom_series.crs) != str(gpd.GeoSeries([], crs=self.crs).crs)
+            ):
+                geom_series = geom_series.to_crs(self.crs)
+        else:
+            if (
+                self.crs is not None
+                and incoming_crs is not None
+                and geom_series.crs != self._gdf.crs
+            ):
+                geom_series = geom_series.to_crs(self.crs)
+
+        meta_df.insert(0, "id", id_list)
+        new_gdf = gpd.GeoDataFrame(meta_df, geometry=geom_series.values, crs=self.crs)
+
+        if self._gdf is None:
+            self._gdf = new_gdf.reset_index(drop=True)
+            self.crs = self._gdf.crs
+            self._embeddings = emb
+            self._dim = dim
+        else:
+            self._gdf = gpd.GeoDataFrame(
+                pd.concat([self._gdf, new_gdf], ignore_index=True),
+                geometry="geometry",
+                crs=self.crs,
+            )
+            self.crs = self._gdf.crs
+            self._embeddings = np.ascontiguousarray(
+                np.vstack([self._embeddings, emb]), dtype=np.float32
+            )
+
+        self._faiss_cache.clear()
+        return self
+
+    def _filter_candidates(
+        self,
+        bbox: Optional[Tuple[float, float, float, float]] = None,
+        geometry: Optional[Any] = None,
+        filter_expr: Optional[
+            Union[str, Dict[str, Any], Callable[[pd.DataFrame], Any]]
+        ] = None,
+        crs: Any = None,
+    ) -> np.ndarray:
+        """Return integer row positions matching spatial and metadata filters."""
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        if self._gdf is None or len(self._gdf) == 0:
+            return np.array([], dtype=np.int64)
+
+        mask = np.ones(len(self._gdf), dtype=bool)
+
+        def _align_geom(geom: Any) -> Any:
+            if crs is not None and self.crs is not None:
+                gs = gpd.GeoSeries([geom], crs=crs)
+                if gs.crs != self._gdf.crs:
+                    return gs.to_crs(self.crs).iloc[0]
+            return geom
+
+        if bbox is not None:
+            if len(bbox) != 4:
+                raise ValueError(
+                    f"bbox must be a 4-tuple (minx, miny, maxx, maxy), got {bbox}"
+                )
+            bbox_geom = _align_geom(box(*bbox))
+            sindex_hits = np.asarray(
+                list(self._gdf.sindex.intersection(bbox_geom.bounds)), dtype=np.int64
+            )
+            bbox_mask = np.zeros(len(self._gdf), dtype=bool)
+            if sindex_hits.size > 0:
+                exact = (
+                    self._gdf.geometry.iloc[sindex_hits]
+                    .intersects(bbox_geom)
+                    .to_numpy()
+                )
+                bbox_mask[sindex_hits[exact]] = True
+            mask &= bbox_mask
+
+        if geometry is not None:
+            if hasattr(geometry, "unary_union"):
+                query_geom = geometry.unary_union
+            elif hasattr(geometry, "union_all"):
+                query_geom = geometry.union_all()
+            else:
+                query_geom = geometry
+            query_geom = _align_geom(query_geom)
+            sindex_hits = np.asarray(
+                list(self._gdf.sindex.intersection(query_geom.bounds)), dtype=np.int64
+            )
+            geom_mask = np.zeros(len(self._gdf), dtype=bool)
+            if sindex_hits.size > 0:
+                exact = (
+                    self._gdf.geometry.iloc[sindex_hits]
+                    .intersects(query_geom)
+                    .to_numpy()
+                )
+                geom_mask[sindex_hits[exact]] = True
+            mask &= geom_mask
+
+        if filter_expr is not None:
+            if isinstance(filter_expr, str):
+                matched_idx = self._gdf.query(filter_expr).index.to_numpy()
+                expr_mask = np.zeros(len(self._gdf), dtype=bool)
+                expr_mask[matched_idx] = True
+                mask &= expr_mask
+            elif isinstance(filter_expr, dict):
+                for col, val in filter_expr.items():
+                    if col not in self._gdf.columns:
+                        raise KeyError(f"Metadata column '{col}' not found in index.")
+                    if isinstance(val, (list, tuple, set)):
+                        mask &= self._gdf[col].isin(val).to_numpy()
+                    else:
+                        mask &= (self._gdf[col] == val).to_numpy()
+            elif callable(filter_expr):
+                cond = np.asarray(filter_expr(self._gdf), dtype=bool)
+                if cond.shape != (len(self._gdf),):
+                    raise ValueError(
+                        "Callable filter_expr must return a boolean array matching index length."
+                    )
+                mask &= cond
+            else:
+                raise TypeError(
+                    "filter_expr must be a query string, dict, or callable."
+                )
+
+        return np.flatnonzero(mask)
+
+    def _search_numpy(
+        self,
+        query: np.ndarray,
+        candidates: np.ndarray,
+        top_k: int,
+        metric: str,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized NumPy nearest-neighbor search over candidate rows."""
+        subset = self._embeddings[candidates]
+        if metric == "cosine":
+            q_unit = self._l2_normalize(query.reshape(1, -1))[0]
+            sub_unit = subset if self.normalize else self._l2_normalize(subset)
+            scores = sub_unit @ q_unit
+            scores = np.clip(scores, -1.0, 1.0).astype(np.float32)
+            order = np.argsort(-scores, kind="stable")[:top_k]
+            top_scores = scores[order]
+            top_distances = (1.0 - top_scores).astype(np.float32)
+            return candidates[order], top_scores, top_distances
+
+        if metric in ("dot", "ip"):
+            scores = (subset @ query).astype(np.float32)
+            order = np.argsort(-scores, kind="stable")[:top_k]
+            top_scores = scores[order]
+            top_distances = (-top_scores).astype(np.float32)
+            return candidates[order], top_scores, top_distances
+
+        # l2 / euclidean
+        diff = subset - query.reshape(1, -1)
+        distances = np.linalg.norm(diff, axis=1).astype(np.float32)
+        order = np.argsort(distances, kind="stable")[:top_k]
+        top_distances = distances[order]
+        top_scores = (1.0 / (1.0 + top_distances)).astype(np.float32)
+        return candidates[order], top_scores, top_distances
+
+    def _search_faiss(
+        self,
+        query: np.ndarray,
+        candidates: np.ndarray,
+        top_k: int,
+        metric: str,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """FAISS flat-index search over candidate rows."""
+        import faiss
+
+        is_full = len(candidates) == len(self)
+        q = query.reshape(1, -1).astype(np.float32)
+        if metric == "cosine":
+            q = self._l2_normalize(q)
+            cache_key = "cosine"
+            if is_full and cache_key in self._faiss_cache:
+                index = self._faiss_cache[cache_key]
+            else:
+                mat = (
+                    self._embeddings[candidates]
+                    if self.normalize
+                    else self._l2_normalize(self._embeddings[candidates])
+                )
+                index = faiss.IndexFlatIP(self._dim)
+                index.add(np.ascontiguousarray(mat, dtype=np.float32))
+                if is_full:
+                    self._faiss_cache[cache_key] = index
+            raw_scores, rel_idx = index.search(q, top_k)
+            valid = rel_idx[0] >= 0
+            rel_idx = rel_idx[0][valid]
+            top_scores = np.clip(raw_scores[0][valid], -1.0, 1.0).astype(np.float32)
+            top_distances = (1.0 - top_scores).astype(np.float32)
+            return candidates[rel_idx], top_scores, top_distances
+
+        if metric in ("dot", "ip"):
+            cache_key = "dot"
+            if is_full and cache_key in self._faiss_cache:
+                index = self._faiss_cache[cache_key]
+            else:
+                mat = np.ascontiguousarray(
+                    self._embeddings[candidates], dtype=np.float32
+                )
+                index = faiss.IndexFlatIP(self._dim)
+                index.add(mat)
+                if is_full:
+                    self._faiss_cache[cache_key] = index
+            raw_scores, rel_idx = index.search(q, top_k)
+            valid = rel_idx[0] >= 0
+            rel_idx = rel_idx[0][valid]
+            top_scores = raw_scores[0][valid].astype(np.float32)
+            top_distances = (-top_scores).astype(np.float32)
+            return candidates[rel_idx], top_scores, top_distances
+
+        cache_key = "l2"
+        if is_full and cache_key in self._faiss_cache:
+            index = self._faiss_cache[cache_key]
+        else:
+            mat = np.ascontiguousarray(self._embeddings[candidates], dtype=np.float32)
+            index = faiss.IndexFlatL2(self._dim)
+            index.add(mat)
+            if is_full:
+                self._faiss_cache[cache_key] = index
+        sq_dists, rel_idx = index.search(q, top_k)
+        valid = rel_idx[0] >= 0
+        rel_idx = rel_idx[0][valid]
+        top_distances = np.sqrt(np.maximum(sq_dists[0][valid], 0.0)).astype(np.float32)
+        top_scores = (1.0 / (1.0 + top_distances)).astype(np.float32)
+        return candidates[rel_idx], top_scores, top_distances
+
+    def _search_duckdb(
+        self,
+        query: np.ndarray,
+        candidates: np.ndarray,
+        top_k: int,
+        metric: str,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """DuckDB in-memory list similarity query over candidate rows."""
+        import duckdb
+
+        subset = self._embeddings[candidates]
+        table_df = pd.DataFrame(
+            {
+                "row_idx": candidates.astype(np.int64),
+                "emb": [row.tolist() for row in subset],
+            }
+        )
+        q_list = query.astype(np.float32).tolist()
+
+        con = duckdb.connect(":memory:")
+        try:
+            con.register("emb_table", table_df)
+            if metric == "cosine":
+                sql = (
+                    "SELECT row_idx, "
+                    "COALESCE(CASE WHEN isnan(list_cosine_similarity(emb, ?)) "
+                    "THEN 0.0 ELSE list_cosine_similarity(emb, ?) END, 0.0) AS val "
+                    "FROM emb_table ORDER BY val DESC, row_idx ASC LIMIT ?"
+                )
+                rows = con.execute(sql, [q_list, q_list, int(top_k)]).fetchall()
+                hit_idx = np.array([r[0] for r in rows], dtype=np.int64)
+                top_scores = np.clip(
+                    np.array([r[1] for r in rows], dtype=np.float32), -1.0, 1.0
+                )
+                top_distances = (1.0 - top_scores).astype(np.float32)
+                return hit_idx, top_scores, top_distances
+
+            if metric in ("dot", "ip"):
+                sql = (
+                    "SELECT row_idx, list_dot_product(emb, ?) AS val "
+                    "FROM emb_table ORDER BY val DESC, row_idx ASC LIMIT ?"
+                )
+                rows = con.execute(sql, [q_list, int(top_k)]).fetchall()
+                hit_idx = np.array([r[0] for r in rows], dtype=np.int64)
+                top_scores = np.array([r[1] for r in rows], dtype=np.float32)
+                top_distances = (-top_scores).astype(np.float32)
+                return hit_idx, top_scores, top_distances
+
+            sql = (
+                "SELECT row_idx, list_distance(emb, ?) AS val "
+                "FROM emb_table ORDER BY val ASC, row_idx ASC LIMIT ?"
+            )
+            rows = con.execute(sql, [q_list, int(top_k)]).fetchall()
+            hit_idx = np.array([r[0] for r in rows], dtype=np.int64)
+            top_distances = np.array([r[1] for r in rows], dtype=np.float32)
+            top_scores = (1.0 / (1.0 + top_distances)).astype(np.float32)
+            return hit_idx, top_scores, top_distances
+        finally:
+            con.close()
+
+    def search(
+        self,
+        query_embedding: Any,
+        top_k: int = 10,
+        metric: str = "cosine",
+        bbox: Optional[Tuple[float, float, float, float]] = None,
+        geometry: Optional[Any] = None,
+        filter_expr: Optional[
+            Union[str, Dict[str, Any], Callable[[pd.DataFrame], Any]]
+        ] = None,
+        crs: Any = None,
+    ) -> Any:
+        """Search for the most similar geospatial embeddings.
+
+        Args:
+            query_embedding: 1D query vector of shape ``(D,)`` (or ``(1, D)``).
+            top_k: Maximum number of results to return.
+            metric: Similarity/distance metric: ``"cosine"``, ``"l2"``
+                (or ``"euclidean"``), or ``"dot"`` (or ``"ip"``).
+            bbox: Optional bounding box ``(minx, miny, maxx, maxy)`` spatial filter.
+            geometry: Optional Shapely geometry spatial intersection filter.
+            filter_expr: Optional metadata filter as a pandas query string,
+                column-value dict, or callable returning a boolean mask.
+            crs: Optional CRS of ``bbox`` / ``geometry``. Reprojected to index
+                CRS when needed.
+
+        Returns:
+            ``geopandas.GeoDataFrame`` sorted by relevance with ``score`` and
+            ``distance`` columns.
+        """
+        import geopandas as gpd
+
+        metric_key = metric.lower()
+        if metric_key not in self._VALID_METRICS:
+            valid = ", ".join(sorted(self._VALID_METRICS))
+            raise ValueError(f"Unknown metric '{metric}'. Valid options: {valid}")
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+
+        if self._gdf is None or len(self._gdf) == 0:
+            return gpd.GeoDataFrame(
+                columns=["id", "score", "distance", "geometry"], crs=self.crs
+            )
+
+        q = self._to_embedding_matrix(query_embedding)
+        if q.shape[0] != 1:
+            raise ValueError(
+                f"query_embedding must be a single vector, got shape {q.shape}"
+            )
+        if q.shape[1] != self._dim:
+            raise ValueError(
+                f"Query embedding dimension ({q.shape[1]}) does not match "
+                f"index dimension ({self._dim})."
+            )
+        q_vec = q[0]
+
+        candidates = self._filter_candidates(
+            bbox=bbox, geometry=geometry, filter_expr=filter_expr, crs=crs
+        )
+        if candidates.size == 0:
+            empty_cols = list(self._gdf.columns) + ["score", "distance"]
+            return gpd.GeoDataFrame(
+                columns=empty_cols, geometry="geometry", crs=self.crs
+            )
+
+        k = min(int(top_k), int(candidates.size))
+        if self.backend == "faiss":
+            hit_idx, scores, distances = self._search_faiss(
+                q_vec, candidates, k, metric_key
+            )
+        elif self.backend == "duckdb":
+            hit_idx, scores, distances = self._search_duckdb(
+                q_vec, candidates, k, metric_key
+            )
+        else:
+            hit_idx, scores, distances = self._search_numpy(
+                q_vec, candidates, k, metric_key
+            )
+
+        result = self._gdf.iloc[hit_idx].copy().reset_index(drop=True)
+        result["score"] = scores
+        result["distance"] = distances
+        return result
+
+    def to_geodataframe(self, embedding_col: str = "embedding") -> Any:
+        """Export the full index as a GeoDataFrame containing embeddings and geometries."""
+        import geopandas as gpd
+
+        if self._gdf is None or len(self._gdf) == 0:
+            return gpd.GeoDataFrame(
+                columns=["id", embedding_col, "geometry"], crs=self.crs
+            )
+        gdf = self._gdf.copy().reset_index(drop=True)
+        gdf[embedding_col] = [row.tolist() for row in self._embeddings]
+        return gdf
+
+    def export_geoparquet(self, path: str, embedding_col: str = "embedding") -> str:
+        """Persist the index to a GeoParquet file.
+
+        Args:
+            path: Destination ``.parquet`` file path.
+            embedding_col: Column name for embedding vectors.
+
+        Returns:
+            Output file path.
+        """
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        gdf = self.to_geodataframe(embedding_col=embedding_col)
+        gdf.to_parquet(path, index=False)
+        logger.info("Saved GeoEmbeddingIndex (%d items) to %s", len(self), path)
+        return path
+
+    def save(self, path: str, embedding_col: str = "embedding") -> str:
+        """Alias for :meth:`export_geoparquet`."""
+        return self.export_geoparquet(path, embedding_col=embedding_col)
+
+    @classmethod
+    def from_geodataframe(
+        cls,
+        gdf: Any,
+        embedding_col: str = "embedding",
+        id_col: Optional[str] = "id",
+        normalize: bool = True,
+        backend: str = "auto",
+    ) -> "GeoEmbeddingIndex":
+        """Build a :class:`GeoEmbeddingIndex` from an existing GeoDataFrame.
+
+        Args:
+            gdf: GeoDataFrame with geometry and embedding vector column.
+            embedding_col: Column storing 1D embedding vectors (list or ndarray).
+            id_col: Optional column storing item identifiers.
+            normalize: Whether to L2-normalize stored embeddings.
+            backend: Search backend name.
+
+        Returns:
+            Populated :class:`GeoEmbeddingIndex`.
+        """
+        if embedding_col not in gdf.columns:
+            raise KeyError(
+                f"Embedding column '{embedding_col}' not found in GeoDataFrame."
+            )
+
+        index = cls(crs=gdf.crs, normalize=normalize, backend=backend)
+        if len(gdf) == 0:
+            return index
+
+        embeddings = np.vstack(
+            [np.asarray(v, dtype=np.float32) for v in gdf[embedding_col].tolist()]
+        )
+        ids = gdf[id_col].tolist() if (id_col and id_col in gdf.columns) else None
+        geom_col = gdf.geometry.name
+        drop_cols = {embedding_col, geom_col}
+        if id_col and id_col in gdf.columns:
+            drop_cols.add(id_col)
+        meta_cols = [c for c in gdf.columns if c not in drop_cols]
+        metadata = gdf[meta_cols].reset_index(drop=True) if meta_cols else None
+
+        index.add(
+            embeddings=embeddings,
+            geometries=gdf.geometry.tolist(),
+            ids=ids,
+            metadata=metadata,
+            crs=gdf.crs,
+        )
+        return index
+
+    @classmethod
+    def load(
+        cls,
+        path: str,
+        embedding_col: str = "embedding",
+        id_col: Optional[str] = "id",
+        normalize: bool = False,
+        backend: str = "auto",
+    ) -> "GeoEmbeddingIndex":
+        """Load a :class:`GeoEmbeddingIndex` from a GeoParquet file.
+
+        Args:
+            path: Path to the GeoParquet file written by :meth:`save`.
+            embedding_col: Column containing embedding vectors.
+            id_col: Optional column containing item IDs.
+            normalize: Whether to re-normalize vectors upon loading (defaults to
+                False so saved vectors are preserved verbatim).
+            backend: Search backend name.
+
+        Returns:
+            Loaded :class:`GeoEmbeddingIndex`.
+        """
+        import geopandas as gpd
+
+        gdf = gpd.read_parquet(path)
+        return cls.from_geodataframe(
+            gdf,
+            embedding_col=embedding_col,
+            id_col=id_col,
+            normalize=normalize,
+            backend=backend,
+        )
+
+    @classmethod
+    def from_raster(
+        cls,
+        embedding_raster_path: str,
+        grid_size: Optional[int] = None,
+        stride: Optional[int] = None,
+        nodata: Optional[float] = None,
+        normalize: bool = True,
+        backend: str = "auto",
+    ) -> "GeoEmbeddingIndex":
+        """Index cells or tiles from a multi-band embedding GeoTIFF raster.
+
+        Args:
+            embedding_raster_path: Path to a ``(D, H, W)`` embedding GeoTIFF.
+            grid_size: Optional cell window size in pixels (e.g. ``16``). When
+                ``None``, each valid pixel is indexed individually.
+            stride: Step size in pixels between windows when ``grid_size`` is
+                set. Defaults to ``grid_size`` (non-overlapping tiles).
+            nodata: Optional nodata sentinel value (defaults to the raster's
+                nodata metadata).
+            normalize: Whether to L2-normalize stored embedding vectors.
+            backend: Search backend name.
+
+        Returns:
+            Populated :class:`GeoEmbeddingIndex` in the raster's CRS.
+        """
+        import rasterio
+        from rasterio.windows import Window, bounds as window_bounds
+        from shapely.geometry import box
+
+        if grid_size is not None and grid_size <= 0:
+            raise ValueError(f"grid_size must be positive, got {grid_size}")
+        if stride is not None and stride <= 0:
+            raise ValueError(f"stride must be positive, got {stride}")
+
+        with rasterio.open(embedding_raster_path) as src:
+            data = src.read().astype(np.float32)  # (D, H, W)
+            crs = src.crs
+            transform = src.transform
+            eff_nodata = nodata if nodata is not None else src.nodata
+
+        _, height, width = data.shape
+        valid = np.all(np.isfinite(data), axis=0)
+        if eff_nodata is not None and not np.isnan(eff_nodata):
+            valid &= ~np.any(data == eff_nodata, axis=0)
+
+        cell_h = 1 if grid_size is None else int(grid_size)
+        cell_w = 1 if grid_size is None else int(grid_size)
+        step = cell_h if stride is None else int(stride)
+
+        vectors: List[np.ndarray] = []
+        geoms: List[Any] = []
+        ids: List[str] = []
+        meta_rows: List[Dict[str, Any]] = []
+        source_name = os.path.basename(embedding_raster_path)
+
+        for row in range(0, height, step):
+            r_end = min(row + cell_h, height)
+            for col in range(0, width, step):
+                c_end = min(col + cell_w, width)
+                sub_valid = valid[row:r_end, col:c_end]
+                valid_count = int(np.sum(sub_valid))
+                if valid_count == 0:
+                    continue
+                sub_data = data[:, row:r_end, col:c_end]
+                vec = sub_data[:, sub_valid].mean(axis=1)
+                win = Window(col, row, c_end - col, r_end - row)
+                geoms.append(box(*window_bounds(win, transform)))
+                vectors.append(vec)
+                ids.append(f"r{row}_c{col}")
+                meta_rows.append(
+                    {
+                        "row": row,
+                        "col": col,
+                        "valid_fraction": float(valid_count / sub_valid.size),
+                        "source": source_name,
+                    }
+                )
+
+        index = cls(crs=crs, normalize=normalize, backend=backend)
+        if vectors:
+            index.add(
+                embeddings=np.stack(vectors, axis=0),
+                geometries=geoms,
+                ids=ids,
+                metadata=meta_rows,
+                crs=crs,
+            )
+        return index

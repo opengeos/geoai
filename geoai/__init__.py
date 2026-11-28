@@ -391,6 +391,7 @@ _LAZY_SYMBOL_MAP = {
     "vllm_caption": ("vllm_geo", None),
     "vllm_query": ("vllm_geo", None),
     "vllm_detect": ("vllm_geo", None),
+    "vllm_compare": ("vllm_geo", None),
     "check_vllm_available": ("vllm_geo", None),
     # --- geoai.prithvi ---
     "PrithviProcessor": ("prithvi", None),
@@ -408,6 +409,7 @@ _LAZY_SYMBOL_MAP = {
     "ChangeStarDetection": ("change_detection", None),
     "changestar_detect": ("change_detection", None),
     "list_changestar_models": ("change_detection", None),
+    "embedding_change_detection": ("change_detection", None),
     # --- geoai.canopy ---
     "CanopyHeightEstimation": ("canopy", None),
     "canopy_height_estimation": ("canopy", None),
@@ -436,6 +438,7 @@ _LAZY_SYMBOL_MAP = {
     "embedding_to_geotiff": ("embeddings", None),
     "download_google_satellite_embedding": ("embeddings", None),
     "EMBEDDING_DATASETS": ("embeddings", None),
+    "GeoEmbeddingIndex": ("embeddings", None),
     # --- geoai.ftw ---
     "FTW_COUNTRIES": ("ftw", None),
     "download_ftw": ("ftw", None),
@@ -496,6 +499,15 @@ _LAZY_SYMBOL_MAP = {
     "get_foundation_model_info": ("foundation_models", None),
     "check_terratorch_available": ("foundation_models", None),
     "load_foundation_model": ("foundation_models", None),
+    "GeoFoundationBackbone": ("foundation_models", None),
+    "DINOv3BackboneAdapter": ("foundation_models", None),
+    "PrithviBackboneAdapter": ("foundation_models", None),
+    "UniverSatBackboneAdapter": ("foundation_models", None),
+    "TerraTorchBackboneAdapter": ("foundation_models", None),
+    "TimmBackboneAdapter": ("foundation_models", None),
+    "LoRALinear": ("foundation_models", None),
+    "inject_lora": ("foundation_models", None),
+    "FoundationSegmenter": ("foundation_models", None),
 }
 
 # Submodules that can be imported via `from geoai import <submodule>`

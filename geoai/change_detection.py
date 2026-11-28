@@ -2629,3 +2629,354 @@ def changestar_detect(
         threshold=threshold,
         **kwargs,
     )
+
+
+def _compute_embedding_change_threshold(
+    valid_values: np.ndarray,
+    threshold: Optional[float],
+    threshold_method: str,
+    percentile: float = 95.0,
+    std_factor: float = 2.0,
+) -> float:
+    """Resolve explicit or automatic change threshold from valid change values."""
+    if threshold is not None:
+        return float(threshold)
+
+    method = threshold_method.lower()
+    if method not in ("otsu", "percentile", "mean_std"):
+        raise ValueError(
+            f"Unknown threshold_method '{threshold_method}'. "
+            "Expected one of: 'otsu', 'percentile', 'mean_std'."
+        )
+
+    if valid_values.size == 0:
+        return 0.0
+
+    if np.allclose(valid_values, valid_values[0]):
+        return float(valid_values[0]) + 1e-6
+
+    if method == "otsu":
+        from skimage.filters import threshold_otsu
+
+        return float(threshold_otsu(valid_values))
+    if method == "percentile":
+        return float(np.percentile(valid_values, percentile))
+    return float(np.mean(valid_values) + std_factor * np.std(valid_values))
+
+
+def embedding_change_detection(
+    embedding_t1: Union[str, os.PathLike, np.ndarray],
+    embedding_t2: Union[str, os.PathLike, np.ndarray],
+    output_path: Optional[str] = None,
+    metric: str = "cosine",
+    threshold: Optional[float] = None,
+    threshold_method: str = "otsu",
+    mask_output_path: Optional[str] = None,
+    vector_output_path: Optional[str] = None,
+    min_area: float = 0.0,
+    nodata: Optional[float] = None,
+    percentile: float = 95.0,
+    std_factor: float = 2.0,
+) -> Dict[str, Any]:
+    """Detect changes between two multi-temporal geospatial embedding rasters or arrays.
+
+    Supports multi-band GeoTIFF file paths (automatically aligning ``embedding_t2``
+    onto ``embedding_t1``'s grid and CRS via ``rasterio.warp.reproject`` when
+    transforms, shapes, or CRSs differ) as well as in-memory ``(D, H, W)``
+    NumPy arrays.
+
+    Args:
+        embedding_t1: Path to T1 embedding GeoTIFF or ``(D, H, W)`` NumPy array.
+        embedding_t2: Path to T2 embedding GeoTIFF or ``(D, H, W)`` NumPy array.
+        output_path: Optional GeoTIFF path for the continuous change magnitude map.
+        metric: Distance metric between T1 and T2 embeddings. One of:
+            - ``"cosine"``: ``1 - cos_sim`` in ``[0, 2]`` (default)
+            - ``"l2"``: Euclidean distance
+            - ``"l1"``: Manhattan distance
+            - ``"angular"``: ``arccos(cos_sim) / pi`` in ``[0, 1]``
+        threshold: Explicit numeric threshold for binary change mask. When
+            ``None``, computed automatically via ``threshold_method``.
+        threshold_method: Automatic thresholding method when ``threshold`` is
+            None: ``"otsu"`` (default), ``"percentile"``, or ``"mean_std"``.
+        mask_output_path: Optional GeoTIFF path for the binary uint8 change mask.
+        vector_output_path: Optional vector file path (GeoJSON, GeoPackage,
+            Shapefile, or GeoParquet) for polygonized change regions.
+        min_area: Minimum polygon area (in CRS units) kept during vectorization.
+        nodata: Optional nodata value masked out across both T1 and T2.
+        percentile: Percentile used when ``threshold_method="percentile"``.
+        std_factor: Standard deviation multiplier used when
+            ``threshold_method="mean_std"``.
+
+    Returns:
+        Dictionary containing:
+            - ``"change_map"``: 2D float32 array of continuous change magnitude
+              (NaN at invalid/nodata pixels)
+            - ``"binary_mask"``: 2D uint8 array (1 = changed, 0 = unchanged/invalid)
+            - ``"threshold"``: numeric threshold applied
+            - ``"metric"``: normalized metric name
+            - ``"stats"``: dict with ``mean``, ``std``, ``min``, ``max``,
+              ``changed_fraction``, ``valid_pixels``, and ``changed_pixels``
+            - ``"output_path"``: continuous GeoTIFF path (or None)
+            - ``"mask_output_path"``: binary mask GeoTIFF path (or None)
+            - ``"vector_output_path"``: vector output path (or None)
+            - ``"gdf"``: GeoDataFrame of change polygons (when vectorized, else None)
+    """
+    metric_key = metric.lower()
+    if metric_key not in ("cosine", "l2", "l1", "angular"):
+        raise ValueError(
+            f"Unknown metric '{metric}'. Expected one of: 'cosine', 'l2', 'l1', 'angular'."
+        )
+
+    is_path_1 = isinstance(embedding_t1, (str, os.PathLike))
+    is_path_2 = isinstance(embedding_t2, (str, os.PathLike))
+    if is_path_1 != is_path_2:
+        raise TypeError(
+            "embedding_t1 and embedding_t2 must both be file paths or both be NumPy arrays."
+        )
+
+    crs = None
+    transform = None
+    nodata1 = nodata
+    nodata2 = nodata
+
+    if is_path_1:
+        from rasterio.warp import Resampling, reproject
+
+        with rasterio.open(embedding_t1) as src1:
+            arr1 = src1.read().astype(np.float32)
+            crs = src1.crs
+            transform = src1.transform
+            if nodata1 is None:
+                nodata1 = src1.nodata
+            t1_count, t1_height, t1_width = src1.count, src1.height, src1.width
+
+        with rasterio.open(embedding_t2) as src2:
+            if src2.count != t1_count:
+                raise ValueError(
+                    f"Embedding band count mismatch: T1 has {t1_count} bands, "
+                    f"T2 has {src2.count} bands."
+                )
+            if nodata2 is None:
+                nodata2 = src2.nodata
+
+            needs_align = (
+                src2.crs != crs
+                or src2.transform != transform
+                or src2.height != t1_height
+                or src2.width != t1_width
+            )
+            if needs_align:
+                if crs is None or src2.crs is None:
+                    raise ValueError(
+                        "Cannot align T2 raster to T1 grid because one or both "
+                        "rasters lack a CRS."
+                    )
+                src2_data = src2.read().astype(np.float32)
+                if nodata2 is not None and not np.isnan(nodata2):
+                    src2_data[src2_data == nodata2] = np.nan
+                arr2 = np.full(
+                    (t1_count, t1_height, t1_width), np.nan, dtype=np.float32
+                )
+                reproject(
+                    source=src2_data,
+                    destination=arr2,
+                    src_transform=src2.transform,
+                    src_crs=src2.crs,
+                    src_nodata=np.nan,
+                    dst_transform=transform,
+                    dst_crs=crs,
+                    dst_nodata=np.nan,
+                    resampling=Resampling.bilinear,
+                )
+                nodata2 = np.nan
+            else:
+                arr2 = src2.read().astype(np.float32)
+    else:
+        arr1 = np.asarray(embedding_t1, dtype=np.float32)
+        arr2 = np.asarray(embedding_t2, dtype=np.float32)
+        if arr1.ndim == 2:
+            arr1 = arr1[np.newaxis, :, :]
+        if arr2.ndim == 2:
+            arr2 = arr2[np.newaxis, :, :]
+        if arr1.ndim != 3 or arr2.ndim != 3:
+            raise ValueError(
+                f"Expected 3D (D, H, W) arrays, got shapes {arr1.shape} and {arr2.shape}."
+            )
+        if arr1.shape != arr2.shape:
+            raise ValueError(
+                f"Embedding array shape mismatch: {arr1.shape} vs {arr2.shape}."
+            )
+
+    _, height, width = arr1.shape
+
+    valid_mask = np.all(np.isfinite(arr1), axis=0) & np.all(np.isfinite(arr2), axis=0)
+    if nodata1 is not None and not np.isnan(nodata1):
+        valid_mask &= ~np.any(arr1 == nodata1, axis=0)
+    if nodata2 is not None and not np.isnan(nodata2):
+        valid_mask &= ~np.any(arr2 == nodata2, axis=0)
+
+    safe_a1 = np.where(valid_mask[np.newaxis, :, :], arr1, 0.0)
+    safe_a2 = np.where(valid_mask[np.newaxis, :, :], arr2, 0.0)
+
+    if metric_key in ("cosine", "angular"):
+        norm1 = np.linalg.norm(safe_a1, axis=0)
+        norm2 = np.linalg.norm(safe_a2, axis=0)
+        denom = norm1 * norm2
+        dot = np.sum(safe_a1 * safe_a2, axis=0)
+
+        cos_sim = np.zeros((height, width), dtype=np.float32)
+        nonzero = valid_mask & (denom > 1e-12)
+        cos_sim[nonzero] = np.clip(dot[nonzero] / denom[nonzero], -1.0, 1.0)
+
+        both_zero = valid_mask & (norm1 <= 1e-12) & (norm2 <= 1e-12)
+        cos_sim[both_zero] = 1.0
+
+        if metric_key == "cosine":
+            change_map = (1.0 - cos_sim).astype(np.float32)
+        else:
+            change_map = (np.arccos(np.clip(cos_sim, -1.0, 1.0)) / np.pi).astype(
+                np.float32
+            )
+    elif metric_key == "l2":
+        change_map = np.linalg.norm(safe_a1 - safe_a2, axis=0).astype(np.float32)
+    else:
+        change_map = np.sum(np.abs(safe_a1 - safe_a2), axis=0).astype(np.float32)
+
+    change_map[~valid_mask] = np.nan
+
+    valid_vals = change_map[valid_mask]
+    used_threshold = _compute_embedding_change_threshold(
+        valid_vals,
+        threshold=threshold,
+        threshold_method=threshold_method,
+        percentile=percentile,
+        std_factor=std_factor,
+    )
+
+    binary_mask = np.zeros((height, width), dtype=np.uint8)
+    binary_mask[valid_mask] = (change_map[valid_mask] >= used_threshold).astype(
+        np.uint8
+    )
+
+    if valid_vals.size > 0:
+        changed_pixels = int(np.sum(binary_mask[valid_mask] > 0))
+        stats: Dict[str, Any] = {
+            "mean": float(np.mean(valid_vals)),
+            "std": float(np.std(valid_vals)),
+            "min": float(np.min(valid_vals)),
+            "max": float(np.max(valid_vals)),
+            "changed_fraction": float(changed_pixels / valid_vals.size),
+            "valid_pixels": int(valid_vals.size),
+            "changed_pixels": changed_pixels,
+        }
+    else:
+        stats = {
+            "mean": 0.0,
+            "std": 0.0,
+            "min": 0.0,
+            "max": 0.0,
+            "changed_fraction": 0.0,
+            "valid_pixels": 0,
+            "changed_pixels": 0,
+        }
+
+    out_transform = (
+        transform if transform is not None else rasterio.transform.Affine.identity()
+    )
+
+    if output_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with rasterio.open(
+            output_path,
+            "w",
+            driver="GTiff",
+            height=height,
+            width=width,
+            count=1,
+            dtype="float32",
+            crs=crs,
+            transform=out_transform,
+            nodata=np.nan,
+            compress="lzw",
+        ) as dst:
+            dst.write(change_map, 1)
+
+    if mask_output_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(mask_output_path)), exist_ok=True)
+        with rasterio.open(
+            mask_output_path,
+            "w",
+            driver="GTiff",
+            height=height,
+            width=width,
+            count=1,
+            dtype="uint8",
+            crs=crs,
+            transform=out_transform,
+            compress="lzw",
+        ) as dst:
+            dst.write(binary_mask, 1)
+
+    gdf = None
+    if vector_output_path is not None:
+        import geopandas as gpd
+        from rasterio.features import geometry_mask, shapes
+        from shapely.geometry import shape
+
+        records: List[Dict[str, Any]] = []
+        geoms: List[Any] = []
+        for geom_dict, val in shapes(
+            binary_mask, mask=(binary_mask == 1), transform=out_transform
+        ):
+            if val != 1:
+                continue
+            poly = shape(geom_dict)
+            area = float(poly.area)
+            if min_area > 0.0 and area < min_area:
+                continue
+            poly_mask = ~geometry_mask(
+                [geom_dict],
+                out_shape=(height, width),
+                transform=out_transform,
+                invert=False,
+            )
+            poly_vals = change_map[poly_mask & valid_mask]
+            mean_val = float(np.mean(poly_vals)) if poly_vals.size > 0 else 0.0
+            geoms.append(poly)
+            records.append({"area": area, "mean_change": mean_val})
+
+        if geoms:
+            gdf = gpd.GeoDataFrame(records, geometry=geoms, crs=crs)
+        else:
+            gdf = gpd.GeoDataFrame(
+                columns=["area", "mean_change", "geometry"],
+                geometry="geometry",
+                crs=crs,
+            )
+
+        os.makedirs(os.path.dirname(os.path.abspath(vector_output_path)), exist_ok=True)
+        ext = os.path.splitext(vector_output_path)[1].lower()
+        if ext == ".parquet":
+            gdf.to_parquet(vector_output_path, index=False)
+        else:
+            drivers = {
+                ".geojson": "GeoJSON",
+                ".shp": "ESRI Shapefile",
+                ".gpkg": "GPKG",
+            }
+            if ext in drivers:
+                gdf.to_file(vector_output_path, driver=drivers[ext])
+            else:
+                gdf.to_file(vector_output_path)
+
+    return {
+        "change_map": change_map,
+        "binary_mask": binary_mask,
+        "threshold": used_threshold,
+        "metric": metric_key,
+        "stats": stats,
+        "output_path": output_path,
+        "mask_output_path": mask_output_path,
+        "vector_output_path": vector_output_path,
+        "gdf": gdf,
+    }
