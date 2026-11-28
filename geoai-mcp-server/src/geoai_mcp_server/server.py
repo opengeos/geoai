@@ -3730,51 +3730,113 @@ async def run_pipeline_config(
             "output_path",
             "output_dir",
         )
-        sanitized_steps: list[Any] = []
-        for idx, step_cfg in enumerate(raw_cfg.get("steps") or []):
+        _STEP_FILENAME_KEYS = ("output_filename",)
+
+        def _sanitize_single_step_path(
+            raw_val: Any, step_idx: int, param_key: str, is_write_key: bool
+        ) -> str:
+            val_str = str(raw_val)
+            if not val_str:
+                return val_str
+            if "\x00" in val_str or ".." in Path(val_str).parts:
+                raise FileAccessError(
+                    message=f"Access denied: step {step_idx} parameter '{param_key}' contains traversal",
+                    file_path=val_str,
+                    operation="write" if is_write_key else "read",
+                )
+            candidate = Path(val_str)
+            if candidate.is_absolute():
+                resolved_val = candidate.resolve()
+            elif is_write_key:
+                resolved_val = (output_root / candidate).resolve()
+            else:
+                resolved_val = (input_root / candidate).resolve()
+
+            if is_write_key:
+                allowed = _is_path_within_directory(resolved_val, output_root)
+            else:
+                allowed = _is_path_within_directory(
+                    resolved_val, input_root
+                ) or _is_path_within_directory(resolved_val, output_root)
+
+            if not allowed:
+                raise FileAccessError(
+                    message=(
+                        f"Access denied: step {step_idx} parameter '{param_key}' resolves "
+                        "outside workspace directories"
+                    ),
+                    file_path=val_str,
+                    operation="write" if is_write_key else "read",
+                )
+            return str(resolved_val)
+
+        raw_steps = raw_cfg.get("steps")
+        if raw_steps is not None and not isinstance(raw_steps, list):
+            raise InputValidationError(
+                message="Pipeline config 'steps' must be a list of step dictionaries",
+                parameter_name="steps",
+                received_value=type(raw_steps).__name__,
+                expected="list of dicts",
+            )
+
+        sanitized_steps: list[dict[str, Any]] = []
+        for idx, step_cfg in enumerate(raw_steps or []):
             if not isinstance(step_cfg, dict):
-                sanitized_steps.append(step_cfg)
-                continue
+                raise InputValidationError(
+                    message=(
+                        f"Pipeline step {idx} must be a mapping object, "
+                        f"got {type(step_cfg).__name__}"
+                    ),
+                    parameter_name="steps",
+                    received_value=step_cfg,
+                    expected="dict",
+                )
             step_copy = dict(step_cfg)
             for key in (*_STEP_READ_PATH_KEYS, *_STEP_WRITE_PATH_KEYS):
+                val = step_copy.get(key)
+                if val is None:
+                    continue
+                is_write_key = key in _STEP_WRITE_PATH_KEYS
+                if isinstance(val, (list, tuple)):
+                    step_copy[key] = [
+                        _sanitize_single_step_path(item, idx, key, is_write_key)
+                        for item in val
+                    ]
+                else:
+                    step_copy[key] = _sanitize_single_step_path(
+                        val, idx, key, is_write_key
+                    )
+            for key in _STEP_FILENAME_KEYS:
                 val = step_copy.get(key)
                 if val is None:
                     continue
                 val_str = str(val)
                 if not val_str:
                     continue
-                if "\x00" in val_str or ".." in Path(val_str).parts:
-                    raise FileAccessError(
-                        message=f"Access denied: step {idx} parameter '{key}' contains traversal",
-                        file_path=val_str,
-                        operation="access",
-                    )
                 candidate = Path(val_str)
-                is_write_key = key in _STEP_WRITE_PATH_KEYS
-                if candidate.is_absolute():
-                    resolved_val = candidate.resolve()
-                elif is_write_key:
-                    resolved_val = (output_root / candidate).resolve()
-                else:
-                    resolved_val = (input_root / candidate).resolve()
-
-                if is_write_key:
-                    allowed = _is_path_within_directory(resolved_val, output_root)
-                else:
-                    allowed = _is_path_within_directory(
-                        resolved_val, input_root
-                    ) or _is_path_within_directory(resolved_val, output_root)
-
-                if not allowed:
+                if (
+                    "\x00" in val_str
+                    or candidate.is_absolute()
+                    or ".." in candidate.parts
+                ):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: step {idx} parameter '{key}' must be a "
+                            "relative filename inside the output workspace"
+                        ),
+                        file_path=val_str,
+                        operation="write",
+                    )
+                resolved_out = (output_root / candidate).resolve()
+                if not _is_path_within_directory(resolved_out, output_root):
                     raise FileAccessError(
                         message=(
                             f"Access denied: step {idx} parameter '{key}' resolves "
-                            "outside workspace directories"
+                            "outside the output workspace directory"
                         ),
                         file_path=val_str,
-                        operation="write" if is_write_key else "read",
+                        operation="write",
                     )
-                step_copy[key] = str(resolved_val)
             sanitized_steps.append(step_copy)
 
         sanitized_cfg = dict(raw_cfg)

@@ -664,6 +664,109 @@ class TestMCPProgressJobsResourcesAndNewTools:
                 assert good_rel["success"] is True
                 assert good_rel["pipeline_name"] == "valid_rel_step"
 
+                # Ensemble checkpoint list in model_path must remain a list of resolved paths
+                local_model_2 = temp_input_dir / "local_model_2.pth"
+                local_model_2.write_bytes(b"fake2")
+                ensemble_cfg = temp_input_dir / "ensemble_step.json"
+                ensemble_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "ensemble_step",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": [
+                                        "local_model.pth",
+                                        str(local_model_2),
+                                    ],
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                captured_pipes: list = []
+                import geoai.pipeline as real_pipeline_mod
+
+                orig_pipeline_cls = real_pipeline_mod.Pipeline
+
+                def _capture_pipeline(*args, **kwargs):
+                    p = orig_pipeline_cls(*args, **kwargs)
+                    captured_pipes.append(p)
+                    return p
+
+                with patch.object(real_pipeline_mod, "Pipeline", _capture_pipeline):
+                    ens_res = await run_pipeline_config(
+                        config_path="ensemble_step.json", dry_run=True
+                    )
+                assert ens_res["success"] is True
+                assert len(captured_pipes) == 1
+                seg_step = captured_pipes[0].steps[0]
+                assert isinstance(seg_step.model_path, list)
+                assert seg_step.model_path == [
+                    str(local_model.resolve()),
+                    str(local_model_2.resolve()),
+                ]
+
+                # Ensemble list with an escaping path must be rejected
+                bad_ens_cfg = temp_input_dir / "bad_ensemble.json"
+                bad_ens_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_ensemble",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": [
+                                        "local_model.pth",
+                                        "../escape.pth",
+                                    ],
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_ens = await run_pipeline_config(
+                    config_path="bad_ensemble.json", dry_run=True
+                )
+                assert bad_ens["success"] is False
+                assert "access denied" in bad_ens["message"].lower()
+
+                # Non-dict step entries must fail with a clear validation error
+                bad_step_type_cfg = temp_input_dir / "bad_step_type.json"
+                bad_step_type_cfg.write_text(
+                    json.dumps({"name": "bad_step_type", "steps": ["not_a_dict"]}),
+                    encoding="utf-8",
+                )
+                bad_step_type = await run_pipeline_config(
+                    config_path="bad_step_type.json", dry_run=True
+                )
+                assert bad_step_type["success"] is False
+                assert "mapping" in bad_step_type["message"].lower()
+
+                # Absolute output_filename in MosaicStep must be rejected
+                bad_mosaic_cfg = temp_input_dir / "bad_mosaic.json"
+                bad_mosaic_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_mosaic",
+                            "steps": [
+                                {
+                                    "type": "MosaicStep",
+                                    "output_filename": "/tmp/escaped_mosaic.tif",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_mosaic = await run_pipeline_config(
+                    config_path="bad_mosaic.json", dry_run=True
+                )
+                assert bad_mosaic["success"] is False
+                assert "access denied" in bad_mosaic["message"].lower()
+
                 # Submit pipeline dry-run as async background job
                 sub = await submit_job(
                     tool_name="run_pipeline_config",

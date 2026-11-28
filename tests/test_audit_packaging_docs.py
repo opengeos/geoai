@@ -143,13 +143,15 @@ def test_docs_python_version_and_extras() -> None:
     assert "Python 3.10" not in install_text
     assert 'pip install "geoai-py[extra]"' in install_text
 
-    # Every geoai-py[...] extra referenced in docs/installation.md must exist in pyproject.toml
+    # Every geoai-py[...] extra referenced in install code blocks must exist in pyproject.toml
+    code_blocks = "\n".join(re.findall(r"```.*?```", install_text, flags=re.S))
     referenced_extras: set[str] = set()
-    for match in re.finditer(r"geoai-py\[([^\]]+)\]", install_text):
+    for match in re.finditer(r"geoai-py\[([^\]]+)\]", code_blocks):
         for extra in match.group(1).split(","):
             name = extra.strip()
             if name:
                 referenced_extras.add(name)
+    assert referenced_extras
     unknown_extras = referenced_extras - defined_extras
     assert (
         not unknown_extras
@@ -157,7 +159,11 @@ def test_docs_python_version_and_extras() -> None:
 
     # Every extra defined in pyproject.toml must be documented in docs/installation.md
     missing_from_docs = {
-        extra for extra in defined_extras if f"| `{extra}` |" not in install_text
+        extra
+        for extra in defined_extras
+        if not re.search(
+            rf"^\|\s*`{re.escape(extra)}`\s*\|", install_text, flags=re.MULTILINE
+        )
     }
     assert not missing_from_docs, (
         f"Extras in pyproject.toml missing from docs/installation.md table: "
