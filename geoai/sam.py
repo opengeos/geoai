@@ -553,6 +553,7 @@ class SamGeo:
             image = Image.open(image).convert("RGB")
             self.image = image
         else:
+            self.source = None
             self.image = image
 
         inputs = self.processor(image, return_tensors="pt").to(self.device)
@@ -641,6 +642,12 @@ class SamGeo:
                 f"Unsupported mask shape for save_prediction: {masks.shape}"
             )
 
+        if self.source is None:
+            raise ValueError(
+                "Cannot save georeferenced prediction without a file-backed source image. "
+                "Call set_image() with a raster file path first."
+            )
+
         array = np.asarray(selected) * mask_multiplier
         self.prediction = array
         array_to_image(array, output, self.source, dtype=dtype, **kwargs)
@@ -716,7 +723,7 @@ class SamGeo:
         if isinstance(point_coords, dict):
             point_coords = geojson_to_coords(point_coords)
 
-        if point_coords is None and hasattr(self, "point_coords"):
+        if point_coords is None and boxes is None and hasattr(self, "point_coords"):
             point_coords = self.point_coords
             if point_labels is None and hasattr(self, "point_labels"):
                 point_labels = self.point_labels

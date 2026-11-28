@@ -305,9 +305,11 @@ def train_classifier(
     else:
         labels = LabelDatasetClass(paths=label_root, **dataset_kwargs)
 
-    # Create intersection dataset and attach joint image+mask augmentation here
+    # Create intersection dataset. Apply user-supplied deterministic transforms
+    # across splits, but attach stochastic augmentation (use_augmentation=True)
+    # only to self.train_dataset after splitting so val/test stay unaugmented.
     dataset = images & labels
-    if transforms is not None:
+    if transforms is not None and not use_augmentation:
         dataset.transforms = transforms
 
     # Define custom datamodule for training
@@ -326,6 +328,9 @@ def train_classifier(
                 self.val_dataset,
                 self.test_dataset,
             ) = random_bbox_assignment(dataset, train_val_test_split, generator)
+
+            if transforms is not None and use_augmentation:
+                self.train_dataset.transforms = transforms
 
             if stage in ["fit"]:
                 self.train_batch_sampler = RandomBatchGeoSampler(
