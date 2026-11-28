@@ -84,6 +84,53 @@ def _to_units(units: Any) -> Any:
     raise ValueError("units must be 'pixels' or 'crs'")
 
 
+_CACHED_RASTER_DATASET_CLS: Any = None
+_CACHED_RASTER_DATASET_BASE: Any = None
+
+
+def _get_raster_dataset_class(raster_dataset_cls: Any) -> Any:
+    """Return a module-level picklable ``_GeoAIRasterDataset`` subclass."""
+    global _CACHED_RASTER_DATASET_CLS, _CACHED_RASTER_DATASET_BASE
+    if (
+        _CACHED_RASTER_DATASET_CLS is None
+        or _CACHED_RASTER_DATASET_BASE is not raster_dataset_cls
+    ):
+
+        class _GeoAIRasterDataset(raster_dataset_cls):  # type: ignore[misc, valid-type]
+            def __init__(
+                self,
+                *,
+                filename_glob: str = "*.tif",
+                is_image: bool = True,
+                separate_files: bool = False,
+                filename_regex: str = ".*",
+                date_format: str = "%Y%m%d",
+                **kwargs: Any,
+            ) -> None:
+                self.filename_glob = filename_glob
+                self.is_image = is_image
+                self.separate_files = separate_files
+                self.filename_regex = filename_regex
+                self.date_format = date_format
+                super().__init__(**kwargs)
+
+        _GeoAIRasterDataset.__name__ = "_GeoAIRasterDataset"
+        _GeoAIRasterDataset.__qualname__ = "_GeoAIRasterDataset"
+        _GeoAIRasterDataset.__module__ = __name__
+        _CACHED_RASTER_DATASET_CLS = _GeoAIRasterDataset
+        _CACHED_RASTER_DATASET_BASE = raster_dataset_cls
+
+    return _CACHED_RASTER_DATASET_CLS
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose ``_GeoAIRasterDataset`` at module level for pickling."""
+    if name == "_GeoAIRasterDataset":
+        _, _, RasterDataset, _, _, _ = _import_torchgeo()
+        return _get_raster_dataset_class(RasterDataset)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def create_raster_dataset(
     paths: Any = "data",
     *,
@@ -121,15 +168,7 @@ def create_raster_dataset(
         A TorchGeo ``RasterDataset`` instance.
     """
     _, _, RasterDataset, _, _, _ = _import_torchgeo()
-
-    class GeoAIRasterDataset(RasterDataset):  # type: ignore[misc, valid-type]
-        pass
-
-    GeoAIRasterDataset.filename_glob = filename_glob
-    GeoAIRasterDataset.is_image = is_image
-    GeoAIRasterDataset.separate_files = separate_files
-    GeoAIRasterDataset.filename_regex = filename_regex
-    GeoAIRasterDataset.date_format = date_format
+    dataset_cls = _get_raster_dataset_class(RasterDataset)
 
     init_kwargs = {
         "paths": paths,
@@ -141,7 +180,14 @@ def create_raster_dataset(
         "time_series": time_series,
         **kwargs,
     }
-    return GeoAIRasterDataset(**_filter_kwargs(RasterDataset, init_kwargs))
+    return dataset_cls(
+        filename_glob=filename_glob,
+        is_image=is_image,
+        separate_files=separate_files,
+        filename_regex=filename_regex,
+        date_format=date_format,
+        **_filter_kwargs(RasterDataset, init_kwargs),
+    )
 
 
 def create_segmentation_dataset(
@@ -492,13 +538,27 @@ def create_torchgeo_segmentation_dataloaders(
     include_grid_loader: bool = True,
     image_filename_glob: str = "*.tif",
     mask_filename_glob: str = "*.tif",
+    train_roi: Any = None,
+    val_roi: Any = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Create dataset and dataloaders for TorchGeo semantic segmentation.
 
     This is a higher-level convenience wrapper around
     :func:`create_segmentation_dataset` and :func:`create_geo_dataloader`.
+    Pass distinct ``train_roi`` and ``val_roi`` bounds to avoid spatial
+    overlap between training and validation samples.
     """
+    if train_roi is None and val_roi is None:
+        warnings.warn(
+            "Neither train_roi nor val_roi was provided; train and validation "
+            "samplers will draw from the exact same full dataset ROI, which "
+            "can cause spatial train/val leakage. Pass distinct train_roi and "
+            "val_roi bounds for unbiased evaluation.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     dataset = create_segmentation_dataset(
         image_path,
         mask_path,
@@ -514,6 +574,7 @@ def create_torchgeo_segmentation_dataloaders(
             sampler_type="random",
             size=chip_size,
             length=train_length,
+            roi=train_roi,
             batch_size=batch_size,
             num_workers=num_workers,
         ),
@@ -525,6 +586,7 @@ def create_torchgeo_segmentation_dataloaders(
             sampler_type="random",
             size=chip_size,
             length=val_length,
+            roi=val_roi,
             batch_size=batch_size,
             num_workers=num_workers,
         )
@@ -534,6 +596,7 @@ def create_torchgeo_segmentation_dataloaders(
             sampler_type=val_sampler,
             size=chip_size,
             stride=chip_size if stride is None else stride,
+            roi=val_roi,
             batch_size=batch_size,
             num_workers=num_workers,
         )
@@ -554,6 +617,7 @@ def create_torchgeo_segmentation_dataloaders(
 def _default_segmentation_model(num_channels: int, num_classes: int) -> Any:
     """Create a small CPU-friendly segmentation model."""
     import torch.nn as nn
+    import torch.nn.functional as F
 
     class SmallSegNet(nn.Module):
         def __init__(self) -> None:
@@ -575,7 +639,12 @@ def _default_segmentation_model(num_channels: int, num_classes: int) -> Any:
             )
 
         def forward(self, x: Any) -> Any:
-            return self.decoder(self.encoder(x))
+            out = self.decoder(self.encoder(x))
+            if out.shape[-2:] != x.shape[-2:]:
+                out = F.interpolate(
+                    out, size=x.shape[-2:], mode="bilinear", align_corners=False
+                )
+            return out
 
     return SmallSegNet()
 

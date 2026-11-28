@@ -80,6 +80,18 @@ def check_rasterio_available():
         )
 
 
+def _nodata_mask(arr: np.ndarray, nodata: Optional[float]) -> np.ndarray:
+    """Return a boolean mask where elements of *arr* equal *nodata*.
+
+    Correctly handles ``NaN`` nodata values using :func:`numpy.isnan`.
+    """
+    if nodata is None:
+        return np.zeros(arr.shape, dtype=bool)
+    if isinstance(nodata, (float, np.floating)) and np.isnan(nodata):
+        return np.isnan(arr)
+    return arr == nodata
+
+
 def extract_dates_from_filenames(
     input_paths: List[str],
     date_pattern: Optional[str] = None,
@@ -490,11 +502,11 @@ def create_temporal_composite(
     # Build valid-pixel mask (num_scenes, H, W)
     valid = np.ones((num_scenes, height, width), dtype=bool)
 
-    # Mark nodata pixels as invalid
+    # Mark nodata pixels as invalid (including NaN nodata)
     if nodata is not None:
         for i in range(num_scenes):
             for j in range(num_bands):
-                valid[i] &= stack[i, j] != nodata
+                valid[i] &= ~_nodata_mask(stack[i, j], nodata)
 
     # Apply cloud masks
     if cloud_masks is not None:
@@ -730,10 +742,10 @@ def create_cloud_free_composite(
                 include_shadows=include_shadows,
             )
 
-            # Save the binary mask as a GeoTIFF
+            # Save the binary mask as a GeoTIFF (prefix index to avoid collisions)
             basename = os.path.basename(path)
             name, ext = os.path.splitext(basename)
-            mask_path = os.path.join(mask_dir, f"{name}_clearmask{ext}")
+            mask_path = os.path.join(mask_dir, f"{i:04d}_{name}_clearmask{ext}")
 
             mask_profile = profile.copy()
             mask_profile.update(
@@ -888,17 +900,19 @@ def calculate_spectral_index_timeseries(
             logger.info(f"  Processing {i + 1}/{num_scenes}: {os.path.basename(path)}")
 
         with rasterio.open(path) as src:
-            # Read required bands
+            # Read required bands once and mask nodata before scaling
             band_data = {}
             for band_name in required_bands:
                 bidx = band_map[band_name]
-                data = src.read(bidx).astype(np.float32)
+                raw_data = src.read(bidx)
+                is_nodata = _nodata_mask(raw_data, nodata)
+                data = raw_data.astype(np.float32)
                 # Apply scale factor
                 if scale_factor != 1.0:
                     data = data / scale_factor
                 # Mask nodata
                 if nodata is not None:
-                    data[src.read(bidx) == nodata] = np.nan
+                    data[is_nodata] = np.nan
                 band_data[band_name] = data
 
         # Compute the spectral index
@@ -1062,9 +1076,9 @@ def detect_change(
             data1 = src1.read(band_idx).astype(np.float32)
             data2 = src2.read(band_idx).astype(np.float32)
 
-            # Track nodata pixels
+            # Track nodata pixels (including NaN nodata)
             if nodata is not None:
-                nodata_mask |= (data1 == nodata) | (data2 == nodata)
+                nodata_mask |= _nodata_mask(data1, nodata) | _nodata_mask(data2, nodata)
 
             # Compute change metric
             if method == "difference":
@@ -1095,7 +1109,18 @@ def detect_change(
 
     # Apply threshold if provided
     if threshold is not None:
-        binary = (np.abs(magnitude) > threshold).astype(np.uint8)
+        if method == "ratio":
+            if len(change_per_band) == 1:
+                deviation = np.abs(magnitude - 1.0)
+            else:
+                dev_sq = np.zeros((height, width), dtype=np.float32)
+                for change in change_per_band:
+                    dev_sq += (change - 1.0) ** 2
+                deviation = np.sqrt(dev_sq)
+            deviation[nodata_mask] = np.nan
+            binary = (deviation > threshold).astype(np.uint8)
+        else:
+            binary = (np.abs(magnitude) > threshold).astype(np.uint8)
         binary[nodata_mask] = 255  # Use 255 as nodata for uint8
         output_dtype = "uint8"
         output_data = binary
@@ -1225,9 +1250,9 @@ def calculate_temporal_statistics(
             with rasterio.open(path) as src:
                 stack[i] = src.read(band_idx).astype(np.float32)
 
-        # Mask nodata as NaN
+        # Mask nodata as NaN (including NaN nodata)
         if nodata is not None:
-            stack[stack == nodata] = np.nan
+            stack[_nodata_mask(stack, nodata)] = np.nan
 
         # Compute each requested statistic
         for stat in statistics:

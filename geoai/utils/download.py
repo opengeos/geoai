@@ -16,6 +16,7 @@ def download_file(
     output_path: Optional[str] = None,
     overwrite: bool = False,
     unzip: bool = True,
+    max_uncompressed_bytes: Optional[int] = 10 * 1024 * 1024 * 1024,
 ) -> str:
     """
     Download a file from a given URL with a progress bar.
@@ -27,6 +28,9 @@ def download_file(
             If not provided, the filename from the URL will be used.
         overwrite (bool, optional): Whether to overwrite the file if it already exists.
         unzip (bool, optional): Whether to unzip the file if it is a ZIP archive.
+        max_uncompressed_bytes (int, optional): Maximum allowed total uncompressed
+            size when extracting a ZIP archive (zip-bomb guard). Defaults to 10 GiB.
+            Set to None to disable the limit.
 
     Returns:
         str: The path to the downloaded file or the extracted directory.
@@ -41,6 +45,10 @@ def download_file(
     from ..progress import tqdm
 
     parsed_url = urlparse(url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError(
+            f"Invalid URL {url!r}: scheme must be 'http' or 'https' with a valid host."
+        )
     display_name = os.path.basename(parsed_url.path) or "downloaded_file"
     if output_path is None:
         if parsed_url.query:
@@ -54,7 +62,9 @@ def download_file(
         logger.info("File already exists: %s", output_path)
     else:
         # Download the file with a progress bar
-        with contextlib.closing(requests.get(url, stream=True, timeout=50)) as response:
+        with contextlib.closing(
+            requests.get(url, stream=True, timeout=(30, 300))
+        ) as response:
             response.raise_for_status()
             total_size = int(response.headers.get("content-length", 0))
             parent = os.path.dirname(output_path)
@@ -66,6 +76,7 @@ def download_file(
             # call gets its own file, so parallel downloads don't clash.
             temp_path = f"{output_path}.{uuid.uuid4().hex}.part"
             try:
+                bytes_written = 0
                 with (
                     open(temp_path, "wb") as file,
                     tqdm(
@@ -76,10 +87,21 @@ def download_file(
                         unit_divisor=1024,
                     ) as progress_bar,
                 ):
-                    for chunk in response.iter_content(chunk_size=1024):
+                    for chunk in response.iter_content(chunk_size=65536):
                         if chunk:
-                            file.write(chunk)
-                            progress_bar.update(len(chunk))
+                            written = file.write(chunk)
+                            bytes_written += written
+                            progress_bar.update(written)
+
+                if (
+                    total_size > 0
+                    and not response.headers.get("content-encoding")
+                    and bytes_written < total_size
+                ):
+                    raise IOError(
+                        f"Incomplete download: received {bytes_written} of "
+                        f"{total_size} bytes from {url}."
+                    )
                 os.replace(temp_path, output_path)
             finally:
                 if os.path.exists(temp_path):
@@ -90,7 +112,7 @@ def download_file(
         extract_dir = os.path.splitext(output_path)[0]
         with zipfile.ZipFile(output_path, "r") as zip_ref:
             # Determine if zip contains a single top-level directory
-            names = zip_ref.namelist()
+            names = [n for n in zip_ref.namelist() if n not in (".", "./")]
             top_levels = {name.split("/")[0] for name in names}
             single_top_dir = None
             if len(top_levels) == 1:
@@ -115,14 +137,29 @@ def download_file(
                     if single_top_dir
                     else extract_dir
                 )
-                # Validate paths to prevent Zip Slip
-                for member in zip_ref.namelist():
+                dest_real = os.path.realpath(dest)
+                total_uncompressed = 0
+                # Validate paths (Zip Slip) and total uncompressed size (zip bomb)
+                for info in zip_ref.infolist():
+                    member = info.filename
                     member_path = os.path.realpath(os.path.join(dest, member))
-                    dest_real = os.path.realpath(dest)
+                    if member_path == dest_real and (
+                        member in (".", "./") or member.endswith("/")
+                    ):
+                        continue
                     if not member_path.startswith(dest_real + os.sep):
                         raise ValueError(
                             f"Zip member {member!r} would extract outside "
                             f"the target directory"
+                        )
+                    total_uncompressed += info.file_size
+                    if (
+                        max_uncompressed_bytes is not None
+                        and total_uncompressed > max_uncompressed_bytes
+                    ):
+                        raise ValueError(
+                            f"Zip archive uncompressed size ({total_uncompressed} bytes) "
+                            f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
                         )
                 zip_ref.extractall(dest)
             logger.info("Extracted to: %s", extract_dir)

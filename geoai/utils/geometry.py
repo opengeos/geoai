@@ -21,7 +21,7 @@ from shapely.geometry import Polygon
 
 from ..progress import tqdm
 from ._orthogonalize import orthogonalize
-from .device import install_package, temp_file_path
+from .device import temp_file_path
 
 __all__ = [
     "regularization",
@@ -31,6 +31,30 @@ __all__ = [
     "region_groups",
     "regularize",
 ]
+
+
+def _dominant_angle_histogram(coords: np.ndarray) -> Tuple[float, np.ndarray, float]:
+    """Compute a length-weighted 1-degree orientation histogram over [0, 90).
+
+    Args:
+        coords: Array of exterior polygon coordinates of shape ``(N, 2)``.
+
+    Returns:
+        Tuple of ``(dominant_angle, hist, total_length)`` where ``dominant_angle``
+        is in ``[0, 90)`` degrees, ``hist`` has length 90 (1-degree bins), and
+        ``total_length`` is the sum of segment lengths.
+    """
+    segments = np.diff(coords, axis=0)
+    segment_lengths = np.hypot(segments[:, 0], segments[:, 1])
+    total_length = float(segment_lengths.sum())
+    if total_length <= 0:
+        return 0.0, np.zeros(90, dtype=float), 0.0
+
+    angles = np.degrees(np.arctan2(segments[:, 1], segments[:, 0])) % 90.0
+    bins = np.rint(angles).astype(int) % 90
+    hist = np.bincount(bins, weights=segment_lengths, minlength=90)
+    dominant_angle = float(int(np.argmax(hist)))
+    return dominant_angle, hist, total_length
 
 
 def regularization(
@@ -55,18 +79,20 @@ def regularization(
         GeoDataFrame or list of shapely Polygons with regularized building footprints
     """
     from shapely import wkt
-    from shapely.affinity import rotate, translate
-    from shapely.geometry import Polygon, shape
+    from shapely.affinity import rotate
+    from shapely.geometry import Polygon
 
     regularized_buildings = []
+    kept_indices = []
 
     # Check if we're dealing with a GeoDataFrame
-    if isinstance(building_polygons, gpd.GeoDataFrame):
+    is_gdf = isinstance(building_polygons, gpd.GeoDataFrame)
+    if is_gdf:
         geom_objects = building_polygons.geometry
     else:
         geom_objects = building_polygons
 
-    for building in geom_objects:
+    for row_idx, building in enumerate(geom_objects):
         # Handle potential string representations of geometries
         if isinstance(building, str):
             try:
@@ -81,6 +107,11 @@ def regularization(
             logger.warning("Invalid geometry type: %s", type(building))
             continue
 
+        if building.is_empty or building.area <= 0:
+            regularized_buildings.append(building)
+            kept_indices.append(row_idx)
+            continue
+
         # Step 1: Simplify to remove noise and small vertices
         simplified = building.simplify(
             simplify_tolerance, preserve_topology=preserve_topology
@@ -88,9 +119,15 @@ def regularization(
 
         if orthogonalize:
             # Make sure we have a valid polygon with an exterior
-            if not hasattr(simplified, "exterior") or simplified.exterior is None:
+            if (
+                not hasattr(simplified, "exterior")
+                or simplified.exterior is None
+                or simplified.is_empty
+                or simplified.area <= 0
+            ):
                 logger.warning("Simplified geometry has no exterior: %s", simplified)
                 regularized_buildings.append(building)  # Use original instead
+                kept_indices.append(row_idx)
                 continue
 
             # Step 2: Get the dominant angle to rotate building
@@ -102,17 +139,16 @@ def regularization(
                     "Not enough coordinates for angle calculation: %d", len(coords)
                 )
                 regularized_buildings.append(building)  # Use original instead
+                kept_indices.append(row_idx)
                 continue
 
-            segments = np.diff(coords, axis=0)
-            angles = np.arctan2(segments[:, 1], segments[:, 0]) * 180 / np.pi
-
-            # Find most common angle classes (0, 90, 180, 270 degrees)
-            binned_angles = np.round(angles / 90) * 90
-            dominant_angle = np.bincount(binned_angles.astype(int) % 180).argmax()
+            dominant_angle, _, _ = _dominant_angle_histogram(coords)
 
             # Step 3: Rotate to align with axes, regularize, then rotate back
-            rotated = rotate(simplified, -dominant_angle, origin="centroid")
+            # Use the original centroid for both forward and inverse rotations
+            # so geometry modifications do not shift the polygon position.
+            orig_centroid = building.centroid
+            rotated = rotate(simplified, -dominant_angle, origin=orig_centroid)
 
             # Step 4: Rectify coordinates to enforce right angles
             ext_coords = np.array(rotated.exterior.coords)
@@ -148,19 +184,20 @@ def regularization(
             # Close the polygon by adding the first point again
             rect_coords.append(rect_coords[0])
 
-            # Create regularized polygon and rotate back
+            # Create regularized polygon and rotate back around orig_centroid
             regularized = Polygon(rect_coords)
-            final_building = rotate(regularized, dominant_angle, origin="centroid")
+            final_building = rotate(regularized, dominant_angle, origin=orig_centroid)
         else:
             final_building = simplified
 
         regularized_buildings.append(final_building)
+        kept_indices.append(row_idx)
 
-    # If input was a GeoDataFrame, return a GeoDataFrame
-    if isinstance(building_polygons, gpd.GeoDataFrame):
-        return gpd.GeoDataFrame(
-            geometry=regularized_buildings, crs=building_polygons.crs
-        )
+    # If input was a GeoDataFrame, preserve attribute columns, index, and CRS
+    if is_gdf:
+        result_gdf = building_polygons.iloc[kept_indices].copy()
+        result_gdf = result_gdf.set_geometry(regularized_buildings)
+        return result_gdf
     else:
         return regularized_buildings
 
@@ -205,28 +242,20 @@ def hybrid_regularization(
 
     for building in geom_objects:
         # 1. Analyze building characteristics
-        if not hasattr(building, "exterior") or building.is_empty:
+        if not hasattr(building, "exterior") or building.is_empty or building.area <= 0:
             results.append(building)
             continue
 
         # Calculate shape complexity metrics
         complexity = building.length / (4 * np.sqrt(building.area))
 
-        # Calculate dominant angle
-        coords = np.array(building.exterior.coords)[:-1]
-        segments = np.diff(np.vstack([coords, coords[0]]), axis=0)
-        segment_lengths = np.sqrt(segments[:, 0] ** 2 + segments[:, 1] ** 2)
-        segment_angles = np.arctan2(segments[:, 1], segments[:, 0]) * 180 / np.pi
-
-        # Weight angles by segment length
-        hist, bins = np.histogram(
-            segment_angles % 180, bins=36, range=(0, 180), weights=segment_lengths
-        )
-        bin_centers = (bins[:-1] + bins[1:]) / 2
-        dominant_angle = bin_centers[np.argmax(hist)]
+        # Calculate dominant angle via length-weighted 1-degree histogram over [0, 90)
+        coords = np.array(building.exterior.coords)
+        dominant_angle, _, _ = _dominant_angle_histogram(coords)
 
         # Check if building is close to orthogonal
         is_orthogonal = min(dominant_angle % 45, 45 - (dominant_angle % 45)) < 5
+        orig_centroid = building.centroid
 
         # 2. Apply appropriate regularization strategy
         if complexity > 1.5:
@@ -234,7 +263,7 @@ def hybrid_regularization(
             result = minimum_rotated_rectangle(building)
         elif is_orthogonal:
             # Near-orthogonal buildings: orthogonalize in place
-            rotated = rotate(building, -dominant_angle, origin="centroid")
+            rotated = rotate(building, -dominant_angle, origin=orig_centroid)
 
             # Create orthogonal hull in rotated space
             bounds = rotated.bounds
@@ -247,11 +276,11 @@ def hybrid_regularization(
                 ]
             )
 
-            result = rotate(ortho_hull, dominant_angle, origin="centroid")
+            result = rotate(ortho_hull, dominant_angle, origin=orig_centroid)
         else:
             # Diagonal buildings: use custom approach for diagonal buildings
             # Rotate to align with axes
-            rotated = rotate(building, -dominant_angle, origin="centroid")
+            rotated = rotate(building, -dominant_angle, origin=orig_centroid)
 
             # Simplify in rotated space
             simplified = rotated.simplify(0.3, preserve_topology=True)
@@ -265,14 +294,16 @@ def hybrid_regularization(
                 [(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)]
             )
 
-            # Rotate back to original orientation
-            result = rotate(rect_poly, dominant_angle, origin="centroid")
+            # Rotate back to original orientation around orig_centroid
+            result = rotate(rect_poly, dominant_angle, origin=orig_centroid)
 
         results.append(result)
 
-    # Return in same format as input
+    # Return in same format as input, preserving original attribute columns
     if is_gdf:
-        return gpd.GeoDataFrame(geometry=results, crs=building_polygons.crs)
+        result_gdf = building_polygons.copy()
+        result_gdf = result_gdf.set_geometry(results)
+        return result_gdf
     else:
         return results
 
@@ -309,38 +340,32 @@ def adaptive_regularization(
     results = []
 
     for building in geom_objects:
-        # Skip invalid geometries
-        if not hasattr(building, "exterior") or building.is_empty:
+        # Skip invalid or degenerate geometries
+        if not hasattr(building, "exterior") or building.is_empty or building.area <= 0:
             results.append(building)
             continue
 
         # Measure building complexity
         complexity = building.length / (4 * np.sqrt(building.area))
 
-        # Determine if the building has a clear principal direction
-        coords = np.array(building.exterior.coords)[:-1]
-        segments = np.diff(np.vstack([coords, coords[0]]), axis=0)
-        segment_lengths = np.sqrt(segments[:, 0] ** 2 + segments[:, 1] ** 2)
-        angles = np.arctan2(segments[:, 1], segments[:, 0]) * 180 / np.pi
+        # Determine dominant angle via length-weighted 1-degree histogram over [0, 90)
+        coords = np.array(building.exterior.coords)
+        dominant_angle, hist, total_length = _dominant_angle_histogram(coords)
 
-        # Normalize angles to 0-180 range and get histogram
-        norm_angles = angles % 180
-        hist, bins = np.histogram(
-            norm_angles, bins=18, range=(0, 180), weights=segment_lengths
-        )
-
-        # Calculate direction clarity (ratio of longest direction to total)
-        direction_clarity = np.max(hist) / np.sum(hist) if np.sum(hist) > 0 else 0
+        # Calculate direction clarity using a +-2 degree circular window around peak
+        if total_length > 0:
+            peak_bin = int(dominant_angle) % 90
+            window_bins = [(peak_bin + offset) % 90 for offset in (-2, -1, 0, 1, 2)]
+            direction_clarity = float(hist[window_bins].sum() / total_length)
+        else:
+            direction_clarity = 0.0
 
         # Choose regularization method based on building characteristics
         if complexity < 1.2 and direction_clarity > 0.5:
-            # Simple building with clear direction: use rotated rectangle
-            bin_max = np.argmax(hist)
-            bin_centers = (bins[:-1] + bins[1:]) / 2
-            dominant_angle = bin_centers[bin_max]
+            orig_centroid = building.centroid
 
             # Rotate to align with coordinate system
-            rotated = rotate(building, -dominant_angle, origin="centroid")
+            rotated = rotate(building, -dominant_angle, origin=orig_centroid)
 
             # Create bounding box in rotated space
             bounds = rotated.bounds
@@ -353,8 +378,8 @@ def adaptive_regularization(
                 ]
             )
 
-            # Rotate back
-            result = rotate(rect, dominant_angle, origin="centroid")
+            # Rotate back around orig_centroid
+            result = rotate(rect, dominant_angle, origin=orig_centroid)
 
             # Quality check
             if (
@@ -375,9 +400,11 @@ def adaptive_regularization(
 
         results.append(result)
 
-    # Return in same format as input
+    # Return in same format as input, preserving original attribute columns
     if is_gdf:
-        return gpd.GeoDataFrame(geometry=results, crs=building_polygons.crs)
+        result_gdf = building_polygons.copy()
+        result_gdf = result_gdf.set_geometry(results)
+        return result_gdf
     else:
         return results
 
@@ -692,9 +719,11 @@ def regularize(
     """
     try:
         from buildingregulariser import regularize_geodataframe
-    except ImportError:
-        install_package("buildingregulariser")
-        from buildingregulariser import regularize_geodataframe
+    except ImportError as exc:
+        raise ImportError(
+            "The 'buildingregulariser' package is required for regularize(). "
+            "Install it with: pip install buildingregulariser"
+        ) from exc
 
     if isinstance(data, str):
         data = gpd.read_file(data)

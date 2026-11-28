@@ -184,6 +184,7 @@ def clean_raster(
     with rasterio.open(input_path) as src:
         # Read the specified band
         mask = src.read(band)
+        orig_dtype = mask.dtype
 
         # Get metadata
         profile = src.profile.copy()
@@ -195,7 +196,10 @@ def clean_raster(
         # Convert nodata to NaN if specified
         if nodata is not None:
             mask = mask.astype(np.float32)
-            mask[mask == nodata] = np.nan
+            if isinstance(nodata, (float, np.floating)) and np.isnan(nodata):
+                pass
+            else:
+                mask[mask == nodata] = np.nan
 
     # Clean the mask
     cleaned = clean_segmentation_mask(
@@ -209,10 +213,25 @@ def clean_raster(
     )
 
     # Convert NaN back to nodata if needed
-    if nodata is not None:
+    nodata_is_nan = isinstance(nodata, (float, np.floating)) and np.isnan(nodata)
+    if nodata is not None and not nodata_is_nan:
         # Convert any remaining NaN values back to nodata value
-        if np.isnan(cleaned).any():
+        if np.issubdtype(cleaned.dtype, np.floating) and np.isnan(cleaned).any():
             cleaned = np.nan_to_num(cleaned, nan=nodata)
+
+    # Preserve original integer dtype when no NaN values remain
+    if np.issubdtype(orig_dtype, np.integer) and not (
+        np.issubdtype(cleaned.dtype, np.floating) and np.isnan(cleaned).any()
+    ):
+        info = np.iinfo(orig_dtype)
+        cleaned = np.clip(np.rint(cleaned), info.min, info.max).astype(orig_dtype)
+        if (
+            nodata is not None
+            and not nodata_is_nan
+            and float(nodata).is_integer()
+            and info.min <= nodata <= info.max
+        ):
+            nodata = int(nodata)
 
     # Update profile for output
     profile.update(
