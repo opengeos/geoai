@@ -2655,7 +2655,7 @@ def _compute_embedding_change_threshold(
     val_min = float(np.min(valid_values))
     val_max = float(np.max(valid_values))
     if val_min == val_max:
-        return val_min + 1e-6
+        return float(np.nextafter(np.float32(val_min), np.float32(np.inf)))
 
     if method == "otsu":
         from skimage.filters import threshold_otsu

@@ -700,6 +700,30 @@ def _require_torch(component: str) -> None:
         )
 
 
+def _infer_patch_size_hw(model: Any, default: int = 16) -> Tuple[int, int]:
+    """Best-effort inference of a backbone's ``(patch_h, patch_w)`` spatial stride."""
+    patch_embed = getattr(model, "patch_embed", None)
+    if patch_embed is not None:
+        ps = getattr(patch_embed, "patch_size", None)
+        if isinstance(ps, int):
+            return (int(ps), int(ps))
+        if isinstance(ps, (tuple, list)):
+            if len(ps) >= 2:
+                return (int(ps[-2]), int(ps[-1]))
+            if len(ps) == 1:
+                return (int(ps[0]), int(ps[0]))
+    ps = getattr(model, "patch_size", None)
+    if isinstance(ps, int):
+        return (int(ps), int(ps))
+    if isinstance(ps, (tuple, list)):
+        if len(ps) >= 2:
+            return (int(ps[-2]), int(ps[-1]))
+        if len(ps) == 1:
+            return (int(ps[0]), int(ps[0]))
+    scalar = _infer_patch_size(model, default=default)
+    return (scalar, scalar)
+
+
 def _infer_patch_size(model: Any, default: int = 16) -> int:
     """Best-effort inference of a backbone's spatial patch size or stride."""
     patch_embed = getattr(model, "patch_embed", None)
@@ -803,7 +827,7 @@ def _tokens_to_spatial(
     features: "torch.Tensor",
     input_height: int,
     input_width: int,
-    patch_size: int,
+    patch_size: Union[int, Tuple[int, int]],
     embed_dim: Optional[int] = None,
     num_prefix_tokens: Optional[int] = None,
 ) -> "torch.Tensor":
@@ -821,8 +845,13 @@ def _tokens_to_spatial(
 
     if features.ndim == 3:
         bsz, num_tokens, dim = features.shape
-        h_p = max(1, input_height // max(1, patch_size))
-        w_p = max(1, input_width // max(1, patch_size))
+        if isinstance(patch_size, (tuple, list)):
+            patch_h = int(patch_size[-2])
+            patch_w = int(patch_size[-1])
+        else:
+            patch_h = patch_w = int(patch_size)
+        h_p = max(1, input_height // max(1, patch_h))
+        w_p = max(1, input_width // max(1, patch_w))
         expected = h_p * w_p
 
         if num_tokens == expected:
@@ -1080,13 +1109,20 @@ class DINOv3BackboneAdapter(GeoFoundationBackbone):
         **kwargs: Any,
     ) -> "nn.Module":
         """Load a DINOv3 backbone via DINOv3Segmenter or timm."""
-        if weights_path is not None or (
-            pretrained and model_name.startswith("dinov3_")
-        ):
+        if weights_path is not None:
+            if not os.path.isfile(weights_path):
+                raise FileNotFoundError(
+                    f"DINOv3 weights_path does not exist: '{weights_path}'"
+                )
+            from .dinov3_finetune import DINOv3Segmenter
+
+            return DINOv3Segmenter._load_backbone(model_name, weights_path)
+
+        if pretrained and model_name.startswith("dinov3_"):
             try:
                 from .dinov3_finetune import DINOv3Segmenter
 
-                return DINOv3Segmenter._load_backbone(model_name, weights_path)
+                return DINOv3Segmenter._load_backbone(model_name, None)
             except Exception as exc:
                 logger.debug(
                     "DINOv3 hub loader failed for '%s' (%s); falling back to timm.",
@@ -1105,31 +1141,19 @@ class DINOv3BackboneAdapter(GeoFoundationBackbone):
                 **kwargs,
             )
         except Exception as timm_exc:
-            if (
-                not pretrained
-                and weights_path is None
-                and model_name.startswith("dinov3_")
-            ):
-                try:
-                    dinov3_location = os.getenv(
-                        "DINOV3_LOCATION", "facebookresearch/dinov3"
-                    )
-                    source = (
-                        "local"
-                        if dinov3_location != "facebookresearch/dinov3"
-                        else "github"
-                    )
-                    return torch.hub.load(
-                        repo_or_dir=dinov3_location,
-                        model=model_name,
-                        source=source,
-                        pretrained=False,
-                        weights=None,
-                        trust_repo=True,
-                        skip_validation=True,
-                    )
-                except Exception:
-                    pass
+            if not pretrained and model_name.startswith("dinov3_"):
+                dinov3_location = os.getenv("DINOV3_LOCATION")
+                if dinov3_location and os.path.isdir(dinov3_location):
+                    try:
+                        return torch.hub.load(
+                            repo_or_dir=dinov3_location,
+                            model=model_name,
+                            source="local",
+                            pretrained=False,
+                            weights=None,
+                        )
+                    except Exception:
+                        pass
             if isinstance(timm_exc, ImportError):
                 raise ImportError(
                     "Loading DINOv3 backbones requires timm or a local DINOv3 setup. "
@@ -1179,7 +1203,7 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
         in_channels: int = 6,
         num_frames: int = 1,
         embed_dim: Optional[int] = None,
-        patch_size: Optional[int] = None,
+        patch_size: Optional[Union[int, Tuple[int, int], Tuple[int, int, int]]] = None,
         **kwargs: Any,
     ) -> None:
         _require_torch("PrithviBackboneAdapter")
@@ -1199,7 +1223,18 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
                 model_name = getattr(loaded, "model_name", model_name)
             else:
                 vit_kwargs = dict(kwargs)
-                vit_patch = patch_size if patch_size is not None else 16
+                if patch_size is None:
+                    vit_patch_3d: Tuple[int, int, int] = (1, 16, 16)
+                elif isinstance(patch_size, int):
+                    vit_patch_3d = (1, patch_size, patch_size)
+                elif len(patch_size) == 2:
+                    vit_patch_3d = (1, int(patch_size[0]), int(patch_size[1]))
+                else:
+                    vit_patch_3d = (
+                        int(patch_size[0]),
+                        int(patch_size[1]),
+                        int(patch_size[2]),
+                    )
                 vit_kwargs.setdefault("img_size", 224)
                 vit_kwargs.setdefault("embed_dim", embed_dim or 768)
                 vit_kwargs.setdefault("depth", 12)
@@ -1207,17 +1242,22 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
                 raw_model = PrithviViT(
                     in_chans=in_channels,
                     num_frames=num_frames,
-                    patch_size=(1, vit_patch, vit_patch),
+                    patch_size=vit_patch_3d,
                     **vit_kwargs,
                 )
 
         encoder = getattr(raw_model, "encoder", raw_model)
         resolved_in_chans = int(getattr(encoder, "in_chans", in_channels))
-        resolved_patch = (
-            patch_size
-            if patch_size is not None
-            else _infer_patch_size(encoder, default=16)
-        )
+        if patch_size is None:
+            patch_h, patch_w = _infer_patch_size_hw(encoder, default=16)
+        elif isinstance(patch_size, int):
+            patch_h = patch_w = int(patch_size)
+        elif isinstance(patch_size, (tuple, list)) and len(patch_size) >= 2:
+            patch_h, patch_w = int(patch_size[-2]), int(patch_size[-1])
+        else:
+            raise ValueError(
+                f"patch_size must be an int or 2/3-tuple, got {patch_size!r}"
+            )
         resolved_dim = (
             embed_dim
             if embed_dim is not None
@@ -1226,20 +1266,40 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
         super().__init__(
             model_name=model_name,
             embed_dim=resolved_dim,
-            patch_size=resolved_patch,
+            patch_size=patch_w,
             in_channels=resolved_in_chans,
         )
         self.backbone = encoder
+        self._patch_size_hw: Tuple[int, int] = (patch_h, patch_w)
         self.num_frames = int(getattr(encoder, "num_frames", num_frames))
 
     def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
-        """Extract spatial features from 4D ``(B, C, H, W)`` or 5D ``(B, C, T, H, W)`` input."""
+        """Extract spatial features from 4D ``(B, C, H, W)`` or 5D ``(B, C, T, H, W)`` input.
+
+        When the underlying Prithvi encoder is configured for multiple frames
+        (``num_frames > 1``), callers must supply a 5D tensor with ``T == num_frames``.
+        """
         if x.ndim == 4:
+            if self.num_frames > 1:
+                raise ValueError(
+                    f"PrithviBackboneAdapter is configured for num_frames={self.num_frames}, "
+                    f"which requires a 5D tensor of shape (B, C, {self.num_frames}, H, W); "
+                    f"got 4D tensor with shape {tuple(x.shape)}."
+                )
             x_in = x.unsqueeze(2)
             num_t = 1
         elif x.ndim == 5:
             x_in = x
             num_t = int(x.shape[2])
+            if (
+                hasattr(self.backbone, "pos_embed")
+                and self.num_frames > 0
+                and num_t != self.num_frames
+            ):
+                raise ValueError(
+                    f"PrithviBackboneAdapter is configured for num_frames={self.num_frames}, "
+                    f"got 5D tensor with T={num_t} frames (shape {tuple(x.shape)})."
+                )
         else:
             raise ValueError(
                 f"PrithviBackboneAdapter expects 4D or 5D tensor, got shape {tuple(x.shape)}"
@@ -1288,10 +1348,11 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
             out = torch.gather(patch_tokens, dim=1, index=restore_idx)
             num_prefix_tokens = 0
 
+        patch_h, patch_w = self._patch_size_hw
         if out.ndim == 3 and num_t > 1:
             bsz, num_tokens, dim = out.shape
-            h_p = max(1, height // max(1, self.patch_size))
-            w_p = max(1, width // max(1, self.patch_size))
+            h_p = max(1, height // max(1, patch_h))
+            w_p = max(1, width // max(1, patch_w))
             expected_all = num_t * h_p * w_p
             if num_tokens >= expected_all:
                 patch_tokens = out[:, num_tokens - expected_all :, :]
@@ -1304,14 +1365,22 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
             out,
             input_height=height,
             input_width=width,
-            patch_size=self.patch_size,
+            patch_size=self._patch_size_hw,
             embed_dim=self.embed_dim,
             num_prefix_tokens=num_prefix_tokens,
         )
 
 
 class UniverSatBackboneAdapter(GeoFoundationBackbone):
-    """Adapter wrapping UniverSat multi-modal encoders into ``(B, D, H', W')``."""
+    """Adapter wrapping UniverSat multi-modal encoders into ``(B, D, H', W')``.
+
+    When using the native UniverSat model (``model=None``), ``in_channels`` is
+    derived automatically from the selected ``modality`` wavelength registry
+    (for example 10 channels for ``"s2"``) and ``output_grid`` must be a
+    positive integer side length (or ``None``). Custom encoders supplied via
+    ``model=`` may additionally specify an explicit ``in_channels`` count and
+    rectangular ``(grid_h, grid_w)`` output grids.
+    """
 
     def __init__(
         self,
@@ -1320,42 +1389,95 @@ class UniverSatBackboneAdapter(GeoFoundationBackbone):
         modality: str = "s2",
         pretrained: bool = True,
         size: str = "base",
-        in_channels: int = 3,
+        in_channels: Optional[int] = None,
         embed_dim: Optional[int] = None,
         patch_size: int = 16,
         physical_patch_size: float = 40.0,
-        output_grid: Optional[int] = None,
+        output_grid: Optional[Union[int, Tuple[int, int]]] = None,
         **kwargs: Any,
     ) -> None:
         _require_torch("UniverSatBackboneAdapter")
-        if model is None:
-            from .universat import load_universat_model
+        is_native = model is None
+        self._validate_output_grid(output_grid, native=is_native)
 
-            backbone = load_universat_model(
+        if is_native:
+            from . import universat as _universat_mod
+
+            backbone = _universat_mod.load_universat_model(
                 pretrained=pretrained,
                 size=size,
                 model_name_or_path=model_name,
                 eval_mode=False,
                 **kwargs,
             )
+            wavelengths = getattr(_universat_mod, "WAVELENGTHS", None) or {}
+            if modality in wavelengths:
+                expected_channels = len(wavelengths[modality])
+                if in_channels is not None and int(in_channels) != expected_channels:
+                    raise ValueError(
+                        f"UniverSat modality '{modality}' requires {expected_channels} "
+                        f"channels, got in_channels={in_channels}."
+                    )
+                resolved_in_channels = expected_channels
+            else:
+                resolved_in_channels = (
+                    int(in_channels)
+                    if in_channels is not None
+                    else (10 if modality == "s2" else 3)
+                )
         else:
             backbone = model
+            resolved_in_channels = (
+                int(in_channels)
+                if in_channels is not None
+                else int(getattr(backbone, "in_channels", 3))
+            )
 
         resolved_dim = (
             embed_dim
             if embed_dim is not None
-            else _infer_embed_dim(backbone, in_channels=in_channels)
+            else _infer_embed_dim(backbone, in_channels=resolved_in_channels)
         )
         super().__init__(
             model_name=model_name,
             embed_dim=resolved_dim,
             patch_size=patch_size,
-            in_channels=in_channels,
+            in_channels=resolved_in_channels,
         )
         self.backbone = backbone
+        self._is_native_universat = is_native
         self.modality = modality
         self.physical_patch_size = physical_patch_size
         self.output_grid = output_grid
+
+    @staticmethod
+    def _validate_output_grid(grid: Any, native: bool) -> Optional[Tuple[int, int]]:
+        """Validate ``output_grid`` before invoking the encoder."""
+        if grid is None:
+            return None
+        if isinstance(grid, int) and not isinstance(grid, bool):
+            if grid <= 0:
+                raise ValueError(f"output_grid must be positive, got {grid!r}")
+            return (grid, grid)
+        if not native and isinstance(grid, (tuple, list)) and len(grid) == 2:
+            gh, gw = grid[0], grid[1]
+            if (
+                isinstance(gh, int)
+                and not isinstance(gh, bool)
+                and isinstance(gw, int)
+                and not isinstance(gw, bool)
+                and gh > 0
+                and gw > 0
+            ):
+                return (gh, gw)
+        if native:
+            raise ValueError(
+                "Native UniverSat requires output_grid to be a positive integer "
+                f"side length (or None), got {grid!r}."
+            )
+        raise ValueError(
+            f"output_grid must be a positive int or 2-tuple of positive ints, got {grid!r}."
+        )
 
     def extract_features(
         self, x: Union["torch.Tensor", Dict[str, "torch.Tensor"]]
@@ -1368,14 +1490,26 @@ class UniverSatBackboneAdapter(GeoFoundationBackbone):
             )
             height, width = int(first_tensor.shape[-2]), int(first_tensor.shape[-1])
         else:
+            if x.ndim == 4 and int(x.shape[1]) != self.in_channels:
+                raise ValueError(
+                    f"UniverSatBackboneAdapter(modality='{self.modality}') expects "
+                    f"{self.in_channels} input channels, got tensor with shape {tuple(x.shape)}."
+                )
+            if x.ndim == 5 and int(x.shape[2]) != self.in_channels:
+                raise ValueError(
+                    f"UniverSatBackboneAdapter(modality='{self.modality}') expects "
+                    f"{self.in_channels} input channels, got tensor with shape {tuple(x.shape)}."
+                )
             height, width = int(x.shape[-2]), int(x.shape[-1])
             batch = {self.modality: x}
 
         grid = None
+        grid_hw: Optional[Tuple[int, int]] = None
         if hasattr(self.backbone, "encode"):
             grid = self.output_grid
             if grid is None and height == width and height >= self.patch_size:
                 grid = max(1, height // self.patch_size)
+            grid_hw = self._validate_output_grid(grid, native=self._is_native_universat)
             out = self.backbone.encode(
                 batch,
                 patch_size=self.physical_patch_size,
@@ -1405,15 +1539,8 @@ class UniverSatBackboneAdapter(GeoFoundationBackbone):
 
         if isinstance(out, torch.Tensor) and out.ndim == 3:
             bsz, num_tokens, dim = out.shape
-            if grid is not None:
-                if isinstance(grid, int):
-                    gh = gw = grid
-                elif isinstance(grid, (tuple, list)) and len(grid) == 2:
-                    gh, gw = int(grid[0]), int(grid[1])
-                else:
-                    raise ValueError(
-                        f"output_grid must be an int or 2-tuple, got {grid!r}"
-                    )
+            if grid_hw is not None:
+                gh, gw = grid_hw
                 expected = gh * gw
                 if num_tokens == expected:
                     patch_tokens = out
@@ -1546,6 +1673,14 @@ _DEFAULT_LORA_TARGETS: Tuple[str, ...] = (
 )
 
 
+def _validate_lora_alpha(alpha: Optional[float], rank: int) -> float:
+    """Resolve and validate that LoRA alpha is positive and finite."""
+    resolved = float(alpha) if alpha is not None else float(rank)
+    if not math.isfinite(resolved) or resolved <= 0.0:
+        raise ValueError(f"LoRA alpha must be positive and finite, got {alpha!r}")
+    return resolved
+
+
 class LoRALinear(_ModuleBase):
     """Low-Rank Adaptation wrapper for an ``nn.Linear`` projection layer.
 
@@ -1564,10 +1699,11 @@ class LoRALinear(_ModuleBase):
         _require_torch("LoRALinear")
         if rank <= 0:
             raise ValueError(f"LoRA rank must be positive, got {rank}")
+        resolved_alpha = _validate_lora_alpha(alpha, rank)
         super().__init__()
         self.original = original
         self.rank = int(rank)
-        self.alpha = float(alpha) if alpha is not None else float(rank)
+        self.alpha = resolved_alpha
         self.in_features = int(original.in_features)
         self.out_features = int(original.out_features)
 
@@ -1613,6 +1749,7 @@ def inject_lora(
     _require_torch("inject_lora")
     if rank <= 0:
         raise ValueError(f"LoRA rank must be positive, got {rank}")
+    resolved_alpha = _validate_lora_alpha(alpha, rank)
 
     parent_map: Dict[str, "nn.Module"] = {}
     for mod_name, mod in module.named_modules():
@@ -1660,7 +1797,9 @@ def inject_lora(
         parent_mod: Any = module
         for part in parts[:-1]:
             parent_mod = getattr(parent_mod, part)
-        setattr(parent_mod, parts[-1], LoRALinear(submod, rank=rank, alpha=alpha))
+        setattr(
+            parent_mod, parts[-1], LoRALinear(submod, rank=rank, alpha=resolved_alpha)
+        )
         replaced += 1
 
     return replaced
@@ -1774,8 +1913,12 @@ class FoundationSegmenter(_ModuleBase):
         self.head_type = head_key
         self.use_lora = bool(use_lora)
         self.lora_rank = int(lora_rank)
+        if self.use_lora and self.lora_rank <= 0:
+            raise ValueError(f"LoRA rank must be positive, got {lora_rank}")
         self.lora_alpha = (
-            float(lora_alpha) if lora_alpha is not None else float(lora_rank)
+            _validate_lora_alpha(lora_alpha, self.lora_rank)
+            if self.use_lora or lora_alpha is not None
+            else float(self.lora_rank)
         )
 
         if freeze_backbone or self.use_lora:
@@ -1834,12 +1977,30 @@ class FoundationSegmenter(_ModuleBase):
             )
         return logits
 
+    def _named_lora_modules(self) -> List[Tuple[str, LoRALinear]]:
+        """Return ``(name, module)`` pairs for all registered :class:`LoRALinear` layers."""
+        return [
+            (mod_name, mod)
+            for mod_name, mod in self.named_modules()
+            if isinstance(mod, LoRALinear)
+        ]
+
+    def _lora_param_keys(self) -> List[str]:
+        """Return exact state_dict keys for ``lora_A`` and ``lora_B`` on LoRA modules."""
+        keys: List[str] = []
+        for mod_name, _mod in self._named_lora_modules():
+            prefix = f"{mod_name}." if mod_name else ""
+            keys.append(f"{prefix}lora_A")
+            keys.append(f"{prefix}lora_B")
+        return keys
+
     def lora_state_dict(self) -> Dict[str, "torch.Tensor"]:
         """Return a state dictionary containing only LoRA adapter parameters."""
+        sd = self.state_dict()
         return {
-            name: tensor.detach().cpu().clone()
-            for name, tensor in self.state_dict().items()
-            if ".lora_A" in name or ".lora_B" in name
+            name: sd[name].detach().cpu().clone()
+            for name in self._lora_param_keys()
+            if name in sd
         }
 
     def save_lora_weights(self, path: str, include_decoder: bool = True) -> str:
@@ -1854,6 +2015,9 @@ class FoundationSegmenter(_ModuleBase):
             The saved file path.
         """
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        lora_alphas = {
+            mod_name: float(mod.alpha) for mod_name, mod in self._named_lora_modules()
+        }
         payload: Dict[str, Any] = {
             "lora_state_dict": self.lora_state_dict(),
             "metadata": {
@@ -1862,6 +2026,7 @@ class FoundationSegmenter(_ModuleBase):
                 "head_type": self.head_type,
                 "lora_rank": self.lora_rank,
                 "lora_alpha": self.lora_alpha,
+                "lora_alphas": lora_alphas,
             },
         }
         if include_decoder:
@@ -1880,15 +2045,19 @@ class FoundationSegmenter(_ModuleBase):
     ) -> Dict[str, List[str]]:
         """Load LoRA adapter weights safely via ``_safe_torch_load``.
 
-        Checkpoints saved by :meth:`save_lora_weights` include ``lora_alpha`` in
-        their metadata, which is validated and restored onto the segmenter and
-        its :class:`LoRALinear` layers. Raw tensor dictionaries without metadata
-        retain the destination segmenter's configured ``lora_alpha`` scale.
+        Checkpoints saved by :meth:`save_lora_weights` include ``lora_alpha``
+        (and per-module ``lora_alphas``) in their metadata, which are validated
+        and restored only onto fully loaded :class:`LoRALinear` modules so
+        omitted layers in a partial (``strict=False``) checkpoint keep their
+        existing scale. Raw tensor dictionaries without metadata retain the
+        destination segmenter's configured ``lora_alpha`` scale.
 
-        Only LoRA adapter keys are written from ``lora_state_dict``, and all
-        tensor shapes are validated before mutating live weights. If any step
-        fails (including decoder restoration), the pre-load LoRA weights,
-        ``lora_alpha`` scale, and decoder state are restored atomically.
+        Only ``lora_A`` and ``lora_B`` parameters belonging to registered
+        :class:`LoRALinear` modules can be written from ``lora_state_dict``,
+        and all tensor shapes are validated before mutating live weights. If
+        any step fails (including decoder restoration), the pre-load LoRA
+        weights, ``lora_alpha`` scales, and decoder state are restored
+        atomically.
 
         Args:
             path: Path to a checkpoint written by :meth:`save_lora_weights` or a
@@ -1909,16 +2078,22 @@ class FoundationSegmenter(_ModuleBase):
             )
 
         saved_alpha: Optional[float] = None
+        saved_module_alphas: Dict[str, float] = {}
         if "lora_state_dict" in checkpoint:
             lora_sd = checkpoint["lora_state_dict"]
             decoder_sd = checkpoint.get("decoder_state_dict")
             metadata = checkpoint.get("metadata")
-            if isinstance(metadata, dict) and metadata.get("lora_alpha") is not None:
-                saved_alpha = float(metadata["lora_alpha"])
-                if not math.isfinite(saved_alpha) or saved_alpha <= 0.0:
-                    raise ValueError(
-                        f"Invalid saved lora_alpha value in checkpoint: {saved_alpha!r}"
+            if isinstance(metadata, dict):
+                if metadata.get("lora_alpha") is not None:
+                    saved_alpha = _validate_lora_alpha(
+                        float(metadata["lora_alpha"]), self.lora_rank
                     )
+                raw_mod_alphas = metadata.get("lora_alphas")
+                if isinstance(raw_mod_alphas, dict):
+                    for mod_name, mod_alpha in raw_mod_alphas.items():
+                        saved_module_alphas[str(mod_name)] = _validate_lora_alpha(
+                            float(mod_alpha), self.lora_rank
+                        )
         else:
             lora_sd = checkpoint
             decoder_sd = None
@@ -1929,8 +2104,10 @@ class FoundationSegmenter(_ModuleBase):
             )
 
         current_sd = self.state_dict()
-        expected_lora_keys = {k for k in current_sd if ".lora_A" in k or ".lora_B" in k}
-        missing_keys = sorted(expected_lora_keys - set(lora_sd.keys()))
+        named_lora = self._named_lora_modules()
+        expected_lora_keys = set(self._lora_param_keys())
+        missing_lora_keys = sorted(expected_lora_keys - set(lora_sd.keys()))
+        missing_keys = list(missing_lora_keys)
         unexpected_keys = sorted(set(lora_sd.keys()) - expected_lora_keys)
 
         if strict and (missing_keys or unexpected_keys):
@@ -1941,6 +2118,7 @@ class FoundationSegmenter(_ModuleBase):
 
         # Validate tensor types and exact shapes before modifying any live weights
         matched_keys = sorted(expected_lora_keys & set(lora_sd.keys()))
+        matched_set = set(matched_keys)
         for key in matched_keys:
             tensor = lora_sd[key]
             if not isinstance(tensor, torch.Tensor):
@@ -1953,11 +2131,29 @@ class FoundationSegmenter(_ModuleBase):
                     f"{tuple(tensor.shape)}, model expects {tuple(current_sd[key].shape)}."
                 )
 
+        # Determine per-module alpha updates before mutating state
+        module_alpha_updates: List[Tuple[LoRALinear, float]] = []
+        for mod_name, mod in named_lora:
+            prefix = f"{mod_name}." if mod_name else ""
+            has_a = f"{prefix}lora_A" in matched_set
+            has_b = f"{prefix}lora_B" in matched_set
+            target_alpha = saved_module_alphas.get(mod_name, saved_alpha)
+            if target_alpha is None:
+                continue
+            if has_a and has_b:
+                module_alpha_updates.append((mod, target_alpha))
+            elif has_a or has_b:
+                if target_alpha != mod.alpha:
+                    raise RuntimeError(
+                        f"Partial LoRA checkpoint supplies only one factor for "
+                        f"'{mod_name}' with mismatched lora_alpha "
+                        f"({target_alpha} vs {mod.alpha})."
+                    )
+
         # Snapshot current state so failures leave the segmenter completely unchanged
         lora_backup = {k: current_sd[k].detach().clone() for k in matched_keys}
         prev_alpha = self.lora_alpha
-        lora_modules = [m for m in self.modules() if isinstance(m, LoRALinear)]
-        prev_module_alphas = [(m, m.alpha) for m in lora_modules]
+        prev_module_alphas = [(mod, mod.alpha) for _name, mod in named_lora]
         decoder_backup = (
             {k: v.detach().clone() for k, v in self.decoder.state_dict().items()}
             if decoder_sd is not None
@@ -1974,10 +2170,10 @@ class FoundationSegmenter(_ModuleBase):
                         )
                     )
 
-            if saved_alpha is not None:
+            for mod, new_alpha in module_alpha_updates:
+                mod.alpha = new_alpha
+            if saved_alpha is not None and not missing_lora_keys:
                 self.lora_alpha = saved_alpha
-                for mod in lora_modules:
-                    mod.alpha = saved_alpha
 
             if decoder_sd is not None:
                 dec_result = self.decoder.load_state_dict(decoder_sd, strict=strict)

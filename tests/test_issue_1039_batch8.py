@@ -1146,15 +1146,19 @@ class TestBatch8ReviewFixes(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 seg2.load_lora_weights(r1_path, strict=True)
 
-            # 4) Failed decoder load rolls back LoRA weights and lora_alpha atomically
+            # 4) Failed decoder load rolls back LoRA weights, lora_alpha, and decoder state
             pre_lora = {k: v.clone() for k, v in seg2.lora_state_dict().items()}
             pre_alpha = seg2.lora_alpha
+            pre_decoder = {k: v.clone() for k, v in seg2.decoder.state_dict().items()}
             bad_dec = torch.load(ckpt, weights_only=True)
             for k in bad_dec["lora_state_dict"]:
                 bad_dec["lora_state_dict"][k] = torch.full_like(
                     bad_dec["lora_state_dict"][k], 9.0
                 )
             bad_dec["metadata"]["lora_alpha"] = 16.0
+            bad_dec["decoder_state_dict"]["bias"] = torch.full_like(
+                pre_decoder["bias"], 42.0
+            )
             bad_dec["decoder_state_dict"]["weight"] = torch.zeros(7, 32, 1, 1)
             bad_dec_path = os.path.join(tmpdir, "bad_dec.pt")
             torch.save(bad_dec, bad_dec_path)
@@ -1164,6 +1168,11 @@ class TestBatch8ReviewFixes(unittest.TestCase):
             self.assertEqual(seg2.lora_alpha, pre_alpha)
             for k, orig_val in pre_lora.items():
                 self.assertTrue(torch.equal(seg2.lora_state_dict()[k], orig_val))
+            for k, orig_val in pre_decoder.items():
+                self.assertTrue(
+                    torch.equal(seg2.decoder.state_dict()[k], orig_val),
+                    f"Decoder tensor '{k}' was not rolled back",
+                )
 
     def test_geo_embedding_index_review_fixes(self):
         from rasterio.transform import Affine
@@ -1338,6 +1347,192 @@ class TestBatch8ReviewFixes(unittest.TestCase):
         )
         self.assertEqual(meta["crs"], "EPSG:4326")
         self.assertEqual(meta["bounds"], tuple(b2))
+
+    def test_round2_review_fixes(self):
+        from geoai.change_detection import embedding_change_detection
+        from geoai.foundation_models import (
+            DINOv3BackboneAdapter,
+            FoundationSegmenter,
+            LoRALinear,
+            PrithviBackboneAdapter,
+            TimmBackboneAdapter,
+            UniverSatBackboneAdapter,
+            inject_lora,
+        )
+
+        # 1) Constant L1=100.0 stays unchanged under float32 scalar promotion
+        c1 = np.zeros((1, 4, 4), dtype=np.float32)
+        c2 = np.full((1, 4, 4), 100.0, dtype=np.float32)
+        res_const = embedding_change_detection(c1, c2, metric="l1")
+        self.assertGreater(np.float32(res_const["threshold"]), np.float32(100.0))
+        self.assertEqual(int(res_const["binary_mask"].sum()), 0)
+
+        # 2) DINOv3 explicit weights_path never substitutes other weights or falls back
+        with self.assertRaises(FileNotFoundError):
+            DINOv3BackboneAdapter(
+                model_name="dinov3_vitl16",
+                weights_path="/nonexistent/path/dinov3_custom.pth",
+            )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_ckpt = os.path.join(tmpdir, "bad.pth")
+            with open(bad_ckpt, "wb") as f:
+                f.write(b"not a checkpoint")
+            with patch(
+                "geoai.dinov3_finetune.DINOv3Segmenter._load_backbone",
+                side_effect=RuntimeError("corrupt checkpoint"),
+            ):
+                with patch("timm.create_model") as mock_timm:
+                    with self.assertRaises(RuntimeError):
+                        DINOv3BackboneAdapter(
+                            model_name="dinov3_vitl16", weights_path=bad_ckpt
+                        )
+                    mock_timm.assert_not_called()
+
+        # 3) DINOv3 pretrained=False does not invoke remote torch.hub.load when timm fails
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DINOV3_LOCATION", None)
+            with patch("timm.create_model", side_effect=RuntimeError("unknown model")):
+                with patch("torch.hub.load") as mock_hub:
+                    with self.assertRaises(RuntimeError):
+                        DINOv3BackboneAdapter(
+                            model_name="dinov3_vitl16", pretrained=False
+                        )
+                    mock_hub.assert_not_called()
+
+        # 4) Prithvi multi-frame validation and non-square patch_size=(1, 8, 16)
+        class _NonSquarePrithviEncoder(nn.Module):
+            def __init__(self, num_frames=2):
+                super().__init__()
+                self.in_chans = 6
+                self.embed_dim = 8
+                self.patch_size = (1, 8, 16)
+                self.num_frames = num_frames
+                self.register_buffer(
+                    "pos_embed", torch.zeros(1, num_frames * 4 * 2 + 1, 8)
+                )
+                self.proj = nn.Conv3d(6, 8, kernel_size=(1, 8, 16), stride=(1, 8, 16))
+
+            def forward(self, x, mask_ratio=0.0):
+                tokens = self.proj(x).flatten(2).transpose(1, 2)
+                cls_tok = torch.zeros(x.shape[0], 1, self.embed_dim, device=x.device)
+                return torch.cat([cls_tok, tokens], dim=1), None, None
+
+        prithvi_2f = PrithviBackboneAdapter(
+            model=_NonSquarePrithviEncoder(num_frames=2)
+        )
+        with self.assertRaises(ValueError):
+            prithvi_2f.extract_features(torch.zeros(1, 6, 32, 32))
+        out_2f = prithvi_2f.extract_features(torch.zeros(1, 6, 2, 32, 32))
+        self.assertEqual(tuple(out_2f.shape), (1, 8, 4, 2))
+
+        prithvi_1f = PrithviBackboneAdapter(
+            model=_NonSquarePrithviEncoder(num_frames=1)
+        )
+        out_1f = prithvi_1f.extract_features(torch.zeros(1, 6, 32, 32))
+        self.assertEqual(tuple(out_1f.shape), (1, 8, 4, 2))
+
+        # 5) UniverSat native modality channel inference and output_grid validation
+        class _FakeNativeUniverSat(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_dim = 12
+
+            def encode(self, batch, patch_size=40.0, output_grid=None):
+                x = next(iter(batch.values()))
+                return torch.zeros(x.shape[0], (output_grid or 2) ** 2, 12), {}
+
+        fake_native = _FakeNativeUniverSat()
+        with patch("geoai.universat.load_universat_model", return_value=fake_native):
+            with patch(
+                "geoai.universat.WAVELENGTHS",
+                {
+                    "s2": [
+                        0.49,
+                        0.56,
+                        0.665,
+                        0.705,
+                        0.74,
+                        0.783,
+                        0.842,
+                        0.865,
+                        1.61,
+                        2.19,
+                    ]
+                },
+            ):
+                usat = UniverSatBackboneAdapter(modality="s2", pretrained=False)
+                self.assertEqual(usat.in_channels, 10)
+                with self.assertRaises(ValueError):
+                    usat.extract_features(torch.zeros(1, 3, 32, 32))
+                out_usat = usat.extract_features(torch.zeros(1, 10, 32, 32))
+                self.assertEqual(tuple(out_usat.shape), (1, 12, 2, 2))
+
+                with self.assertRaises(ValueError):
+                    UniverSatBackboneAdapter(
+                        modality="s2", in_channels=3, pretrained=False
+                    )
+                with self.assertRaises(ValueError):
+                    UniverSatBackboneAdapter(
+                        modality="s2", output_grid=(2, 4), pretrained=False
+                    )
+
+        # 6) Consistent alpha validation, exact LoRA allowlist, and partial checkpoint alpha
+        with self.assertRaises(ValueError):
+            LoRALinear(nn.Linear(8, 8), rank=2, alpha=0.0)
+        with self.assertRaises(ValueError):
+            inject_lora(nn.Sequential(nn.Linear(8, 8)), rank=2, alpha=0.0)
+        with self.assertRaises(ValueError):
+            FoundationSegmenter(
+                backbone=TimmBackboneAdapter(
+                    model_name="dummy", model=_DummyConvLinearBackbone()
+                ),
+                num_classes=2,
+                use_lora=True,
+                lora_rank=2,
+                lora_alpha=0.0,
+            )
+
+        # Custom buffer named lora_A_stats is excluded from LoRA checkpoint allowlist
+        raw_buf = _DummyConvLinearBackbone(in_channels=3, embed_dim=32, patch_size=8)
+        raw_buf.register_buffer("lora_A_stats", torch.ones(4, 4))
+        seg_buf = FoundationSegmenter(
+            backbone=TimmBackboneAdapter(model_name="dummy", model=raw_buf),
+            num_classes=2,
+            head_type="linear",
+            use_lora=True,
+            lora_rank=4,
+            lora_alpha=4.0,
+        )
+        self.assertNotIn("backbone.backbone.lora_A_stats", seg_buf.lora_state_dict())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            buf_ckpt = os.path.join(tmpdir, "buf_attack.pt")
+            sd_attack = seg_buf.lora_state_dict()
+            sd_attack["backbone.backbone.lora_A_stats"] = torch.zeros(4, 4)
+            torch.save(
+                {"lora_state_dict": sd_attack, "metadata": {"lora_alpha": 4.0}},
+                buf_ckpt,
+            )
+            with self.assertRaises(RuntimeError):
+                seg_buf.load_lora_weights(buf_ckpt, strict=True)
+            info = seg_buf.load_lora_weights(buf_ckpt, strict=False)
+            self.assertIn("backbone.backbone.lora_A_stats", info["unexpected_keys"])
+            self.assertTrue(torch.equal(raw_buf.lora_A_stats, torch.ones(4, 4)))
+
+            # Partial checkpoint (strict=False) updates alpha ONLY on fully loaded layer
+            partial_sd = {
+                k: torch.full_like(v, 0.5)
+                for k, v in seg_buf.lora_state_dict().items()
+                if ".qkv." in k
+            }
+            partial_ckpt = os.path.join(tmpdir, "partial.pt")
+            torch.save(
+                {"lora_state_dict": partial_sd, "metadata": {"lora_alpha": 8.0}},
+                partial_ckpt,
+            )
+            seg_buf.load_lora_weights(partial_ckpt, strict=False)
+            self.assertEqual(seg_buf.backbone.backbone.qkv.alpha, 8.0)
+            self.assertEqual(seg_buf.backbone.backbone.proj.alpha, 4.0)
+            self.assertEqual(seg_buf.lora_alpha, 4.0)
 
 
 if __name__ == "__main__":
