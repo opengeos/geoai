@@ -18,6 +18,7 @@ __all__ = [
     "create_geo_sampler",
     "create_geo_dataloader",
     "create_geo_dataloaders",
+    "create_spatial_splits",
     "create_torchgeo_segmentation_dataloaders",
     "geo_sample_to_tuple",
     "predict_torchgeo_segmentation_batch",
@@ -82,6 +83,242 @@ def _to_units(units: Any) -> Any:
     if value in {"crs", "map", "meters", "metres"}:
         return Units.CRS
     raise ValueError("units must be 'pixels' or 'crs'")
+
+
+def _coerce_roi(roi: Any) -> Any:
+    """Convert a 4-tuple ``(minx, miny, maxx, maxy)`` ROI for TorchGeo samplers."""
+    if roi is None:
+        return None
+    if isinstance(roi, (tuple, list)) and len(roi) == 4:
+        minx, miny, maxx, maxy = (float(v) for v in roi)
+        try:
+            from shapely.geometry import box
+
+            return box(minx, miny, maxx, maxy)
+        except ImportError:
+            pass
+        try:
+            from torchgeo.datasets import BoundingBox
+
+            return BoundingBox(minx, maxx, miny, maxy, 0, float("inf"))
+        except ImportError:
+            return roi
+    return roi
+
+
+def _extract_spatial_bounds(source: Any) -> Tuple[float, float, float, float]:
+    """Extract ``(minx, miny, maxx, maxy)`` from a GeoTIFF, dataset, geometry, or bbox."""
+    import os
+
+    if isinstance(source, (str, os.PathLike)):
+        import rasterio
+
+        with rasterio.open(source) as src:
+            b = src.bounds
+            return (float(b.left), float(b.bottom), float(b.right), float(b.top))
+
+    if isinstance(source, (tuple, list)) and len(source) == 4:
+        return (float(source[0]), float(source[1]), float(source[2]), float(source[3]))
+
+    # rasterio BoundingBox
+    if all(hasattr(source, k) for k in ("left", "bottom", "right", "top")):
+        return (
+            float(source.left),
+            float(source.bottom),
+            float(source.right),
+            float(source.top),
+        )
+
+    # TorchGeo BoundingBox
+    if all(hasattr(source, k) for k in ("minx", "miny", "maxx", "maxy")):
+        return (
+            float(source.minx),
+            float(source.miny),
+            float(source.maxx),
+            float(source.maxy),
+        )
+
+    # Object with .bounds (TorchGeo GeoDataset or Shapely geometry)
+    if hasattr(source, "bounds"):
+        b = source.bounds
+        if b is not source:
+            return _extract_spatial_bounds(b)
+
+    raise ValueError(
+        "Unsupported source for create_spatial_splits: expected a GeoTIFF path, "
+        "(minx, miny, maxx, maxy) tuple, rasterio/TorchGeo BoundingBox, Shapely "
+        "geometry, or TorchGeo GeoDataset."
+    )
+
+
+def create_spatial_splits(
+    source: Any,
+    split_ratios: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+    axis: str = "x",
+    buffer_distance: float = 0.0,
+    roi_format: str = "tuple",
+) -> Dict[str, Any]:
+    """Compute non-overlapping spatial train/val/test ROIs with an optional buffer halo.
+
+    Computes disjoint bounding-box Regions of Interest (ROIs) directly from a
+    GeoTIFF raster, a TorchGeo ``GeoDataset``, a Shapely geometry, or explicit
+    ``(minx, miny, maxx, maxy)`` bounds. Adjacent splits are separated by
+    ``buffer_distance`` in CRS units to prevent spatial leakage between
+    training, validation, and test patches.
+
+    Args:
+        source: Path to a GeoTIFF raster, a TorchGeo ``GeoDataset`` instance,
+            a Shapely geometry, a ``BoundingBox``, or a 4-tuple
+            ``(minx, miny, maxx, maxy)``.
+        split_ratios: Tuple of ``(train, val, test)`` fractions. Must contain
+            three non-negative numbers with a positive sum (normalized if
+            needed, or summing to 1.0). Set ``test=0.0`` for a 2-way split.
+            Defaults to ``(0.7, 0.15, 0.15)``.
+        axis: Spatial partitioning layout: ``"x"`` (west-to-east strips),
+            ``"y"`` (south-to-north strips), or ``"quadrant"`` (west band for
+            train, east band split into south for val and north for test).
+            Defaults to ``"x"``.
+        buffer_distance: Exclusion halo width in CRS units between adjacent
+            split ROIs. Must be >= 0. Defaults to ``0.0``.
+        roi_format: Output format for each ROI: ``"tuple"`` returns
+            ``(minx, miny, maxx, maxy)`` tuples, ``"polygon"`` returns Shapely
+            ``Polygon`` objects, and ``"torchgeo"`` returns Shapely polygons
+            (TorchGeo >= 0.7) or ``BoundingBox`` objects. Defaults to
+            ``"tuple"``.
+
+    Returns:
+        dict: Dictionary containing:
+            - ``"train_roi"``: Train ROI (or ``None`` if train ratio is 0).
+            - ``"val_roi"``: Validation ROI (or ``None`` if val ratio is 0).
+            - ``"test_roi"``: Test ROI (or ``None`` if test ratio is 0).
+            - ``"bounds"``: Full source bounds ``(minx, miny, maxx, maxy)``.
+            - ``"buffer_distance"``: Exclusion buffer distance used.
+            - ``"axis"``: Layout axis used.
+            - ``"split_ratios"``: Normalized ``(train, val, test)`` ratios.
+
+    Raises:
+        ValueError: If ``split_ratios``, ``axis``, ``buffer_distance``, or
+            ``roi_format`` are invalid, or if ``buffer_distance`` leaves no
+            positive extent for the splits.
+    """
+    if len(split_ratios) != 3:
+        raise ValueError(
+            f"split_ratios must have 3 elements (train, val, test), got {len(split_ratios)}"
+        )
+    if any(r < 0 for r in split_ratios):
+        raise ValueError("split_ratios values must be non-negative")
+    total_ratio = float(sum(split_ratios))
+    if total_ratio <= 0:
+        raise ValueError("split_ratios must have a positive sum")
+    r_train, r_val, r_test = (float(r) / total_ratio for r in split_ratios)
+
+    if buffer_distance < 0:
+        raise ValueError(f"buffer_distance must be >= 0, got {buffer_distance}")
+
+    axis_norm = axis.lower()
+    if axis_norm not in {"x", "y", "quadrant"}:
+        raise ValueError(f"axis must be 'x', 'y', or 'quadrant', got {axis!r}")
+
+    if roi_format not in {"tuple", "polygon", "torchgeo"}:
+        raise ValueError(
+            f"roi_format must be 'tuple', 'polygon', or 'torchgeo', got {roi_format!r}"
+        )
+
+    minx, miny, maxx, maxy = _extract_spatial_bounds(source)
+    width = maxx - minx
+    height = maxy - miny
+    if width <= 0 or height <= 0:
+        raise ValueError(
+            f"Source bounds must have positive width and height, got {(minx, miny, maxx, maxy)}"
+        )
+
+    raw_rois: Dict[str, Optional[Tuple[float, float, float, float]]] = {
+        "train": None,
+        "val": None,
+        "test": None,
+    }
+
+    if axis_norm in {"x", "y"}:
+        active = [
+            (name, ratio)
+            for name, ratio in (("train", r_train), ("val", r_val), ("test", r_test))
+            if ratio > 0
+        ]
+        n_gaps = max(0, len(active) - 1)
+        span = width if axis_norm == "x" else height
+        usable = span - n_gaps * buffer_distance
+        if usable <= 0:
+            raise ValueError(
+                f"buffer_distance={buffer_distance} is too large for extent span {span}"
+            )
+        cursor = minx if axis_norm == "x" else miny
+        for idx, (name, ratio) in enumerate(active):
+            seg = usable * ratio
+            end = (
+                (maxx if axis_norm == "x" else maxy)
+                if idx == len(active) - 1
+                else cursor + seg
+            )
+            if axis_norm == "x":
+                raw_rois[name] = (cursor, miny, end, maxy)
+            else:
+                raw_rois[name] = (minx, cursor, maxx, end)
+            cursor = end + buffer_distance
+    else:
+        # Quadrant layout: train on West, val/test split South/North on East
+        has_east = (r_val + r_test) > 0
+        has_west = r_train > 0
+        usable_w = width - (buffer_distance if (has_west and has_east) else 0.0)
+        if usable_w <= 0:
+            raise ValueError(
+                f"buffer_distance={buffer_distance} is too large for width {width}"
+            )
+        if has_west:
+            train_maxx = minx + usable_w * r_train if has_east else maxx
+            raw_rois["train"] = (minx, miny, train_maxx, maxy)
+            east_minx = train_maxx + buffer_distance
+        else:
+            east_minx = minx
+
+        if has_east:
+            if r_val > 0 and r_test > 0:
+                usable_h = height - buffer_distance
+                if usable_h <= 0:
+                    raise ValueError(
+                        f"buffer_distance={buffer_distance} is too large for height {height}"
+                    )
+                val_frac = r_val / (r_val + r_test)
+                val_maxy = miny + usable_h * val_frac
+                raw_rois["val"] = (east_minx, miny, maxx, val_maxy)
+                raw_rois["test"] = (east_minx, val_maxy + buffer_distance, maxx, maxy)
+            elif r_val > 0:
+                raw_rois["val"] = (east_minx, miny, maxx, maxy)
+            elif r_test > 0:
+                raw_rois["test"] = (east_minx, miny, maxx, maxy)
+
+    def _format_roi(
+        bbox: Optional[Tuple[float, float, float, float]],
+    ) -> Any:
+        if bbox is None:
+            return None
+        if roi_format == "tuple":
+            return bbox
+        if roi_format == "polygon":
+            from shapely.geometry import box
+
+            return box(*bbox)
+        # roi_format == "torchgeo"
+        return _coerce_roi(bbox)
+
+    return {
+        "train_roi": _format_roi(raw_rois["train"]),
+        "val_roi": _format_roi(raw_rois["val"]),
+        "test_roi": _format_roi(raw_rois["test"]),
+        "bounds": (minx, miny, maxx, maxy),
+        "buffer_distance": float(buffer_distance),
+        "axis": axis_norm,
+        "split_ratios": (r_train, r_val, r_test),
+    }
 
 
 _CACHED_RASTER_DATASET_CLS: Any = None
@@ -280,6 +517,7 @@ def create_geo_sampler(
 
     sampler_name = sampler.lower()
     units_value = _to_units(units)
+    roi = _coerce_roi(roi)
 
     if sampler_name in {"random", "random_geo", "randomgeosampler"}:
         sampler_kwargs = {
