@@ -1000,6 +1000,11 @@ def test_update_checker_https_validation_tag_fallback_timeout_and_cancel(
         ],
     }
     monkeypatch.setattr(
+        update_checker,
+        "_fetch_release_info_by_tag",
+        lambda tag, timeout=15, cancel_event=None: None,
+    )
+    monkeypatch.setattr(
         update_checker, "_fetch_latest_release_info", lambda timeout=15: fake_release
     )
     urls = update_checker._get_archive_urls("1.9.2")

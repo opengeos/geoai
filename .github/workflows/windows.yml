@@ -46,6 +46,7 @@ jobs:
                   .venv\Scripts\geoai --help
 
             - name: Run lightweight tests
-              run: |
-                  .venv\Scripts\python -m pytest tests/test_lazy_import.py tests/test_cli.py tests/test_pipeline.py -q
-                  .venv\Scripts\python -m pytest qgis_plugin/tests/test_pyqt6_imports.py qgis_plugin/tests/test_venv_manager.py qgis_plugin/tests/test_dependency_resolver.py qgis_plugin/tests/test_diagnostics.py qgis_plugin/tests/test_deepforest_panel.py qgis_plugin/tests/test_inference_range.py qgis_plugin/tests/test_lazy_torch.py qgis_plugin/tests/test_plugin_menu.py qgis_plugin/tests/test_processing_monitor.py -q
+              run: .venv\Scripts\python -m pytest tests/test_lazy_import.py tests/test_cli.py tests/test_pipeline.py -q
+
+            - name: Run QGIS plugin lightweight tests
+              run: .venv\Scripts\python -m pytest qgis_plugin/tests/test_pyqt6_imports.py qgis_plugin/tests/test_venv_manager.py qgis_plugin/tests/test_dependency_resolver.py qgis_plugin/tests/test_diagnostics.py qgis_plugin/tests/test_deepforest_panel.py qgis_plugin/tests/test_inference_range.py qgis_plugin/tests/test_lazy_torch.py qgis_plugin/tests/test_plugin_menu.py qgis_plugin/tests/test_processing_monitor.py -q

@@ -3,6 +3,7 @@
 """Tests for `geoai.download` module."""
 
 import os
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -31,19 +32,19 @@ class TestDownloadModule(unittest.TestCase):
                 f"Function {func_name} not found in download module",
             )
 
-    @patch("geoai.download.requests.get")
-    def test_download_function_with_mock(self, mock_get):
-        """Test download functions with mocked requests."""
-        # Mock a successful response
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"collections": []}
-        mock_get.return_value = mock_response
+    @patch("geoai.download.Client.open")
+    def test_download_function_with_mock(self, mock_client_open):
+        """Test pc_collection_list with a mocked STAC client."""
+        mock_catalog = MagicMock()
+        mock_catalog.get_collections.return_value = []
+        mock_client_open.return_value = mock_catalog
 
-        # Test that pc_collection_list exists and can be called
         self.assertTrue(hasattr(download, "pc_collection_list"))
         result = download.pc_collection_list()
+        mock_client_open.assert_called_once()
+        mock_catalog.get_collections.assert_called_once()
         self.assertIsNotNone(result)
+        self.assertEqual(len(result), 0)
 
     def test_download_naip_signature(self):
         """Test that download_naip function has expected signature."""
@@ -103,22 +104,31 @@ class TestDownloadModule(unittest.TestCase):
                 f"{func_name} is not callable",
             )
 
-    @patch("geoai.download.requests.get")
-    def test_pc_collection_list_returns_result(self, mock_get):
-        """Test that pc_collection_list parses response correctly."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "collections": [
-                {"id": "sentinel-2-l2a", "title": "Sentinel-2 L2A"},
-                {"id": "landsat-c2-l2", "title": "Landsat C2 L2"},
-            ]
-        }
-        mock_get.return_value = mock_response
+    @patch("geoai.download.Client.open")
+    def test_pc_collection_list_returns_result(self, mock_client_open):
+        """Test that pc_collection_list parses fixture collections offline."""
+        mock_catalog = MagicMock()
+        mock_catalog.get_collections.return_value = [
+            types.SimpleNamespace(
+                id="sentinel-2-l2a",
+                title="Sentinel-2 L2A",
+                description="Sentinel-2 Level-2A surface reflectance",
+            ),
+            types.SimpleNamespace(
+                id="landsat-c2-l2",
+                title="Landsat C2 L2",
+                description="Landsat Collection 2 Level-2 science products",
+            ),
+        ]
+        mock_client_open.return_value = mock_catalog
 
         self.assertTrue(hasattr(download, "pc_collection_list"))
         result = download.pc_collection_list()
+        mock_client_open.assert_called_once()
+        mock_catalog.get_collections.assert_called_once()
         self.assertIsNotNone(result)
+        self.assertEqual(list(result["id"]), ["landsat-c2-l2", "sentinel-2-l2a"])
+        self.assertEqual(list(result["title"]), ["Landsat C2 L2", "Sentinel-2 L2A"])
 
 
 class TestDownloadFileUnzip(unittest.TestCase):

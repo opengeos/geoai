@@ -29,6 +29,7 @@ _PROTO_STDOUT = sys.stdout
 _STATE = {
     "model": None,
     "model_name": None,
+    "device": None,
 }
 
 
@@ -81,6 +82,35 @@ def _detect_accelerator() -> str:
     return "cpu"
 
 
+def _resolve_accelerator(device: str | None = None) -> str:
+    """Resolve the PyTorch Lightning accelerator for an explicit or auto device."""
+    normalized = device.strip().lower() if isinstance(device, str) else ""
+    if not normalized or normalized == "auto":
+        return _detect_accelerator()
+    if normalized == "cpu":
+        return "cpu"
+    if normalized in ("cuda", "gpu") or normalized.startswith("cuda:"):
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return "gpu"
+        except Exception:
+            pass
+        return "cpu"
+    if normalized == "mps":
+        try:
+            import torch
+
+            mps = getattr(torch.backends, "mps", None)
+            if mps is not None and mps.is_available():
+                return "mps"
+        except Exception:
+            pass
+        return "cpu"
+    return _detect_accelerator()
+
+
 def _configure_process_env(accelerator: str | None = None) -> None:
     # Prevent PyTorch Lightning distributed process spawning.
     os.environ["WORLD_SIZE"] = "1"
@@ -90,7 +120,9 @@ def _configure_process_env(accelerator: str | None = None) -> None:
     os.environ["MASTER_PORT"] = "12355"
     os.environ["PL_TORCH_DISTRIBUTED_BACKEND"] = "gloo"
     os.environ["PL_TRAINER_STRATEGY"] = "auto"
-    os.environ["PL_ACCELERATOR"] = accelerator or _detect_accelerator()
+    os.environ["PL_ACCELERATOR"] = accelerator or _resolve_accelerator(
+        _STATE.get("device")
+    )
 
 
 def _get_model():
@@ -143,13 +175,19 @@ def _serialize_predictions(result) -> dict:
 
 
 def _handle_init(req: dict) -> Any:
-    _configure_process_env()
+    device = req.get("device")
+    accelerator = _resolve_accelerator(device)
+    _configure_process_env(accelerator=accelerator)
 
     try:
         import torch
 
         torch.set_float32_matmul_precision("medium")
-        if torch.cuda.is_available() and "CUDA_VISIBLE_DEVICES" not in os.environ:
+        if (
+            accelerator == "gpu"
+            and torch.cuda.is_available()
+            and "CUDA_VISIBLE_DEVICES" not in os.environ
+        ):
             os.environ["CUDA_VISIBLE_DEVICES"] = "0"
     except Exception:
         pass
@@ -159,7 +197,6 @@ def _handle_init(req: dict) -> Any:
 
     model_name = str(req.get("model_name") or "weecology/deepforest-tree")
     revision = str(req.get("revision") or "main")
-    device = req.get("device")
 
     model = _run_quiet_stdout(main.deepforest)
     _run_quiet_stdout(model.load_model, model_name=model_name, revision=revision)
@@ -190,6 +227,7 @@ def _handle_init(req: dict) -> Any:
 
     _STATE["model"] = model
     _STATE["model_name"] = model_name
+    _STATE["device"] = device
     return {"status": "ready", "model_name": model_name}
 
 
@@ -390,8 +428,13 @@ def _predict_tile_with_oom_retry(
 
 
 def _handle_predict(req: dict) -> Any:
+    requested_device = (
+        req.get("device") if req.get("device") is not None else _STATE.get("device")
+    )
+    accelerator = _resolve_accelerator(requested_device)
     _configure_process_env()
-    accelerator = _detect_accelerator()
+    if req.get("device") is not None:
+        os.environ["PL_ACCELERATOR"] = accelerator
     model = _get_model()
 
     image_path = req["image_path"]
@@ -473,6 +516,7 @@ def _cleanup() -> None:
             pass
     _STATE["model"] = None
     _STATE["model_name"] = None
+    _STATE["device"] = None
 
 
 def _dispatch(req: dict) -> Any:

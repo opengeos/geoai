@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib
 import importlib.util
 import io
@@ -294,6 +293,20 @@ def test_workflows_pin_third_party_actions_and_enable_uv_cache():
     )
     assert "pytest tests" not in docs_build
 
+    windows_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "windows.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    win_pytest_steps = [
+        step
+        for step in windows_wf["jobs"]["test-windows"]["steps"]
+        if isinstance(step.get("run"), str) and "-m pytest" in step["run"]
+    ]
+    assert len(win_pytest_steps) == 2
+    for step in win_pytest_steps:
+        assert len([ln for ln in step["run"].splitlines() if "-m pytest" in ln]) == 1
+
 
 # ===========================================================================
 # 3. geoai/utils/models.py, geoai/universat.py, geoai/moondream.py
@@ -345,12 +358,23 @@ def test_universat_setup_verifies_commit_appends_sys_path_and_no_dynamo_mutation
     with pytest.raises(RuntimeError, match="expected pinned commit"):
         universat._setup()
 
-    # 2) Matching cached HEAD appends paths (not index 0) and does not mutate torch._dynamo.
+    # 2) Matching cached HEAD loads explicitly from UNIVERSAT_CACHE_DIR / cache_src
+    # even when a competing hubconf.py / modality_registry.py sits at sys.path[0],
+    # preserves sys.path[0], does not pollute sys.modules["hubconf"], and does not
+    # mutate torch._dynamo.
     (cache_dir / "hubconf.py").write_text(
-        "class UniverSat:\n    pass\n", encoding="utf-8"
+        "class UniverSat:\n    marker = 'pinned-checkout'\n", encoding="utf-8"
     )
     (src_dir / "modality_registry.py").write_text(
         "WAVELENGTHS = {'s2': [0.5]}\n", encoding="utf-8"
+    )
+    stray_dir = tmp_path / "stray_cwd"
+    stray_dir.mkdir()
+    (stray_dir / "hubconf.py").write_text(
+        "# competing module without UniverSat\nWRONG = True\n", encoding="utf-8"
+    )
+    (stray_dir / "modality_registry.py").write_text(
+        "WAVELENGTHS = {'wrong': [999.0]}\n", encoding="utf-8"
     )
     monkeypatch.setattr(
         universat.subprocess,
@@ -359,10 +383,25 @@ def test_universat_setup_verifies_commit_appends_sys_path_and_no_dynamo_mutation
             cmd, 0, stdout=f"{universat.UNIVERSAT_PINNED_COMMIT}\n", stderr=""
         ),
     )
+
+    tracked_modules = (
+        "hubconf",
+        "modality_registry",
+        universat._UNIVERSAT_HUBCONF_MODULE,
+        universat._UNIVERSAT_MODALITY_MODULE,
+    )
+    sentinel = object()
+    saved_modules = {name: sys.modules.get(name, sentinel) for name in tracked_modules}
+    saved_globals = {
+        "UniverSat": universat.UniverSat,
+        "hubconf": universat.hubconf,
+        "WAVELENGTHS": universat.WAVELENGTHS,
+        "_repo_ready": universat._repo_ready,
+    }
     orig_path = list(sys.path)
-    monkeypatch.setattr(sys, "path", list(orig_path))
-    monkeypatch.delitem(sys.modules, "hubconf", raising=False)
-    monkeypatch.delitem(sys.modules, "modality_registry", raising=False)
+    monkeypatch.setattr(sys, "path", [str(stray_dir)] + list(orig_path))
+    for name in tracked_modules:
+        sys.modules.pop(name, None)
 
     import torch._dynamo
 
@@ -370,12 +409,24 @@ def test_universat_setup_verifies_commit_appends_sys_path_and_no_dynamo_mutation
     try:
         torch._dynamo.config.disable = False
         universat._setup()
-        assert sys.path[0] != str(cache_dir)
+        assert universat.UniverSat.marker == "pinned-checkout"
+        assert universat.WAVELENGTHS == {"s2": [0.5]}
+        assert "hubconf" not in sys.modules
+        assert "modality_registry" not in sys.modules
+        assert sys.path[0] == str(stray_dir)
         assert sys.path[-2:] == [str(cache_dir), str(src_dir)]
         assert torch._dynamo.config.disable is False
     finally:
         torch._dynamo.config.disable = orig_disable
-        monkeypatch.setattr(universat, "_repo_ready", False)
+        for name, prev in saved_modules.items():
+            if prev is sentinel:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
+        universat.UniverSat = saved_globals["UniverSat"]
+        universat.hubconf = saved_globals["hubconf"]
+        universat.WAVELENGTHS = saved_globals["WAVELENGTHS"]
+        universat._repo_ready = saved_globals["_repo_ready"]
 
 
 def test_moondream_no_import_verbosity_mutation_and_custom_repo_trust_opt_in():
@@ -420,6 +471,106 @@ def test_moondream_no_import_verbosity_mutation_and_custom_repo_trust_opt_in():
             fake_auto_model.from_pretrained.call_args.kwargs["trust_remote_code"]
             is True
         )
+
+
+def test_moondream_convenience_functions_forward_trust_remote_code():
+    import numpy as np
+    from geoai import moondream
+
+    dummy_img = np.zeros((16, 16, 3), dtype=np.uint8)
+    fake_proc = MagicMock()
+    fake_proc.caption.return_value = {"caption": "ok"}
+    fake_proc.query.return_value = {"answer": "yes"}
+    fake_proc.detect.return_value = {"objects": []}
+    fake_proc.point.return_value = {"points": []}
+    fake_proc.detect_sliding_window.return_value = {"objects": []}
+    fake_proc.point_sliding_window.return_value = {"points": []}
+    fake_proc.query_sliding_window.return_value = {"answer": "yes", "tile_answers": []}
+    fake_proc.caption_sliding_window.return_value = {
+        "caption": "ok",
+        "tile_captions": [],
+    }
+
+    with patch.object(moondream, "MoondreamGeo", return_value=fake_proc) as mock_cls:
+        moondream.moondream_caption(
+            dummy_img,
+            model_name="other-org/custom",
+            device="cpu",
+            trust_remote_code=True,
+            stream=True,
+        )
+        assert mock_cls.call_args.kwargs["trust_remote_code"] is True
+        assert "trust_remote_code" not in fake_proc.caption.call_args.kwargs
+        assert fake_proc.caption.call_args.kwargs["stream"] is True
+
+        mock_cls.reset_mock()
+        moondream.moondream_query(
+            "What?",
+            dummy_img,
+            model_name="other-org/custom",
+            device="cpu",
+            trust_remote_code=True,
+            stream=False,
+        )
+        assert mock_cls.call_args.kwargs["trust_remote_code"] is True
+        assert "trust_remote_code" not in fake_proc.query.call_args.kwargs
+
+        mock_cls.reset_mock()
+        moondream.moondream_detect(
+            dummy_img,
+            "tree",
+            model_name="other-org/custom",
+            device="cpu",
+            trust_remote_code=False,
+        )
+        assert mock_cls.call_args.kwargs["trust_remote_code"] is False
+        assert "trust_remote_code" not in fake_proc.detect.call_args.kwargs
+
+        mock_cls.reset_mock()
+        moondream.moondream_point(
+            dummy_img,
+            "tree",
+            model_name="other-org/custom",
+            device="cpu",
+            trust_remote_code=True,
+        )
+        assert mock_cls.call_args.kwargs["trust_remote_code"] is True
+        assert "trust_remote_code" not in fake_proc.point.call_args.kwargs
+
+        for fn, args, method_name in [
+            (
+                moondream.moondream_detect_sliding_window,
+                (dummy_img, "tree"),
+                "detect_sliding_window",
+            ),
+            (
+                moondream.moondream_point_sliding_window,
+                (dummy_img, "tree"),
+                "point_sliding_window",
+            ),
+            (
+                moondream.moondream_query_sliding_window,
+                ("What?", dummy_img),
+                "query_sliding_window",
+            ),
+            (
+                moondream.moondream_caption_sliding_window,
+                (dummy_img,),
+                "caption_sliding_window",
+            ),
+        ]:
+            mock_cls.reset_mock()
+            fn(
+                *args,
+                model_name="other-org/custom",
+                device="cpu",
+                trust_remote_code=True,
+            )
+            assert mock_cls.call_args.kwargs["trust_remote_code"] is True
+            assert (
+                "trust_remote_code"
+                not in getattr(fake_proc, method_name).call_args.kwargs
+            )
 
 
 # ===========================================================================
@@ -581,6 +732,241 @@ def test_qgis_worker_heartbeat_and_deepforest_cpu_accelerator(monkeypatch):
             backends=types.SimpleNamespace(
                 mps=types.SimpleNamespace(is_available=lambda: True)
             ),
+            set_float32_matmul_precision=lambda _p: None,
         )
         monkeypatch.setitem(sys.modules, "torch", fake_mps_torch)
         assert deepforest_worker._detect_accelerator() == "mps"
+
+        # Explicit device="cpu" during init is preserved during subsequent predict
+        # calls even on an MPS-capable host.
+        created_trainers = []
+        moved_devices = []
+
+        class _FakeInnerModel:
+            def to(self, dev):
+                moved_devices.append(dev)
+                return self
+
+        class _FakeDeepForestModel:
+            def __init__(self):
+                self.model = _FakeInnerModel()
+                self.config = {}
+
+            def load_model(self, model_name=None, revision=None):
+                return None
+
+            def create_trainer(self, **kw):
+                created_trainers.append(kw)
+
+        fake_df_main = types.SimpleNamespace(deepforest=_FakeDeepForestModel)
+        monkeypatch.setitem(sys.modules, "deepforest.main", fake_df_main)
+        monkeypatch.setattr(
+            deepforest_worker, "_prepare_image_for_deepforest", lambda p: (p, None)
+        )
+        monkeypatch.setattr(
+            deepforest_worker, "_predict_image_on_cpu", lambda _m, _p: None
+        )
+        try:
+            deepforest_worker._handle_init(
+                {"model_name": "weecology/deepforest-tree", "device": "cpu"}
+            )
+            assert deepforest_worker._STATE["device"] == "cpu"
+            assert os.environ["PL_ACCELERATOR"] == "cpu"
+
+            deepforest_worker._handle_predict(
+                {"image_path": "img.tif", "mode": "Single Image"}
+            )
+            assert os.environ["PL_ACCELERATOR"] == "cpu"
+            assert deepforest_worker._STATE["model"].config["accelerator"] == "cpu"
+            assert created_trainers[-1]["accelerator"] == "cpu"
+            assert "cpu" in moved_devices
+
+            # Auto/None device selection still resolves MPS on an MPS-capable host.
+            deepforest_worker._handle_init(
+                {"model_name": "weecology/deepforest-tree", "device": "auto"}
+            )
+            deepforest_worker._handle_predict(
+                {"image_path": "img.tif", "mode": "Single Image"}
+            )
+            assert os.environ["PL_ACCELERATOR"] == "mps"
+            assert deepforest_worker._STATE["model"].config["accelerator"] == "mps"
+            assert created_trainers[-1]["accelerator"] == "mps"
+        finally:
+            deepforest_worker._cleanup()
+
+
+def test_qgis_update_checker_same_release_version_verification_and_qgis_cancel(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    with _qgis_plugin_import_context():
+        update_checker = importlib.import_module("geoai.dialogs.update_checker")
+
+        # 1) VersionCheckWorker reads metadata from the latest GitHub release tag
+        # (not main) and passes the fixed release_info through to DownloadWorker.
+        fake_release = {
+            "tag_name": "v0.44.1",
+            "assets": [
+                {
+                    "name": "geoai.zip",
+                    "browser_download_url": (
+                        "https://github.com/opengeos/geoai/releases/download/"
+                        "v0.44.1/geoai.zip"
+                    ),
+                }
+            ],
+        }
+        seen_urls = []
+
+        def fake_http_get_bytes(url, timeout=15, headers=None, cancel_event=None):
+            seen_urls.append(url)
+            if url.endswith("/v0.44.1/qgis_plugin/geoai/metadata.txt"):
+                return b"version=1.9.1\nchangelog=Release 1.9.1\n"
+            raise AssertionError(f"Unexpected URL fetched: {url}")
+
+        monkeypatch.setattr(
+            update_checker,
+            "_fetch_latest_release_info",
+            lambda timeout=15, cancel_event=None: fake_release,
+        )
+        monkeypatch.setattr(update_checker, "_http_get_bytes", fake_http_get_bytes)
+
+        check_results = []
+        check_errors = []
+        check_worker = update_checker.VersionCheckWorker()
+        check_worker.finished.connect(check_results.append)
+        check_worker.error.connect(check_errors.append)
+        check_worker.run()
+
+        assert check_errors == []
+        assert len(check_results) == 1
+        assert check_results[0]["version"] == "1.9.1"
+        assert check_results[0]["release_info"] == fake_release
+        assert seen_urls == [
+            "https://raw.githubusercontent.com/opengeos/geoai/v0.44.1/qgis_plugin/geoai/metadata.txt"
+        ]
+
+        # 2) _resolve_release_assets matches /releases/tags/v{version} when release_info
+        # is not passed directly.
+        tag_release = {
+            "tag_name": "v1.9.2",
+            "assets": [
+                {
+                    "name": "geoai.zip",
+                    "browser_download_url": (
+                        "https://github.com/opengeos/geoai/releases/download/"
+                        "v1.9.2/geoai.zip"
+                    ),
+                }
+            ],
+        }
+        monkeypatch.setattr(
+            update_checker,
+            "_fetch_release_info_by_tag",
+            lambda tag, timeout=15, cancel_event=None: (
+                tag_release if tag == "v1.9.2" else None
+            ),
+        )
+        urls, _ = update_checker._resolve_release_assets(version="1.9.2")
+        assert urls[0].endswith("/releases/download/v1.9.2/geoai.zip")
+
+        # 3) DownloadWorker rejects an archive whose extracted metadata.txt version
+        # does not match the requested version without touching the installed plugin.
+        plugin_dir = tmp_path / "plugins" / "geoai"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "metadata.txt").write_text("version=1.9.0\n", encoding="utf-8")
+        (plugin_dir / "geoai_plugin.py").write_text("# old\n", encoding="utf-8")
+
+        mismatched_zip = io.BytesIO()
+        with zipfile.ZipFile(mismatched_zip, "w") as zf:
+            zf.writestr("geoai/metadata.txt", "version=1.9.1\n")
+            zf.writestr("geoai/geoai_plugin.py", "# wrong\n")
+
+        def fake_dl_mismatch(urls, dest_path, cancel_event, **_kw):
+            Path(dest_path).write_bytes(mismatched_zip.getvalue())
+            return urls[0]
+
+        monkeypatch.setattr(
+            update_checker, "_download_archive_streaming", fake_dl_mismatch
+        )
+        dl_errors = []
+        dl_finished = []
+        dl_worker = update_checker.DownloadWorker(
+            str(plugin_dir), version="1.9.2", release_info=tag_release
+        )
+        dl_worker.error.connect(dl_errors.append)
+        dl_worker.finished.connect(dl_finished.append)
+        dl_worker.run()
+
+        assert dl_finished == []
+        assert len(dl_errors) == 1
+        assert "1.9.1" in dl_errors[0] and "1.9.2" in dl_errors[0]
+        assert (plugin_dir / "metadata.txt").read_text(
+            encoding="utf-8"
+        ) == "version=1.9.0\n"
+
+        # 4) _fetch_bytes_via_qgis wires cancel_event to QgsFeedback.cancel() so an
+        # in-flight transfer aborts cleanly, and still succeeds normally without cancel.
+        class _FakeFeedback:
+            def __init__(self):
+                self.cancelled = threading.Event()
+
+            def cancel(self):
+                self.cancelled.set()
+
+        class _FakeReply:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def content(self):
+                return self._payload
+
+        class _FakeBlockingRequest:
+            NoError = 0
+            NetworkError = 1
+            last_feedback = None
+            block_until_cancel = False
+
+            def get(self, req, feedback=None):
+                _FakeBlockingRequest.last_feedback = feedback
+                if _FakeBlockingRequest.block_until_cancel:
+                    assert feedback is not None
+                    assert feedback.cancelled.wait(timeout=2.0)
+                    return self.NetworkError
+                return self.NoError
+
+            def errorMessage(self):
+                return "Operation canceled"
+
+            def reply(self):
+                return _FakeReply(b"archive-bytes")
+
+        monkeypatch.setattr(
+            update_checker, "QgsBlockingNetworkRequest", _FakeBlockingRequest
+        )
+        monkeypatch.setattr(update_checker, "QgsFeedback", _FakeFeedback)
+
+        # Normal completion without cancellation
+        _FakeBlockingRequest.block_until_cancel = False
+        data = update_checker._fetch_bytes_via_qgis(
+            "https://github.com/opengeos/geoai/releases/download/v1.9.2/geoai.zip",
+            cancel_event=threading.Event(),
+        )
+        assert data == b"archive-bytes"
+        assert _FakeBlockingRequest.last_feedback is not None
+
+        # In-flight cancellation aborts via feedback.cancel()
+        _FakeBlockingRequest.block_until_cancel = True
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.05, cancel_ev.set)
+        timer.start()
+        try:
+            with pytest.raises(InterruptedError, match="cancelled"):
+                update_checker._fetch_bytes_via_qgis(
+                    "https://github.com/opengeos/geoai/releases/download/v1.9.2/geoai.zip",
+                    cancel_event=cancel_ev,
+                )
+        finally:
+            timer.cancel()
+        assert _FakeBlockingRequest.last_feedback.cancelled.is_set()
