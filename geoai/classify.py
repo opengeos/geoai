@@ -218,6 +218,7 @@ def train_classifier(
     if logger is None:
         logger = CSVLogger(test_dir, name="lightning_logs")
 
+    checkpoint_callback = None
     if callbacks is None:
         checkpoint_callback = ModelCheckpoint(
             dirpath=test_dir,
@@ -248,6 +249,18 @@ def train_classifier(
         freeze_decoder=freeze_decoder,
     )
 
+    # Separate dataset kwargs from Lightning Trainer kwargs to avoid collisions
+    import inspect
+
+    trainer_params = set(inspect.signature(pl.Trainer.__init__).parameters.keys())
+    dataset_params = set(inspect.signature(RasterDataset.__init__).parameters.keys())
+    trainer_kwargs = {k: v for k, v in kwargs.items() if k in trainer_params}
+    dataset_kwargs = {
+        k: v
+        for k, v in kwargs.items()
+        if k in dataset_params and k not in trainer_params
+    }
+
     # Set up trainer
     trainer = pl.Trainer(
         accelerator=accelerator,
@@ -257,23 +270,24 @@ def train_classifier(
         logger=logger,
         log_every_n_steps=log_every_n_steps,
         use_distributed_sampler=use_distributed_sampler,
-        **kwargs,  # Pass any additional kwargs to the trainer
+        **trainer_kwargs,
     )
 
-    # Load datasets with transforms if augmentation is enabled
-
+    # Load datasets
     if isinstance(image_root, RasterDataset):
         images = image_root
     else:
-        images = ImageDatasetClass(paths=image_root, transforms=transforms, **kwargs)
+        images = ImageDatasetClass(paths=image_root, **dataset_kwargs)
 
     if isinstance(label_root, RasterDataset):
         labels = label_root
     else:
-        labels = LabelDatasetClass(paths=label_root, **kwargs)
+        labels = LabelDatasetClass(paths=label_root, **dataset_kwargs)
 
-    # Create intersection dataset
+    # Create intersection dataset and attach joint image+mask augmentation here
     dataset = images & labels
+    if transforms is not None:
+        dataset.transforms = transforms
 
     # Define custom datamodule for training
     class CustomGeoDataModule(GeoDataModule):
@@ -339,8 +353,9 @@ def train_classifier(
     training_time = timeit.default_timer() - start
     _logger.info("The time taken to train was: %.2f seconds", training_time)
 
-    best_model_path = checkpoint_callback.best_model_path
-    _logger.info("Best model saved at: %s", best_model_path)
+    if checkpoint_callback is not None:
+        best_model_path = checkpoint_callback.best_model_path
+        _logger.info("Best model saved at: %s", best_model_path)
 
     # Test the model
     trainer.test(model=task, datamodule=datamodule)
@@ -409,10 +424,15 @@ def _classify_image(
         os.makedirs(output_dir)
 
     # Load the model
+    from .utils.device import get_device
+
+    device = get_device()
     _logger.info("Loading model from %s...", model_path)
-    task = SemanticSegmentationTask.load_from_checkpoint(model_path)
+    task = SemanticSegmentationTask.load_from_checkpoint(
+        model_path, map_location=device
+    )
     task.model.eval()
-    task.model.cuda()
+    task.model.to(device)
 
     # Set up dataset and sampler
     _logger.info("Loading image from %s...", image_path)
@@ -520,7 +540,7 @@ def _classify_image(
 
         # Make predictions
         with torch.no_grad():
-            predictions = task.model.predict(images.cuda())
+            predictions = task.model.predict(images.to(device))
             predictions = torch.softmax(predictions, dim=1)
             predictions = torch.argmax(predictions, dim=1)
 
@@ -653,10 +673,15 @@ def classify_image(
         os.makedirs(output_dir)
 
     # Load the model
+    from .utils.device import get_device
+
+    device = get_device()
     _logger.info("Loading model from %s...", model_path)
-    task = SemanticSegmentationTask.load_from_checkpoint(model_path)
+    task = SemanticSegmentationTask.load_from_checkpoint(
+        model_path, map_location=device
+    )
     task.model.eval()
-    task.model.cuda()
+    task.model.to(device)
 
     # Process the image using a modified tiling approach
     with rasterio.open(image_path) as src:
@@ -748,7 +773,7 @@ def classify_image(
 
             # Run inference
             with torch.no_grad():
-                logits = task.model.predict(batch_tensor.cuda())
+                logits = task.model.predict(batch_tensor.to(device))
                 probs = torch.softmax(logits, dim=1)
                 confidence, predictions = torch.max(probs, dim=1)
                 predictions = predictions.cpu().numpy()
@@ -767,38 +792,25 @@ def classify_image(
                 valid_pred = pred[:actual_height, :actual_width]
                 valid_conf = conf[:actual_height, :actual_width]
 
-                # Create confidence weights that favor central parts of tiles
-                # but still allow edge tiles to contribute fully at the image edges
-                is_edge_x = (x_start == 0) or (x_end == width)
-                is_edge_y = (y_start == 0) or (y_end == height)
-
-                # Create a mask that gives higher weight to central regions
-                # but ensures proper edge handling for boundary tiles
-                weight_mask = np.ones((actual_height, actual_width), dtype=np.float32)
-
-                # Only apply central weighting if not at an image edge
+                # Taper only interior tile edges facing neighboring tiles
                 border = overlap // 2
-                if not is_edge_x and actual_width > 2 * border:
-                    # Apply horizontal edge falloff (linear)
-                    for i in range(border):
-                        # Left edge
-                        weight_mask[:, i] = (i + 1) / (border + 1)
-                        # Right edge (if not at image edge)
-                        if i < actual_width - border:
-                            weight_mask[:, actual_width - i - 1] = (i + 1) / (
-                                border + 1
-                            )
-
-                if not is_edge_y and actual_height > 2 * border:
-                    # Apply vertical edge falloff (linear)
-                    for i in range(border):
-                        # Top edge
-                        weight_mask[i, :] = (i + 1) / (border + 1)
-                        # Bottom edge (if not at image edge)
-                        if i < actual_height - border:
-                            weight_mask[actual_height - i - 1, :] = (i + 1) / (
-                                border + 1
-                            )
+                wx = np.ones(actual_width, dtype=np.float32)
+                wy = np.ones(actual_height, dtype=np.float32)
+                if border > 0:
+                    ramp = np.arange(1, border + 1, dtype=np.float32) / (border + 1)
+                    if x_start > 0 and actual_width >= border:
+                        wx[:border] = np.minimum(wx[:border], ramp)
+                    if x_end < width and actual_width >= border:
+                        wx[actual_width - border :] = np.minimum(
+                            wx[actual_width - border :], ramp[::-1]
+                        )
+                    if y_start > 0 and actual_height >= border:
+                        wy[:border] = np.minimum(wy[:border], ramp)
+                    if y_end < height and actual_height >= border:
+                        wy[actual_height - border :] = np.minimum(
+                            wy[actual_height - border :], ramp[::-1]
+                        )
+                weight_mask = wy[:, np.newaxis] * wx[np.newaxis, :]
 
                 # Combine with prediction confidence
                 final_weight = weight_mask * valid_conf

@@ -322,10 +322,10 @@ def _default_preprocess(tile: np.ndarray) -> np.ndarray:
     Returns:
         numpy.ndarray: Float32 array of shape ``(C, H, W)``.
     """
-    tile = tile.astype(np.float32)
-    if tile.max() > 1.5:
+    tile = np.nan_to_num(tile.astype(np.float32), nan=0.0)
+    if tile.size > 0 and tile.max() > 1.5:
         tile = tile / 255.0
-    return np.nan_to_num(tile, nan=0.0)
+    return tile
 
 
 # ---------------------------------------------------------------------------
@@ -607,6 +607,7 @@ def predict_geotiff(
         os.makedirs(output_dir, exist_ok=True)
 
     out_count = output_array.shape[0] if output_array.ndim == 3 else 1
+    profile.pop("photometric", None)
     profile.update(
         count=out_count,
         dtype=output_dtype,

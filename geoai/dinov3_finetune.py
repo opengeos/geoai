@@ -1006,6 +1006,9 @@ def dinov3_segment_geotiff(
     quiet: bool = False,
     input_scaling: Optional[str] = None,
     input_scale: Optional[float] = None,
+    use_lora: bool = False,
+    lora_rank: int = 8,
+    lora_alpha: float = 16.0,
 ) -> None:
     """Run sliding-window segmentation inference on a GeoTIFF.
 
@@ -1063,14 +1066,20 @@ def dinov3_segment_geotiff(
         )
         ckpt_scaling = getattr(model_module, "input_scaling", None)
     else:
+        raw_state = _load_torch_checkpoint_safe(checkpoint_path, map_location=dev)
+        state, ckpt_scaling = _unwrap_state_dict(raw_state)
+        detected_lora = use_lora or any(
+            k.endswith(".lora_A") or k.endswith(".lora_B") for k in state.keys()
+        )
         model_module = DINOv3Segmenter(
             model_name=model_name,
             weights_path=weights_path,
             num_classes=num_classes,
             decoder_features=decoder_features,
+            use_lora=detected_lora,
+            lora_rank=lora_rank,
+            lora_alpha=lora_alpha,
         )
-        raw_state = _load_torch_checkpoint_safe(checkpoint_path, map_location=dev)
-        state, ckpt_scaling = _unwrap_state_dict(raw_state)
         model_module.load_state_dict(state, strict=False)
 
     effective_scaling = (
@@ -1143,6 +1152,8 @@ def dinov3_segment_geotiff(
             """Normalise, channel-select, and pad a raw window."""
             if img.shape[0] > num_channels:
                 img = img[:num_channels]
+            elif img.shape[0] == 1:
+                img = np.repeat(img, num_channels, axis=0)
             elif img.shape[0] < num_channels:
                 pad_arr = np.zeros(
                     (num_channels, img.shape[1], img.shape[2]), dtype=np.float32
@@ -1187,6 +1198,13 @@ def dinov3_segment_geotiff(
                 dst.write(pred, 1, window=out_window)
 
         meta.pop("photometric", None)
+        if meta.get("nodata") is not None:
+            nd = meta["nodata"]
+            if (
+                isinstance(nd, float)
+                and (np.isnan(nd) or nd < 0 or nd > 255 or nd != int(nd))
+            ) or (isinstance(nd, int) and (nd < 0 or nd > 255)):
+                meta["nodata"] = None
         meta.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
         out_dir = os.path.dirname(os.path.abspath(output_path))
         if out_dir:

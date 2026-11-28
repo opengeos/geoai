@@ -698,9 +698,13 @@ class PrithviProcessor:
         self.model_name = model_name
         self.cache_dir = cache_dir
 
-        # Download or load config and checkpoint
+        # Download only missing config or checkpoint without overwriting custom paths
         if config_path is None or checkpoint_path is None:
-            config_path, checkpoint_path = self.download_model(model_name, cache_dir)
+            dl_config, dl_checkpoint = self.download_model(model_name, cache_dir)
+            if config_path is None:
+                config_path = dl_config
+            if checkpoint_path is None:
+                checkpoint_path = dl_checkpoint
 
         self.config_path = config_path
         self.checkpoint_path = checkpoint_path
@@ -1244,15 +1248,24 @@ class PrithviProcessor:
         std = torch.tensor(np.asarray(self.std)[:, None, None])
 
         for t in range(rec_img.shape[1]):
-            # Denormalize
-            rec_img_t = ((rec_img[:, t, :, :] * std) + mean).to(torch.int16)
-            mask_img_t = mask_img[:, t, :, :].to(torch.int16)
+            # Denormalize preserving floating-point precision
+            rec_img_t = ((rec_img[:, t, :, :] * std) + mean).to(torch.float32)
+            mask_img_t = mask_img[:, t, :, :].to(torch.uint8)
 
             # Update metadata
-            meta = metas[t].copy()
-            meta.update(
-                dtype=str(rec_img_t.numpy().dtype),
+            rec_meta = metas[t].copy()
+            rec_meta.pop("photometric", None)
+            rec_meta.update(
+                dtype="float32",
                 count=rec_img_t.shape[0],
+                compress="lzw",
+                nodata=float("nan"),
+            )
+            mask_meta = metas[t].copy()
+            mask_meta.pop("photometric", None)
+            mask_meta.update(
+                dtype="uint8",
+                count=mask_img_t.shape[0],
                 compress="lzw",
                 nodata=0,
             )
@@ -1261,12 +1274,12 @@ class PrithviProcessor:
             self._save_geotiff(
                 rec_img_t.numpy(),
                 os.path.join(output_dir, f"reconstructed_t{t}.tif"),
-                meta,
+                rec_meta,
             )
             self._save_geotiff(
                 mask_img_t.numpy(),
                 os.path.join(output_dir, f"mask_t{t}.tif"),
-                meta,
+                mask_meta,
             )
 
     @staticmethod

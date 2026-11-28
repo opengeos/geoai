@@ -625,7 +625,9 @@ def rfdetr_detect(
             geom = Polygon(pts)
 
         # Resolve class name
-        if class_names and class_id < len(class_names):
+        if isinstance(class_names, dict):
+            name = class_names.get(class_id, f"class_{class_id}")
+        elif class_names and 0 <= class_id < len(class_names):
             name = class_names[class_id]
         else:
             name = f"class_{class_id}"
@@ -838,9 +840,16 @@ def rfdetr_detect_batch(
     if all_gdfs:
         import pandas as pd
 
-        combined = gpd.GeoDataFrame(pd.concat(all_gdfs, ignore_index=True))
-        if all_gdfs[0].crs is not None:
-            combined = combined.set_crs(all_gdfs[0].crs)
+        target_crs = next((g.crs for g in all_gdfs if g.crs is not None), None)
+        aligned_gdfs = []
+        for g in all_gdfs:
+            if target_crs is not None and g.crs is not None and g.crs != target_crs:
+                aligned_gdfs.append(g.to_crs(target_crs))
+            else:
+                aligned_gdfs.append(g)
+        combined = gpd.GeoDataFrame(
+            pd.concat(aligned_gdfs, ignore_index=True), crs=target_crs
+        )
     else:
         combined = gpd.GeoDataFrame(
             columns=["geometry", "class_id", "class_name", "confidence", "source_file"]

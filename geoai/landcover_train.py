@@ -205,6 +205,8 @@ class LandcoverCrossEntropyLoss(nn.Module):
         Returns:
             Loss value
         """
+        if self.ignore_index >= 0 and not torch.any(target != self.ignore_index):
+            return input.sum() * 0.0
         return F.cross_entropy(
             input,
             target,
@@ -1614,10 +1616,17 @@ def _train_with_custom_iou(
         logger.info("Loading checkpoint from %s", checkpoint_path)
         checkpoint = _safe_torch_load(checkpoint_path, map_location=device)
         if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-            model.load_state_dict(checkpoint["model_state_dict"])
+            target_model = model.module if isinstance(model, nn.DataParallel) else model
+            state_dict = {
+                (k[7:] if k.startswith("module.") else k): v
+                for k, v in checkpoint["model_state_dict"].items()
+            }
+            target_model.load_state_dict(state_dict)
             if resume_training:
                 if "optimizer_state_dict" in checkpoint:
                     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+                if "scheduler_state_dict" in checkpoint and lr_scheduler is not None:
+                    lr_scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
                 start_epoch = checkpoint.get("epoch", 0) + 1
                 best_iou = checkpoint.get("best_iou", 0.0)
                 logger.info(
@@ -1626,7 +1635,12 @@ def _train_with_custom_iou(
                     best_iou,
                 )
         else:
-            model.load_state_dict(checkpoint)
+            target_model = model.module if isinstance(model, nn.DataParallel) else model
+            state_dict = {
+                (k[7:] if k.startswith("module.") else k): v
+                for k, v in checkpoint.items()
+            }
+            target_model.load_state_dict(state_dict)
 
     # Training loop
     mode_labels = {
@@ -1723,8 +1737,11 @@ def _train_with_custom_iou(
                     else:
                         t_flat = targets.reshape(-1).to(torch.int64)
                         p_flat = preds.reshape(-1).to(torch.int64)
-                    # preds (argmax) always in [0, num_classes-1]; clamp targets only
-                    t_flat = t_flat.clamp_(0, num_classes - 1)
+                    # Exclude out-of-range targets (e.g. nodata=255) instead of clamping
+                    in_range = (t_flat >= 0) & (t_flat < num_classes)
+                    if not torch.all(in_range):
+                        t_flat = t_flat[in_range]
+                        p_flat = p_flat[in_range]
                     idx = t_flat * num_classes + p_flat
                     conf += torch.bincount(
                         idx, minlength=num_classes * num_classes

@@ -53,10 +53,14 @@ def get_model_input_channels(model_id: str) -> int:
     # Load the model configuration
     config = AutoConfig.from_pretrained(model_id)
 
+    # Check standard top-level num_channels before downloading weights
+    if getattr(config, "num_channels", None) is not None:
+        return int(config.num_channels)
+
     # For Mask2Former models
     if hasattr(config, "backbone_config"):
-        if hasattr(config.backbone_config, "num_channels"):
-            return config.backbone_config.num_channels
+        if getattr(config.backbone_config, "num_channels", None) is not None:
+            return int(config.backbone_config.num_channels)
 
     # Try to load the model and inspect its architecture
     try:
@@ -134,9 +138,9 @@ def image_segmentation(
     if labels_to_extract is None:
         labels_to_extract = [segment["label"] for segment in segments]
 
-    # Create an empty mask to hold all the labels
-    # Using uint8 for up to 255 classes, switch to uint16 for more
-    combined_mask = np.zeros((height, width), dtype=np.uint8)
+    # Create an empty mask to hold all the labels using the requested dtype
+    mask_np_dtype = np.dtype(dtype)
+    combined_mask = np.zeros((height, width), dtype=mask_np_dtype)
 
     # Create a dictionary to map labels to values and store scores
     label_to_value = {}
@@ -158,20 +162,22 @@ def image_segmentation(
         mask = np.array(segment["mask"])
 
         # Apply a threshold if it's a probability mask (not binary)
-        if mask.dtype == float:
+        if np.issubdtype(mask.dtype, np.floating):
             mask = (mask > 0.5).astype(np.uint8)
 
-        # Resize if needed to match original dimensions
+        # Resize with NEAREST to avoid interpolating invalid class values
         if mask.shape != (height, width):
             mask_img = Image.fromarray(mask)
-            mask_img = mask_img.resize((width, height))
+            mask_img = mask_img.resize((width, height), Image.Resampling.NEAREST)
             mask = np.array(mask_img)
 
         # Add this class to the combined mask
         # Only overwrite if the pixel isn't already assigned to another class
         # This handles overlapping segments by giving priority to earlier segments
         combined_mask = np.where(
-            (mask > 0) & (combined_mask == 0), value, combined_mask
+            (mask > 0) & (combined_mask == 0),
+            mask_np_dtype.type(value),
+            combined_mask,
         )
 
     # Update metadata for the output raster
@@ -286,7 +292,13 @@ def mask_generation(
             # Normalize the image if needed
             if image_data.dtype != np.uint8:
                 logger.info(f"Normalizing image from {image_data.dtype} to uint8")
-                image_data = (image_data / image_data.max() * 255).astype(np.uint8)
+                img_f = np.nan_to_num(image_data.astype(np.float32), nan=0.0)
+                lo = float(img_f.min())
+                hi = float(img_f.max())
+                if hi > lo:
+                    image_data = ((img_f - lo) / (hi - lo) * 255).astype(np.uint8)
+                else:
+                    image_data = np.zeros(image_data.shape, dtype=np.uint8)
     except (OSError, ValueError, TypeError) as e:
         raise ValueError(f"Failed to open or process input GeoTIFF: {e}")
 
@@ -295,7 +307,13 @@ def mask_generation(
         # Convert numpy array to PIL Image for the pipeline
         # Ensure the array is in the right format (HWC and uint8)
         if image_data.dtype != np.uint8:
-            image_data = (image_data / image_data.max() * 255).astype(np.uint8)
+            img_f = np.nan_to_num(image_data.astype(np.float32), nan=0.0)
+            lo = float(img_f.min())
+            hi = float(img_f.max())
+            if hi > lo:
+                image_data = ((img_f - lo) / (hi - lo) * 255).astype(np.uint8)
+            else:
+                image_data = np.zeros(image_data.shape, dtype=np.uint8)
 
         # Create a PIL Image from the numpy array
         logger.info("Converting to PIL Image for mask generation")

@@ -211,7 +211,11 @@ def export_to_onnx(
     model = model_cls.from_pretrained(model_name_or_path, **kwargs)
     model = model.to(device).eval()
 
-    # Try loading the image processor to get expected input size
+    # Try loading the image processor to get expected input size & normalization stats
+    image_mean = None
+    image_std = None
+    do_normalize = None
+    rescale_factor = None
     try:
         processor = AutoImageProcessor.from_pretrained(model_name_or_path)
         if hasattr(processor, "size"):
@@ -221,6 +225,17 @@ def export_to_onnx(
                 input_width = size.get("width", input_width)
             elif isinstance(size, (list, tuple)) and len(size) == 2:
                 input_height, input_width = size
+        if hasattr(processor, "image_mean") and processor.image_mean is not None:
+            image_mean = [float(v) for v in processor.image_mean]
+        if hasattr(processor, "image_std") and processor.image_std is not None:
+            image_std = [float(v) for v in processor.image_std]
+        if hasattr(processor, "do_normalize"):
+            do_normalize = bool(processor.do_normalize)
+        if (
+            hasattr(processor, "rescale_factor")
+            and processor.rescale_factor is not None
+        ):
+            rescale_factor = float(processor.rescale_factor)
     except (AttributeError, TypeError, ValueError):
         pass  # processor introspection is optional; fall back to defaults
 
@@ -247,7 +262,10 @@ def export_to_onnx(
             "pixel_values": {0: "batch", 2: "height", 3: "width"},
         }
         for name in output_names:
-            dynamic_axes[name] = {0: "batch"}
+            if task in ("segmentation", "semantic-segmentation", "depth-estimation"):
+                dynamic_axes[name] = {0: "batch", 2: "height", 3: "width"}
+            else:
+                dynamic_axes[name] = {0: "batch"}
 
     # ------------------------------------------------------------------
     # Export
@@ -294,6 +312,14 @@ def export_to_onnx(
         "opset_version": opset_version,
         "output_names": output_names,
     }
+    if image_mean is not None:
+        meta["image_mean"] = image_mean
+    if image_std is not None:
+        meta["image_std"] = image_std
+    if do_normalize is not None:
+        meta["do_normalize"] = do_normalize
+    if rescale_factor is not None:
+        meta["rescale_factor"] = rescale_factor
 
     # Include id2label when available
     config = model.config if hasattr(model, "config") else None
@@ -586,10 +612,28 @@ class ONNXGeoModel:
         if th and tw and (img.shape[0] != th or img.shape[1] != tw):
             img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_LINEAR)
 
-        # Normalize to float32 [0, 1]
-        img = img.astype(np.float32) / 255.0
+        # Normalize to float32 [0, 1] (or processor rescale_factor)
+        meta = getattr(self, "metadata", None) or {}
+        rescale_factor = meta.get("rescale_factor")
+        if rescale_factor is not None:
+            img = img.astype(np.float32) * float(rescale_factor)
+        else:
+            img = img.astype(np.float32) / 255.0
 
-        # HWC → NCHW
+        # Apply ImageNet / processor channel normalization when present in metadata
+        do_normalize = meta.get("do_normalize", True)
+        image_mean = meta.get("image_mean")
+        image_std = meta.get("image_std")
+        if do_normalize and image_mean is not None and image_std is not None:
+            mean_arr = np.asarray(image_mean, dtype=np.float32).reshape(1, 1, -1)
+            std_arr = np.asarray(image_std, dtype=np.float32).reshape(1, 1, -1)
+            if (
+                mean_arr.shape[-1] == img.shape[-1]
+                and std_arr.shape[-1] == img.shape[-1]
+            ):
+                img = (img - mean_arr) / np.where(std_arr == 0, 1.0, std_arr)
+
+        # HWC -> NCHW
         tensor = img.transpose(2, 0, 1)[np.newaxis, ...]
         return tensor
 
@@ -761,6 +805,88 @@ class ONNXGeoModel:
         n_x = max(1, int(np.ceil(width / effective)))
         n_y = max(1, int(np.ceil(height / effective)))
         total = n_x * n_y
+
+        if self.task == "object-detection":
+            all_boxes: List[np.ndarray] = []
+            all_scores: List[np.ndarray] = []
+            all_labels: List[np.ndarray] = []
+            with tqdm(total=total, desc="Processing tiles") as pbar:
+                for iy in range(n_y):
+                    y_start = max(0, iy * effective - self.overlap)
+                    y_end = min(height, (iy + 1) * effective + self.overlap)
+                    for ix in range(n_x):
+                        x_start = max(0, ix * effective - self.overlap)
+                        x_end = min(width, (ix + 1) * effective + self.overlap)
+                        tile = (
+                            data[:, y_start:y_end, x_start:x_end]
+                            if data.ndim == 3
+                            else data[y_start:y_end, x_start:x_end]
+                        )
+                        tile_res = self._predict_single(
+                            tile,
+                            None,
+                            threshold=threshold,
+                            return_probabilities=False,
+                            box_threshold=box_threshold,
+                        )
+                        t_boxes = tile_res.get("boxes")
+                        if t_boxes is not None and len(t_boxes) > 0:
+                            offset_boxes = np.asarray(t_boxes, dtype=np.float32).copy()
+                            offset_boxes[:, [0, 2]] += x_start
+                            offset_boxes[:, [1, 3]] += y_start
+                            all_boxes.append(offset_boxes)
+                            all_scores.append(
+                                np.asarray(tile_res["scores"], dtype=np.float32)
+                            )
+                            all_labels.append(
+                                np.asarray(tile_res["labels"], dtype=np.int64)
+                            )
+                        pbar.update(1)
+
+            if not all_boxes:
+                return {
+                    "boxes": np.empty((0, 4), dtype=np.float32),
+                    "scores": np.empty((0,), dtype=np.float32),
+                    "labels": np.empty((0,), dtype=np.int64),
+                    "metadata": metadata,
+                }
+
+            cat_boxes = np.concatenate(all_boxes, axis=0)
+            cat_scores = np.concatenate(all_scores, axis=0)
+            cat_labels = np.concatenate(all_labels, axis=0)
+            keep_indices: List[int] = []
+            for cls_id in np.unique(cat_labels):
+                cls_idx = np.where(cat_labels == cls_id)[0]
+                order = cls_idx[np.argsort(cat_scores[cls_idx])[::-1]]
+                while order.size > 0:
+                    cur = int(order[0])
+                    keep_indices.append(cur)
+                    if order.size == 1:
+                        break
+                    rest = order[1:]
+                    xx1 = np.maximum(cat_boxes[cur, 0], cat_boxes[rest, 0])
+                    yy1 = np.maximum(cat_boxes[cur, 1], cat_boxes[rest, 1])
+                    xx2 = np.minimum(cat_boxes[cur, 2], cat_boxes[rest, 2])
+                    yy2 = np.minimum(cat_boxes[cur, 3], cat_boxes[rest, 3])
+                    inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+                    area_cur = max(
+                        0.0,
+                        (cat_boxes[cur, 2] - cat_boxes[cur, 0])
+                        * (cat_boxes[cur, 3] - cat_boxes[cur, 1]),
+                    )
+                    area_rest = np.maximum(
+                        0.0, cat_boxes[rest, 2] - cat_boxes[rest, 0]
+                    ) * np.maximum(0.0, cat_boxes[rest, 3] - cat_boxes[rest, 1])
+                    union = area_cur + area_rest - inter
+                    iou = np.where(union > 0, inter / union, 0.0)
+                    order = rest[iou <= 0.5]
+            keep_arr = np.array(keep_indices, dtype=np.int64)
+            return {
+                "boxes": cat_boxes[keep_arr],
+                "scores": cat_scores[keep_arr],
+                "labels": cat_labels[keep_arr],
+                "metadata": metadata,
+            }
 
         is_depth = self.task == "depth-estimation"
         mask_output = np.zeros((height, width), dtype=np.float32)
@@ -1174,14 +1300,49 @@ class ONNXGeoModel:
                 result["label"] = self.id2label.get(pred, str(pred))
 
         elif self.task == "object-detection":
-            logits = outputs[0]  # (1, N, num_classes)
+            logits = outputs[0]  # (1, N, num_classes) or (1, N, num_classes + 1)
             pred_boxes = outputs[1] if len(outputs) > 1 else None  # (1, N, 4)
             if pred_boxes is not None:
-                # Sigmoid scores
-                scores_all = 1.0 / (1.0 + np.exp(-logits))  # sigmoid
-                scores = scores_all.max(axis=-1).squeeze()  # (N,)
-                labels = scores_all.argmax(axis=-1).squeeze()  # (N,)
-                boxes = pred_boxes.squeeze()  # (N, 4)
+                logits_2d = np.squeeze(logits, axis=0)
+                if logits_2d.ndim == 1:
+                    logits_2d = logits_2d[np.newaxis, :]
+                # DETR/YOLOS models output an extra trailing no-object class; use
+                # numerically stable softmax and drop the trailing background column
+                # when num_labels is known or more than 1 class is present.
+                shifted = logits_2d - logits_2d.max(axis=-1, keepdims=True)
+                exp_l = np.exp(shifted)
+                probs = exp_l / np.sum(exp_l, axis=-1, keepdims=True)
+                num_labels = self.metadata.get("num_labels")
+                if num_labels is not None and probs.shape[-1] == int(num_labels) + 1:
+                    class_probs = probs[..., :-1]
+                elif probs.shape[-1] > 1:
+                    class_probs = probs[..., :-1]
+                else:
+                    class_probs = probs
+
+                scores = class_probs.max(axis=-1)
+                labels = class_probs.argmax(axis=-1)
+                boxes = np.squeeze(pred_boxes, axis=0)
+                if boxes.ndim == 1:
+                    boxes = boxes[np.newaxis, :]
+
+                # Convert normalized (cx, cy, w, h) to pixel (x1, y1, x2, y2)
+                if boxes.size > 0 and float(np.max(np.abs(boxes))) <= 1.5:
+                    cx, cy, bw, bh = (
+                        boxes[:, 0] * ow,
+                        boxes[:, 1] * oh,
+                        boxes[:, 2] * ow,
+                        boxes[:, 3] * oh,
+                    )
+                    boxes = np.stack(
+                        [
+                            np.clip(cx - 0.5 * bw, 0.0, float(ow)),
+                            np.clip(cy - 0.5 * bh, 0.0, float(oh)),
+                            np.clip(cx + 0.5 * bw, 0.0, float(ow)),
+                            np.clip(cy + 0.5 * bh, 0.0, float(oh)),
+                        ],
+                        axis=-1,
+                    )
 
                 keep = scores > box_threshold
                 result["boxes"] = boxes[keep]
@@ -1237,9 +1398,11 @@ class ONNXGeoModel:
             return None
 
         if mask.dtype in (np.float32, np.float64):
-            mask = (mask > threshold).astype(np.uint8)
+            mask_arr = (mask > threshold).astype(np.uint8)
+        elif np.issubdtype(mask.dtype, np.integer):
+            mask_arr = mask.astype(np.int32)
         else:
-            mask = (mask > 0).astype(np.uint8)
+            mask_arr = (mask > 0).astype(np.uint8)
 
         transform = metadata.get("transform")
         crs = metadata.get("crs")
@@ -1251,7 +1414,9 @@ class ONNXGeoModel:
         values: List = []
 
         try:
-            for geom, value in shapes(mask, transform=transform):
+            for geom, value in shapes(
+                mask_arr, mask=(mask_arr > 0), transform=transform
+            ):
                 if value > 0:
                     poly = shape(geom)
                     pixel_area = poly.area / (transform.a * abs(transform.e))

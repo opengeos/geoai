@@ -144,9 +144,11 @@ class GroundedSAM:
         )
 
         # Load SAM
-        self.segmentator = AutoModelForMaskGeneration.from_pretrained(
-            self.segmenter_id
-        ).to(self.device)
+        self.segmentator = (
+            AutoModelForMaskGeneration.from_pretrained(self.segmenter_id)
+            .to(self.device)
+            .eval()
+        )
         self.processor = AutoProcessor.from_pretrained(self.segmenter_id)
 
     def _detect(self, image: Image.Image, labels: List[str]) -> List[DetectionResult]:
@@ -411,7 +413,8 @@ class GroundedSAM:
             images=image, input_boxes=boxes, return_tensors="pt"
         ).to(self.device)
 
-        outputs = self.segmentator(**inputs)
+        with torch.no_grad():
+            outputs = self.segmentator(**inputs)
         masks = self.processor.post_process_masks(
             masks=outputs.pred_masks,
             original_sizes=inputs.original_sizes,
@@ -538,13 +541,19 @@ class GroundedSAM:
                                 )
                                 continue
 
-                            # Normalize to 0-255 range if needed
-                            if rgb_tile.max() > 0:
-                                rgb_tile = (
-                                    (rgb_tile - rgb_tile.min())
-                                    / (rgb_tile.max() - rgb_tile.min())
-                                    * 255
-                                ).astype(np.uint8)
+                            # Normalize to 0-255 range safely (handling constant/float tiles)
+                            if rgb_tile.dtype != np.uint8:
+                                tile_f = np.nan_to_num(
+                                    rgb_tile.astype(np.float32), nan=0.0
+                                )
+                                lo = float(tile_f.min())
+                                hi = float(tile_f.max())
+                                if hi > lo:
+                                    rgb_tile = ((tile_f - lo) / (hi - lo) * 255).astype(
+                                        np.uint8
+                                    )
+                                else:
+                                    rgb_tile = np.zeros(rgb_tile.shape, dtype=np.uint8)
 
                             # Convert to PIL Image
                             pil_image = Image.fromarray(rgb_tile)
@@ -721,8 +730,9 @@ class GroundedSAM:
             result_files = {"segmentation": output_path}
 
             # Export bounding boxes if requested
+            output_stem = os.path.splitext(output_path)[0]
             if export_boxes and all_boxes:
-                boxes_path = output_path.replace(".tif", "_boxes.geojson")
+                boxes_path = f"{output_stem}_boxes.geojson"
                 gdf = gpd.GeoDataFrame(all_boxes, crs=crs)
                 gdf.to_file(boxes_path, driver="GeoJSON")
                 result_files["boxes"] = boxes_path
@@ -732,7 +742,7 @@ class GroundedSAM:
 
             # Export instance polygons if requested
             if export_polygons and all_polygons:
-                polygons_path = output_path.replace(".tif", "_polygons.geojson")
+                polygons_path = f"{output_stem}_polygons.geojson"
                 gdf = gpd.GeoDataFrame(all_polygons, crs=crs)
                 gdf.to_file(polygons_path, driver="GeoJSON")
                 result_files["polygons"] = polygons_path

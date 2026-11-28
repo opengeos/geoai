@@ -552,11 +552,14 @@ class SamGeo:
 
             image = Image.open(image).convert("RGB")
             self.image = image
+        else:
+            self.image = image
 
         inputs = self.processor(image, return_tensors="pt").to(self.device)
-        self.embeddings = self.predictor.get_image_embeddings(
-            inputs["pixel_values"], **kwargs
-        )
+        with torch.no_grad():
+            self.embeddings = self.predictor.get_image_embeddings(
+                inputs["pixel_values"], **kwargs
+            )
 
     def save_prediction(
         self,
@@ -667,10 +670,10 @@ class SamGeo:
         if isinstance(point_coords, dict):
             point_coords = geojson_to_coords(point_coords)
 
-        if hasattr(self, "point_coords"):
+        if point_coords is None and hasattr(self, "point_coords"):
             point_coords = self.point_coords
 
-        if hasattr(self, "point_labels"):
+        if point_labels is None and hasattr(self, "point_labels"):
             point_labels = self.point_labels
 
         if (point_crs is not None) and (point_coords is not None):
@@ -710,16 +713,11 @@ class SamGeo:
         if isinstance(boxes, list) and (point_crs is not None):
             coords = bbox_to_xy(self.source, boxes, point_crs)
             input_boxes = np.array(coords)
-            if isinstance(coords[0], int):
+            if isinstance(coords[0], (int, float, np.integer, np.floating)):
                 input_boxes = input_boxes[None, :]
-            else:
-                input_boxes = torch.tensor(input_boxes, device=self.device)
-                input_boxes = predictor.transform.apply_boxes_torch(
-                    input_boxes, self.image.shape[:2]
-                )
         elif isinstance(boxes, list) and (point_crs is None):
             input_boxes = np.array(boxes)
-            if isinstance(boxes[0], int):
+            if isinstance(boxes[0], (int, float, np.integer, np.floating)):
                 input_boxes = input_boxes[None, :]
 
         self.boxes = input_boxes
@@ -727,20 +725,35 @@ class SamGeo:
         self.point_labels = point_labels
 
         if input_boxes is not None:
-            input_boxes = [input_boxes]
+            input_boxes = [input_boxes.tolist()]
 
         if point_coords is not None:
-            point_coords = [[point_coords]]
-            point_labels = [[point_labels]]
+            point_coords = [
+                (
+                    point_coords.tolist()
+                    if isinstance(point_coords, np.ndarray)
+                    else point_coords
+                )
+            ]
+            if point_labels is not None:
+                point_labels = [
+                    (
+                        point_labels.tolist()
+                        if isinstance(point_labels, np.ndarray)
+                        else point_labels
+                    )
+                ]
 
-        inputs = self.processor(
-            self.image,
-            input_points=point_coords,
-            # input_labels=point_labels,
-            input_boxes=input_boxes,
-            return_tensors="pt",
+        processor_kwargs: Dict[str, Any] = {
+            "input_points": point_coords,
+            "input_boxes": input_boxes,
+            "return_tensors": "pt",
             **kwargs,
-        ).to(self.device)
+        }
+        if point_labels is not None:
+            processor_kwargs["input_labels"] = point_labels
+
+        inputs = self.processor(self.image, **processor_kwargs).to(self.device)
 
         inputs.pop("pixel_values", None)
         inputs.update({"image_embeddings": self.embeddings})
@@ -755,44 +768,13 @@ class SamGeo:
             inputs["reshaped_input_sizes"].cpu(),
         )
         self.scores = outputs.iou_scores
+        self.logits = getattr(outputs, "pred_masks", None)
 
-        # if (
-        #     boxes is None
-        #     or (len(boxes) == 1)
-        #     or (len(boxes) == 4 and isinstance(boxes[0], float))
-        # ):
-        #     if isinstance(boxes, list) and isinstance(boxes[0], list):
-        #         boxes = boxes[0]
-        #     masks, scores, logits = predictor.predict(
-        #         point_coords,
-        #         point_labels,
-        #         input_boxes,
-        #         mask_input,
-        #         multimask_output,
-        #         return_logits,
-        #     )
-        # else:
-        #     masks, scores, logits = predictor.predict_torch(
-        #         point_coords=point_coords,
-        #         point_labels=point_coords,
-        #         boxes=input_boxes,
-        #         multimask_output=True,
-        #     )
+        if output is not None:
+            self.save_prediction(output, index, mask_multiplier, dtype)
 
-        # self.masks = masks
-        # self.scores = scores
-        # self.logits = logits
-
-        # if output is not None:
-        #     if boxes is None or (not isinstance(boxes[0], list)):
-        #         self.save_prediction(output, index, mask_multiplier, dtype, **kwargs)
-        #     else:
-        #         self.tensor_to_numpy(
-        #             index, output, mask_multiplier, dtype, save_args=kwargs
-        #         )
-
-        # if return_results:
-        #     return masks, scores, logits
+        if return_results:
+            return self.masks, self.scores, self.logits
 
     def tensor_to_numpy(
         self,
