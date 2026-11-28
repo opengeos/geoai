@@ -107,7 +107,7 @@ The runtime layer (`geoai_mcp_server.runtime`) provides thread-safe concurrency 
 
 ### Configuration and Security
 
-All file operations are sandboxed to `GEOAI_INPUT_DIR` and `GEOAI_OUTPUT_DIR` with path-traversal protection, symlink containment checks, atomic output publication, and glob validation. Supported environment variables:
+All file operations are sandboxed to `GEOAI_INPUT_DIR` and `GEOAI_OUTPUT_DIR` with path-traversal protection, symlink containment checks, atomic output publication, and glob validation. In `run_pipeline_config`, relative step path parameters are canonically resolved against `GEOAI_INPUT_DIR` (for read/model paths) or `GEOAI_OUTPUT_DIR` (for output and checkpoint paths), and any absolute or symlink-resolved path escaping the allowed workspace directories is rejected. Supported environment variables:
 
 | Variable | Description | Default |
 | -------- | ----------- | ------- |

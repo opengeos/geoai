@@ -16,6 +16,9 @@ from geoai.embeddings import GeoEmbeddingIndex
 # Build a spatial embedding index from a multi-band embedding GeoTIFF
 index = GeoEmbeddingIndex.from_raster("embeddings_2024.tif", grid_size=16)
 
+# Use an embedding from the index (or any vector of length index.dim) as a query
+query_vector = index.to_geodataframe()["embedding"].iloc[0]
+
 # Query by embedding vector within an optional bounding box
 results = index.search(query_vector, top_k=10, metric="cosine")
 

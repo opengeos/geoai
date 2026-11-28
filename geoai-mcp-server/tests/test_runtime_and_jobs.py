@@ -610,6 +610,60 @@ class TestMCPProgressJobsResourcesAndNewTools:
                 assert bad_ckpt["success"] is False
                 assert "access denied" in bad_ckpt["message"].lower()
 
+                # Relative step path pointing through a symlink outside workspace must be rejected
+                outside_model = temp_input_dir.parent / "outside_model.pth"
+                outside_model.write_bytes(b"fake")
+                escape_link = temp_input_dir / "escape_model.pth"
+                try:
+                    escape_link.symlink_to(outside_model)
+                    escape_step_cfg = temp_input_dir / "escape_step.json"
+                    escape_step_cfg.write_text(
+                        json.dumps(
+                            {
+                                "name": "escape_step",
+                                "steps": [
+                                    {
+                                        "type": "SemanticSegmentationStep",
+                                        "model_path": "escape_model.pth",
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    bad_step = await run_pipeline_config(
+                        config_path="escape_step.json", dry_run=True
+                    )
+                    assert bad_step["success"] is False
+                    assert "access denied" in bad_step["message"].lower()
+                finally:
+                    escape_link.unlink(missing_ok=True)
+                    outside_model.unlink(missing_ok=True)
+
+                # Relative step path inside input_dir resolves canonically under input_dir
+                local_model = temp_input_dir / "local_model.pth"
+                local_model.write_bytes(b"fake")
+                valid_rel_cfg = temp_input_dir / "valid_rel_step.json"
+                valid_rel_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "valid_rel_step",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": "local_model.pth",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                good_rel = await run_pipeline_config(
+                    config_path="valid_rel_step.json", dry_run=True
+                )
+                assert good_rel["success"] is True
+                assert good_rel["pipeline_name"] == "valid_rel_step"
+
                 # Submit pipeline dry-run as async background job
                 sub = await submit_job(
                     tool_name="run_pipeline_config",

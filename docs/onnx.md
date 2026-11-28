@@ -19,7 +19,7 @@ Use `export_pytorch_to_onnx()` to export either an in-memory PyTorch `nn.Module`
 ```python
 from geoai.onnx import ONNXGeoModel, export_pytorch_to_onnx
 
-export_pytorch_to_onnx(
+report = export_pytorch_to_onnx(
     model_or_checkpoint="models/unet_resnet34.pth",
     output_path="models/unet_resnet34.onnx",
     input_shape=(1, 3, 256, 256),
@@ -31,7 +31,12 @@ export_pytorch_to_onnx(
     verify_parity=True,
 )
 
-onnx_model = ONNXGeoModel("models/unet_resnet34.onnx", task="semantic-segmentation")
+if not report["parity_ok"]:
+    raise RuntimeError(
+        f"ONNX parity check failed (max_abs_diff={report['max_abs_diff']})"
+    )
+
+onnx_model = ONNXGeoModel(report["onnx_path"], task="semantic-segmentation")
 ```
 
 !!! example "Related Examples"

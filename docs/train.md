@@ -29,7 +29,7 @@ geoai.train_segmentation_model(
 )
 ```
 
-Before training, use `geoai.utils.validate_training_dataset()` to audit chip alignment, NoData ratios, and class balance, and `geoai.utils.spatial_train_val_test_split()` to prevent spatial data leakage across splits.
+Before training, use `geoai.utils.validate_training_dataset()` to audit chip alignment, NoData ratios, and class balance, and `geoai.utils.spatial_train_val_test_split(..., buffer_distance=...)` (with `buffer_distance > 0` when tiles overlap split boundaries) to prevent spatial data leakage across splits.
 
 ## K-Fold Cross-Validation
 

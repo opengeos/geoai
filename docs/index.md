@@ -65,7 +65,7 @@ If you find GeoAI useful in your research, please consider citing the following 
 -   Streamlined access to satellite and aerial imagery from providers like Sentinel, Landsat, NAIP, and other open datasets
 -   Provider-agnostic STAC search and windowed AOI clipping (`stac_search`, `stac_download_aoi`) supporting Planetary Computer, Earth Search, NASA CMR, USGS Landsat, and custom STAC endpoints
 -   Tools for downloading, mosaicking, and preprocessing remote sensing data, plus cloud-native `write_cog()` and `write_vector()` writers
--   Automated generation of training datasets with image chips and corresponding labels, leakage-free spatial splitting (`spatial_train_val_test_split`, `create_spatial_splits`), and pre-training dataset quality audits (`validate_training_dataset`)
+-   Automated generation of training datasets with image chips and corresponding labels, spatial splitting (`spatial_train_val_test_split` with `buffer_distance > 0` for zero leakage across split boundaries, and `create_spatial_splits`), and pre-training dataset quality audits (`validate_training_dataset`)
 -   Unified multi-sensor normalization (`geoai.utils.normalization`) with sidecar statistics persistence
 -   Vector-to-raster and raster-to-vector conversion utilities optimized for AI workflows
 -   Data augmentation techniques specific to geospatial data

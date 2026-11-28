@@ -3719,20 +3719,30 @@ async def run_pipeline_config(
                 confined_ckpt = resolved_ckpt
             overrides["checkpoint_dir"] = str(confined_ckpt)
 
+        _STEP_READ_PATH_KEYS = (
+            "model_path",
+            "checkpoint_path",
+            "mask_file",
+            "input_path",
+            "input_dir",
+        )
+        _STEP_WRITE_PATH_KEYS = (
+            "output_path",
+            "output_dir",
+        )
+        sanitized_steps: list[Any] = []
         for idx, step_cfg in enumerate(raw_cfg.get("steps") or []):
             if not isinstance(step_cfg, dict):
+                sanitized_steps.append(step_cfg)
                 continue
-            for key in (
-                "model_path",
-                "input_path",
-                "output_path",
-                "input_dir",
-                "output_dir",
-            ):
-                val = step_cfg.get(key)
+            step_copy = dict(step_cfg)
+            for key in (*_STEP_READ_PATH_KEYS, *_STEP_WRITE_PATH_KEYS):
+                val = step_copy.get(key)
                 if val is None:
                     continue
                 val_str = str(val)
+                if not val_str:
+                    continue
                 if "\x00" in val_str or ".." in Path(val_str).parts:
                     raise FileAccessError(
                         message=f"Access denied: step {idx} parameter '{key}' contains traversal",
@@ -3740,29 +3750,49 @@ async def run_pipeline_config(
                         operation="access",
                     )
                 candidate = Path(val_str)
+                is_write_key = key in _STEP_WRITE_PATH_KEYS
                 if candidate.is_absolute():
                     resolved_val = candidate.resolve()
-                    if not (
-                        _is_path_within_directory(resolved_val, input_root)
-                        or _is_path_within_directory(resolved_val, output_root)
-                    ):
-                        raise FileAccessError(
-                            message=(
-                                f"Access denied: step {idx} parameter '{key}' resolves "
-                                "outside workspace directories"
-                            ),
-                            file_path=val_str,
-                            operation="access",
-                        )
+                elif is_write_key:
+                    resolved_val = (output_root / candidate).resolve()
+                else:
+                    resolved_val = (input_root / candidate).resolve()
+
+                if is_write_key:
+                    allowed = _is_path_within_directory(resolved_val, output_root)
+                else:
+                    allowed = _is_path_within_directory(
+                        resolved_val, input_root
+                    ) or _is_path_within_directory(resolved_val, output_root)
+
+                if not allowed:
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: step {idx} parameter '{key}' resolves "
+                            "outside workspace directories"
+                        ),
+                        file_path=val_str,
+                        operation="write" if is_write_key else "read",
+                    )
+                step_copy[key] = str(resolved_val)
+            sanitized_steps.append(step_copy)
+
+        sanitized_cfg = dict(raw_cfg)
+        sanitized_cfg["steps"] = sanitized_steps
+        sanitized_cfg.update(overrides)
 
         await _report_progress(
             ctx, 15, 100, f"Loading pipeline config '{full_config_path.name}'"
         )
         pipeline_module = _get_geoai_module("pipeline")
 
-        pipe = await _run_blocking(
-            pipeline_module.load_pipeline, str(full_config_path), **overrides
-        )
+        def _build_sanitized_pipeline():
+            cfg_copy = dict(sanitized_cfg)
+            step_dicts = cfg_copy.pop("steps", [])
+            steps = [pipeline_module._step_from_dict(d) for d in step_dicts]
+            return pipeline_module.Pipeline(steps=steps, **cfg_copy)
+
+        pipe = await _run_blocking(_build_sanitized_pipeline)
         step_summary = [
             {"type": s.__class__.__name__, "name": s.name} for s in pipe.steps
         ]
