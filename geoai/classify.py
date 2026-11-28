@@ -260,6 +260,14 @@ def train_classifier(
         for k, v in kwargs.items()
         if k in dataset_params and k not in trainer_params
     }
+    unknown_kwargs = (
+        set(kwargs.keys()) - set(trainer_kwargs.keys()) - set(dataset_kwargs.keys())
+    )
+    if unknown_kwargs:
+        _logger.warning(
+            "Ignoring unrecognized keyword arguments in train_classifier: %s",
+            sorted(unknown_kwargs),
+        )
 
     # Set up trainer
     trainer = pl.Trainer(

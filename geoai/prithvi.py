@@ -1235,6 +1235,7 @@ class PrithviProcessor:
         mask_img: torch.Tensor,
         metas: List[dict],
         output_dir: str,
+        output_dtype: str = "int16",
     ):
         """Save reconstruction results.
 
@@ -1243,43 +1244,38 @@ class PrithviProcessor:
             mask_img: Mask image with shape (C, T, H, W)
             metas: List of metadata dicts
             output_dir: Output directory
+            output_dtype: Output raster dtype (default ``"int16"``; pass
+                ``"float32"`` to preserve floating-point reflectance values).
         """
         mean = torch.tensor(np.asarray(self.mean)[:, None, None])
         std = torch.tensor(np.asarray(self.std)[:, None, None])
+        np_out_dtype = np.dtype(output_dtype)
 
         for t in range(rec_img.shape[1]):
-            # Denormalize preserving floating-point precision
-            rec_img_t = ((rec_img[:, t, :, :] * std) + mean).to(torch.float32)
-            mask_img_t = mask_img[:, t, :, :].to(torch.uint8)
+            # Denormalize
+            rec_arr = ((rec_img[:, t, :, :] * std) + mean).numpy().astype(np_out_dtype)
+            mask_arr = mask_img[:, t, :, :].numpy().astype(np_out_dtype)
 
             # Update metadata
-            rec_meta = metas[t].copy()
-            rec_meta.pop("photometric", None)
-            rec_meta.update(
-                dtype="float32",
-                count=rec_img_t.shape[0],
+            meta = metas[t].copy()
+            meta.pop("photometric", None)
+            meta.update(
+                dtype=str(rec_arr.dtype),
+                count=rec_arr.shape[0],
                 compress="lzw",
-                nodata=float("nan"),
-            )
-            mask_meta = metas[t].copy()
-            mask_meta.pop("photometric", None)
-            mask_meta.update(
-                dtype="uint8",
-                count=mask_img_t.shape[0],
-                compress="lzw",
-                nodata=0,
+                nodata=float("nan") if np.issubdtype(np_out_dtype, np.floating) else 0,
             )
 
             # Save files
             self._save_geotiff(
-                rec_img_t.numpy(),
+                rec_arr,
                 os.path.join(output_dir, f"reconstructed_t{t}.tif"),
-                rec_meta,
+                meta,
             )
             self._save_geotiff(
-                mask_img_t.numpy(),
+                mask_arr,
                 os.path.join(output_dir, f"mask_t{t}.tif"),
-                mask_meta,
+                meta,
             )
 
     @staticmethod

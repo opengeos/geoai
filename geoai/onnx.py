@@ -1306,19 +1306,21 @@ class ONNXGeoModel:
                 logits_2d = np.squeeze(logits, axis=0)
                 if logits_2d.ndim == 1:
                     logits_2d = logits_2d[np.newaxis, :]
-                # DETR/YOLOS models output an extra trailing no-object class; use
-                # numerically stable softmax and drop the trailing background column
-                # when num_labels is known or more than 1 class is present.
-                shifted = logits_2d - logits_2d.max(axis=-1, keepdims=True)
-                exp_l = np.exp(shifted)
-                probs = exp_l / np.sum(exp_l, axis=-1, keepdims=True)
-                num_labels = self.metadata.get("num_labels")
-                if num_labels is not None and probs.shape[-1] == int(num_labels) + 1:
-                    class_probs = probs[..., :-1]
-                elif probs.shape[-1] > 1:
-                    class_probs = probs[..., :-1]
+                meta = getattr(self, "metadata", None) or {}
+                num_labels = meta.get("num_labels")
+                if (
+                    num_labels is not None
+                    and logits_2d.shape[-1] == int(num_labels) + 1
+                ):
+                    # DETR/YOLOS models output a trailing no-object background class
+                    shifted = logits_2d - logits_2d.max(axis=-1, keepdims=True)
+                    exp_l = np.exp(shifted)
+                    class_probs = (exp_l / np.sum(exp_l, axis=-1, keepdims=True))[
+                        ..., :-1
+                    ]
                 else:
-                    class_probs = probs
+                    # Sigmoid-style detectors (RT-DETR, Deformable-DETR, generic)
+                    class_probs = 1.0 / (1.0 + np.exp(-np.clip(logits_2d, -88.0, 88.0)))
 
                 scores = class_probs.max(axis=-1)
                 labels = class_probs.argmax(axis=-1)

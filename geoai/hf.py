@@ -53,14 +53,16 @@ def get_model_input_channels(model_id: str) -> int:
     # Load the model configuration
     config = AutoConfig.from_pretrained(model_id)
 
-    # Check standard top-level num_channels before downloading weights
-    if getattr(config, "num_channels", None) is not None:
-        return int(config.num_channels)
-
-    # For Mask2Former models
+    # For Mask2Former models (check backbone_config first, guarding against mocks)
     if hasattr(config, "backbone_config"):
-        if getattr(config.backbone_config, "num_channels", None) is not None:
-            return int(config.backbone_config.num_channels)
+        bb_channels = getattr(config.backbone_config, "num_channels", None)
+        if isinstance(bb_channels, int) and not isinstance(bb_channels, bool):
+            return bb_channels
+
+    # Check standard top-level num_channels before downloading model weights
+    top_channels = getattr(config, "num_channels", None)
+    if isinstance(top_channels, int) and not isinstance(top_channels, bool):
+        return top_channels
 
     # Try to load the model and inspect its architecture
     try:

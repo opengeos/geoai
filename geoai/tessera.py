@@ -618,9 +618,10 @@ def tessera_sample_points(
         point_lon = row.geometry.x
         point_lat = row.geometry.y
 
-        # Find the 0.1-degree tile containing this point using floor
-        tile_lon = round(math.floor(point_lon / 0.1) * 0.1 + 0.05, 2)
-        tile_lat = round(math.floor(point_lat / 0.1) * 0.1 + 0.05, 2)
+        # Find the 0.1-degree tile containing this point using epsilon-guarded floor
+        # so exact decimal multiples like 0.3 / 0.1 (=2.9999999999999996) map cleanly.
+        tile_lon = round(math.floor((point_lon + 1e-9) / 0.1) * 0.1 + 0.05, 2)
+        tile_lat = round(math.floor((point_lat + 1e-9) / 0.1) * 0.1 + 0.05, 2)
 
         candidate_tiles = []
         exact_tile = tile_data.get((tile_lon, tile_lat))
