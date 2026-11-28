@@ -16,7 +16,12 @@ import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import planetary_computer as pc
+
+try:
+    import planetary_computer as pc
+except ImportError:
+    pc = None  # type: ignore[assignment]
+
 import pystac
 import requests
 import rioxarray as rxr
@@ -1578,3 +1583,583 @@ def view_pc_items(
                     **kwargs,
                 )
     return m
+
+
+# ===========================================================================
+# Provider-agnostic STAC search and AOI-clipped download
+# ===========================================================================
+
+STAC_ENDPOINTS: Dict[str, str] = {
+    "planetary_computer": "https://planetarycomputer.microsoft.com/api/stac/v1",
+    "earth_search": "https://earth-search.aws.element84.com/v1",
+    "nasa_cmr": "https://cmr.earthdata.nasa.gov/stac/LPCLOUD",
+    "usgs_landsat": "https://landsatlook.usgs.gov/stac-server",
+}
+
+
+def _resolve_stac_endpoint(endpoint: str) -> Tuple[str, bool]:
+    """Resolve a provider alias or custom STAC URL into ``(url, is_planetary_computer)``."""
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise ValueError("endpoint must be a non-empty provider name or URL.")
+
+    cleaned = endpoint.strip()
+    key = cleaned.lower()
+    if key in STAC_ENDPOINTS:
+        return STAC_ENDPOINTS[key], key == "planetary_computer"
+
+    if cleaned.startswith(("http://", "https://")):
+        _validate_url(cleaned)
+        host = urlparse(cleaned).netloc.lower()
+        is_pc = "planetarycomputer.microsoft.com" in host
+        return cleaned, is_pc
+
+    raise ValueError(
+        f"Unknown STAC endpoint {endpoint!r}. Use a registered provider "
+        f"({sorted(STAC_ENDPOINTS.keys())}) or a full http(s):// STAC API URL."
+    )
+
+
+def _get_pc_signer(required: bool = False) -> Any:
+    """Return the ``planetary_computer`` module if available, or raise if required."""
+    if pc is not None:
+        return pc
+    try:
+        import planetary_computer as _pc
+
+        return _pc
+    except ImportError as exc:
+        if required:
+            raise ImportError(
+                "The 'planetary-computer' package is required when sign_urls=True. "
+                "Install it with: pip install planetary-computer"
+            ) from exc
+        return None
+
+
+def _parse_stac_aoi(aoi: Any, aoi_crs: str = "EPSG:4326") -> Tuple[Any, str]:
+    """Parse an AOI specification into ``(shapely_geometry, crs_string)``."""
+    from shapely.geometry import shape
+    from shapely.geometry.base import BaseGeometry
+    from shapely.ops import unary_union
+
+    if isinstance(aoi, BaseGeometry):
+        if aoi.is_empty:
+            raise ValueError("AOI geometry is empty.")
+        return aoi, aoi_crs
+
+    if isinstance(aoi, gpd.GeoDataFrame):
+        if aoi.empty:
+            raise ValueError("AOI GeoDataFrame is empty.")
+        geom = unary_union(
+            [g for g in aoi.geometry if g is not None and not g.is_empty]
+        )
+        resolved_crs = aoi.crs.to_string() if aoi.crs is not None else aoi_crs
+        return geom, resolved_crs
+
+    if isinstance(aoi, (list, tuple)) and len(aoi) == 4:
+        minx, miny, maxx, maxy = (float(v) for v in aoi)
+        if minx >= maxx or miny >= maxy:
+            raise ValueError(
+                f"Invalid AOI bbox {aoi!r}: expected [minx, miny, maxx, maxy] "
+                "with minx < maxx and miny < maxy."
+            )
+        return box(minx, miny, maxx, maxy), aoi_crs
+
+    if isinstance(aoi, dict):
+        gtype = aoi.get("type")
+        if gtype == "FeatureCollection":
+            geoms = [
+                shape(feat["geometry"])
+                for feat in aoi.get("features", [])
+                if feat.get("geometry") is not None
+            ]
+            if not geoms:
+                raise ValueError("GeoJSON FeatureCollection contains no geometries.")
+            return unary_union(geoms), aoi_crs
+        if gtype == "Feature":
+            if aoi.get("geometry") is None:
+                raise ValueError("GeoJSON Feature has no geometry.")
+            return shape(aoi["geometry"]), aoi_crs
+        return shape(aoi), aoi_crs
+
+    if isinstance(aoi, (str, os.PathLike)):
+        path_str = os.fspath(aoi)
+        if not os.path.exists(path_str):
+            raise FileNotFoundError(f"AOI vector file not found: {path_str}")
+        ext = os.path.splitext(path_str)[1].lower()
+        if ext in (".parquet", ".pq", ".geoparquet"):
+            gdf = gpd.read_parquet(path_str)
+        else:
+            gdf = gpd.read_file(path_str)
+        if gdf.empty:
+            raise ValueError(f"AOI vector file is empty: {path_str}")
+        geom = unary_union(
+            [g for g in gdf.geometry if g is not None and not g.is_empty]
+        )
+        resolved_crs = gdf.crs.to_string() if gdf.crs is not None else aoi_crs
+        return geom, resolved_crs
+
+    raise ValueError(
+        f"Unsupported AOI type {type(aoi).__name__}. Expected [minx, miny, maxx, maxy], "
+        "Shapely geometry, GeoJSON dict, GeoDataFrame, or vector file path."
+    )
+
+
+def stac_search(
+    endpoint: str = "planetary_computer",
+    collection: Optional[Union[str, List[str]]] = None,
+    bbox: Optional[List[float]] = None,
+    intersects: Optional[Any] = None,
+    time_range: Optional[Union[str, Tuple[Any, Any]]] = None,
+    query: Optional[Dict[str, Any]] = None,
+    ids: Optional[List[str]] = None,
+    max_items: Optional[int] = 100,
+    sign_urls: Optional[bool] = None,
+    headers: Optional[Dict[str, str]] = None,
+    **kwargs: Any,
+) -> List["pystac.Item"]:
+    """Search any STAC API catalog using a provider name or custom endpoint URL.
+
+    Supports built-in endpoints in :data:`STAC_ENDPOINTS`
+    (``"planetary_computer"``, ``"earth_search"``, ``"nasa_cmr"``,
+    ``"usgs_landsat"``) as well as any custom ``https://...`` STAC API URL.
+    Planetary Computer SAS URL signing is attached automatically only when
+    querying Planetary Computer (or when ``sign_urls=True``) and never crashes
+    on other providers if ``planetary-computer`` is not installed.
+
+    Args:
+        endpoint: Registered provider key in :data:`STAC_ENDPOINTS` or a full
+            STAC API URL. Defaults to ``"planetary_computer"``.
+        collection: STAC collection ID or list of collection IDs to search.
+        bbox: Bounding box ``[west, south, east, north]`` in WGS84.
+        intersects: Geometry to intersect (Shapely geometry, GeoJSON dict, or
+            vector file path).
+        time_range: Time range string ``"start/end"`` or a 2-tuple of
+            ``(start, end)`` strings or ``datetime`` objects.
+        query: Optional STAC query filter dictionary.
+        ids: Optional list of specific STAC item IDs.
+        max_items: Maximum number of items to return (``None`` for all).
+            Defaults to ``100``.
+        sign_urls: Whether to sign asset URLs using Planetary Computer. When
+            ``None``, defaults to ``True`` for ``"planetary_computer"`` and
+            ``False`` for all other endpoints.
+        headers: Optional HTTP headers dict passed to ``pystac_client.Client.open``.
+        **kwargs: Additional keyword arguments passed to ``catalog.search(...)``.
+
+    Returns:
+        list: List of matching ``pystac.Item`` instances.
+
+    Raises:
+        ValueError: If ``endpoint`` or ``time_range`` is invalid.
+        ConnectionError: If connecting to the STAC catalog fails.
+    """
+    from shapely.geometry import mapping
+    from shapely.geometry.base import BaseGeometry
+
+    url, is_pc = _resolve_stac_endpoint(endpoint)
+    should_sign = is_pc if sign_urls is None else bool(sign_urls)
+
+    modifier = None
+    if should_sign:
+        pc_mod = _get_pc_signer(required=bool(sign_urls is True))
+        if pc_mod is not None:
+            modifier = pc_mod.sign_inplace
+        else:
+            logger.warning(
+                "planetary-computer is not installed; skipping automatic URL signing."
+            )
+
+    open_kwargs: Dict[str, Any] = {}
+    if modifier is not None:
+        open_kwargs["modifier"] = modifier
+    if headers is not None:
+        open_kwargs["headers"] = headers
+
+    try:
+        catalog = Client.open(url, **open_kwargs)
+    except Exception as exc:
+        raise ConnectionError(f"Failed to connect to STAC API at {url}: {exc}") from exc
+
+    # Normalize time_range
+    time_str: Optional[str] = None
+    if time_range is not None:
+        if isinstance(time_range, (tuple, list)) and len(time_range) == 2:
+            start, end = time_range
+            if isinstance(start, (datetime.datetime, datetime.date)):
+                start = start.isoformat()
+            if isinstance(end, (datetime.datetime, datetime.date)):
+                end = end.isoformat()
+            time_str = f"{start}/{end}"
+        elif isinstance(time_range, str):
+            time_str = time_range
+        else:
+            raise ValueError(
+                "time_range must be a 'start/end' string or a 2-tuple of (start, end)."
+            )
+
+    # Normalize intersects
+    intersects_param = intersects
+    if isinstance(intersects, BaseGeometry):
+        intersects_param = mapping(intersects)
+    elif isinstance(intersects, (str, os.PathLike)):
+        geom, _ = _parse_stac_aoi(intersects)
+        intersects_param = mapping(geom)
+
+    search_kwargs: Dict[str, Any] = dict(kwargs)
+    if collection is not None:
+        if isinstance(collection, str):
+            search_kwargs["collections"] = [collection]
+        else:
+            search_kwargs["collections"] = list(collection)
+    if bbox is not None:
+        search_kwargs["bbox"] = list(bbox)
+    if intersects_param is not None:
+        search_kwargs["intersects"] = intersects_param
+    if time_str is not None:
+        search_kwargs["datetime"] = time_str
+    if query is not None:
+        search_kwargs["query"] = query
+    if ids is not None:
+        if len(ids) == 0:
+            return []
+        search_kwargs["ids"] = list(ids)
+    if max_items is not None:
+        search_kwargs.setdefault("max_items", max_items)
+
+    search = catalog.search(**search_kwargs)
+
+    items: List[pystac.Item] = []
+    if max_items is not None:
+        if max_items > 0:
+            for item in search.items():
+                items.append(item)
+                if len(items) >= max_items:
+                    break
+    else:
+        items = list(search.items())
+
+    logger.info("STAC search at %s returned %d items", url, len(items))
+    return items
+
+
+def stac_download_aoi(
+    items: Union["pystac.Item", List["pystac.Item"], str],
+    aoi: Any,
+    output_dir: str = ".",
+    assets: Optional[List[str]] = None,
+    aoi_crs: str = "EPSG:4326",
+    endpoint: str = "planetary_computer",
+    sign_urls: Optional[bool] = None,
+    dst_crs: Optional[Any] = None,
+    resolution: Optional[Union[float, Tuple[float, float]]] = None,
+    clip_to_aoi: bool = True,
+    cog: bool = True,
+    skip_existing: bool = True,
+    max_workers: int = 4,
+    **kwargs: Any,
+) -> Dict[str, Dict[str, str]]:
+    """Download STAC raster assets clipped directly to an AOI via windowed COG reads.
+
+    Instead of downloading entire scenes, opens each Cloud Optimized GeoTIFF
+    asset via ``rasterio.open(href)``, projects the AOI into the asset's native
+    CRS, reads only the intersecting pixel window via HTTP range requests (or
+    local disk window), optionally masks pixels outside the exact polygon
+    boundary, optionally reprojects/resamples, and writes the clipped output
+    atomically as a COG or GeoTIFF.
+
+    Args:
+        items: A ``pystac.Item``, list of ``pystac.Item`` objects, or STAC item
+            JSON path/URL(s).
+        aoi: Area of Interest as ``[minx, miny, maxx, maxy]``, Shapely geometry,
+            GeoJSON dict, ``GeoDataFrame``, or vector file path.
+        output_dir: Directory where clipped rasters are saved. Defaults to
+            ``"."``.
+        assets: Optional list of asset keys to download. When ``None``, all
+            raster assets in each item are processed.
+        aoi_crs: CRS of ``aoi`` when not embedded in the input (e.g. bbox or
+            Shapely geometry). Defaults to ``"EPSG:4326"``.
+        endpoint: STAC provider name or URL (used to decide default URL signing).
+            Defaults to ``"planetary_computer"``.
+        sign_urls: Whether to sign STAC items with Planetary Computer before
+            opening assets. When ``None``, defaults to ``True`` for Planetary
+            Computer endpoints with remote HTTP(S) hrefs and ``False`` otherwise.
+        dst_crs: Optional destination CRS to reproject the clipped raster into.
+        resolution: Optional output pixel resolution (scalar or ``(x_res, y_res)``)
+            when reprojecting/resampling.
+        clip_to_aoi: If ``True``, mask pixels outside the exact AOI polygon
+            with nodata. Defaults to ``True``.
+        cog: If ``True``, write outputs via :func:`geoai.utils.raster.write_cog`;
+            otherwise write standard tiled GeoTIFFs atomically. Defaults to
+            ``True``.
+        skip_existing: Skip downloading if the output file already exists.
+            Defaults to ``True``.
+        max_workers: Number of concurrent worker threads. Defaults to ``4``.
+        **kwargs: Additional options forwarded to :func:`write_cog` (e.g.
+            ``compress``, ``blocksize``, ``overview_resampling``, ``all_touched``).
+
+    Returns:
+        dict: Nested mapping ``{item_id: {asset_key: output_path}}``.
+    """
+    import math
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    import rasterio
+    from rasterio.features import geometry_mask
+    from rasterio.warp import (
+        Resampling,
+        calculate_default_transform,
+        reproject,
+        transform_bounds,
+        transform_geom,
+    )
+    from rasterio.windows import Window, from_bounds
+    from shapely.geometry import mapping
+
+    from .utils.raster import write_cog
+
+    if isinstance(items, (pystac.Item, str)):
+        item_list: List[Any] = [items]
+    elif isinstance(items, (list, tuple)):
+        item_list = list(items)
+    else:
+        raise TypeError(
+            "items must be a pystac.Item, path/URL string, or list of items."
+        )
+
+    aoi_geom, resolved_aoi_crs = _parse_stac_aoi(aoi, aoi_crs=aoi_crs)
+    aoi_geojson = mapping(aoi_geom)
+    aoi_bounds = aoi_geom.bounds
+
+    _, is_pc = _resolve_stac_endpoint(endpoint)
+    all_touched = bool(kwargs.pop("all_touched", False))
+    resampling_name = str(kwargs.pop("resampling", "bilinear")).lower()
+    reproj_resampling = getattr(Resampling, resampling_name, Resampling.bilinear)
+
+    os.makedirs(output_dir, exist_ok=True)
+    output_dir_real = os.path.realpath(output_dir)
+
+    def _is_remote_href(href: str) -> bool:
+        return isinstance(href, str) and href.startswith(("http://", "https://"))
+
+    def _download_single_asset(
+        item_obj: "pystac.Item", asset_key: str, asset_obj: "pystac.Asset"
+    ) -> Tuple[str, Optional[str]]:
+        safe_item_id = _validate_filename_component(str(item_obj.id), "item_id")
+        safe_asset_key = _validate_filename_component(str(asset_key), "asset_key")
+        output_path = os.path.join(output_dir, f"{safe_item_id}_{safe_asset_key}.tif")
+        output_path_real = os.path.realpath(output_path)
+        if not output_path_real.startswith(output_dir_real + os.sep):
+            raise ValueError(
+                f"Resolved output path {output_path!r} escapes output_dir {output_dir!r}."
+            )
+
+        if skip_existing and os.path.exists(output_path):
+            logger.info("Skipping existing AOI asset: %s -> %s", asset_key, output_path)
+            return asset_key, output_path
+
+        href = asset_obj.href
+        with rasterio.open(href) as src:
+            src_crs = src.crs
+            if (
+                src_crs is not None
+                and resolved_aoi_crs is not None
+                and str(src_crs) != str(resolved_aoi_crs)
+            ):
+                minx, miny, maxx, maxy = transform_bounds(
+                    resolved_aoi_crs, src_crs, *aoi_bounds, densify_pts=21
+                )
+                src_aoi_geojson = transform_geom(resolved_aoi_crs, src_crs, aoi_geojson)
+            else:
+                minx, miny, maxx, maxy = aoi_bounds
+                src_aoi_geojson = aoi_geojson
+
+            raw_win = from_bounds(minx, miny, maxx, maxy, transform=src.transform)
+            full_win = Window(0, 0, src.width, src.height)
+            try:
+                clamped = raw_win.intersection(full_win)
+            except rasterio.errors.WindowError:
+                logger.warning(
+                    "AOI does not intersect asset '%s' of item '%s'; skipping.",
+                    asset_key,
+                    item_obj.id,
+                )
+                return asset_key, None
+
+            eps = 1e-9
+            col_start = max(0, int(math.floor(clamped.col_off + eps)))
+            row_start = max(0, int(math.floor(clamped.row_off + eps)))
+            col_stop = min(
+                src.width, int(math.ceil(clamped.col_off + clamped.width - eps))
+            )
+            row_stop = min(
+                src.height, int(math.ceil(clamped.row_off + clamped.height - eps))
+            )
+            if col_stop <= col_start or row_stop <= row_start:
+                logger.warning(
+                    "AOI window is empty for asset '%s' of item '%s'; skipping.",
+                    asset_key,
+                    item_obj.id,
+                )
+                return asset_key, None
+
+            win = Window(
+                col_start, row_start, col_stop - col_start, row_stop - row_start
+            )
+            data = src.read(window=win)
+            out_transform = src.window_transform(win)
+            out_crs = src_crs
+            out_nodata = src.nodata
+
+            # Mask pixels outside exact polygon boundary when requested
+            if clip_to_aoi:
+                outside_mask = geometry_mask(
+                    [src_aoi_geojson],
+                    out_shape=(data.shape[1], data.shape[2]),
+                    transform=out_transform,
+                    invert=False,
+                    all_touched=all_touched,
+                )
+                if outside_mask.any():
+                    if out_nodata is None:
+                        if np.issubdtype(data.dtype, np.floating):
+                            out_nodata = float("nan")
+                        else:
+                            out_nodata = 0
+                    data = data.copy()
+                    data[:, outside_mask] = out_nodata
+
+            # Optional reprojection or resolution resampling
+            if dst_crs is not None or resolution is not None:
+                target_crs = dst_crs if dst_crs is not None else out_crs
+                if target_crs is None:
+                    raise ValueError(
+                        "Cannot reproject/resample raster without a valid source or destination CRS."
+                    )
+                win_bounds = rasterio.windows.bounds(win, src.transform)
+                res_param = (
+                    (float(resolution), float(resolution))
+                    if isinstance(resolution, (int, float))
+                    else resolution
+                )
+                new_transform, new_w, new_h = calculate_default_transform(
+                    out_crs,
+                    target_crs,
+                    data.shape[2],
+                    data.shape[1],
+                    *win_bounds,
+                    resolution=res_param,
+                )
+                fill_val = (
+                    out_nodata
+                    if out_nodata is not None
+                    else (float("nan") if np.issubdtype(data.dtype, np.floating) else 0)
+                )
+                reprojected = np.full(
+                    (data.shape[0], new_h, new_w), fill_val, dtype=data.dtype
+                )
+                for band_idx in range(data.shape[0]):
+                    reproject(
+                        source=data[band_idx],
+                        destination=reprojected[band_idx],
+                        src_transform=out_transform,
+                        src_crs=out_crs,
+                        src_nodata=out_nodata,
+                        dst_transform=new_transform,
+                        dst_crs=target_crs,
+                        dst_nodata=out_nodata,
+                        resampling=reproj_resampling,
+                    )
+                data = reprojected
+                out_transform = new_transform
+                out_crs = target_crs
+
+        if cog:
+            write_cog(
+                data,
+                output_path,
+                transform=out_transform,
+                crs=out_crs,
+                nodata=out_nodata,
+                **kwargs,
+            )
+        else:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=output_dir, prefix=".geoai_stac_", suffix=".tif"
+            )
+            os.close(fd)
+            try:
+                gtiff_profile = {
+                    "driver": "GTiff",
+                    "height": data.shape[1],
+                    "width": data.shape[2],
+                    "count": data.shape[0],
+                    "dtype": str(data.dtype),
+                    "crs": out_crs,
+                    "transform": out_transform,
+                    "compress": kwargs.get("compress", "DEFLATE"),
+                    "tiled": True,
+                }
+                if out_nodata is not None:
+                    gtiff_profile["nodata"] = out_nodata
+                with rasterio.open(tmp_path, "w", **gtiff_profile) as dst:
+                    dst.write(data)
+                _apply_output_permissions(tmp_path, output_path)
+                os.replace(tmp_path, output_path)
+            except BaseException:
+                if os.path.exists(tmp_path):
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp_path)
+                raise
+
+        return asset_key, output_path
+
+    results: Dict[str, Dict[str, str]] = {}
+    for raw_item in item_list:
+        item_obj = (
+            pystac.Item.from_file(raw_item) if isinstance(raw_item, str) else raw_item
+        )
+        item_id = str(item_obj.id)
+        item_results: Dict[str, str] = {}
+
+        # Sign only when requested or Planetary Computer remote assets
+        has_remote = any(_is_remote_href(a.href) for a in item_obj.assets.values())
+        should_sign = (is_pc and has_remote) if sign_urls is None else bool(sign_urls)
+        if should_sign:
+            pc_mod = _get_pc_signer(required=bool(sign_urls is True))
+            if pc_mod is not None:
+                try:
+                    item_obj = pc_mod.sign(item_obj)
+                except Exception as exc:
+                    logger.warning("Failed to sign STAC item '%s': %s", item_id, exc)
+
+        if assets is not None:
+            selected_assets = {k: v for k, v in item_obj.assets.items() if k in assets}
+        else:
+            selected_assets = dict(item_obj.assets)
+
+        if not selected_assets:
+            results[item_id] = item_results
+            continue
+
+        workers = max(1, int(max_workers))
+        if workers == 1 or len(selected_assets) == 1:
+            for a_key, a_obj in selected_assets.items():
+                key, out_p = _download_single_asset(item_obj, a_key, a_obj)
+                if out_p is not None:
+                    item_results[key] = out_p
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(
+                        _download_single_asset, item_obj, a_key, a_obj
+                    ): a_key
+                    for a_key, a_obj in selected_assets.items()
+                }
+                for future in as_completed(futures):
+                    key, out_p = future.result()
+                    if out_p is not None:
+                        item_results[key] = out_p
+
+        results[item_id] = item_results
+
+    return results
