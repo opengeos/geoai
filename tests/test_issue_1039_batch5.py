@@ -776,6 +776,26 @@ def test_classify_image_moves_reused_task_to_target_device_and_signature(tmp_pat
     assert eval_called == [True]
     assert moved_devices == [target_device]
 
+    # Missing both model_path and task raises ValueError
+    with pytest.raises(ValueError, match="Either model_path or task"):
+        classify.classify_image(str(img))
+    with pytest.raises(ValueError, match="Either model_path or task"):
+        classify.classify_images([str(img)], output_dir=str(tmp_path / "empty_out"))
+
+    # Bad model_path fails fast before iterating over images (loaded once, not per image)
+    with patch.object(
+        classify,
+        "_load_classification_task",
+        side_effect=FileNotFoundError("missing checkpoint"),
+    ) as spy_load:
+        with pytest.raises(FileNotFoundError, match="missing checkpoint"):
+            classify.classify_images(
+                [str(img), str(img)],
+                model_path="bad.ckpt",
+                output_dir=str(tmp_path / "fail_out"),
+            )
+        assert spy_load.call_count == 1
+
 
 def test_moondream_normalize_image_preserves_global_hwc_stretching():
     """HWC inputs in MoondreamGeo._normalize_image keep global percentile stretching."""
@@ -793,6 +813,18 @@ def test_moondream_normalize_image_preserves_global_hwc_stretching():
     assert int(out[0, 0, 0]) == 0
     assert 126 <= int(out[0, 0, 1]) <= 128
     assert int(out[0, 0, 2]) == 255
+
+    # Explicit channel_first resolves ambiguous 3x3x3 shapes cleanly
+    from geoai._geo_vision import normalize_percentile_uint8
+
+    cube = np.arange(27, dtype=np.float32).reshape(3, 3, 3)
+    chw = normalize_percentile_uint8(cube, low=0.0, high=100.0, channel_first=True)
+    hwc_norm = normalize_percentile_uint8(
+        cube, low=0.0, high=100.0, channel_first=False
+    )
+    # In CHW, each [i, :, :] slice spans 0..255; in HWC, each [:, :, i] slice spans 0..255
+    assert int(chw[0, 0, 0]) == 0 and int(chw[0, 2, 2]) == 255
+    assert int(hwc_norm[0, 0, 0]) == 0 and int(hwc_norm[2, 2, 0]) == 255
 
 
 def test_rfdetr_deferred_mask_crop_owns_memory_not_tile_view(tmp_path):

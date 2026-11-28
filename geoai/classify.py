@@ -668,7 +668,7 @@ def _load_classification_task(
 
 def classify_image(
     image_path: str,
-    model_path: str,
+    model_path: Optional[str] = None,
     output_path: Optional[str] = None,
     chip_size: int = 1024,
     overlap: int = 256,
@@ -690,7 +690,8 @@ def classify_image(
 
     Parameters:
         image_path (str): Path to the input GeoTIFF image.
-        model_path (str): Path to the trained model checkpoint.
+        model_path (str, optional): Path to the trained model checkpoint. Required
+            when ``task`` is None; ignored when a pre-loaded ``task`` is supplied.
         output_path (str, optional): Path to save the output classified image.
                                     Defaults to "[input_name]_classified.tif".
         chip_size (int, optional): Size of chips for processing. Defaults to 1024.
@@ -699,7 +700,8 @@ def classify_image(
         colormap (dict, optional): Colormap to apply to the output image.
                                    Defaults to None.
         task (Any, optional): Pre-loaded SemanticSegmentationTask instance to reuse
-            across multiple images without reloading weights from disk.
+            across multiple images without reloading weights from disk. When
+            provided, ``model_path`` is not read.
         device (Any, optional): Compute device to run inference on. Auto-detected
             if None.
         **kwargs: Additional keyword arguments for DataLoader.
@@ -736,6 +738,8 @@ def classify_image(
 
     # Load the model if not provided by caller; always place reused tasks on device
     if task is None:
+        if model_path is None:
+            raise ValueError("Either model_path or task must be provided.")
         task, device = _load_classification_task(model_path, device=device)
     else:
         if device is None:
@@ -910,7 +914,7 @@ def classify_image(
 
 def classify_images(
     image_paths: Union[str, List[str]],
-    model_path: str,
+    model_path: Optional[str] = None,
     output_dir: Optional[str] = None,
     chip_size: int = 1024,
     batch_size: int = 4,
@@ -1001,6 +1005,8 @@ def classify_images(
 
     # Load model once outside the per-image loop and reuse across all images
     if task is None:
+        if model_path is None:
+            raise ValueError("Either model_path or task must be provided.")
         task, device = _load_classification_task(model_path, device=device)
 
     classified_image_paths = []
@@ -1019,7 +1025,7 @@ def classify_images(
             # Perform classification reusing the pre-loaded model
             classified_image_path = classify_image(
                 image_path,
-                model_path,
+                model_path=None,
                 output_path=output_path,
                 chip_size=chip_size,
                 batch_size=batch_size,

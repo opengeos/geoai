@@ -237,9 +237,11 @@ def normalize_percentile_uint8(
         low: Lower percentile in ``[0, 100]``. Defaults to ``2.0``.
         high: Upper percentile in ``[0, 100]``. Defaults to ``98.0``.
         channel_first: Optional explicit layout hint for 3D arrays when
-            ``per_channel=True``. When ``None``, arrays with ``shape[0] <= 4``
-            are treated as CHW when ``shape[-1] > 4`` (or when
-            ``shape[0] < shape[-1]``).
+            ``per_channel=True``. Pass ``True`` for CHW or ``False`` for HWC
+            when working with small or ambiguous 3D shapes (for example
+            ``(3, 3, 3)`` or tiny tiles with height/width <= 4). When ``None``,
+            3D arrays are inferred as CHW if ``shape[0] <= 4`` and either
+            ``shape[-1] > 4`` or ``shape[0] < shape[-1]``, and HWC otherwise.
         per_channel: If True, stretch each channel independently for 3D arrays.
             If False, apply a single global percentile stretch across the whole
             array. Defaults to ``True``.
