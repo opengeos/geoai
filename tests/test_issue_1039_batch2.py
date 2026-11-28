@@ -218,6 +218,7 @@ class TestVisionAndFoundationModelFixes:
         )
         with (
             patch.object(rfdetr, "check_rfdetr_available"),
+            patch.object(rfdetr, "_create_rfdetr_model", return_value=MagicMock()),
             patch.object(rfdetr, "rfdetr_detect", side_effect=[gdf1, gdf2]),
         ):
             combined = rfdetr.rfdetr_detect_batch([str(img1), str(img2)])

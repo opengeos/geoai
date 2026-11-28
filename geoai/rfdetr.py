@@ -22,6 +22,7 @@ import math
 import os
 import tempfile
 import time
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -327,6 +328,7 @@ def rfdetr_detect(
     use_mask_geometry: Optional[bool] = None,
     simplify_tolerance: float = 0.0,
     device: Optional[str] = None,
+    model: Optional[Any] = None,
     **kwargs: Any,
 ) -> Any:
     """Perform object detection on a GeoTIFF using RF-DETR.
@@ -365,6 +367,8 @@ def rfdetr_detect(
         simplify_tolerance: Optional polygon simplification tolerance in
             georeferenced units for mask geometries. Defaults to 0.0.
         device: Device to use ("cpu", "cuda", "mps"). If None, auto-detected.
+        model: Optional pre-loaded RF-DETR model instance to reuse across
+            multiple images without reloading weights.
         **kwargs: Additional keyword arguments passed to the model constructor.
 
     Returns:
@@ -388,12 +392,20 @@ def rfdetr_detect(
     if use_mask_geometry is None:
         use_mask_geometry = _is_rfdetr_segmentation_variant(model_variant)
 
-    model = _create_rfdetr_model(
-        model_variant=model_variant,
-        pretrain_weights=pretrain_weights,
-        device=device,
-        **kwargs,
-    )
+    if model is None:
+        model = _create_rfdetr_model(
+            model_variant=model_variant,
+            pretrain_weights=pretrain_weights,
+            device=device,
+            **kwargs,
+        )
+    elif kwargs:
+        warnings.warn(
+            f"Ignoring model constructor kwargs {sorted(kwargs)} because a "
+            "pre-loaded model was provided.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # Resolve window_size and overlap
     model_resolution = RFDETR_MODELS[model_variant]["resolution"]
@@ -415,8 +427,9 @@ def rfdetr_detect(
         all_boxes = []
         all_scores = []
         all_class_ids = []
-        all_mask_geoms = []
-        all_mask_areas = []
+        # Store compact tight-cropped masks before NMS so suppressed
+        # overlapping detections are never polygonized.
+        all_pending_masks: List[Optional[Tuple[np.ndarray, int, int, int]]] = []
 
         stride = window_size - overlap
         if stride <= 0:
@@ -539,26 +552,34 @@ def rfdetr_detect(
                                 all_class_ids.append(class_ids)
                                 if use_mask_geometry:
                                     if masks is None:
-                                        all_mask_geoms.extend([None] * len(boxes))
-                                        all_mask_areas.extend([0] * len(boxes))
+                                        all_pending_masks.extend([None] * len(boxes))
                                     else:
-                                        # Vectorize masks immediately so we
-                                        # don't hold (N x window_size^2) bool
-                                        # arrays in memory until after NMS.
+                                        # Store only the tight non-zero mask
+                                        # crop before NMS so discarded
+                                        # overlapping detections are never
+                                        # polygonized while keeping memory
+                                        # compact.
                                         for mask in masks:
                                             cropped = mask[:h, :w]
-                                            all_mask_areas.append(int(np.sum(cropped)))
-                                            all_mask_geoms.append(
-                                                _mask_to_georeferenced_geometry(
-                                                    cropped,
-                                                    x_offset=x_pos,
-                                                    y_offset=y_pos,
-                                                    transform=transform,
-                                                    simplify_tolerance=(
-                                                        simplify_tolerance
-                                                    ),
+                                            ys, xs = np.nonzero(cropped)
+                                            if ys.size == 0:
+                                                all_pending_masks.append(None)
+                                            else:
+                                                y0 = int(ys.min())
+                                                y1 = int(ys.max()) + 1
+                                                x0 = int(xs.min())
+                                                x1 = int(xs.max()) + 1
+                                                tight = cropped[y0:y1, x0:x1].astype(
+                                                    bool, order="C", copy=True
                                                 )
-                                            )
+                                                all_pending_masks.append(
+                                                    (
+                                                        tight,
+                                                        x_pos + x0,
+                                                        y_pos + y0,
+                                                        int(ys.size),
+                                                    )
+                                                )
 
                         pbar.update(len(batch_images))
                         batch_images = []
@@ -589,8 +610,25 @@ def rfdetr_detect(
         final_scores = all_scores[keep_indices_np]
         final_class_ids = all_class_ids[keep_indices_np]
         if use_mask_geometry:
-            final_mask_geoms = [all_mask_geoms[int(idx)] for idx in keep_indices_np]
-            final_mask_areas = [all_mask_areas[int(idx)] for idx in keep_indices_np]
+            final_mask_geoms = []
+            final_mask_areas = []
+            for idx in keep_indices_np:
+                pending = all_pending_masks[int(idx)]
+                if pending is None:
+                    final_mask_geoms.append(None)
+                    final_mask_areas.append(0)
+                else:
+                    tight_mask, mask_x_off, mask_y_off, mask_area = pending
+                    final_mask_areas.append(mask_area)
+                    final_mask_geoms.append(
+                        _mask_to_georeferenced_geometry(
+                            tight_mask,
+                            x_offset=mask_x_off,
+                            y_offset=mask_y_off,
+                            transform=transform,
+                            simplify_tolerance=simplify_tolerance,
+                        )
+                    )
         else:
             final_mask_geoms = []
             final_mask_areas = []
@@ -750,6 +788,7 @@ def rfdetr_detect_batch(
     use_mask_geometry: Optional[bool] = None,
     simplify_tolerance: float = 0.0,
     device: Optional[str] = None,
+    model: Optional[Any] = None,
     **kwargs: Any,
 ) -> Any:
     """Perform batch object detection on multiple GeoTIFFs using RF-DETR.
@@ -777,7 +816,11 @@ def rfdetr_detect_batch(
         simplify_tolerance: Optional polygon simplification tolerance in
             georeferenced units for mask geometries. Defaults to 0.0.
         device: Device to use. If None, auto-detected.
-        **kwargs: Additional keyword arguments passed to the model constructor.
+        model: Optional pre-loaded RF-DETR model instance to reuse across
+            all images. When provided, extra constructor ``**kwargs`` are
+            ignored (with a warning).
+        **kwargs: Additional keyword arguments passed to the model constructor
+            when ``model`` is None.
 
     Returns:
         geopandas.GeoDataFrame: Combined GeoDataFrame with detections from
@@ -808,6 +851,22 @@ def rfdetr_detect_batch(
 
     logger.info("Processing %d images with RF-DETR", len(resolved_paths))
 
+    # Load model once outside the per-image loop and reuse across all images.
+    if model is None:
+        model = _create_rfdetr_model(
+            model_variant=model_variant,
+            pretrain_weights=pretrain_weights,
+            device=device,
+            **kwargs,
+        )
+    elif kwargs:
+        warnings.warn(
+            f"Ignoring model constructor kwargs {sorted(kwargs)} because a "
+            "pre-loaded model was provided.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     all_gdfs = []
     for path in resolved_paths:
         logger.info("Processing: %s", os.path.basename(path))
@@ -832,7 +891,7 @@ def rfdetr_detect_batch(
             use_mask_geometry=use_mask_geometry,
             simplify_tolerance=simplify_tolerance,
             device=device,
-            **kwargs,
+            model=model,
         )
         gdf["source_file"] = os.path.basename(path)
         all_gdfs.append(gdf)

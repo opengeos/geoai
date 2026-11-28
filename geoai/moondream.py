@@ -23,6 +23,7 @@ import torch
 from PIL import Image
 from shapely.geometry import Point, box
 
+from ._geo_vision import compute_tile_grid, nms_boxes, normalize_percentile_uint8
 from .progress import tqdm
 from .utils import get_device
 
@@ -404,28 +405,14 @@ class MoondreamGeo:
         """
         if data.dtype == np.uint8:
             return data
-
-        # Determine if CHW or HWC
-        if data.ndim == 3 and data.shape[0] <= 4:
-            # CHW format - normalize each channel
-            normalized = np.zeros_like(data, dtype=np.float32)
-            for i in range(data.shape[0]):
-                band = data[i].astype(np.float32)
-                p2, p98 = np.percentile(band, [2, 98])
-                if p98 > p2:
-                    normalized[i] = np.clip((band - p2) / (p98 - p2) * 255, 0, 255)
-                else:
-                    normalized[i] = np.clip(band, 0, 255)
-        else:
-            # HWC format or 2D
-            data = data.astype(np.float32)
-            p2, p98 = np.percentile(data, [2, 98])
-            if p98 > p2:
-                normalized = np.clip((data - p2) / (p98 - p2) * 255, 0, 255)
-            else:
-                normalized = np.clip(data, 0, 255)
-
-        return normalized.astype(np.uint8)
+        is_chw = data.ndim == 3 and data.shape[0] <= 4
+        return normalize_percentile_uint8(
+            data,
+            low=2.0,
+            high=98.0,
+            channel_first=is_chw,
+            per_channel=is_chw,
+        )
 
     def encode_image(
         self,
@@ -921,40 +908,12 @@ class MoondreamGeo:
         Returns:
             List of tuples (x_start, y_start, x_end, y_end) for each window.
         """
-        if window_size <= 0:
-            raise ValueError(f"window_size must be positive, got {window_size}")
-        if overlap < 0 or overlap >= window_size:
-            raise ValueError(
-                f"overlap must satisfy 0 <= overlap < window_size, "
-                f"got overlap={overlap}, window_size={window_size}"
-            )
-        if image_width <= 0 or image_height <= 0:
-            return []
-
-        stride = window_size - overlap
-
-        def _axis_windows(length: int) -> List[Tuple[int, int]]:
-            if length <= window_size:
-                return [(0, length)]
-            coords = []
-            pos = 0
-            while pos + window_size < length:
-                coords.append((pos, pos + window_size))
-                pos += stride
-            final_start = max(0, length - window_size)
-            final = (final_start, length)
-            if not coords or coords[-1] != final:
-                coords.append(final)
-            return coords
-
-        x_ranges = _axis_windows(image_width)
-        y_ranges = _axis_windows(image_height)
-
-        return [
-            (x_start, y_start, x_end, y_end)
-            for y_start, y_end in y_ranges
-            for x_start, x_end in x_ranges
-        ]
+        return compute_tile_grid(
+            width=image_width,
+            height=image_height,
+            tile_size=window_size,
+            overlap=overlap,
+        )
 
     def _apply_nms(
         self,
@@ -970,52 +929,12 @@ class MoondreamGeo:
         Returns:
             Filtered list of detections after NMS.
         """
-        if not detections:
-            return []
-
-        # Sort by confidence/score if available
-        if "score" in detections[0]:
-            detections = sorted(
-                detections, key=lambda x: x.get("score", 1.0), reverse=True
-            )
-
-        # Convert to arrays for efficient computation
-        boxes = np.array(
-            [[d["x_min"], d["y_min"], d["x_max"], d["y_max"]] for d in detections]
+        return nms_boxes(
+            detections,
+            iou_threshold=iou_threshold,
+            score_key="score",
+            box_key=None,
         )
-
-        # Calculate areas
-        x1 = boxes[:, 0]
-        y1 = boxes[:, 1]
-        x2 = boxes[:, 2]
-        y2 = boxes[:, 3]
-        areas = (x2 - x1) * (y2 - y1)
-
-        # Sort by y2 coordinate (bottom of box)
-        order = y2.argsort()
-
-        keep = []
-        while order.size > 0:
-            i = order[-1]
-            keep.append(i)
-
-            # Calculate IoU with remaining boxes
-            xx1 = np.maximum(x1[i], x1[order[:-1]])
-            yy1 = np.maximum(y1[i], y1[order[:-1]])
-            xx2 = np.minimum(x2[i], x2[order[:-1]])
-            yy2 = np.minimum(y2[i], y2[order[:-1]])
-
-            w = np.maximum(0, xx2 - xx1)
-            h = np.maximum(0, yy2 - yy1)
-            intersection = w * h
-
-            iou = intersection / (areas[i] + areas[order[:-1]] - intersection)
-
-            # Keep only boxes with IoU less than threshold
-            inds = np.where(iou <= iou_threshold)[0]
-            order = order[inds]
-
-        return [detections[i] for i in keep]
 
     def detect_sliding_window(
         self,

@@ -3,9 +3,12 @@
 import inspect
 import logging
 import os
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from torchgeo.trainers import SemanticSegmentationTask
 
 _logger = logging.getLogger(__name__)
 
@@ -635,14 +638,44 @@ def _classify_image(
     return output_path
 
 
+def _load_classification_task(
+    model_path: str,
+    device: Optional[Any] = None,
+) -> Tuple[Any, Any]:
+    """Load a TorchGeo semantic segmentation checkpoint onto the target device.
+
+    Args:
+        model_path: Path to the trained model checkpoint.
+        device: Optional torch device. Auto-detected if None.
+
+    Returns:
+        Tuple of ``(task, device)`` with ``task.model`` in eval mode.
+    """
+    from torchgeo.trainers import SemanticSegmentationTask
+
+    from .utils.device import get_device
+
+    if device is None:
+        device = get_device()
+    _logger.info("Loading model from %s...", model_path)
+    task = SemanticSegmentationTask.load_from_checkpoint(
+        model_path, map_location=device
+    )
+    task.model.eval()
+    task.model.to(device)
+    return task, device
+
+
 def classify_image(
     image_path: str,
-    model_path: str,
+    model_path: Optional[str] = None,
     output_path: Optional[str] = None,
     chip_size: int = 1024,
     overlap: int = 256,
     batch_size: int = 4,
     colormap: Optional[Dict] = None,
+    task: Optional[Any] = None,
+    device: Optional[Any] = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -657,7 +690,8 @@ def classify_image(
 
     Parameters:
         image_path (str): Path to the input GeoTIFF image.
-        model_path (str): Path to the trained model checkpoint.
+        model_path (str, optional): Path to the trained model checkpoint. Required
+            when ``task`` is None; ignored when a pre-loaded ``task`` is supplied.
         output_path (str, optional): Path to save the output classified image.
                                     Defaults to "[input_name]_classified.tif".
         chip_size (int, optional): Size of chips for processing. Defaults to 1024.
@@ -665,6 +699,11 @@ def classify_image(
         batch_size (int, optional): Batch size for inference. Defaults to 4.
         colormap (dict, optional): Colormap to apply to the output image.
                                    Defaults to None.
+        task (Any, optional): Pre-loaded SemanticSegmentationTask instance to reuse
+            across multiple images without reloading weights from disk. When
+            provided, ``model_path`` is not read.
+        device (Any, optional): Compute device to run inference on. Auto-detected
+            if None.
         **kwargs: Additional keyword arguments for DataLoader.
 
     Returns:
@@ -676,7 +715,6 @@ def classify_image(
     import rasterio
     import torch
     from rasterio.errors import NotGeoreferencedWarning
-    from torchgeo.trainers import SemanticSegmentationTask
 
     # Disable specific GDAL/rasterio warnings
     warnings.filterwarnings("ignore", category=UserWarning, module="rasterio._.*")
@@ -698,16 +736,18 @@ def classify_image(
     if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
-    # Load the model
-    from .utils.device import get_device
+    # Load the model if not provided by caller; always place reused tasks on device
+    if task is None:
+        if model_path is None:
+            raise ValueError("Either model_path or task must be provided.")
+        task, device = _load_classification_task(model_path, device=device)
+    else:
+        if device is None:
+            from .utils.device import get_device
 
-    device = get_device()
-    _logger.info("Loading model from %s...", model_path)
-    task = SemanticSegmentationTask.load_from_checkpoint(
-        model_path, map_location=device
-    )
-    task.model.eval()
-    task.model.to(device)
+            device = get_device()
+        task.model.eval()
+        task.model.to(device)
 
     # Process the image using a modified tiling approach
     with rasterio.open(image_path) as src:
@@ -874,20 +914,25 @@ def classify_image(
 
 def classify_images(
     image_paths: Union[str, List[str]],
-    model_path: str,
+    model_path: Optional[str] = None,
     output_dir: Optional[str] = None,
     chip_size: int = 1024,
     batch_size: int = 4,
     colormap: Optional[Dict] = None,
     file_extension: str = ".tif",
+    task: Optional[Any] = None,
+    device: Optional[Any] = None,
     **kwargs: Any,
 ) -> List[str]:
     """
     Classify multiple geospatial images using a trained semantic segmentation model.
 
-    This function accepts either a list of image paths or a directory containing images
-    and applies the classify_image function to each image, saving the results in the
-    specified output directory.
+    This function accepts either a list of image paths or a directory containing images,
+    loads the checkpoint once outside the per-image loop (failing fast if the model
+    checkpoint cannot be loaded), and applies classify_image to each image, saving the
+    results in the specified output directory. When no input images are provided or
+    matched, it returns an empty list without creating an output directory or loading
+    the model.
 
     Parameters:
         image_paths (str or list): Either a directory path containing images or a list
@@ -902,6 +947,9 @@ def classify_images(
             Defaults to None.
         file_extension (str, optional): File extension to filter by when image_paths
             is a directory. Defaults to ".tif".
+        task (Any, optional): Pre-loaded SemanticSegmentationTask instance to reuse
+            across all images without reloading weights from disk.
+        device (Any, optional): Compute device for inference. Auto-detected if None.
         **kwargs: Additional keyword arguments for the classify_image function.
 
     Returns:
@@ -948,9 +996,18 @@ def classify_images(
             "image_paths must be either a directory path or a list of file paths"
         )
 
+    if not image_path_list:
+        return []
+
     # Create output directory if it doesn't exist
-    if not os.path.exists(output_dir):
+    if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir)
+
+    # Load model once outside the per-image loop and reuse across all images
+    if task is None:
+        if model_path is None:
+            raise ValueError("Either model_path or task must be provided.")
+        task, device = _load_classification_task(model_path, device=device)
 
     classified_image_paths = []
 
@@ -965,14 +1022,16 @@ def classify_images(
                 output_dir, f"{base_filename}_classified{file_extension}"
             )
 
-            # Perform classification
+            # Perform classification reusing the pre-loaded model
             classified_image_path = classify_image(
                 image_path,
-                model_path,
+                model_path=None,
                 output_path=output_path,
                 chip_size=chip_size,
                 batch_size=batch_size,
                 colormap=colormap,
+                task=task,
+                device=device,
                 **kwargs,
             )
             classified_image_paths.append(classified_image_path)

@@ -9,6 +9,7 @@ Source: https://github.com/TerraLabAI/QGIS_AI-Segmentation/blob/main/src/core/ve
 """
 
 import hashlib
+import importlib.util
 import os
 import platform
 import re
@@ -22,53 +23,106 @@ from typing import Callable, List, Optional, Tuple
 
 from qgis.core import Qgis, QgsMessageLog
 
-PYTHON_VERSION = f"py{sys.version_info.major}.{sys.version_info.minor}"
-CACHE_DIR = (
-    os.environ.get("GEOAI_CACHE_DIR")
-    or os.environ.get("GEOAI_VENV_DIR")
-    or os.path.expanduser("~/.qgis_geoai")
+
+def _load_sibling_module(module_name: str):
+    """Load a sibling module when venv_manager.py is loaded standalone."""
+    module_key = f"_geoai_qgis_{module_name}"
+    if module_key in sys.modules:
+        return sys.modules[module_key]
+    sibling_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), f"{module_name}.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_key, sibling_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load sibling module {sibling_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+if __package__:
+    from . import venv_constants as _venv_constants
+    from . import venv_network as _venv_network
+    from . import venv_paths as _venv_paths
+else:
+    _venv_constants = _load_sibling_module("venv_constants")
+    _venv_network = _load_sibling_module("venv_network")
+    _venv_paths = _load_sibling_module("venv_paths")
+
+CACHE_DIR = _venv_constants.CACHE_DIR
+CUDA_FLAG_FILE = _venv_constants.CUDA_FLAG_FILE
+DEPS_HASH_FILE = _venv_constants.DEPS_HASH_FILE
+PYTHON_VERSION = _venv_constants.PYTHON_VERSION
+REQUIRED_PACKAGES = _venv_constants.REQUIRED_PACKAGES
+VENV_DIR = _venv_constants.VENV_DIR
+_ALLOW_INSECURE_TLS_ENV = _venv_constants._ALLOW_INSECURE_TLS_ENV
+_CLASSIFY_OUTPUT_LIMIT = _venv_constants._CLASSIFY_OUTPUT_LIMIT
+_CUDA_DRIVER_REQUIREMENTS = _venv_constants._CUDA_DRIVER_REQUIREMENTS
+_CUDA_LOGIC_VERSION = _venv_constants._CUDA_LOGIC_VERSION
+_ERROR_DETAIL_LIMIT = _venv_constants._ERROR_DETAIL_LIMIT
+_INSECURE_PACKAGE_HOSTS = _venv_constants._INSECURE_PACKAGE_HOSTS
+_INSTALL_LOGIC_VERSION = _venv_constants._INSTALL_LOGIC_VERSION
+_MIN_COMPUTE_CAP_FOR_CU128 = _venv_constants._MIN_COMPUTE_CAP_FOR_CU128
+_NETWORK_ERROR_PATTERNS = _venv_constants._NETWORK_ERROR_PATTERNS
+_OPENMP_RUNTIME_NAMES = _venv_constants._OPENMP_RUNTIME_NAMES
+_SSL_ERROR_PATTERNS = _venv_constants._SSL_ERROR_PATTERNS
+_SSL_WORD_RE = _venv_constants._SSL_WORD_RE
+_TORCH_DISTRIBUTIONS = _venv_constants._TORCH_DISTRIBUTIONS
+_UV_MULTI_INDEX_STRATEGY = _venv_constants._UV_MULTI_INDEX_STRATEGY
+_WINDOWS_CRASH_CODES = _venv_constants._WINDOWS_CRASH_CODES
+_compare_versions = _venv_constants._compare_versions
+_extract_relevant_specs = _venv_constants._extract_relevant_specs
+_fallback_version_parts = _venv_constants._fallback_version_parts
+_get_required_packages = _venv_constants._get_required_packages
+_get_required_packages_for_platform = (
+    _venv_constants._get_required_packages_for_platform
 )
-VENV_DIR = os.path.join(CACHE_DIR, f"venv_{PYTHON_VERSION}")
+_looks_like_resolution_conflict = _venv_constants._looks_like_resolution_conflict
+_normalize_dist_name = _venv_constants._normalize_dist_name
+_package_dir_name = _venv_constants._package_dir_name
+_read_dist_version = _venv_constants._read_dist_version
+_uv_platform_name = _venv_constants._uv_platform_name
+_version_satisfies = _venv_constants._version_satisfies
+format_dependency_resolution_diagnostic = (
+    _venv_constants.format_dependency_resolution_diagnostic
+)
+get_qgis_dependency_specs = _venv_constants.get_qgis_dependency_specs
 
-REQUIRED_PACKAGES = [
-    ("torch", ">=2.0.0"),
-    ("torchvision", ">=0.15.0"),
-    ("geoai-py", ">=0.39.0"),
-    ("segment-geospatial[samgeo3]", ""),
-    ("sam3", ""),
-    ("deepforest", ">=2.1.0"),
-    ("omniwatermask", ""),
-    ("torchange", ""),
-    # Version is kept at or above the geoai-py runtime requirement so the
-    # QGIS managed environment can resolve on Windows/Python 3.12.
-    # Older exact pins caused impossible constraints when geoai-py required a
-    # newer transformers release.
-    ("transformers", ">=4.56.2"),
-]
+_PipResult = _venv_network._PipResult
+_append_space_separated_env = _venv_network._append_space_separated_env
+_apply_package_host_env = _venv_network._apply_package_host_env
+_classify_batch_error = _venv_network._classify_batch_error
+_get_pip_proxy_args = _venv_network._get_pip_proxy_args
+_get_pip_ssl_flags = _venv_network._get_pip_ssl_flags
+_get_uv_insecure_host_flags = _venv_network._get_uv_insecure_host_flags
+_get_uv_ssl_flags = _venv_network._get_uv_ssl_flags
+_get_windows_dll_setup_code = _venv_network._get_windows_dll_setup_code
+_is_antivirus_error = _venv_network._is_antivirus_error
+_is_hash_mismatch = _venv_network._is_hash_mismatch
+_is_insecure_tls_allowed = _venv_network._is_insecure_tls_allowed
+_is_network_error = _venv_network._is_network_error
+_is_proxy_auth_error = _venv_network._is_proxy_auth_error
+_is_ssl_error = _venv_network._is_ssl_error
+_is_ssl_module_missing = _venv_network._is_ssl_module_missing
+_is_windows_process_crash = _venv_network._is_windows_process_crash
+_parse_pip_download_line = _venv_network._parse_pip_download_line
+_truncate_error = _venv_network._truncate_error
+build_clean_env_for_venv = _venv_network.build_clean_env_for_venv
+describe_install_failure = _venv_network.describe_install_failure
 
-DEPS_HASH_FILE = os.path.join(VENV_DIR, "deps_hash.txt")
-CUDA_FLAG_FILE = os.path.join(VENV_DIR, "cuda_installed.txt")
+_is_macos_qgis_app_bundle_python = _venv_paths._is_macos_qgis_app_bundle_python
+_is_python_executable_name = _venv_paths._is_python_executable_name
+_is_qgis_fallback_python = _venv_paths._is_qgis_fallback_python
+_qgis_dll_directories = _venv_paths._qgis_dll_directories
+get_subprocess_kwargs = _venv_paths.get_subprocess_kwargs
+read_pyvenv_cfg = _venv_paths.read_pyvenv_cfg
+read_pyvenv_cfg_version = _venv_paths.read_pyvenv_cfg_version
+resolve_venv_pip_path = _venv_paths.resolve_venv_pip_path
+resolve_venv_python_path = _venv_paths.resolve_venv_python_path
+resolve_venv_site_packages = _venv_paths.resolve_venv_site_packages
 
-# Bump when install logic changes significantly to force re-install.
-_INSTALL_LOGIC_VERSION = "15"
-
-# Bump independently for CUDA-specific install logic changes.
-_CUDA_LOGIC_VERSION = "1"
-
-# Minimum NVIDIA driver versions for each CUDA toolkit version.
-_CUDA_DRIVER_REQUIREMENTS = {
-    "cu128": 570,
-    "cu126": 560,
-    "cu124": 550,
-    "cu121": 530,
-}
-
-# Blackwell (sm_120+) requires cu128.
-# On Windows, prefer cu126 for broader compatibility with newer packages
-# (e.g., sam3) when the driver supports it; otherwise fall back to cu124.
-_MIN_COMPUTE_CAP_FOR_CU128 = 12.0
-
-# Cache for detect_nvidia_gpu() — avoids re-running nvidia-smi.
+# Cache for detect_nvidia_gpu(); avoids re-running nvidia-smi.
 _gpu_detect_cache = None  # type: Optional[Tuple[bool, dict]]
 
 
@@ -190,153 +244,6 @@ def _compute_deps_hash() -> str:
     data = repr(_get_required_packages()).encode("utf-8")
     data += _INSTALL_LOGIC_VERSION.encode("utf-8")
     return hashlib.md5(data, usedforsecurity=False).hexdigest()
-
-
-def _get_required_packages_for_platform(platform_name: str) -> List[Tuple[str, str]]:
-    """Return dependency list for a target platform.
-
-    Args:
-        platform_name: Python platform name such as ``win32``, ``darwin``, or
-            ``linux``.
-
-    Returns:
-        Platform-aware dependency tuples of distribution name and specifier.
-    """
-    packages = list(REQUIRED_PACKAGES)
-    if platform_name == "darwin":
-        # Keep sam3 as a separate optional package on macOS. Installing the
-        # samgeo3 extra would make segment-geospatial require sam3 and block
-        # fallback when sam3 cannot be installed.
-        packages = [
-            (
-                ("segment-geospatial", ver)
-                if name == "segment-geospatial[samgeo3]"
-                else (name, ver)
-            )
-            for name, ver in packages
-        ]
-    if platform_name == "win32":
-        sam3_idx = next(
-            (i for i, (name, _) in enumerate(packages) if name == "sam3"),
-            len(packages),
-        )
-        packages.insert(sam3_idx, ("triton-windows", ""))
-    return packages
-
-
-def _get_required_packages() -> List[Tuple[str, str]]:
-    """Return platform-aware dependency list.
-
-    On Windows, install ``triton-windows`` so SamGeo3/SAM3 imports can resolve
-    ``import triton`` in the managed venv subprocess worker.
-    """
-    return _get_required_packages_for_platform(sys.platform)
-
-
-def get_qgis_dependency_specs(
-    platform_name: Optional[str] = None,
-    python_version: str = "3.12",
-    include_python: bool = True,
-) -> List[str]:
-    """Return QGIS plugin dependency specifiers for resolver dry-runs.
-
-    Args:
-        platform_name: Target Python platform. Defaults to the running platform.
-        python_version: Target Python version used by the QGIS plugin workflow.
-        include_python: Include a synthetic Python constraint for diagnostics.
-
-    Returns:
-        Requirement specifier strings suitable for resolver checks.
-    """
-    target_platform = platform_name or sys.platform
-    specs = []
-    if include_python:
-        specs.append("python=={}.*".format(python_version))
-    for name, version_spec in _get_required_packages_for_platform(target_platform):
-        specs.append("{}{}".format(name, version_spec))
-    return specs
-
-
-def _uv_platform_name(platform_name: str) -> str:
-    """Map Python ``sys.platform`` names to uv resolver platform names."""
-    if platform_name == "win32":
-        return "windows"
-    if platform_name == "darwin":
-        return "macos"
-    return "linux"
-
-
-def _looks_like_resolution_conflict(output: str) -> bool:
-    """Return True if resolver output describes unsatisfiable constraints."""
-    output_lower = (output or "").lower()
-    patterns = (
-        "no solution found",
-        "resolutionimpossible",
-        "resolution impossible",
-        "unsatisfiable",
-        "cannot install",
-        "conflicting dependencies",
-        "because you require",
-        "no matching distribution found",
-        "has no wheels",
-        "requires-python",
-    )
-    return any(pattern in output_lower for pattern in patterns)
-
-
-def _extract_relevant_specs(output: str, package_specs: List[str]) -> List[str]:
-    """Find requested specs mentioned by resolver output."""
-    output_key = (output or "").lower().replace("_", "-")
-    relevant = []
-    for spec in package_specs:
-        name = re.split(r"[><=!]", spec, maxsplit=1)[0].strip()
-        if name and name.lower().replace("_", "-") in output_key:
-            relevant.append(spec)
-    return relevant
-
-
-def format_dependency_resolution_diagnostic(
-    output: str,
-    package_specs: List[str],
-    python_version: str,
-    platform_name: str,
-) -> str:
-    """Format resolver failures as actionable user-facing diagnostics.
-
-    Args:
-        output: Combined stdout/stderr from the dependency resolver.
-        package_specs: Requirement specifiers involved in the attempted resolve.
-        python_version: Target Python version.
-        platform_name: Target Python platform.
-
-    Returns:
-        Concise diagnostic text for QGIS users and CI logs.
-    """
-    platform_label = {
-        "win32": "Windows",
-        "darwin": "macOS",
-        "linux": "Linux",
-    }.get(platform_name, platform_name)
-    relevant = _extract_relevant_specs(output, package_specs)
-    conflict = _looks_like_resolution_conflict(output)
-    lines = [
-        "Dependency resolution failed before installation for the GeoAI QGIS plugin.",
-        "Target environment: {} + Python {}.".format(platform_label, python_version),
-    ]
-    if conflict:
-        lines.append(
-            "The resolver reported unsatisfiable or impossible version constraints."
-        )
-    if relevant:
-        lines.append("Relevant constraints: {}.".format(", ".join(relevant[:8])))
-    lines.append(
-        "Try updating the pinned package versions in qgis_plugin/geoai/core/"
-        "venv_manager.py, or relax exact pins when upstream packages do not "
-        "publish wheels for this Python/platform combination."
-    )
-    if output:
-        lines.append("Resolver output: {}".format(output.strip()[:1200]))
-    return "\n".join(lines)
 
 
 def resolve_qgis_dependencies(
@@ -590,323 +497,8 @@ def _select_cuda_index(gpu_info: dict) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Error detection helpers
+# Error detection and subprocess environment helpers (delegated to submodules)
 # ---------------------------------------------------------------------------
-
-# Keep these specific: a bare "ssl" substring also matches package names
-# such as ``pyopenssl`` and misreports resolver failures as TLS problems.
-_SSL_ERROR_PATTERNS = [
-    "certificate verify failed",
-    "CERTIFICATE_VERIFY_FAILED",
-    "SSLCertVerificationError",
-    "tlsv1 alert",
-    "tls error",
-    "unable to get local issuer certificate",
-    "self signed certificate in certificate chain",
-    "invalid peer certificate",
-    "invalid certificate",
-    "unknownissuer",
-    "unknown issuer",
-    "certificate unknown",
-]
-
-# "ssl:", "ssl error", "ssl module" and "sslerror" as a standalone word, so
-# that "[SSL: ...]" and "requests.exceptions.SSLError" match but a package
-# name such as "pyopenssl:" does not.
-_SSL_WORD_RE = re.compile(r"(?<![a-z0-9_-])ssl(?::| error| module|error)")
-
-_NETWORK_ERROR_PATTERNS = [
-    "connectionreseterror",
-    "connection aborted",
-    "connection was forcibly closed",
-    "remotedisconnected",
-    "connectionerror",
-    "newconnectionerror",
-    "maxretryerror",
-    "protocolerror",
-    "readtimeouterror",
-    "connecttimeouterror",
-    "network is unreachable",
-    "temporary failure in name resolution",
-    "name or service not known",
-]
-
-# Windows NTSTATUS crash codes
-_WINDOWS_CRASH_CODES = {
-    3221225477,  # 0xC0000005 unsigned - ACCESS_VIOLATION
-    -1073741819,  # 0xC0000005 signed
-    3221225725,  # 0xC00000FD unsigned - STACK_OVERFLOW
-    -1073741571,  # 0xC00000FD signed
-    3221225781,  # 0xC0000135 unsigned - DLL_NOT_FOUND
-    -1073741515,  # 0xC0000135 signed
-}
-
-_INSECURE_PACKAGE_HOSTS = (
-    "pypi.org",
-    "pypi.python.org",
-    "files.pythonhosted.org",
-    "download.pytorch.org",
-)
-
-_TORCH_DISTRIBUTIONS = ("torch", "torchvision")
-
-# Characters of installer output kept in a user-facing error message. Large
-# enough that uv's nested "Caused by:" chain survives; the message is also
-# written to the QGIS log in full.
-_ERROR_DETAIL_LIMIT = 1200
-
-# Characters of installer output kept for failure classification. Generous
-# enough that a TLS error in the middle of a long resolve survives, while a
-# runaway multi-megabyte log cannot flood the QGIS log or the dialog.
-_CLASSIFY_OUTPUT_LIMIT = 50000
-
-# When a uv install also points at the PyTorch wheel index via
-# ``--extra-index-url``, uv defaults to the "first-index" strategy and only
-# considers a package on the first index that lists it. The PyTorch index
-# hosts stale copies of common packages (e.g. ``requests==2.28.1``), which
-# makes geoai-py's transitive requirement of ``requests>=2.32.2`` (via
-# ``datasets``) unsatisfiable and aborts the whole install. Telling uv to
-# consider all indexes lets the newest compatible version win (pulled from
-# PyPI) while ``torch``/``torchvision`` still come from the PyTorch index.
-# See https://github.com/opengeos/geoai/issues/829.
-#
-# Tradeoff: uv documents ``unsafe-best-match`` as relaxing its dependency-
-# confusion protection, since it lets any configured index supply the winning
-# version for a given package name. That is acceptable here because both
-# indexes (PyPI and download.pytorch.org) are official and trusted, and the
-# torch distributions themselves stay pinned to the installed build via the
-# ``--constraint`` file written alongside these args.
-_UV_MULTI_INDEX_STRATEGY = ("--index-strategy", "unsafe-best-match")
-
-
-def _is_ssl_error(stderr: str) -> bool:
-    """Detect SSL/certificate errors in pip output.
-
-    Args:
-        stderr: The error output from pip.
-
-    Returns:
-        True if SSL errors detected.
-    """
-    stderr_lower = stderr.lower()
-    if _SSL_WORD_RE.search(stderr_lower):
-        return True
-    return any(pattern.lower() in stderr_lower for pattern in _SSL_ERROR_PATTERNS)
-
-
-def _is_hash_mismatch(output: str) -> bool:
-    """Detect pip hash mismatch errors.
-
-    Args:
-        output: The pip output to check.
-
-    Returns:
-        True if hash mismatch detected.
-    """
-    output_lower = output.lower()
-    return "do not match the hashes" in output_lower or "hash mismatch" in output_lower
-
-
-def _truncate_error(output: str, limit: int = _ERROR_DETAIL_LIMIT) -> str:
-    """Shorten installer output while keeping both ends of the message.
-
-    Installer failures put the headline at the start and the actual cause at
-    the end (uv nests it under ``Caused by:``). A plain head slice drops the
-    cause, so keep a head and a tail when the output is too long.
-
-    Args:
-        output: Raw stdout/stderr from the installer.
-        limit: Maximum number of characters to keep.
-
-    Returns:
-        The output, elided in the middle if it exceeds ``limit``.
-    """
-    text = (output or "").strip()
-    if len(text) <= limit:
-        return text
-
-    marker = "\n[...]\n"
-    keep = limit - len(marker)
-    head = keep // 2
-    tail = keep - head
-    return text[:head].rstrip() + marker + text[-tail:].lstrip()
-
-
-def _get_pip_ssl_flags() -> List[str]:
-    """Get pip flags to bypass SSL verification for corporate proxies.
-
-    Returns:
-        List of pip command-line flags.
-    """
-    flags = []
-    for host in _INSECURE_PACKAGE_HOSTS:
-        flags.extend(["--trusted-host", host])
-    return flags
-
-
-def _get_uv_ssl_flags() -> List[str]:
-    """Get default uv TLS flags.
-
-    Returns:
-        List of uv command-line flags.
-    """
-    return ["--native-tls"]
-
-
-def _get_uv_insecure_host_flags() -> List[str]:
-    """Get uv flags to bypass SSL verification after a certificate failure.
-
-    Returns:
-        List of uv command-line flags.
-    """
-    flags = []
-    for host in _INSECURE_PACKAGE_HOSTS:
-        flags.extend(["--allow-insecure-host", host])
-    return flags
-
-
-def _append_space_separated_env(env: dict, key: str, values: Tuple[str, ...]) -> None:
-    """Append unique values to a space-separated subprocess environment variable.
-
-    Args:
-        env: Environment dictionary to update in-place.
-        key: Environment variable name.
-        values: Values to append if missing.
-    """
-    existing = env.get(key, "")
-    parts = [p for p in existing.split() if p]
-    for value in values:
-        if value not in parts:
-            parts.append(value)
-    if parts:
-        env[key] = " ".join(parts)
-
-
-def _apply_package_host_env(env: dict) -> None:
-    """Apply default TLS settings to the subprocess environment.
-
-    Enables native OS certificate store validation for uv without bypassing
-    TLS verification. Explicit host allow-lists are only applied inside the
-    SSL-error retry helpers after an initial verified attempt fails.
-
-    Args:
-        env: Environment dictionary to update in-place.
-    """
-    env.setdefault("UV_NATIVE_TLS", "true")
-
-
-def _is_network_error(output: str) -> bool:
-    """Detect transient network/connection errors in pip output.
-
-    Args:
-        output: The pip output to check.
-
-    Returns:
-        True if network errors detected (excluding SSL).
-    """
-    output_lower = output.lower()
-    if _is_ssl_error(output):
-        return False
-    return any(p in output_lower for p in _NETWORK_ERROR_PATTERNS)
-
-
-def _is_antivirus_error(stderr: str) -> bool:
-    """Detect antivirus/permission blocking in pip output.
-
-    Args:
-        stderr: The error output from pip.
-
-    Returns:
-        True if antivirus blocking detected.
-    """
-    stderr_lower = stderr.lower()
-    patterns = [
-        "access is denied",
-        "winerror 5",
-        "winerror 225",
-        "permission denied",
-        "operation did not complete successfully because the file contains a virus",
-        "blocked by your administrator",
-        "blocked by group policy",
-        "applocker",
-        "blocked by your organization",
-    ]
-    return any(p in stderr_lower for p in patterns)
-
-
-def _is_proxy_auth_error(output: str) -> bool:
-    """Detect proxy authentication errors (HTTP 407).
-
-    Args:
-        output: The pip output to check.
-
-    Returns:
-        True if proxy auth error detected.
-    """
-    output_lower = output.lower()
-    patterns = [
-        "407 proxy authentication",
-        "proxy authentication required",
-        "proxyerror",
-    ]
-    return any(p in output_lower for p in patterns)
-
-
-def _is_windows_process_crash(returncode: int) -> bool:
-    """Detect Windows process crashes.
-
-    Args:
-        returncode: The subprocess return code.
-
-    Returns:
-        True if the return code indicates a Windows crash.
-    """
-    if sys.platform != "win32":
-        return False
-    return returncode in _WINDOWS_CRASH_CODES
-
-
-def _classify_batch_error(error_output: str, package_specs: List[str]) -> Optional[str]:
-    """Identify which package in a batch install caused the failure.
-
-    Extras are stripped before matching because resolver output typically
-    prints the base distribution name (e.g. ``segment-geospatial``) without
-    the extra (e.g. ``[samgeo3]``).
-
-    Args:
-        error_output: Combined stdout+stderr from the failed batch install.
-        package_specs: List of package specifiers that were in the batch.
-
-    Returns:
-        The package name that likely caused the failure, or None.
-    """
-    error_lower = error_output.lower()
-    for spec in package_specs:
-        name = re.split(r"[><=!]", spec)[0].strip()
-        base_name = re.sub(r"\[.*?\]", "", name)
-        if base_name.lower().replace("-", "_") in error_lower.replace("-", "_"):
-            return name
-    return None
-
-
-def _is_ssl_module_missing(output: str) -> bool:
-    """Detect a Python interpreter that cannot import its ``ssl`` module.
-
-    pip prints this when the interpreter behind the venv cannot load
-    ``_ssl`` (for example a venv built on QGIS's own Python on Windows, whose
-    OpenSSL DLLs live outside the interpreter directory). See issue #911.
-
-    Args:
-        output: Installer output to check.
-
-    Returns:
-        True if the output reports that the ssl module is unavailable.
-    """
-    output_lower = (output or "").lower()
-    return (
-        "ssl module in python is not available" in output_lower
-        or "can't connect to https url because the ssl module" in output_lower
-    )
 
 
 def _describe_install_failure(
@@ -915,87 +507,14 @@ def _describe_install_failure(
     package_specs: List[str],
     returncode: Optional[int] = None,
 ) -> str:
-    """Turn installer output into a user-facing failure message.
-
-    Transport problems (TLS, proxy, network) are checked before resolver
-    conflicts: pip reports a download it could not make as "No matching
-    distribution found", which used to be shown as an impossible version
-    constraint (issue #911). Every message keeps a bounded copy of the
-    installer output so a support report contains the actual cause
-    (issue #977).
-
-    Args:
-        package_name: Package the failure is attributed to.
-        output: Combined stdout/stderr from the installer.
-        package_specs: Requirement specifiers in the failed install.
-        returncode: Installer exit code, if known.
-
-    Returns:
-        A message suitable for the install dialog.
-    """
-    output = output or ""
-    detail = _truncate_error(output)
-
-    if _is_ssl_module_missing(output):
-        return (
-            "Failed to install {}: the Python interpreter used for the GeoAI "
-            "environment cannot load its SSL module, so it cannot download "
-            "packages over HTTPS. This happens when the standalone Python "
-            "download failed and QGIS's own Python was used instead. Check "
-            "that github.com is reachable, delete the folder {} and click "
-            "Install Dependencies again.\n\nInstaller output:\n{}"
-        ).format(package_name, CACHE_DIR, detail)
-    if _is_ssl_error(output):
-        return (
-            "Failed to install {}: SSL certificate error. A proxy, VPN or "
-            "antivirus that inspects HTTPS traffic is the usual cause. Ask "
-            "your IT team for the root certificate and add it to the Windows "
-            "certificate store (or point SSL_CERT_FILE at it), then retry."
-            "\n\nInstaller output:\n{}"
-        ).format(package_name, detail)
-    if _is_proxy_auth_error(output):
-        return (
-            "Failed to install {}: proxy authentication required. Set the "
-            "proxy user and password in QGIS Settings > Options > Network."
-            "\n\nInstaller output:\n{}"
-        ).format(package_name, detail)
-    # pip prints retry warnings for transient connection drops and may still
-    # end in a genuine conflict; only blame the network when the resolver saw
-    # no versions at all or reported no conflict.
-    if _is_network_error(output) and (
-        not _looks_like_resolution_conflict(output)
-        or "from versions: none" in output.lower()
-    ):
-        return (
-            "Failed to install {}: network error. Check your internet "
-            "connection and retry; the installer resumes from its cache."
-            "\n\nInstaller output:\n{}"
-        ).format(package_name, detail)
-    if _looks_like_resolution_conflict(output):
-        return format_dependency_resolution_diagnostic(
-            output,
-            package_specs=package_specs,
-            python_version="{}.{}".format(
-                sys.version_info.major, sys.version_info.minor
-            ),
-            platform_name=sys.platform,
-        )
-    if _is_antivirus_error(output):
-        return (
-            "Failed to install {}: blocked by antivirus or security policy."
-            "\n\nInstaller output:\n{}"
-        ).format(package_name, detail)
-    if returncode is not None and _is_windows_process_crash(returncode):
-        return (
-            "Failed to install {}: process crashed (code {})"
-            "\n\nInstaller output:\n{}"
-        ).format(package_name, returncode, detail)
-    return "Failed to install {}: {}".format(package_name, detail)
-
-
-# ---------------------------------------------------------------------------
-# Subprocess helpers
-# ---------------------------------------------------------------------------
+    """Turn installer output into a user-facing failure message."""
+    return describe_install_failure(
+        package_name=package_name,
+        output=output,
+        package_specs=package_specs,
+        returncode=returncode,
+        cache_dir=CACHE_DIR,
+    )
 
 
 def _get_clean_env_for_venv() -> dict:
@@ -1006,128 +525,15 @@ def _get_clean_env_for_venv() -> dict:
     Returns:
         A clean copy of os.environ.
     """
-    env = os.environ.copy()
-    for var in (
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONEXECUTABLE",
-        "__PYVENV_LAUNCHER__",
-        "PYTHONUSERBASE",
-        "PYTHONSTARTUP",
-        "VIRTUAL_ENV",
-        "QGIS_PREFIX_PATH",
-        "QGIS_PLUGINPATH",
-        "PROJ_DATA",
-        "PROJ_LIB",
-        "GDAL_DATA",
-        "GDAL_DRIVER_PATH",
-    ):
-        env.pop(var, None)
-    # Workers load a single OpenMP runtime, so keep libomp's duplicate check
-    # on there when the plugin (not the user) relaxed it for QGIS itself.
-    if _OPENMP_OVERRIDE_SET_BY_PLUGIN:
-        env.pop("KMP_DUPLICATE_LIB_OK", None)
-    env["PYTHONIOENCODING"] = "utf-8"
-    # Never let packages from the user site (e.g. %APPDATA%\Python\Python312)
-    # shadow the managed venv. Issue #977 had a stale geoai-py imported from
-    # there while the venv's own packages were invisible.
-    env["PYTHONNOUSERSITE"] = "1"
-
-    # Ensure CUDA libraries are discoverable for GPU-accelerated torch.
-    # QGIS desktop launchers may not inherit the user's shell profile,
-    # so CUDA_PATH and LD_LIBRARY_PATH may be empty.
-    _cuda_lib_dirs = []
-    cuda_path = env.get("CUDA_PATH", "")
-    if cuda_path:
-        _cuda_lib_dirs.append(os.path.join(cuda_path, "lib64"))
-    for candidate in ("/opt/cuda/lib64", "/usr/local/cuda/lib64"):
-        if os.path.isdir(candidate) and candidate not in _cuda_lib_dirs:
-            _cuda_lib_dirs.append(candidate)
-    if _cuda_lib_dirs:
-        existing = env.get("LD_LIBRARY_PATH", "")
-        parts = [p for p in existing.split(":") if p]
-        for d in _cuda_lib_dirs:
-            if d not in parts:
-                parts.append(d)
-        env["LD_LIBRARY_PATH"] = ":".join(parts)
-
-    proxy_url = _get_qgis_proxy_settings()
-    if proxy_url:
-        env.setdefault("HTTP_PROXY", proxy_url)
-        env.setdefault("HTTPS_PROXY", proxy_url)
-
-    _apply_package_host_env(env)
-    return env
+    return build_clean_env_for_venv(
+        proxy_url=_get_qgis_proxy_settings(),
+        strip_openmp_override=_OPENMP_OVERRIDE_SET_BY_PLUGIN,
+    )
 
 
 def _get_subprocess_kwargs() -> dict:
-    """Get platform-specific subprocess kwargs.
-
-    Includes a safe ``cwd`` so that the venv Python never finds the QGIS
-    plugin package (also named ``geoai``) via the current working directory.
-
-    Returns:
-        Dict with cwd and startupinfo (Windows).
-    """
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    kwargs = {"cwd": CACHE_DIR}
-    if sys.platform == "win32":
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = subprocess.SW_HIDE
-        kwargs["startupinfo"] = startupinfo
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    return kwargs
-
-
-def _get_windows_dll_setup_code() -> str:
-    """Return Python code that registers venv DLL directories on Windows.
-
-    Returns:
-        A Python source string that is safe to prepend to isolated subprocess
-        probes before importing packages with native PyTorch dependencies.
-    """
-    return textwrap.dedent("""
-        import os as _geoai_os
-        import sys as _geoai_sys
-
-        if _geoai_sys.platform == "win32":
-            try:
-                import sysconfig as _geoai_sysconfig
-
-                _geoai_site_packages = (
-                    _geoai_sysconfig.get_paths().get("platlib")
-                    or _geoai_sysconfig.get_paths().get("purelib")
-                )
-            except Exception:
-                _geoai_site_packages = None
-
-            if _geoai_site_packages:
-                _geoai_dll_dirs = [
-                    _geoai_os.path.join(_geoai_site_packages, "torch", "lib"),
-                    _geoai_os.path.join(_geoai_site_packages, "torch", "bin"),
-                    _geoai_os.path.join(_geoai_site_packages, "torchvision"),
-                ]
-                _geoai_path_parts = [
-                    p for p in _geoai_os.environ.get("PATH", "").split(_geoai_os.pathsep)
-                    if p
-                ]
-                _geoai_dll_handles = []
-                for _geoai_dll_dir in _geoai_dll_dirs:
-                    if not _geoai_os.path.isdir(_geoai_dll_dir):
-                        continue
-                    if hasattr(_geoai_os, "add_dll_directory"):
-                        try:
-                            _geoai_dll_handles.append(
-                                _geoai_os.add_dll_directory(_geoai_dll_dir)
-                            )
-                        except OSError:
-                            pass
-                    if _geoai_dll_dir not in _geoai_path_parts:
-                        _geoai_path_parts.insert(0, _geoai_dll_dir)
-                _geoai_os.environ["PATH"] = _geoai_os.pathsep.join(_geoai_path_parts)
-                _geoai_sys._geoai_dll_handles = _geoai_dll_handles
-        """).strip()
+    """Get platform-specific subprocess kwargs anchored at ``CACHE_DIR``."""
+    return get_subprocess_kwargs(CACHE_DIR)
 
 
 def _get_qgis_proxy_settings() -> Optional[str]:
@@ -1168,19 +574,6 @@ def _get_qgis_proxy_settings() -> Optional[str]:
         return None
 
 
-def _get_pip_proxy_args() -> List[str]:
-    """Return an empty list; proxy settings are passed via environment variables.
-
-    Proxy URLs (which may contain credentials) are injected exclusively via
-    ``HTTP_PROXY`` and ``HTTPS_PROXY`` in ``_get_clean_env_for_venv()`` so
-    credentials never appear in process command-line arguments.
-
-    Returns:
-        An empty list.
-    """
-    return []
-
-
 # ---------------------------------------------------------------------------
 # Venv path helpers
 # ---------------------------------------------------------------------------
@@ -1196,68 +589,18 @@ def get_venv_dir() -> str:
 
 
 def get_venv_site_packages(venv_dir: str = None) -> str:
-    """Get the site-packages directory within the venv.
-
-    Args:
-        venv_dir: Optional venv directory path. Uses VENV_DIR if None.
-
-    Returns:
-        Path to the site-packages directory.
-    """
-    if venv_dir is None:
-        venv_dir = VENV_DIR
-
-    if sys.platform == "win32":
-        return os.path.join(venv_dir, "Lib", "site-packages")
-    else:
-        lib_dir = os.path.join(venv_dir, "lib")
-        if os.path.exists(lib_dir):
-            for entry in os.listdir(lib_dir):
-                if entry.startswith("python") and os.path.isdir(
-                    os.path.join(lib_dir, entry)
-                ):
-                    site_packages = os.path.join(lib_dir, entry, "site-packages")
-                    if os.path.exists(site_packages):
-                        return site_packages
-
-        py_version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-        return os.path.join(venv_dir, "lib", py_version, "site-packages")
+    """Get the site-packages directory within the venv."""
+    return resolve_venv_site_packages(VENV_DIR if venv_dir is None else venv_dir)
 
 
 def get_venv_python_path(venv_dir: str = None) -> str:
-    """Get the Python executable path within the venv.
-
-    Args:
-        venv_dir: Optional venv directory path. Uses VENV_DIR if None.
-
-    Returns:
-        Path to the venv Python executable.
-    """
-    if venv_dir is None:
-        venv_dir = VENV_DIR
-
-    if sys.platform == "win32":
-        return os.path.join(venv_dir, "Scripts", "python.exe")
-    else:
-        return os.path.join(venv_dir, "bin", "python3")
+    """Get the Python executable path within the venv."""
+    return resolve_venv_python_path(VENV_DIR if venv_dir is None else venv_dir)
 
 
 def get_venv_pip_path(venv_dir: str = None) -> str:
-    """Get the pip executable path within the venv.
-
-    Args:
-        venv_dir: Optional venv directory path. Uses VENV_DIR if None.
-
-    Returns:
-        Path to the venv pip executable.
-    """
-    if venv_dir is None:
-        venv_dir = VENV_DIR
-
-    if sys.platform == "win32":
-        return os.path.join(venv_dir, "Scripts", "pip.exe")
-    else:
-        return os.path.join(venv_dir, "bin", "pip")
+    """Get the pip executable path within the venv."""
+    return resolve_venv_pip_path(VENV_DIR if venv_dir is None else venv_dir)
 
 
 def venv_exists(venv_dir: str = None) -> bool:
@@ -1276,52 +619,13 @@ def venv_exists(venv_dir: str = None) -> bool:
 
 
 def _read_pyvenv_cfg(venv_dir: str = None) -> dict:
-    """Parse a venv's ``pyvenv.cfg`` into a dict with lower-cased keys.
-
-    Args:
-        venv_dir: Optional venv directory path. Uses VENV_DIR if None.
-
-    Returns:
-        The key/value pairs, or an empty dict when the file is unreadable.
-    """
-    if venv_dir is None:
-        venv_dir = VENV_DIR
-    cfg_path = os.path.join(venv_dir, "pyvenv.cfg")
-    try:
-        with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-    except OSError:
-        return {}
-
-    values = {}
-    for line in lines:
-        key, sep, value = line.partition("=")
-        if sep:
-            values[key.strip().lower()] = value.strip()
-    return values
+    """Parse a venv's ``pyvenv.cfg`` into a dict with lower-cased keys."""
+    return read_pyvenv_cfg(VENV_DIR if venv_dir is None else venv_dir)
 
 
 def _read_pyvenv_cfg_version(venv_dir: str = None) -> Optional[Tuple[int, int]]:
-    """Read the Python major/minor version recorded in ``pyvenv.cfg``.
-
-    uv writes ``version_info`` and the stdlib ``venv`` module writes
-    ``version``; either is accepted.
-
-    Args:
-        venv_dir: Optional venv directory path. Uses VENV_DIR if None.
-
-    Returns:
-        ``(major, minor)``, or None when the file or key is missing or
-        unparsable.
-    """
-    values = _read_pyvenv_cfg(venv_dir)
-    raw = values.get("version_info") or values.get("version")
-    if not raw:
-        return None
-    match = re.match(r"(\d+)\.(\d+)", raw)
-    if not match:
-        return None
-    return int(match.group(1)), int(match.group(2))
+    """Read the Python major/minor version recorded in ``pyvenv.cfg``."""
+    return read_pyvenv_cfg_version(VENV_DIR if venv_dir is None else venv_dir)
 
 
 def venv_python_version_matches(venv_dir: str = None) -> bool:
@@ -1798,8 +1102,6 @@ def _wrap_bare_imports(filepath: str) -> bool:
     return True
 
 
-_OPENMP_RUNTIME_NAMES = ("libomp.dylib", "libiomp5.dylib", "libgomp.1.dylib")
-
 # True once _allow_duplicate_openmp_runtime() set KMP_DUPLICATE_LIB_OK, so
 # worker subprocesses can be started without it.
 _OPENMP_OVERRIDE_SET_BY_PLUGIN = False
@@ -1933,41 +1235,6 @@ def _fix_proj_data(site_packages: str) -> None:
 # ---------------------------------------------------------------------------
 # System Python resolution
 # ---------------------------------------------------------------------------
-
-
-def _is_python_executable_name(path: str) -> bool:
-    """Return True when a path name looks like a Python interpreter."""
-    name = os.path.basename(path).lower()
-    if name.endswith(".exe"):
-        name = name[:-4]
-    if name in ("python", "python3"):
-        return True
-    if not name.startswith("python"):
-        return False
-    suffix = name[6:].rstrip("dmtu")
-    if "-" in suffix:
-        return False
-    return suffix.isdigit() or (
-        suffix.count(".") == 1 and all(part.isdigit() for part in suffix.split("."))
-    )
-
-
-def _is_macos_qgis_app_bundle_python(path: str) -> bool:
-    """Return True for unsafe Python launchers in QGIS.app/Contents/MacOS."""
-    if not (platform.system() == "Darwin" or sys.platform == "darwin"):
-        return False
-    parts = os.path.abspath(path).split(os.sep)
-    for idx, part in enumerate(parts):
-        lower = part.lower()
-        if not (lower.startswith("qgis") and lower.endswith(".app")):
-            continue
-        if idx + 2 >= len(parts):
-            return False
-        if parts[idx + 1].lower() != "contents" or parts[idx + 2].lower() != "macos":
-            return False
-        name = os.path.basename(path).lower()
-        return name.startswith("qgis") or _is_python_executable_name(path)
-    return False
 
 
 def _get_qgis_python() -> Optional[str]:
@@ -2194,51 +1461,6 @@ def _cleanup_partial_venv(venv_dir: str):
             _log(f"Cleaned up partial venv: {venv_dir}", Qgis.Info)
         except Exception:
             _log(f"Could not clean up partial venv: {venv_dir}", Qgis.Warning)
-
-
-def _is_qgis_fallback_python(python_path: Optional[str]) -> bool:
-    """Return True when ``python_path`` is QGIS's own Python on Windows.
-
-    Args:
-        python_path: Interpreter chosen as the venv base.
-
-    Returns:
-        True for the Windows QGIS-Python fallback.
-    """
-    if sys.platform != "win32" or not python_path:
-        return False
-    try:
-        return os.path.normcase(os.path.dirname(os.path.abspath(python_path))) == (
-            os.path.normcase(os.path.abspath(sys.prefix))
-        )
-    except (TypeError, ValueError):
-        return False
-
-
-def _qgis_dll_directories() -> List[str]:
-    """Return QGIS directories that hold the DLLs its Python depends on.
-
-    OSGeo4W and the standalone QGIS installers keep ``libssl``/``libcrypto``
-    in ``<root>/bin`` while the interpreter lives in ``<root>/apps/PythonXY``.
-
-    Returns:
-        Existing candidate directories, most specific first.
-    """
-    candidates = [
-        os.path.dirname(sys.executable or ""),
-        os.path.join(sys.prefix, "DLLs"),
-    ]
-    # Only trust <root>/bin for the known <root>/apps/PythonXY layout, so an
-    # unrelated (possibly user-writable) directory is never added to the
-    # DLL search path.
-    apps_dir = os.path.dirname(os.path.abspath(sys.prefix))
-    if os.path.basename(apps_dir).lower() == "apps":
-        candidates.insert(1, os.path.join(os.path.dirname(apps_dir), "bin"))
-    seen = []
-    for path in candidates:
-        if path and os.path.isdir(path) and path not in seen:
-            seen.append(path)
-    return seen
 
 
 def _venv_can_import_ssl(venv_dir: str, env: dict, subprocess_kwargs: dict) -> bool:
@@ -2533,47 +1755,6 @@ def create_venv(
 # ---------------------------------------------------------------------------
 
 
-class _PipResult:
-    """Lightweight result object compatible with subprocess.CompletedProcess."""
-
-    def __init__(self, returncode: int, stdout: str, stderr: str):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-
-
-def _parse_pip_download_line(line: str) -> Optional[str]:
-    """Extract a human-readable status from a pip stdout/stderr line.
-
-    Args:
-        line: A line from pip output.
-
-    Returns:
-        Human-readable download status string, or None.
-    """
-    m = re.search(r"Downloading\s+(\S+)\s+\(([^)]+)\)", line)
-    if not m:
-        return None
-
-    raw_name = m.group(1)
-    size = m.group(2)
-
-    if "/" in raw_name:
-        raw_name = raw_name.rsplit("/", 1)[-1]
-
-    name_match = re.match(r"([A-Za-z][A-Za-z0-9_]*)", raw_name)
-    pkg_name = name_match.group(1) if name_match else raw_name
-
-    size_match = re.match(r"([\d.]+)\s*(kB|MB|GB)", size)
-    if size_match:
-        num = float(size_match.group(1))
-        unit = size_match.group(2)
-        if unit == "MB" and num >= 1000:
-            size = "{:.1f} GB".format(num / 1000)
-
-    return "Downloading {} ({})".format(pkg_name, size)
-
-
 def _run_pip_install(
     cmd: List[str],
     timeout: int,
@@ -2748,24 +1929,6 @@ def _run_pip_install(
             os.unlink(stderr_path)
         except Exception:
             pass
-
-
-_ALLOW_INSECURE_TLS_ENV = "GEOAI_ALLOW_INSECURE_TLS"
-
-
-def _is_insecure_tls_allowed(
-    allow_insecure_tls: Optional[bool] = None,
-    env: Optional[dict] = None,
-) -> bool:
-    """Return True only when insecure TLS fallback is explicitly opted in."""
-    if allow_insecure_tls is not None:
-        return bool(allow_insecure_tls)
-    raw = (
-        (env.get(_ALLOW_INSECURE_TLS_ENV) if env is not None else None)
-        or os.environ.get(_ALLOW_INSECURE_TLS_ENV)
-        or ""
-    )
-    return str(raw).strip().lower() in ("1", "true", "yes")
 
 
 def _retry_uv_install_with_insecure_hosts(
@@ -4618,166 +3781,6 @@ def cleanup_old_venv_directories() -> List[str]:
 # ---------------------------------------------------------------------------
 # Quick check & status
 # ---------------------------------------------------------------------------
-
-
-def _normalize_dist_name(name: str) -> str:
-    """Normalize a Python distribution name for metadata comparisons.
-
-    Extras are stripped because the ``Name:`` field in ``METADATA`` never
-    includes them, so ``segment-geospatial[samgeo3]`` must compare equal to
-    the installed distribution ``segment-geospatial``.
-
-    Args:
-        name: Distribution name, optionally with extras.
-
-    Returns:
-        Normalized distribution name.
-    """
-    base_name = re.sub(r"\[.*?\]", "", name)
-    return re.sub(r"[-_.]+", "-", base_name).lower()
-
-
-def _read_dist_version(site_packages: str, dist_name: str) -> Optional[str]:
-    """Read installed distribution version from ``*.dist-info/METADATA``.
-
-    Args:
-        site_packages: Path to the venv site-packages directory.
-        dist_name: Distribution name to look up.
-
-    Returns:
-        Installed version string, or None if metadata was not found.
-    """
-    expected_name = _normalize_dist_name(dist_name)
-    try:
-        entries = os.listdir(site_packages)
-    except OSError:
-        return None
-
-    for entry in entries:
-        if not entry.endswith(".dist-info"):
-            continue
-        metadata_path = os.path.join(site_packages, entry, "METADATA")
-        try:
-            with open(metadata_path, "r", encoding="utf-8") as f:
-                metadata = f.read()
-        except OSError:
-            continue
-
-        found_name = None
-        found_version = None
-        for line in metadata.splitlines():
-            if line.startswith("Name:"):
-                found_name = line.split(":", 1)[1].strip()
-            elif line.startswith("Version:"):
-                found_version = line.split(":", 1)[1].strip()
-            if found_name and found_version:
-                break
-
-        if found_name and _normalize_dist_name(found_name) == expected_name:
-            return found_version
-
-    return None
-
-
-def _fallback_version_parts(version: str) -> Tuple[Tuple[int, ...], int]:
-    """Convert a version string to fallback comparable parts.
-
-    Args:
-        version: Version string.
-
-    Returns:
-        Tuple of numeric release components and prerelease rank.
-    """
-    match = re.match(r"(\d+(?:\.\d+)*)(.*)", version or "")
-    if not match:
-        return (), -1
-    release = tuple(int(part) for part in match.group(1).split("."))
-    suffix = match.group(2).lower().lstrip(".-")
-    if not suffix:
-        return release, 0
-    if suffix.startswith(("dev", "a", "b", "rc")):
-        return release, -1
-    if suffix.startswith("post"):
-        return release, 1
-    return release, -1
-
-
-def _compare_versions(version: str, other: str) -> int:
-    """Compare two version strings using PEP 440 when available.
-
-    Args:
-        version: First version string.
-        other: Second version string.
-
-    Returns:
-        -1 if version is lower, 0 if equal, 1 if higher.
-    """
-    try:
-        from packaging.version import parse as parse_version
-
-        parsed_version = parse_version(version)
-        parsed_other = parse_version(other)
-        if parsed_version < parsed_other:
-            return -1
-        if parsed_version > parsed_other:
-            return 1
-        return 0
-    except Exception:
-        version_release, version_rank = _fallback_version_parts(version)
-        other_release, other_rank = _fallback_version_parts(other)
-        max_len = max(len(version_release), len(other_release))
-        version_key = version_release + (0,) * (max_len - len(version_release))
-        other_key = other_release + (0,) * (max_len - len(other_release))
-        if version_key < other_key:
-            return -1
-        if version_key > other_key:
-            return 1
-        if version_rank < other_rank:
-            return -1
-        if version_rank > other_rank:
-            return 1
-        return 0
-
-
-def _version_satisfies(version: str, spec: str) -> bool:
-    """Check whether a version satisfies a simple requirement specifier.
-
-    Args:
-        version: Installed version string.
-        spec: Requirement specifier. Supports ``>=`` and ``==``.
-
-    Returns:
-        True if the version satisfies the specifier.
-    """
-    spec = (spec or "").strip()
-    if not spec:
-        return True
-    if spec.startswith(">="):
-        return _compare_versions(version, spec[2:].strip()) >= 0
-    if spec.startswith("=="):
-        return _compare_versions(version, spec[2:].strip()) == 0
-    return False
-
-
-def _package_dir_name(package_name: str) -> str:
-    """Return the import package directory expected in site-packages.
-
-    Extras are stripped before lookup so ``segment-geospatial[samgeo3]``
-    resolves to ``samgeo`` instead of ``segment_geospatial[samgeo3]``.
-
-    Args:
-        package_name: Distribution name, optionally with extras.
-
-    Returns:
-        Expected import package directory name.
-    """
-    base_name = re.sub(r"\[.*?\]", "", package_name)
-    package_markers = {
-        "geoai-py": "geoai",
-        "segment-geospatial": "samgeo",
-        "triton-windows": "triton",
-    }
-    return package_markers.get(base_name, base_name.replace("-", "_"))
 
 
 def _quick_check_packages(venv_dir: str = None) -> Tuple[bool, str]:

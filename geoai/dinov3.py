@@ -529,6 +529,7 @@ class DINOv3GeoProcessor:
         save_features: bool = False,
         coord_crs: str = None,
         use_interpolation: bool = True,
+        _preloaded: Optional[Tuple[np.ndarray, dict, Image.Image]] = None,
     ) -> Dict[str, np.ndarray]:
         """Process GeoTIFF for patch similarity analysis.
 
@@ -543,18 +544,23 @@ class DINOv3GeoProcessor:
             save_features: Whether to save extracted features
             coord_crs: Coordinate CRS of the query coordinates
             use_interpolation: Whether to use interpolation when resizing similarity map
+            _preloaded: Optional internal tuple of ``(data, metadata, image)`` to
+                reuse already-loaded and preprocessed imagery across queries.
 
         Returns:
             Dictionary containing similarity results and metadata
         """
         os.makedirs(output_dir, exist_ok=True)
 
-        # Load image (GeoTIFF or regular image)
-        data, metadata = self.load_image(source, window, bands)
-        raw_img_w, raw_img_h = data.shape[-1], data.shape[-2]
+        if _preloaded is not None:
+            data, metadata, image = _preloaded
+        else:
+            # Load image (GeoTIFF or regular image)
+            data, metadata = self.load_image(source, window, bands)
+            # Preprocess for DINOv3
+            image = self.preprocess_image_for_dinov3(data, target_size)
 
-        # Preprocess for DINOv3
-        image = self.preprocess_image_for_dinov3(data, target_size)
+        raw_img_w, raw_img_h = data.shape[-1], data.shape[-2]
 
         # Extract features
         if features is None:
@@ -1026,16 +1032,28 @@ class DINOv3GeoProcessor:
         Returns:
             List of result dictionaries
         """
+        if not query_points:
+            return []
+
+        # Load, preprocess, and extract DINOv3 patch features once per image
+        # and reuse them across every query point.
+        data, metadata = self.load_image(input_path, window, bands)
+        image = self.preprocess_image_for_dinov3(data, target_size)
+        features, _, _ = self.extract_features(image)
+        preloaded = (data, metadata, image)
+
         results = []
         for i, coords in enumerate(query_points):
             point_output_dir = os.path.join(output_dir, f"point_{i}")
             result = self.compute_similarity(
                 source=input_path,
+                features=features,
                 query_coords=coords,
                 output_dir=point_output_dir,
                 window=window,
                 bands=bands,
                 target_size=target_size,
+                _preloaded=preloaded,
             )
             results.append(result)
 

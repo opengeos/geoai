@@ -518,6 +518,102 @@ def train_multiclass_detector(
     return os.path.join(output_dir, "best_model.pth")
 
 
+def _load_multiclass_detector(
+    model_path: Optional[str] = None,
+    model_name: Optional[str] = None,
+    num_classes: int = 11,
+    class_names: Optional[List[str]] = None,
+    num_channels: int = 3,
+    device: Optional[torch.device] = None,
+    repo_id: Optional[str] = None,
+) -> Tuple[torch.nn.Module, Optional[List[str]], torch.device]:
+    """Load and initialize a multi-class detection model once for inference.
+
+    Handles HuggingFace Hub downloads, ``class_info.json`` sidecar metadata,
+    checkpoint architecture/class-count auto-detection, and weight loading.
+
+    Returns:
+        Tuple of ``(model, resolved_class_names, resolved_device)``.
+    """
+    if device is None:
+        device = get_device()
+
+    use_pretrained = model_path is None
+    if use_pretrained:
+        hf_repo = repo_id or NWPU_VHR10_HF_REPO
+        model_path = download_nwpu_vhr10_model(
+            repo_id=hf_repo, filename=NWPU_VHR10_HF_FILENAME
+        )
+        if class_names is None:
+            class_names = NWPU_VHR10_CLASSES
+        num_classes = len(NWPU_VHR10_CLASSES)
+        if model_name is None:
+            model_name = "maskrcnn_resnet50_fpn"
+
+    # Resolve model path (download if needed)
+    if not os.path.exists(model_path):
+        hf_repo = repo_id or NWPU_VHR10_HF_REPO
+        from huggingface_hub import hf_hub_download
+
+        model_path = hf_hub_download(repo_id=hf_repo, filename=model_path)
+
+    # Try to load class_info.json sidecar
+    class_info_path = os.path.join(os.path.dirname(model_path), "class_info.json")
+    if not use_pretrained and os.path.exists(class_info_path):
+        with open(class_info_path, "r") as f:
+            class_info = json.load(f)
+        num_classes = class_info.get("num_classes", num_classes)
+        if class_names is None:
+            class_names = class_info.get("class_names", class_names)
+        if model_name is None:
+            model_name = class_info.get("model_name", None)
+
+    # Load checkpoint
+    state_dict = _load_detector_state_dict(model_path, map_location=device)
+    if any(key.startswith("module.") for key in state_dict.keys()):
+        state_dict = {
+            key.replace("module.", ""): value for key, value in state_dict.items()
+        }
+
+    # Auto-detect model_name from checkpoint keys if not set
+    if model_name is None:
+        if "roi_heads.mask_predictor.conv5_mask.weight" in state_dict:
+            model_name = "maskrcnn_resnet50_fpn"
+        elif "roi_heads.box_predictor.cls_score.weight" in state_dict:
+            model_name = "fasterrcnn_resnet50_fpn_v2"
+        elif "head.classification_head.cls_logits.weight" in state_dict:
+            if any(k.startswith("anchor_generator.") for k in state_dict):
+                model_name = "retinanet_resnet50_fpn_v2"
+            else:
+                model_name = "fcos_resnet50_fpn"
+        else:
+            model_name = "maskrcnn_resnet50_fpn"
+
+    # Infer num_classes from checkpoint
+    if not use_pretrained:
+        rcnn_cls_key = "roi_heads.box_predictor.cls_score.weight"
+        retina_cls_key = "head.classification_head.cls_logits.weight"
+        if rcnn_cls_key in state_dict:
+            inferred = state_dict[rcnn_cls_key].shape[0]
+            if inferred != num_classes:
+                num_classes = inferred
+        elif retina_cls_key in state_dict:
+            out_channels = state_dict[retina_cls_key].shape[0]
+            num_anchors = 9 if model_name == "retinanet_resnet50_fpn_v2" else 1
+            inferred = out_channels // num_anchors
+            if inferred != num_classes:
+                num_classes = inferred
+
+    model = get_detection_model(
+        model_name=model_name,
+        num_classes=num_classes,
+        num_channels=num_channels,
+        pretrained=False,
+    )
+    model.load_state_dict(state_dict)
+    return model, class_names, device
+
+
 def multiclass_detection(
     input_path: str,
     output_path: str,
@@ -533,6 +629,7 @@ def multiclass_detection(
     num_channels: int = 3,
     device: Optional[torch.device] = None,
     repo_id: Optional[str] = None,
+    model: Optional[torch.nn.Module] = None,
     **kwargs: Any,
 ) -> Tuple[str, float, List[Dict]]:
     """Perform multi-class object detection on a GeoTIFF or image.
@@ -567,6 +664,8 @@ def multiclass_detection(
         device (torch.device, optional): Compute device.
         repo_id (str, optional): HuggingFace Hub repository ID for
             downloading the model. Defaults to ``"giswqs/nwpu-vhr10-maskrcnn"``.
+        model (torch.nn.Module, optional): Pre-loaded detection model to reuse
+            without reloading weights from disk.
         **kwargs: Additional keyword arguments.
 
     Returns:
@@ -575,21 +674,18 @@ def multiclass_detection(
     """
     import rasterio
 
-    if device is None:
-        device = get_device()
-
-    # Handle pretrained model download
-    use_pretrained = model_path is None
-    if use_pretrained:
-        hf_repo = repo_id or NWPU_VHR10_HF_REPO
-        model_path = download_nwpu_vhr10_model(
-            repo_id=hf_repo, filename=NWPU_VHR10_HF_FILENAME
+    if model is None:
+        model, class_names, device = _load_multiclass_detector(
+            model_path=model_path,
+            model_name=model_name,
+            num_classes=num_classes,
+            class_names=class_names,
+            num_channels=num_channels,
+            device=device,
+            repo_id=repo_id,
         )
-        if class_names is None:
-            class_names = NWPU_VHR10_CLASSES
-        num_classes = len(NWPU_VHR10_CLASSES)
-        if model_name is None:
-            model_name = "maskrcnn_resnet50_fpn"
+    elif device is None:
+        device = get_device()
 
     # Convert non-GeoTIFF images to temporary GeoTIFF for processing
     temp_tif = None
@@ -620,91 +716,25 @@ def multiclass_detection(
                 dst.write(img_array, 1)
         input_path = temp_tif
 
-    # Resolve model path (download if needed)
-    if not os.path.exists(model_path):
-        hf_repo = repo_id or NWPU_VHR10_HF_REPO
-        from huggingface_hub import hf_hub_download
-
-        model_path = hf_hub_download(repo_id=hf_repo, filename=model_path)
-
-    # Try to load class_info.json sidecar
-    class_info_path = os.path.join(os.path.dirname(model_path), "class_info.json")
-    if not use_pretrained and os.path.exists(class_info_path):
-        with open(class_info_path, "r") as f:
-            class_info = json.load(f)
-        num_classes = class_info.get("num_classes", num_classes)
-        if class_names is None:
-            class_names = class_info.get("class_names", class_names)
-        if model_name is None:
-            model_name = class_info.get("model_name", None)
-
-    # Load checkpoint
-    state_dict = _load_detector_state_dict(model_path, map_location=device)
-    if any(key.startswith("module.") for key in state_dict.keys()):
-        state_dict = {
-            key.replace("module.", ""): value for key, value in state_dict.items()
-        }
-
-    # Auto-detect model_name from checkpoint keys if not set
-    if model_name is None:
-        if "roi_heads.mask_predictor.conv5_mask.weight" in state_dict:
-            model_name = "maskrcnn_resnet50_fpn"
-        elif "roi_heads.box_predictor.cls_score.weight" in state_dict:
-            model_name = "fasterrcnn_resnet50_fpn_v2"
-        elif "head.classification_head.cls_logits.weight" in state_dict:
-            # Distinguish FCOS (anchor-free) from RetinaNet (anchor-based)
-            # by checking for anchor_generator keys
-            if any(k.startswith("anchor_generator.") for k in state_dict):
-                model_name = "retinanet_resnet50_fpn_v2"
-            else:
-                model_name = "fcos_resnet50_fpn"
-        else:
-            model_name = "maskrcnn_resnet50_fpn"
-
-    # Infer num_classes from checkpoint
-    if not use_pretrained:
-        rcnn_cls_key = "roi_heads.box_predictor.cls_score.weight"
-        retina_cls_key = "head.classification_head.cls_logits.weight"
-        if rcnn_cls_key in state_dict:
-            inferred = state_dict[rcnn_cls_key].shape[0]
-            if inferred != num_classes:
-                num_classes = inferred
-        elif retina_cls_key in state_dict:
-            # For RetinaNet/FCOS: out_channels = num_anchors * num_classes
-            # num_anchors is 9 for RetinaNet, 1 for FCOS
-            out_channels = state_dict[retina_cls_key].shape[0]
-            num_anchors = 9 if model_name == "retinanet_resnet50_fpn_v2" else 1
-            inferred = out_channels // num_anchors
-            if inferred != num_classes:
-                num_classes = inferred
-
-    # Load model
-    model = get_detection_model(
-        model_name=model_name,
-        num_classes=num_classes,
-        num_channels=num_channels,
-        pretrained=False,
-    )
-    model.load_state_dict(state_dict)
-
-    result = multiclass_detection_inference_on_geotiff(
-        model=model,
-        geotiff_path=input_path,
-        output_path=output_path,
-        class_names=class_names,
-        window_size=window_size,
-        overlap=overlap,
-        confidence_threshold=confidence_threshold,
-        nms_threshold=nms_threshold,
-        batch_size=batch_size,
-        num_channels=num_channels,
-        device=device,
-        **kwargs,
-    )
-
-    # Clean up temporary file
-    if temp_tif and os.path.exists(temp_tif):
-        os.remove(temp_tif)
+    try:
+        result = multiclass_detection_inference_on_geotiff(
+            model=model,
+            geotiff_path=input_path,
+            output_path=output_path,
+            class_names=class_names,
+            window_size=window_size,
+            overlap=overlap,
+            confidence_threshold=confidence_threshold,
+            nms_threshold=nms_threshold,
+            batch_size=batch_size,
+            num_channels=num_channels,
+            device=device,
+            **kwargs,
+        )
+    finally:
+        # Clean up temporary file
+        if temp_tif and os.path.exists(temp_tif):
+            os.remove(temp_tif)
 
     return result
 
@@ -1336,6 +1366,22 @@ def batch_multiclass_detection(
 
     os.makedirs(output_dir, exist_ok=True)
 
+    if not image_paths:
+        return []
+
+    call_kwargs = dict(kwargs)
+    model = call_kwargs.pop("model", None)
+    if model is None:
+        model, class_names, device = _load_multiclass_detector(
+            model_path=model_path,
+            model_name=model_name,
+            num_classes=num_classes,
+            class_names=class_names,
+            num_channels=num_channels,
+            device=device,
+            repo_id=repo_id,
+        )
+
     results = []
     for idx, img_path in enumerate(image_paths):
         basename = os.path.splitext(os.path.basename(img_path))[0]
@@ -1356,7 +1402,8 @@ def batch_multiclass_detection(
             num_channels=num_channels,
             device=device,
             repo_id=repo_id,
-            **kwargs,
+            model=model,
+            **call_kwargs,
         )
         results.append(result)
 
