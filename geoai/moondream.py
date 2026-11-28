@@ -11,6 +11,7 @@ Supported models:
 
 import logging
 import os
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import geopandas as gpd
@@ -21,12 +22,9 @@ import rasterio
 import torch
 from PIL import Image
 from shapely.geometry import Point, box
-from transformers.utils import logging as hf_logging
 
 from .progress import tqdm
 from .utils import get_device
-
-hf_logging.set_verbosity_error()  # silence HF load reports
 
 # Pinned moondream2 checkpoint used when no revision is requested.
 #
@@ -126,9 +124,55 @@ class MoondreamGeo:
         try:
             from transformers import AutoModelForCausalLM
 
-            # Default kwargs
+            # Default trust_remote_code policy:
+            # - Pinned vikhyatk/moondream2 default revision is trusted seamlessly.
+            # - Official repos on an unpinned revision emit a warning.
+            # - Unpinned custom/third-party repositories require explicit
+            #   trust_remote_code=True opt-in to avoid executing unreviewed code.
+            is_pinned_default = (
+                self.model_name == "vikhyatk/moondream2"
+                and revision == DEFAULT_MOONDREAM2_REVISION
+            )
+            is_official_repo = self.model_name in (
+                "vikhyatk/moondream2",
+                "moondream/moondream3-preview",
+            )
+            explicit_trust = kwargs.get("trust_remote_code")
+
+            if is_pinned_default:
+                default_trust = True
+            elif is_official_repo:
+                default_trust = True
+                if explicit_trust is not False:
+                    warnings.warn(
+                        f"Loading '{self.model_name}' with unpinned revision "
+                        f"{revision!r} and trust_remote_code=True. Pin a commit "
+                        "SHA via revision=... for reproducible, auditable loads.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+            else:
+                if explicit_trust is True:
+                    default_trust = True
+                    if not revision:
+                        warnings.warn(
+                            f"Loading custom repository '{self.model_name}' "
+                            "without a pinned revision and trust_remote_code=True.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+                else:
+                    default_trust = False
+                    warnings.warn(
+                        f"Custom repository '{self.model_name}' is not pinned to a "
+                        "known trusted revision; disabling trust_remote_code by "
+                        "default. Pass trust_remote_code=True explicitly to opt in.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+
             load_kwargs = {
-                "trust_remote_code": True,
+                "trust_remote_code": default_trust,
             }
 
             # Try to use device_map with accelerate, fall back to manual device placement

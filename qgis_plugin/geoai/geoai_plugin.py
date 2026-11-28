@@ -377,16 +377,19 @@ class GeoAIPlugin:
 
     def unload(self):
         """Remove the plugin menu item and icon from QGIS GUI."""
-        # Stop install worker if running
+        # Stop install worker cooperatively if running
         if self._deps_install_worker:
-            if self._deps_install_worker.isRunning():
-                try:
-                    self._deps_install_worker.cancel()
-                    self._deps_install_worker.terminate()
-                    self._deps_install_worker.wait(5000)
-                except RuntimeError:
-                    pass
+            worker = self._deps_install_worker
             self._deps_install_worker = None
+            try:
+                if worker.isRunning():
+                    worker.cancel()
+                    if not worker.wait(5000):
+                        from .core.thread_utils import keep_thread_alive
+
+                        keep_thread_alive(worker)
+            except RuntimeError:
+                pass
 
         # Remove dock widgets (clean up any worker threads before deletion)
         for dock_attr in (
@@ -415,14 +418,11 @@ class GeoAIPlugin:
         # Remove actions from menu
         for action in self.actions:
             self.iface.removePluginMenu("&GeoAI", action)
+        self.actions.clear()
 
-        # Remove toolbar
-        if self.toolbar:
-            del self.toolbar
-
-        # Remove menu
-        if self.menu:
-            self.menu.deleteLater()
+        # Detach plugin toolbar and menu references before removing widgets
+        self.toolbar = None
+        self.menu = None
 
         self._remove_toolbars_by_object_name()
         self._remove_menus_by_title()

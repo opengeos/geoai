@@ -35,7 +35,7 @@ WORKDIR /home/jovyan/geoai
 # -------------------------------------------------------
 # 5. Build and install geoai from source
 # -------------------------------------------------------
-RUN rm -rf /home/jovyan/geoai/geoai.egg-info && \
+RUN rm -rf /home/jovyan/geoai/*.egg-info && \
     pip install --no-cache-dir . && \
     mkdir -p /home/jovyan/work && \
     fix-permissions /home/jovyan

@@ -5,18 +5,20 @@ This dialog provides functionality to check for updates from GitHub
 and download/install the latest version of the plugin.
 """
 
+import json
 import os
 import re
 import shutil
 import tempfile
 import threading
 import zipfile
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
-from qgis.PyQt.QtCore import Qt, QThread, pyqtSignal
+from qgis.PyQt.QtCore import Qt, QThread, QUrl, pyqtSignal
+from qgis.PyQt.QtNetwork import QNetworkRequest
 from qgis.PyQt.QtWidgets import (
     QDialog,
     QVBoxLayout,
@@ -31,37 +33,30 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.PyQt.QtGui import QFont
 
+try:
+    from qgis.core import QgsBlockingNetworkRequest
+except ImportError:
+    QgsBlockingNetworkRequest = None
+
+from ..core.python_manager import verify_sha256
+from ..core.thread_utils import (
+    _LIVE_THREADS,
+    connect_native_finished,
+    keep_thread_alive,
+)
+
 # GitHub URLs for the plugin
 GITHUB_REPO = "opengeos/geoai"
 GITHUB_BRANCH = "main"
 PLUGIN_PATH = "qgis_plugin/geoai"
 METADATA_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{PLUGIN_PATH}/metadata.txt"
+LATEST_RELEASE_API_URL = (
+    f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+)
 ZIP_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/{GITHUB_BRANCH}.zip"
 DOWNLOAD_TIMEOUT_SECONDS = 60
 
-_LIVE_THREADS = set()
-
-
-def _keep_thread_alive(thread: QThread) -> None:
-    """Keep a still-running QThread referenced until it finishes cleanly."""
-    for sig_name in ("finished", "error", "progress"):
-        sig = getattr(thread, sig_name, None)
-        if sig is not None:
-            try:
-                sig.disconnect()
-            except (TypeError, RuntimeError):
-                pass
-
-    def _drop(*_args):
-        _LIVE_THREADS.discard(thread)
-
-    _LIVE_THREADS.add(thread)
-    for sig_name in ("finished", "error"):
-        sig = getattr(thread, sig_name, None)
-        if sig is not None:
-            sig.connect(_drop)
-    if not thread.isRunning():
-        _LIVE_THREADS.discard(thread)
+_keep_thread_alive = keep_thread_alive
 
 
 def _validate_https_url(url: str) -> str:
@@ -72,16 +67,172 @@ def _validate_https_url(url: str) -> str:
     return url
 
 
-def _get_archive_urls(version: Optional[str] = None) -> List[str]:
-    """Build candidate GitHub archive URLs, preferring a versioned release tag."""
+def _is_qgis_network_available() -> bool:
+    """Return True when QgsBlockingNetworkRequest is usable (not a test stub)."""
+    if QgsBlockingNetworkRequest is None:
+        return False
+    no_error = getattr(QgsBlockingNetworkRequest, "NoError", None)
+    return isinstance(no_error, int)
+
+
+def _fetch_bytes_via_qgis(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+) -> bytes:
+    """Fetch HTTPS bytes using QgsBlockingNetworkRequest (respects QGIS proxy)."""
+    validated_url = _validate_https_url(url)
+    req = QNetworkRequest(QUrl(validated_url))
+    if headers and hasattr(req, "setRawHeader"):
+        for key, value in headers.items():
+            req.setRawHeader(key.encode("utf-8"), value.encode("utf-8"))
+    blocking = QgsBlockingNetworkRequest()
+    err = blocking.get(req)
+    if err != QgsBlockingNetworkRequest.NoError:
+        error_msg = (
+            blocking.errorMessage() if hasattr(blocking, "errorMessage") else str(err)
+        )
+        if "404" in error_msg or "Not Found" in error_msg:
+            raise HTTPError(validated_url, 404, error_msg, {}, None)
+        raise URLError(error_msg)
+    reply = blocking.reply()
+    content = reply.content()
+    if hasattr(content, "data"):
+        return bytes(content.data())
+    return bytes(content)
+
+
+def _http_get_bytes(
+    url: str,
+    timeout: int = 15,
+    headers: Optional[Dict[str, str]] = None,
+) -> bytes:
+    """Fetch HTTPS bytes via QGIS network manager with safe urllib fallback."""
+    validated_url = _validate_https_url(url)
+    if _is_qgis_network_available():
+        return _fetch_bytes_via_qgis(validated_url, headers=headers)
+    target = (
+        Request(validated_url, headers=headers) if headers else validated_url
+    )
+    # Scheme validated as https:// above.
+    with urlopen(target, timeout=timeout) as response:  # nosec B310
+        return response.read()
+
+
+def _fetch_latest_release_info(timeout: int = 15) -> Optional[dict]:
+    """Fetch the latest GitHub release JSON metadata for the repository."""
+    try:
+        raw = _http_get_bytes(
+            LATEST_RELEASE_API_URL,
+            timeout=timeout,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "geoai-qgis-plugin",
+            },
+        )
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_sha256_text(text: str, asset_name: str) -> Optional[str]:
+    """Extract a 64-char hex SHA-256 digest from a checksum file."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = re.match(r"^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$", stripped)
+        if match:
+            digest, name = match.group(1), match.group(2)
+            if name is None or os.path.basename(name.strip()) == asset_name:
+                return digest.lower()
+    return None
+
+
+def _resolve_release_assets(
+    version: Optional[str] = None,
+    release_info: Optional[dict] = None,
+    timeout: int = 15,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Resolve candidate HTTPS release URLs and any published SHA-256 digests.
+
+    Prefers the versioned release ``geoai.zip`` asset from the GitHub Releases
+    API over source archives, and never silently falls back to mutable
+    ``refs/heads/main.zip``.
+    """
+    info = (
+        release_info
+        if release_info is not None
+        else _fetch_latest_release_info(timeout=timeout)
+    )
     urls: List[str] = []
-    if version:
-        cleaned = str(version).strip().lstrip("v")
-        if cleaned and re.fullmatch(r"[0-9A-Za-z._-]+", cleaned):
-            urls.append(
-                f"https://github.com/{GITHUB_REPO}/archive/refs/tags/v{cleaned}.zip"
+    sha256_by_url: Dict[str, str] = {}
+
+    if isinstance(info, dict):
+        assets = info.get("assets") or []
+        exact_assets = []
+        prefixed_assets = []
+        sha_asset_urls: Dict[str, str] = {}
+
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            download_url = str(asset.get("browser_download_url") or "")
+            if not name or not download_url:
+                continue
+            try:
+                validated = _validate_https_url(download_url)
+            except ValueError:
+                continue
+            if name.endswith(".sha256") or name.endswith(".sha256sum"):
+                base = re.sub(r"\.sha256(?:sum)?$", "", name)
+                sha_asset_urls[base] = validated
+            elif name == "geoai.zip":
+                exact_assets.append((name, validated, asset.get("digest")))
+            elif name.startswith("geoai-") and name.endswith(".zip"):
+                prefixed_assets.append((name, validated, asset.get("digest")))
+
+        for name, validated, digest in exact_assets + prefixed_assets:
+            urls.append(validated)
+            if isinstance(digest, str) and digest.lower().startswith("sha256:"):
+                hex_part = digest.split(":", 1)[1].strip()
+                if re.fullmatch(r"[0-9a-fA-F]{64}", hex_part):
+                    sha256_by_url[validated] = hex_part.lower()
+                    continue
+            sha_url = sha_asset_urls.get(name)
+            if sha_url:
+                try:
+                    sha_text = _http_get_bytes(sha_url, timeout=timeout).decode(
+                        "utf-8"
+                    )
+                    parsed = _parse_sha256_text(sha_text, name)
+                    if parsed:
+                        sha256_by_url[validated] = parsed
+                except Exception:
+                    pass
+
+        tag_name = str(info.get("tag_name") or "").strip()
+        if tag_name and re.fullmatch(r"[0-9A-Za-z._-]+", tag_name):
+            tag_url = (
+                f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{tag_name}.zip"
             )
-    urls.append(ZIP_URL)
+            if tag_url not in urls:
+                urls.append(tag_url)
+
+    return urls, sha256_by_url
+
+
+def _get_archive_urls(
+    version: Optional[str] = None,
+    release_info: Optional[dict] = None,
+) -> List[str]:
+    """Build candidate HTTPS archive URLs from the latest GitHub release."""
+    urls, _ = _resolve_release_assets(version=version, release_info=release_info)
+    if not urls:
+        raise RuntimeError(
+            "Could not locate a published release archive for GeoAI on GitHub."
+        )
     return urls
 
 
@@ -91,41 +242,53 @@ def _download_archive_streaming(
     cancel_event: threading.Event,
     progress_callback=None,
     timeout: int = DOWNLOAD_TIMEOUT_SECONDS,
+    expected_sha256: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Stream an HTTPS archive to ``dest_path`` with timeout and cancellation."""
+    """Download an HTTPS archive to ``dest_path`` with timeout, cancel, and optional SHA-256."""
     last_http_error: Optional[HTTPError] = None
     for idx, candidate in enumerate(urls):
         if cancel_event.is_set():
             raise InterruptedError("Download cancelled")
         validated_url = _validate_https_url(candidate)
         try:
-            # Scheme validated as https:// above.
-            with urlopen(validated_url, timeout=timeout) as response:  # nosec B310
-                total_header = None
-                if hasattr(response, "headers") and response.headers is not None:
-                    total_header = response.headers.get("Content-Length")
-                try:
-                    total_size = int(total_header) if total_header else 0
-                except (TypeError, ValueError):
-                    total_size = 0
-
-                downloaded = 0
+            if _is_qgis_network_available():
+                data = _fetch_bytes_via_qgis(validated_url)
+                if cancel_event.is_set():
+                    raise InterruptedError("Download cancelled")
                 with open(dest_path, "wb") as out_file:
-                    while True:
-                        if cancel_event.is_set():
-                            raise InterruptedError("Download cancelled")
-                        chunk = response.read(65536)
-                        if not chunk:
-                            break
-                        out_file.write(chunk)
-                        downloaded += len(chunk)
-                        if progress_callback is not None and total_size > 0:
-                            percent = min(int((downloaded / total_size) * 50), 50)
-                            progress_callback(10 + percent, "Downloading...")
-                return validated_url
+                    out_file.write(data)
+                if progress_callback is not None:
+                    progress_callback(60, "Downloading...")
+            else:
+                # Scheme validated as https:// above.
+                with urlopen(validated_url, timeout=timeout) as response:  # nosec B310
+                    total_header = None
+                    if hasattr(response, "headers") and response.headers is not None:
+                        total_header = response.headers.get("Content-Length")
+                    try:
+                        total_size = int(total_header) if total_header else 0
+                    except (TypeError, ValueError):
+                        total_size = 0
+
+                    downloaded = 0
+                    with open(dest_path, "wb") as out_file:
+                        while True:
+                            if cancel_event.is_set():
+                                raise InterruptedError("Download cancelled")
+                            chunk = response.read(65536)
+                            if not chunk:
+                                break
+                            out_file.write(chunk)
+                            downloaded += len(chunk)
+                            if progress_callback is not None and total_size > 0:
+                                percent = min(int((downloaded / total_size) * 50), 50)
+                                progress_callback(10 + percent, "Downloading...")
+
+            if expected_sha256 and validated_url in expected_sha256:
+                verify_sha256(dest_path, expected_sha256[validated_url])
+            return validated_url
         except HTTPError as exc:
-            # Fall back to the next candidate URL when a versioned tag archive
-            # is not present on GitHub (404).
+            # Fall back to the next candidate release URL on 404.
             if exc.code == 404 and idx + 1 < len(urls):
                 last_http_error = exc
                 continue
@@ -154,10 +317,7 @@ class VersionCheckWorker(QThread):
         try:
             if self._cancel_event.is_set():
                 return
-            url = _validate_https_url(METADATA_URL)
-            # Scheme validated as https:// above.
-            with urlopen(url, timeout=15) as response:  # nosec B310
-                content = response.read().decode("utf-8")
+            content = _http_get_bytes(METADATA_URL, timeout=15).decode("utf-8")
 
             if self._cancel_event.is_set():
                 return
@@ -227,13 +387,18 @@ class DownloadWorker(QThread):
 
             # Download the zip file with timeout and cooperative cancellation
             self.progress.emit(10, "Downloading plugin from GitHub...")
-            urls = _get_archive_urls(self.version)
+            urls, sha256_by_url = _resolve_release_assets(self.version)
+            if not urls:
+                raise RuntimeError(
+                    "Could not locate a published release archive for GeoAI on GitHub."
+                )
             _download_archive_streaming(
                 urls=urls,
                 dest_path=zip_path,
                 cancel_event=self._cancel_event,
                 progress_callback=self.progress.emit,
                 timeout=DOWNLOAD_TIMEOUT_SECONDS,
+                expected_sha256=sha256_by_url,
             )
 
             if self._cancel_event.is_set():

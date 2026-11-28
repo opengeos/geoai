@@ -173,9 +173,13 @@ class ProcessingMonitorDockWidget(QDockWidget):
             return "-"
         return f"{value / (1024 ** 2):.1f} MB"
 
-    def closeEvent(self, event):
+    def cleanup(self):
+        """Stop the refresh timer and detach from the processing monitor."""
         self._timer.stop()
         self._monitor.remove_listener(self.refresh)
+
+    def closeEvent(self, event):
+        self.cleanup()
         super().closeEvent(event)
 
     def showEvent(self, event):
@@ -185,6 +189,5 @@ class ProcessingMonitorDockWidget(QDockWidget):
         self._timer.start()
 
     def hideEvent(self, event):
-        self._timer.stop()
-        self._monitor.remove_listener(self.refresh)
+        self.cleanup()
         super().hideEvent(event)

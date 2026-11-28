@@ -16,6 +16,17 @@ import sys
 import traceback
 from typing import Any
 
+try:
+    from .worker_common import (
+        HeartbeatThread as _HeartbeatThread,
+        init_heartbeat_stream as _init_heartbeat_stream,
+    )
+except ImportError:
+    from worker_common import (
+        HeartbeatThread as _HeartbeatThread,
+        init_heartbeat_stream as _init_heartbeat_stream,
+    )
+
 _PROTO_STDOUT = sys.stdout
 
 _STATE = {
@@ -554,6 +565,8 @@ def _dispatch(req: dict) -> Any:
 
 
 def main() -> int:
+    _init_heartbeat_stream()
+
     while True:
         line = sys.stdin.readline()
         if not line:
@@ -567,7 +580,11 @@ def main() -> int:
             continue
 
         try:
-            result = _dispatch(req)
+            hb = _HeartbeatThread(interval=30.0).start()
+            try:
+                result = _dispatch(req)
+            finally:
+                hb.stop()
             _send_ok(_json_safe(result))
             if req.get("action") == "shutdown":
                 return 0

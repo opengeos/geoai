@@ -87,8 +87,24 @@ def test_pip_ssl_retry_only_runs_after_ssl_error_and_logs_warning(monkeypatch):
     assert res_skip is non_ssl
     assert calls == []
 
-    # SSL error retries with --trusted-host + PIP_TRUSTED_HOST and logs a warning
+    # SSL error without opt-in does NOT retry insecurely
+    monkeypatch.delenv("GEOAI_ALLOW_INSECURE_TLS", raising=False)
     ssl_err = venv_manager._PipResult(1, "", "CERTIFICATE_VERIFY_FAILED")
+    res_no_opt_in = venv_manager._retry_pip_install_with_insecure_hosts(
+        result=ssl_err,
+        cmd=["python", "-m", "pip", "install", "torch"],
+        timeout=10,
+        env={},
+        subprocess_kwargs={},
+        label="torch",
+        progress_start=0,
+        progress_end=10,
+    )
+    assert res_no_opt_in is ssl_err
+    assert calls == []
+
+    # SSL error with explicit opt-in retries with --trusted-host + PIP_TRUSTED_HOST
+    warnings.clear()
     res_ok = venv_manager._retry_pip_install_with_insecure_hosts(
         result=ssl_err,
         cmd=["python", "-m", "pip", "install", "torch"],
@@ -98,6 +114,7 @@ def test_pip_ssl_retry_only_runs_after_ssl_error_and_logs_warning(monkeypatch):
         label="torch",
         progress_start=0,
         progress_end=10,
+        allow_insecure_tls=True,
     )
     assert res_ok.returncode == 0
     assert len(calls) == 1
@@ -128,6 +145,7 @@ def test_uv_ssl_retry_sets_uv_insecure_host_in_retry_env_only(monkeypatch):
         label="torch",
         progress_start=0,
         progress_end=10,
+        allow_insecure_tls=True,
     )
 
     assert res.returncode == 0
@@ -968,12 +986,28 @@ def test_update_checker_https_validation_tag_fallback_timeout_and_cancel(
     with pytest.raises(ValueError, match="non-HTTPS"):
         update_checker._validate_https_url("file:///etc/passwd")
 
-    # Tag URL preferred over branch archive
-    urls = update_checker._get_archive_urls("1.2.3")
-    assert urls[0].endswith("/archive/refs/tags/v1.2.3.zip")
-    assert urls[1] == update_checker.ZIP_URL
+    # Release asset URL preferred over immutable tag archive (no refs/heads/main.zip)
+    fake_release = {
+        "tag_name": "v0.44.1",
+        "assets": [
+            {
+                "name": "geoai.zip",
+                "browser_download_url": (
+                    "https://github.com/opengeos/geoai/releases/download/"
+                    "v0.44.1/geoai.zip"
+                ),
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        update_checker, "_fetch_latest_release_info", lambda timeout=15: fake_release
+    )
+    urls = update_checker._get_archive_urls("1.9.2")
+    assert urls[0].endswith("/releases/download/v0.44.1/geoai.zip")
+    assert urls[1].endswith("/archive/refs/tags/v0.44.1.zip")
+    assert update_checker.ZIP_URL not in urls
 
-    # Streaming download passes timeout=60 and falls back on 404
+    # Streaming download passes timeout=60 and falls back to next candidate on 404
     seen_calls = []
 
     class FakeResp:
@@ -993,7 +1027,7 @@ def test_update_checker_https_validation_tag_fallback_timeout_and_cancel(
 
     def fake_urlopen(url, timeout=None):
         seen_calls.append((url, timeout))
-        if "refs/tags/" in url:
+        if "/releases/download/" in url:
             raise HTTPError(url, 404, "Not Found", {}, None)
         return FakeResp(b"hello")
 
@@ -1002,7 +1036,7 @@ def test_update_checker_https_validation_tag_fallback_timeout_and_cancel(
     used = update_checker._download_archive_streaming(
         urls, str(dest), threading.Event()
     )
-    assert used == update_checker.ZIP_URL
+    assert used == urls[1]
     assert dest.read_bytes() == b"hello"
     assert all(timeout == 60 for _, timeout in seen_calls)
 

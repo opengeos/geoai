@@ -4,14 +4,36 @@ import logging
 import os
 import pickle
 from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Any, Dict, Optional
 
 import torch
 from torchvision.models.segmentation import deeplabv3_resnet50, fcn_resnet50
 
+from geoai._torch_io import _is_weights_only_error, _safe_torch_load
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["inspect_pth_file", "try_common_architectures"]
+
+
+@contextmanager
+def _forward_torch_io_unsafe_warning():
+    """Mirror geoai._torch_io unsafe-load retry warnings onto this logger."""
+
+    class _RelayHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            msg = record.getMessage()
+            if "weights_only=False" in msg:
+                logger.warning("%s", msg)
+
+    torch_io_logger = logging.getLogger("geoai._torch_io")
+    handler = _RelayHandler(level=logging.WARNING)
+    torch_io_logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        torch_io_logger.removeHandler(handler)
 
 
 def _allow_unsafe_torch_load(allow_unsafe: bool) -> bool:
@@ -48,44 +70,24 @@ def inspect_pth_file(pth_path: str, allow_unsafe: bool = False) -> None:
     if not os.path.exists(pth_path):
         raise FileNotFoundError(f"Model file not found: {pth_path}")
 
-    # Load the checkpoint safely with weights_only=True by default
+    # Load the checkpoint safely via geoai._torch_io._safe_torch_load
     unsafe_allowed = _allow_unsafe_torch_load(allow_unsafe)
     try:
-        checkpoint = torch.load(
-            pth_path, map_location=torch.device("cpu"), weights_only=True
-        )
-    except TypeError as e:
-        if "weights_only" not in str(e):
-            raise
-        if not unsafe_allowed:
-            raise RuntimeError(
-                f"Installed PyTorch does not support weights_only=True when loading "
-                f"'{pth_path}'. If this is a trusted checkpoint, pass allow_unsafe=True "
-                "or set GEOAI_ALLOW_UNSAFE_TORCH_LOAD=1."
-            ) from e
-        checkpoint = torch.load(pth_path, map_location=torch.device("cpu"))
-    except (pickle.UnpicklingError, RuntimeError) as e:
-        if isinstance(e, pickle.UnpicklingError) or "Weights only load failed" in str(
-            e
-        ):
-            if not unsafe_allowed:
-                raise RuntimeError(
-                    f"Restricted checkpoint loading (weights_only=True) rejected "
-                    f"'{pth_path}': {e}. If this is a trusted legacy checkpoint, "
-                    "pass allow_unsafe=True or set GEOAI_ALLOW_UNSAFE_TORCH_LOAD=1."
-                ) from e
-            logger.warning(
-                "weights_only=True failed for %s (%s); loading with "
-                "weights_only=False because unsafe loading was explicitly enabled.",
+        with _forward_torch_io_unsafe_warning():
+            checkpoint = _safe_torch_load(
                 pth_path,
-                e,
+                map_location=torch.device("cpu"),
+                allow_unsafe=unsafe_allowed,
             )
-            checkpoint = torch.load(
-                pth_path, map_location=torch.device("cpu"), weights_only=False
-            )
-        else:
-            logger.error("Error loading the model file: %s", str(e))
-            return
+    except (pickle.UnpicklingError, RuntimeError) as e:
+        if _is_weights_only_error(e):
+            raise RuntimeError(
+                f"Restricted checkpoint loading (weights_only=True) rejected "
+                f"'{pth_path}': {e}. If this is a trusted legacy checkpoint, "
+                "pass allow_unsafe=True or set GEOAI_ALLOW_UNSAFE_TORCH_LOAD=1."
+            ) from e
+        logger.error("Error loading the model file: %s", str(e))
+        return
     except OSError as e:
         logger.error("Error loading the model file: %s", str(e))
         return

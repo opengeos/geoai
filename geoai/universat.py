@@ -26,6 +26,7 @@ __all__ = [
 
 # UniverSat repo cache and setup
 UNIVERSAT_CACHE_DIR = os.path.expanduser("~/.cache/geoai/UniverSat")
+UNIVERSAT_PINNED_COMMIT = "f6df2eec54955b0f7524cc95fe21a5e80c0239d9"
 _src = os.path.join(UNIVERSAT_CACHE_DIR, "src")
 _repo_ready = False
 _setup_lock = threading.Lock()
@@ -68,7 +69,7 @@ def _setup():
                         "-C",
                         tmp_dir,
                         "checkout",
-                        "f6df2eec54955b0f7524cc95fe21a5e80c0239d9",
+                        UNIVERSAT_PINNED_COMMIT,
                     ],
                     check=True,
                     timeout=60,
@@ -77,17 +78,26 @@ def _setup():
             except BaseException:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise
+        else:
+            head_proc = subprocess.run(
+                [git, "-C", UNIVERSAT_CACHE_DIR, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            actual_commit = head_proc.stdout.strip()
+            if head_proc.returncode != 0 or actual_commit != UNIVERSAT_PINNED_COMMIT:
+                raise RuntimeError(
+                    f"Cached UniverSat repository at '{UNIVERSAT_CACHE_DIR}' is at "
+                    f"commit {actual_commit!r}, expected pinned commit "
+                    f"{UNIVERSAT_PINNED_COMMIT!r}. Remove the cache directory and retry."
+                )
 
-        sys.path = [UNIVERSAT_CACHE_DIR, _src] + [
-            p for p in sys.path if p not in (UNIVERSAT_CACHE_DIR, _src)
-        ]
-
-        try:
-            import torch._dynamo
-
-            torch._dynamo.config.disable = True
-        except ImportError:
-            pass
+        cache_src = os.path.join(UNIVERSAT_CACHE_DIR, "src")
+        for path in (UNIVERSAT_CACHE_DIR, cache_src):
+            if path not in sys.path:
+                sys.path.append(path)
 
         global UniverSat, hubconf, WAVELENGTHS
         from hubconf import UniverSat  # noqa: F811

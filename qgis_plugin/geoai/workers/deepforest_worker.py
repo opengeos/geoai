@@ -13,6 +13,17 @@ import tempfile
 import traceback
 from typing import Any
 
+try:
+    from .worker_common import (
+        HeartbeatThread as _HeartbeatThread,
+        init_heartbeat_stream as _init_heartbeat_stream,
+    )
+except ImportError:
+    from worker_common import (
+        HeartbeatThread as _HeartbeatThread,
+        init_heartbeat_stream as _init_heartbeat_stream,
+    )
+
 _PROTO_STDOUT = sys.stdout
 
 _STATE = {
@@ -55,7 +66,22 @@ def _json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _configure_process_env() -> None:
+def _detect_accelerator() -> str:
+    """Detect the best PyTorch Lightning accelerator for this host."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "gpu"
+        mps = getattr(torch.backends, "mps", None)
+        if mps is not None and mps.is_available():
+            return "mps"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _configure_process_env(accelerator: str | None = None) -> None:
     # Prevent PyTorch Lightning distributed process spawning.
     os.environ["WORLD_SIZE"] = "1"
     os.environ["RANK"] = "0"
@@ -64,7 +90,7 @@ def _configure_process_env() -> None:
     os.environ["MASTER_PORT"] = "12355"
     os.environ["PL_TORCH_DISTRIBUTED_BACKEND"] = "gloo"
     os.environ["PL_TRAINER_STRATEGY"] = "auto"
-    os.environ["PL_ACCELERATOR"] = "gpu"
+    os.environ["PL_ACCELERATOR"] = accelerator or _detect_accelerator()
 
 
 def _get_model():
@@ -145,6 +171,15 @@ def _handle_init(req: dict) -> Any:
 
                 if torch.cuda.is_available():
                     _run_quiet_stdout(model.model.to, "cuda")
+            except Exception:
+                pass
+        elif device == "mps":
+            try:
+                import torch
+
+                mps = getattr(torch.backends, "mps", None)
+                if mps is not None and mps.is_available():
+                    _run_quiet_stdout(model.model.to, "mps")
             except Exception:
                 pass
         elif device == "cpu":
@@ -340,9 +375,10 @@ def _predict_tile_with_oom_retry(
         # Restore original config so the singleton model is not degraded.
         model.config["batch_size"] = orig_batch
         model.config["accelerator"] = orig_accel
-        if orig_accel != "cpu":
+        if isinstance(orig_accel, str) and orig_accel != "cpu":
+            target_device = "cuda" if orig_accel == "gpu" else orig_accel
             try:
-                model.model.to(orig_accel.replace("gpu", "cuda"))
+                model.model.to(target_device)
             except Exception:
                 pass
             try:
@@ -355,6 +391,7 @@ def _predict_tile_with_oom_retry(
 
 def _handle_predict(req: dict) -> Any:
     _configure_process_env()
+    accelerator = _detect_accelerator()
     model = _get_model()
 
     image_path = req["image_path"]
@@ -368,14 +405,6 @@ def _handle_predict(req: dict) -> Any:
     raw_score_threshold = req.get("score_threshold")
     score_threshold = 0.3 if raw_score_threshold is None else float(raw_score_threshold)
     batch_size = int(req.get("batch_size") or 4)
-
-    # Configure model for safe in-process behavior (in the worker process).
-    try:
-        import torch
-
-        accelerator = "gpu" if torch.cuda.is_available() else "cpu"
-    except Exception:
-        accelerator = "cpu"
 
     try:
         model.config["workers"] = 0
@@ -459,6 +488,8 @@ def _dispatch(req: dict) -> Any:
 
 
 def main() -> int:
+    _init_heartbeat_stream()
+
     while True:
         line = sys.stdin.readline()
         if not line:
@@ -472,7 +503,11 @@ def main() -> int:
             continue
 
         try:
-            result = _dispatch(req)
+            hb = _HeartbeatThread(interval=30.0).start()
+            try:
+                result = _dispatch(req)
+            finally:
+                hb.stop()
             _send_ok(result)
             if req.get("action") == "shutdown":
                 return 0
