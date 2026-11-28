@@ -53,7 +53,11 @@ def _dominant_angle_histogram(coords: np.ndarray) -> Tuple[float, np.ndarray, fl
     angles = np.degrees(np.arctan2(segments[:, 1], segments[:, 0])) % 90.0
     bins = np.rint(angles).astype(int) % 90
     hist = np.bincount(bins, weights=segment_lengths, minlength=90)
-    dominant_angle = float(int(np.argmax(hist)))
+    # Apply a circular 3-bin triangular smoothing kernel [0.5, 1.0, 0.5] so
+    # peaks split across adjacent bins (including the 89/0 wrap boundary)
+    # reinforce each other while exact single-angle rectangles stay centered.
+    smoothed = 0.5 * np.roll(hist, 1) + hist + 0.5 * np.roll(hist, -1)
+    dominant_angle = float(int(np.argmax(smoothed)))
     return dominant_angle, hist, total_length
 
 

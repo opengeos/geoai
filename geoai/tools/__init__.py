@@ -6,6 +6,8 @@ as PyTorch or OmegaConf (used by ``geoai.tools.sr``).
 """
 
 import importlib
+import importlib.util
+import sys
 
 _LAZY_IMPORTS = {
     # MultiClean integration (optional dependency)
@@ -49,7 +51,39 @@ _LAZY_IMPORTS = {
 
 _LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries"}
 
-__all__ = list(_LAZY_IMPORTS.keys())
+# Top-level non-optional dependencies required just to import each submodule.
+# Checked via importlib.util.find_spec without importing the dependency so
+# `import geoai.tools` stays lazy while `from geoai.tools import *` omits
+# integrations whose required top-level dependencies are absent.
+_SUBMODULE_REQUIRED_DEPS = {
+    "sr": ("torch", "omegaconf", "rasterio", "requests"),
+}
+
+
+def _module_spec_available(module_name: str) -> bool:
+    """Return True if *module_name* is importable without importing it."""
+    if module_name in sys.modules:
+        return sys.modules[module_name] is not None
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _submodule_available(submod_name: str) -> bool:
+    """Return True if *submod_name* and its required top-level deps exist."""
+    full_name = f"{__name__}.{submod_name}"
+    if full_name in sys.modules and sys.modules[full_name] is None:
+        return False
+    deps = _SUBMODULE_REQUIRED_DEPS.get(submod_name, ())
+    return all(_module_spec_available(dep) for dep in deps)
+
+
+__all__ = [
+    name
+    for name, submod_name in _LAZY_IMPORTS.items()
+    if _submodule_available(submod_name)
+]
 
 
 def __getattr__(name: str):

@@ -664,16 +664,30 @@ def raster_to_vector(
                     shape_count += 1
         else:
             # No class_values specified: vectorize all pixels above threshold.
-            # Pass the raw data array for integer rasters so adjacent regions
-            # with different pixel values (e.g. SAM unique-value masks) stay
-            # separate; for floating-point rasters, vectorize binary_mask so
-            # values in (0, 1) are not truncated to 0 by an int32 cast.
-            binary_mask = ((data > threshold) & valid_mask).astype(np.uint8)
-            shape_source = (
-                binary_mask
-                if np.issubdtype(data.dtype, np.floating)
-                else data.astype(np.int32)
-            )
+            # Pass an integer array when pixel values above threshold are
+            # discrete integer labels (including Float32/Float64 label masks)
+            # so adjacent regions with distinct labels stay separate; for
+            # continuous floating-point probability masks, vectorize
+            # binary_mask so values in (0, 1) are not truncated to 0.
+            binary_mask_bool = (data > threshold) & valid_mask
+            binary_mask = binary_mask_bool.astype(np.uint8)
+            if np.issubdtype(data.dtype, np.floating):
+                above_vals = data[binary_mask_bool]
+                i32_info = np.iinfo(np.int32)
+                if (
+                    above_vals.size > 0
+                    and np.all(np.isfinite(above_vals))
+                    and float(above_vals.min()) >= i32_info.min
+                    and float(above_vals.max()) <= i32_info.max
+                    and np.all(np.isclose(above_vals, np.rint(above_vals)))
+                    and np.all(np.rint(above_vals) != 0)
+                ):
+                    safe_vals = np.where(binary_mask_bool, data, 0.0)
+                    shape_source = np.rint(safe_vals).astype(np.int32)
+                else:
+                    shape_source = binary_mask
+            else:
+                shape_source = data.astype(np.int32)
             shape_count = 1
             for geom, value in features.shapes(
                 shape_source, mask=binary_mask, transform=transform
@@ -1228,7 +1242,12 @@ def masks_to_vector(
         mask_path: Path to the building masks GeoTIFF
         output_path: Path to save the output GeoJSON (default: mask_path with .geojson extension)
         simplify_tolerance: Tolerance for polygon simplification (default: self.simplify_tolerance)
-        mask_threshold: Threshold for mask binarization (default: self.mask_threshold)
+        mask_threshold: Threshold for mask binarization (default: 0.5). The
+            mask value scale is auto-detected from finite pixels: if the
+            maximum finite pixel value is <= 1.0, the mask is treated as a
+            [0, 1] mask and compared directly against ``mask_threshold``;
+            otherwise, thresholds <= 1.0 are scaled by 255 for [0, 255]
+            masks while thresholds > 1.0 are used directly.
         min_object_area: Minimum area in pixels to keep a building (default: self.min_object_area)
         max_object_area: Maximum area in pixels to keep a building (default: self.max_object_area)
         nms_iou_threshold: IoU threshold for non-maximum suppression (default: self.nms_iou_threshold)
@@ -1651,16 +1670,14 @@ def mosaic_geotiffs(
     band = ds.GetRasterBand(1)
     has_nodata = band.GetNoDataValue() is not None
     nodata_value = band.GetNoDataValue() if has_nodata else None
-    float_dtypes = {
+    real_float_dtypes = {
         gdal.GDT_Float32,
         gdal.GDT_Float64,
-        gdal.GDT_CFloat32,
-        gdal.GDT_CFloat64,
     }
     if hasattr(gdal, "GDT_Float16"):
-        float_dtypes.add(gdal.GDT_Float16)
-    is_float_raster = band.DataType in float_dtypes
-    cog_predictor = "PREDICTOR=3" if is_float_raster else "PREDICTOR=2"
+        real_float_dtypes.add(gdal.GDT_Float16)
+    is_real_float_raster = band.DataType in real_float_dtypes
+    cog_predictor = "PREDICTOR=3" if is_real_float_raster else "PREDICTOR=2"
 
     # Close the dataset
     ds = None

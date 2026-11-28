@@ -1087,6 +1087,9 @@ def detect_change(
                     change = np.abs(change)
             elif method == "ratio":
                 change = data2 / (data1 + eps)
+                both_zero = (data1 == 0) & (data2 == 0)
+                if np.any(both_zero):
+                    change = np.where(both_zero, np.float32(1.0), change)
             elif method == "normalized_difference":
                 change = (data2 - data1) / (data2 + data1 + eps)
                 if absolute:

@@ -219,19 +219,24 @@ def clean_raster(
         if np.issubdtype(cleaned.dtype, np.floating) and np.isnan(cleaned).any():
             cleaned = np.nan_to_num(cleaned, nan=nodata)
 
-    # Preserve original integer dtype when no NaN values remain
+    # Preserve original integer dtype only when no NaN values remain and the
+    # configured nodata value (if any) can be represented by orig_dtype.
     if np.issubdtype(orig_dtype, np.integer) and not (
         np.issubdtype(cleaned.dtype, np.floating) and np.isnan(cleaned).any()
     ):
         info = np.iinfo(orig_dtype)
-        cleaned = np.clip(np.rint(cleaned), info.min, info.max).astype(orig_dtype)
-        if (
-            nodata is not None
-            and not nodata_is_nan
+        nodata_fits_int = nodata is None or (
+            not nodata_is_nan
+            and np.isfinite(nodata)
             and float(nodata).is_integer()
             and info.min <= nodata <= info.max
-        ):
-            nodata = int(nodata)
+        )
+        if nodata_fits_int:
+            cleaned = np.clip(np.rint(cleaned), info.min, info.max).astype(orig_dtype)
+            if nodata is not None:
+                nodata = int(nodata)
+        elif not np.issubdtype(cleaned.dtype, np.floating):
+            cleaned = cleaned.astype(np.float32)
 
     # Update profile for output
     profile.update(

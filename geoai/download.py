@@ -1172,15 +1172,15 @@ def pc_stac_download(
     # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
-    # Function to download a single already-signed asset using atomic download_with_progress
+    # Function to download a single asset (signs original unsigned item inside
+    # the worker so each download starts with fresh SAS credentials)
     def download_asset(
-        signed_item: "pystac.Item", asset_key: str, asset: "pystac.Asset"
+        unsigned_item: "pystac.Item", asset_key: str, asset: "pystac.Asset"
     ) -> Tuple[str, Optional[str]]:
-        item_id = signed_item.id
+        item_id = unsigned_item.id
 
-        # Get the signed asset URL
-        asset_url = signed_item.assets[asset_key].href
-        parsed_asset_url = urlparse(asset_url)
+        # Derive file extension from media type or unsigned asset URL path
+        parsed_asset_url = urlparse(asset.href)
         # Determine output filename
         if asset.media_type:
             # Use appropriate file extension based on media type
@@ -1218,6 +1218,8 @@ def pc_stac_download(
             return asset_key, output_path
 
         try:
+            signed_item = pc.sign(unsigned_item)
+            asset_url = signed_item.assets[asset_key].href
             download_with_progress(asset_url, output_path, timeout=(30, 300))
             return asset_key, output_path
         except ValueError:
@@ -1235,33 +1237,28 @@ def pc_stac_download(
         item_assets = {}
         if isinstance(item, str):
             item = pystac.Item.from_file(item)
-        signed_item = pc.sign(item)
-        item_id = signed_item.id
+        item_id = item.id
         logger.info("Processing STAC item: %s", item_id)
 
         # Determine which assets to download
         if assets:
-            assets_to_download = {
-                k: v for k, v in signed_item.assets.items() if k in assets
-            }
+            assets_to_download = {k: v for k, v in item.assets.items() if k in assets}
             if not assets_to_download:
                 logger.warning(
                     "None of the specified asset keys %s found in item %s",
                     assets,
                     item_id,
                 )
-                logger.warning(
-                    "Available asset keys: %s", list(signed_item.assets.keys())
-                )
+                logger.warning("Available asset keys: %s", list(item.assets.keys()))
                 continue
         else:
-            assets_to_download = signed_item.assets
+            assets_to_download = item.assets
 
         # Download assets concurrently
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all download tasks
+            # Submit all download tasks with the original unsigned item
             future_to_asset = {
-                executor.submit(download_asset, signed_item, asset_key, asset): (
+                executor.submit(download_asset, item, asset_key, asset): (
                     asset_key,
                     asset,
                 )

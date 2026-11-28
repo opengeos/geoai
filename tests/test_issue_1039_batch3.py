@@ -3,7 +3,6 @@ Regularization, Sampling, Time-Series, Download, Pipeline & Lazy-Import Fixes.
 """
 
 import datetime
-import importlib
 import json
 import os
 import pickle
@@ -111,6 +110,16 @@ class TestRasterFixes(unittest.TestCase):
             gdf_cls = raster_to_vector(tif_int, class_values=[2, 255], min_area=1)
             self.assertEqual(len(gdf_cls), 1)
             self.assertEqual(int(gdf_cls["class"].iloc[0]), 2)
+
+            # Float32 discrete label raster with adjacent labels 1.0 and 2.0
+            # must preserve both distinct labels instead of merging into class 1
+            flt_lbl = np.zeros((20, 20), dtype=np.float32)
+            flt_lbl[2:10, 2:8] = 1.0
+            flt_lbl[2:10, 8:14] = 2.0
+            tif_flt_lbl = _write_tif(os.path.join(tmp, "flt_lbl.tif"), flt_lbl)
+            gdf_flt_lbl = raster_to_vector(tif_flt_lbl, threshold=0, min_area=1)
+            self.assertEqual(len(gdf_flt_lbl), 2)
+            self.assertEqual(sorted(int(c) for c in gdf_flt_lbl["class"]), [1, 2])
 
     def test_raster_to_vector_batch_reprojects_mismatched_crs(self):
         from geoai.utils.raster import raster_to_vector_batch
@@ -251,6 +260,26 @@ class TestRasterFixes(unittest.TestCase):
                 ok_int = mosaic_geotiffs(int_dir, out_int)
             self.assertTrue(ok_int)
             self.assertIn("PREDICTOR=2", captured_opts[-1])
+
+            # Complex float raster (GDT_CFloat32) must NOT request PREDICTOR=3
+            cfloat_dir = os.path.join(tmp, "cfloat_in")
+            os.makedirs(cfloat_dir)
+            drv = gdal.GetDriverByName("GTiff")
+            cds = drv.Create(
+                os.path.join(cfloat_dir, "c.tif"), 16, 16, 1, gdal.GDT_CFloat32
+            )
+            cds.SetGeoTransform((0.0, 1.0, 0.0, 16.0, 0.0, -1.0))
+            cds.GetRasterBand(1).WriteArray(
+                np.ones((16, 16), dtype=np.complex64) * (1.0 + 2.0j)
+            )
+            cds = None
+            out_cfloat = os.path.join(tmp, "mosaic_cfloat.tif")
+            captured_opts.clear()
+            with patch.object(gdal, "TranslateOptions", side_effect=spy_translate_opts):
+                ok_cf = mosaic_geotiffs(cfloat_dir, out_cfloat)
+            self.assertTrue(ok_cf)
+            self.assertIn("PREDICTOR=2", captured_opts[-1])
+            self.assertNotIn("PREDICTOR=3", captured_opts[-1])
 
             # stack_bands creates missing parent directory
             b1 = _write_tif(
@@ -561,6 +590,80 @@ class TestTrainingFixes(unittest.TestCase):
             union = np.logical_or(img_mask, lbl_mask).sum()
             self.assertGreater(overlap / union, 0.9)
 
+            # PASCAL_VOC XML bbox must rotate with the image (for 90-deg CCW
+            # rotation of [2..10, 2..10] in 32x32 -> col [2..10], row [22..30])
+            import xml.etree.ElementTree as ET
+
+            xml_path = os.path.join(out_rot, "annotations", "tile_000000.xml")
+            root = ET.parse(xml_path).getroot()
+            bndbox = root.find("object/bndbox")
+            self.assertIsNotNone(bndbox)
+            self.assertEqual(int(bndbox.find("xmin").text), 2)
+            self.assertEqual(int(bndbox.find("ymin").text), 22)
+            self.assertEqual(int(bndbox.find("xmax").text), 10)
+            self.assertEqual(int(bndbox.find("ymax").text), 30)
+
+            # COCO bbox must also rotate with the image
+            out_coco = os.path.join(tmp, "out_rot_coco")
+            export_training_data(
+                in_raster=img_tif,
+                out_folder=out_coco,
+                in_class_data=vec_path,
+                tile_size_x=32,
+                tile_size_y=32,
+                rotation_angle=90,
+                metadata_format="COCO",
+                save_geotiff=True,
+                quiet=True,
+            )
+            with open(os.path.join(out_coco, "annotations", "instances.json")) as f:
+                coco = json.load(f)
+            self.assertEqual(coco["annotations"][0]["bbox"], [2, 22, 8, 8])
+
+            # uint32 precision must be preserved on quarter-turn and non-quarter-turn
+            u32_val = 16777217  # 2^24 + 1 (truncated by float32)
+            u32_img = np.full((1, 32, 32), u32_val, dtype=np.uint32)
+            u32_tif = _write_tif(
+                os.path.join(tmp, "u32.tif"),
+                u32_img,
+                transform=from_origin(0.0, 32.0, 1.0, 1.0),
+            )
+            out_u32_90 = os.path.join(tmp, "out_u32_90")
+            export_training_data(
+                in_raster=u32_tif,
+                out_folder=out_u32_90,
+                in_class_data=vec_path,
+                tile_size_x=32,
+                tile_size_y=32,
+                rotation_angle=90,
+                save_geotiff=True,
+                quiet=True,
+            )
+            with rasterio.open(
+                os.path.join(out_u32_90, "images", "tile_000000.tif")
+            ) as ds_u32:
+                arr_90 = ds_u32.read(1)
+            self.assertEqual(arr_90.dtype, np.uint32)
+            self.assertTrue(np.all(arr_90 == u32_val))
+
+            out_u32_45 = os.path.join(tmp, "out_u32_45")
+            export_training_data(
+                in_raster=u32_tif,
+                out_folder=out_u32_45,
+                in_class_data=vec_path,
+                tile_size_x=32,
+                tile_size_y=32,
+                rotation_angle=45,
+                save_geotiff=True,
+                quiet=True,
+            )
+            with rasterio.open(
+                os.path.join(out_u32_45, "images", "tile_000000.tif")
+            ) as ds_u32_45:
+                arr_45 = ds_u32_45.read(1)
+            self.assertEqual(arr_45.dtype, np.uint32)
+            self.assertEqual(int(arr_45[16, 16]), u32_val)
+
 
 # ---------------------------------------------------------------------------
 # 3. geoai/utils/geometry.py
@@ -600,6 +703,24 @@ class TestGeometryFixes(unittest.TestCase):
             new_c = out.geometry.iloc[0].centroid
             self.assertLess(orig_c.distance(new_c), 0.5)
 
+    def test_dominant_angle_histogram_handles_89_0_wrap(self):
+        from geoai.utils.geometry import _dominant_angle_histogram
+
+        # Build a polyline whose two main segments sit on either side of the
+        # 89/0 wrap boundary (89.4 deg and 0.4 deg, length 10 each) plus a
+        # single slightly longer noise segment at 45 deg (length 11).
+        # With circular 3-bin smoothing, the 89/0 peak combines to beat 45 deg.
+        a1 = np.radians(89.4)
+        a2 = np.radians(0.4)
+        a_noise = np.radians(45.0)
+        p0 = np.array([0.0, 0.0])
+        p1 = p0 + 10.0 * np.array([np.cos(a1), np.sin(a1)])
+        p2 = p1 + 10.0 * np.array([np.cos(a2), np.sin(a2)])
+        p3 = p2 + 11.0 * np.array([np.cos(a_noise), np.sin(a_noise)])
+        coords = np.vstack([p0, p1, p2, p3])
+        dom, _, _ = _dominant_angle_histogram(coords)
+        self.assertIn(dom, (0.0, 89.0))
+
     def test_regularize_missing_dependency_raises_import_error(self):
         from geoai.utils.geometry import regularize
 
@@ -622,10 +743,20 @@ class TestVectorFixes(unittest.TestCase):
 
         poly = box(-84.0, 35.9, -83.99, 35.91)
         gdf = gpd.GeoDataFrame({"id": [1]}, geometry=[poly], crs="EPSG:4326")
-        out = add_geometric_properties(gdf, properties=["area", "elongation"])
+        out = add_geometric_properties(
+            gdf,
+            properties=["area", "elongation", "bounds", "centroid_x", "centroid_y"],
+        )
         self.assertEqual(out.crs, gdf.crs)
         self.assertGreater(out["area_m2"].iloc[0], 0)
         self.assertGreater(out["elongation"].iloc[0], 0)
+        # Coordinate-valued properties must be in the returned CRS (EPSG:4326)
+        self.assertAlmostEqual(float(out["minx"].iloc[0]), -84.0, places=5)
+        self.assertAlmostEqual(float(out["miny"].iloc[0]), 35.9, places=5)
+        self.assertAlmostEqual(float(out["maxx"].iloc[0]), -83.99, places=5)
+        self.assertAlmostEqual(float(out["maxy"].iloc[0]), 35.91, places=5)
+        self.assertAlmostEqual(float(out["centroid_x"].iloc[0]), -83.995, places=4)
+        self.assertAlmostEqual(float(out["centroid_y"].iloc[0]), 35.905, places=4)
 
     def test_geojson_to_coords_stringio_and_null_empty_geometries(self):
         from geoai.utils.vector import geojson_to_coords
@@ -786,6 +917,29 @@ class TestToolsFixes(unittest.TestCase):
             self.assertEqual(int(chg[9, 9]), 0)  # unchanged (ratio == 1.0)
             self.assertEqual(int(chg[6, 6]), 1)  # changed (ratio == 2.5)
 
+            # Identical valid zero pixels (nodata=None) must be treated as unchanged
+            z1 = np.zeros((1, 8, 8), dtype=np.float32)
+            z1[0, 4:6, 4:6] = 100.0
+            z2 = np.zeros((1, 8, 8), dtype=np.float32)
+            z2[0, 4:6, 4:6] = 250.0  # ratio = 2.5
+            zf1 = _write_tif(os.path.join(tmp, "z1.tif"), z1)
+            zf2 = _write_tif(os.path.join(tmp, "z2.tif"), z2)
+            z_out = os.path.join(tmp, "z_chg.tif")
+            detect_change(
+                zf1,
+                zf2,
+                z_out,
+                method="ratio",
+                threshold=0.5,
+                bands=[1],
+                nodata=None,
+                verbose=False,
+            )
+            with rasterio.open(z_out) as src:
+                z_chg = src.read(1)
+            self.assertEqual(int(z_chg[0, 0]), 0)  # both zero -> unchanged
+            self.assertEqual(int(z_chg[5, 5]), 1)  # ratio 2.5 -> changed
+
             # Temporal statistics count excludes NaN nodata
             stat_out = os.path.join(tmp, "stats.tif")
             calculate_temporal_statistics(
@@ -893,6 +1047,22 @@ class TestToolsFixes(unittest.TestCase):
                 self.assertEqual(src.dtypes[0], "uint8")
                 self.assertEqual(src.nodata, 255)
 
+            # Explicit out-of-range nodata (-9999) on uint8 input must retain
+            # a compatible floating dtype so Rasterio can write it cleanly.
+            out_neg = os.path.join(tmp, "out_neg.tif")
+            with (
+                patch.object(multiclean, "check_multiclean_available"),
+                patch.object(
+                    multiclean,
+                    "clean_segmentation_mask",
+                    side_effect=lambda m, **kw: m.copy(),
+                ),
+            ):
+                multiclean.clean_raster(in_tif, out_neg, nodata=-9999)
+            with rasterio.open(out_neg) as src:
+                self.assertEqual(src.dtypes[0], "float32")
+                self.assertEqual(src.nodata, -9999.0)
+
     def test_tools_init_is_lazy_without_importing_torch_or_sr(self):
         code = (
             "import sys; import geoai.tools; "
@@ -910,6 +1080,29 @@ class TestToolsFixes(unittest.TestCase):
             proc.returncode,
             0,
             f"geoai.tools lazy import check failed: {proc.stderr}",
+        )
+
+        # Star import must succeed even when optional deps (omegaconf/torch) are missing
+        star_code = (
+            "import sys; sys.modules['omegaconf'] = None; "
+            "sys.modules['torch'] = None; "
+            "ns = {}; exec('from geoai.tools import *', ns); "
+            "assert 'detect_change' in ns; "
+            "assert 'clean_raster' in ns; "
+            "assert 'predict_cloud_mask' in ns; "
+            "assert 'super_resolution' not in ns; "
+            "assert 'geoai.tools.sr' not in sys.modules"
+        )
+        star_proc = subprocess.run(
+            [sys.executable, "-c", star_code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            star_proc.returncode,
+            0,
+            f"from geoai.tools import * failed without omegaconf/torch: {star_proc.stderr}",
         )
 
 
@@ -934,11 +1127,11 @@ class TestDownloadAndFtwFixes(unittest.TestCase):
         self.assertEqual(items, [])
         fake_search.items.assert_not_called()
 
-    def test_pc_stac_download_signs_once_per_item_and_uses_atomic_download(self):
+    def test_pc_stac_download_signs_per_asset_with_unsigned_item_and_recovers(self):
         import pystac
         from geoai.download import pc_stac_download
 
-        item = pystac.Item(
+        item1 = pystac.Item(
             id="scene_abc",
             geometry=None,
             bbox=None,
@@ -946,26 +1139,60 @@ class TestDownloadAndFtwFixes(unittest.TestCase):
             properties={},
         )
         for band in ("B02", "B03", "B04"):
-            item.add_asset(
+            item1.add_asset(
                 band,
                 pystac.Asset(
-                    href=f"https://example.com/{band}.tif?sig=xyz",
+                    href=f"https://example.com/{band}.tif",
                     media_type="image/tiff",
                 ),
             )
+
+        item2 = pystac.Item(
+            id="scene_err",
+            geometry=None,
+            bbox=None,
+            datetime=datetime.datetime(2024, 1, 2),
+            properties={},
+        )
+        item2.add_asset(
+            "B02",
+            pystac.Asset(
+                href="https://example.com/err_B02.tif",
+                media_type="image/tiff",
+            ),
+        )
 
         resp = MagicMock()
         resp.headers = {"content-length": "4"}
         resp.iter_content.return_value = [b"data"]
 
+        seen_hrefs = []
+
+        def fake_sign(it):
+            if it.id == "scene_err":
+                raise ConnectionError("transient signing error")
+            # Record that we always receive the original unsigned item
+            seen_hrefs.append(it.assets["B02"].href)
+            signed = it.clone()
+            for a in signed.assets.values():
+                a.href = f"{a.href}?sig=fresh_{len(seen_hrefs)}"
+            return signed
+
         with tempfile.TemporaryDirectory() as tmp:
             with (
-                patch("geoai.download.pc.sign", side_effect=lambda x: x) as mock_sign,
+                patch("geoai.download.pc.sign", side_effect=fake_sign) as mock_sign,
                 patch("geoai.download.requests.get", return_value=resp),
             ):
-                results = pc_stac_download(item, output_dir=tmp, max_workers=2)
+                results = pc_stac_download(
+                    [item2, item1], output_dir=tmp, max_workers=1
+                )
 
-            self.assertEqual(mock_sign.call_count, 1)
+            # Each of the 3 assets in item1 + 1 failing asset in item2 signed on start
+            self.assertEqual(mock_sign.call_count, 4)
+            # Every sign call received the original unsigned href (never double-signed)
+            self.assertEqual(seen_hrefs, ["https://example.com/B02.tif"] * 3)
+            # Transient signing failure on item2 did not abort item1
+            self.assertEqual(results["scene_err"], {})
             self.assertEqual(set(results["scene_abc"].keys()), {"B02", "B03", "B04"})
             # Verify 64 KiB streaming chunk size was passed to iter_content
             self.assertEqual(resp.iter_content.call_args[0][0], 65536)
@@ -1111,7 +1338,7 @@ class TestPipelineFixesBatch3(unittest.TestCase):
         from geoai.pipeline import RasterToVectorStep
 
         with tempfile.TemporaryDirectory() as tmp:
-            tif = _write_tif(
+            _write_tif(
                 os.path.join(tmp, "mask.tif"),
                 np.ones((8, 8), dtype=np.uint8),
             )
@@ -1210,37 +1437,57 @@ class TestPipelineFixesBatch3(unittest.TestCase):
             mock_load.assert_called_once()
             self.assertEqual(mock_infer.call_count, 3)
 
-    def test_run_parallel_fail_fast_does_not_wait_for_slow_workers(self):
-        from geoai.pipeline import FunctionStep, Pipeline
+    def test_run_parallel_fail_fast_cancels_queued_and_waits_before_teardown(self):
+        from geoai.pipeline import Pipeline, PipelineStep
 
-        release_event = threading.Event()
+        events = []
+        events_lock = threading.Lock()
+        inflight_started = threading.Event()
+        started_items = []
 
-        def step_fn(item):
-            if item["input_path"] == "fast_fail":
-                raise RuntimeError("boom")
-            release_event.wait(timeout=5.0)
-            return item
+        class TrackingStep(PipelineStep):
+            def __init__(self):
+                super().__init__(name="track")
+
+            def process(self, item):
+                key = item["input_path"]
+                with events_lock:
+                    started_items.append(key)
+                if key == "in_flight":
+                    inflight_started.set()
+                    time.sleep(0.1)
+                    with events_lock:
+                        events.append("in_flight_end")
+                    return item
+                if key == "fast_fail":
+                    inflight_started.wait(timeout=2.0)
+                    raise RuntimeError("boom")
+                return item
+
+            def teardown(self):
+                with events_lock:
+                    events.append("teardown")
 
         pipe = Pipeline(
-            steps=[FunctionStep("work", step_fn)],
+            steps=[TrackingStep()],
             max_workers=2,
             on_error="fail",
             quiet=True,
         )
-        start = time.monotonic()
-        try:
-            with self.assertRaises(RuntimeError):
-                pipe.run(
-                    items=[
-                        {"input_path": "fast_fail"},
-                        {"input_path": "slow_1"},
-                        {"input_path": "slow_2"},
-                    ]
-                )
-            elapsed = time.monotonic() - start
-            self.assertLess(elapsed, 2.0)
-        finally:
-            release_event.set()
+        with self.assertRaises(RuntimeError):
+            pipe.run(
+                items=[
+                    {"input_path": "in_flight"},
+                    {"input_path": "fast_fail"},
+                    {"input_path": "queued_1"},
+                    {"input_path": "queued_2"},
+                ]
+            )
+        # Queued items were cancelled and never started
+        self.assertNotIn("queued_1", started_items)
+        self.assertNotIn("queued_2", started_items)
+        # In-flight worker completed before teardown executed
+        self.assertEqual(events, ["in_flight_end", "teardown"])
 
     def test_load_pipeline_empty_yaml_and_to_dict_fields(self):
         from geoai.pipeline import GlobStep, Pipeline, load_pipeline

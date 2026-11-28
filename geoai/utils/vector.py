@@ -562,23 +562,11 @@ def add_geometric_properties(
         else:  # Default is m
             result.rename(columns={"perimeter": "perimeter_m"}, inplace=True)
 
-    # Centroid coordinates
-    if "centroid_x" in properties or "centroid_y" in properties:
-        centroids = result.geometry.centroid
-
-        if "centroid_x" in properties:
-            result["centroid_x"] = centroids.x
-
-        if "centroid_y" in properties:
-            result["centroid_y"] = centroids.y
-
-    # Bounding box properties
-    if "bounds" in properties:
-        bounds = result.geometry.bounds
-        result["minx"] = bounds.minx
-        result["miny"] = bounds.miny
-        result["maxx"] = bounds.maxx
-        result["maxy"] = bounds.maxy
+    # Precompute projected centroids while in projected CRS (avoids geographic
+    # centroid distortion and warnings), then transform back to original_crs.
+    projected_centroids = None
+    if was_reprojected and ("centroid_x" in properties or "centroid_y" in properties):
+        projected_centroids = result.geometry.centroid
 
     # Area of bounding box
     if "area_bbox" in properties:
@@ -845,6 +833,25 @@ def add_geometric_properties(
 
     if was_reprojected:
         result = result.to_crs(original_crs)
+
+    # Compute coordinate-valued properties in the returned (original) CRS
+    if "centroid_x" in properties or "centroid_y" in properties:
+        centroids = (
+            projected_centroids.to_crs(original_crs)
+            if projected_centroids is not None
+            else result.geometry.centroid
+        )
+        if "centroid_x" in properties:
+            result["centroid_x"] = centroids.x
+        if "centroid_y" in properties:
+            result["centroid_y"] = centroids.y
+
+    if "bounds" in properties:
+        bounds = result.geometry.bounds
+        result["minx"] = bounds.minx
+        result["miny"] = bounds.miny
+        result["maxx"] = bounds.maxx
+        result["maxy"] = bounds.maxy
 
     return result
 

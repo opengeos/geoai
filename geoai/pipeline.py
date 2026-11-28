@@ -1425,7 +1425,6 @@ class Pipeline:
             result: PipelineResult to populate.
         """
         executor = ThreadPoolExecutor(max_workers=self.max_workers)
-        failed_fast = False
         try:
             future_to_item = {
                 executor.submit(self._process_single_item, item): item for item in items
@@ -1451,8 +1450,8 @@ class Pipeline:
                         if self.on_error == ErrorPolicy.FAIL:
                             if self._checkpoint:
                                 self._checkpoint.save()
-                            failed_fast = True
-                            executor.shutdown(wait=False, cancel_futures=True)
+                            for pending in future_to_item:
+                                pending.cancel()
                             raise RuntimeError(
                                 f"Pipeline failed on '{key}': {step_result.error}"
                             )
@@ -1465,8 +1464,9 @@ class Pipeline:
                     if self._checkpoint and processed % 10 == 0:
                         self._checkpoint.save()
         finally:
-            if not failed_fast:
-                executor.shutdown(wait=True)
+            # Cancel any queued items and wait for in-flight workers so
+            # Pipeline.run's teardown never races with an active worker thread.
+            executor.shutdown(wait=True, cancel_futures=True)
 
         if self._checkpoint:
             self._checkpoint.save()

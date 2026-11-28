@@ -55,6 +55,77 @@ def _query_intersecting(gdf: gpd.GeoDataFrame, geom: Any) -> gpd.GeoDataFrame:
         return gdf[gdf.intersects(geom)]
 
 
+def _compute_feature_pixel_bbox(
+    feature_geom: Any,
+    clip_bounds: Any,
+    window_transform: Any,
+    tile_size_x: int,
+    tile_size_y: int,
+    rotation_angle: float = 0.0,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Compute a feature's pixel bounding box inside a chip, applying rotation.
+
+    Preserves exact original pixel coordinates when ``rotation_angle == 0``.
+    When ``rotation_angle != 0``, transforms the clipped geometry into pixel
+    coordinates, rotates it counterclockwise by ``rotation_angle`` degrees
+    around the chip center ``(tile_size_x / 2, tile_size_y / 2)`` (matching
+    ``torchvision.transforms.functional.rotate`` and ``np.rot90``), clips to
+    the chip extent, and returns ``(xmin, ymin, xmax, ymax)``.
+    """
+    clipped = feature_geom.intersection(clip_bounds)
+    if clipped.is_empty:
+        return None
+
+    if rotation_angle == 0:
+        minx_f, miny_f, maxx_f, maxy_f = clipped.bounds
+        col_min, row_min = ~window_transform * (minx_f, maxy_f)
+        col_max, row_max = ~window_transform * (maxx_f, miny_f)
+        xmin = max(0, min(tile_size_x, int(col_min)))
+        ymin = max(0, min(tile_size_y, int(row_min)))
+        xmax = max(0, min(tile_size_x, int(col_max)))
+        ymax = max(0, min(tile_size_y, int(row_max)))
+    else:
+        from shapely.ops import transform as shapely_transform
+
+        inv_transform = ~window_transform
+        a, b, c, d, e, f = (
+            inv_transform.a,
+            inv_transform.b,
+            inv_transform.c,
+            inv_transform.d,
+            inv_transform.e,
+            inv_transform.f,
+        )
+        rad = math.radians(float(rotation_angle))
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        cx = tile_size_x / 2.0
+        cy = tile_size_y / 2.0
+
+        def _to_rotated_pixel(x, y, z=None):
+            col = a * x + b * y + c
+            row = d * x + e * y + f
+            dx = col - cx
+            dy = row - cy
+            rx = cx + dx * cos_a + dy * sin_a
+            ry = cy - dx * sin_a + dy * cos_a
+            return (rx, ry) if z is None else (rx, ry, z)
+
+        rot_geom = shapely_transform(_to_rotated_pixel, clipped)
+        rot_geom = rot_geom.intersection(box(0, 0, tile_size_x, tile_size_y))
+        if rot_geom.is_empty:
+            return None
+        xmin_f, ymin_f, xmax_f, ymax_f = rot_geom.bounds
+        xmin = max(0, min(tile_size_x, int(round(xmin_f))))
+        ymin = max(0, min(tile_size_y, int(round(ymin_f))))
+        xmax = max(0, min(tile_size_x, int(round(xmax_f))))
+        ymax = max(0, min(tile_size_y, int(round(ymax_f))))
+
+    if xmax - xmin < 1 or ymax - ymin < 1:
+        return None
+    return xmin, ymin, xmax, ymax
+
+
 __all__ = [
     "get_default_augmentation_transforms",
     "export_geotiff_tiles",
@@ -3169,7 +3240,9 @@ def export_training_data(
         class_value_field (str): Field name in in_class_data containing class values.
         buffer_radius (float): Buffer radius around features (in CRS units).
         in_mask_polygons (str): Path to vector file containing mask polygons.
-        rotation_angle (float): Rotation angle in degrees.
+        rotation_angle (float): Deterministic counterclockwise rotation angle
+            in degrees applied jointly to exported image chips, label masks,
+            and detection annotations. Defaults to 0 (no rotation).
         reference_system (str): Reference system code.
         blacken_around_feature (bool): Whether to mask areas outside of features.
         crop_mode (str): Crop mode (FIXED_SIZE, CENTERED_ON_FEATURE).
@@ -3423,7 +3496,8 @@ def export_training_data(
                     maxy + tile_size_y * window_transform[4]
                 )  # Add height (note: transform[4] is typically negative)
 
-                window_bounds = box(minx, miny, maxx, maxy)
+                unrotated_window_bounds = box(minx, miny, maxx, maxy)
+                window_bounds = unrotated_window_bounds
 
                 # Apply rotation if specified
                 if rotation_angle != 0:
@@ -3580,31 +3654,59 @@ def export_training_data(
                 # and label_mask using the exact same angle.
                 if rotate_fn is not None:
                     angle = float(rotation_angle)
-                    image_tensor = torch.from_numpy(image_data)
-                    image_data = rotate_fn(
-                        image_tensor, angle, interpolation=interp_bilinear
-                    ).numpy()
-
-                    geotiff_dtype = geotiff_data.dtype
-                    geo_tensor = torch.from_numpy(geotiff_data.astype(np.float32))
-                    geo_aug = rotate_fn(
-                        geo_tensor, angle, interpolation=interp_bilinear
-                    ).numpy()
-                    if np.issubdtype(geotiff_dtype, np.integer):
-                        info = np.iinfo(geotiff_dtype)
-                        geotiff_data = np.clip(
-                            np.rint(geo_aug), info.min, info.max
-                        ).astype(geotiff_dtype)
-                    else:
-                        geotiff_data = geo_aug.astype(geotiff_dtype)
-
-                    label_tensor = torch.from_numpy(label_mask).unsqueeze(0)
-                    label_mask = (
-                        rotate_fn(label_tensor, angle, interpolation=interp_nearest)
-                        .squeeze(0)
-                        .numpy()
-                        .astype(np.uint8)
+                    rem = angle % 90.0
+                    is_quarter_turn = math.isclose(
+                        rem, 0.0, abs_tol=1e-9
+                    ) or math.isclose(rem, 90.0, abs_tol=1e-9)
+                    k_quarter = int(round(angle / 90.0)) % 4 if is_quarter_turn else 0
+                    can_rot90 = is_quarter_turn and (
+                        k_quarter % 2 == 0 or tile_size_x == tile_size_y
                     )
+
+                    if can_rot90:
+                        image_data = np.ascontiguousarray(
+                            np.rot90(image_data, k=k_quarter, axes=(-2, -1))
+                        )
+                        geotiff_data = np.ascontiguousarray(
+                            np.rot90(geotiff_data, k=k_quarter, axes=(-2, -1))
+                        )
+                        label_mask = np.ascontiguousarray(
+                            np.rot90(label_mask, k=k_quarter, axes=(-2, -1))
+                        ).astype(np.uint8)
+                    else:
+                        image_tensor = torch.from_numpy(image_data)
+                        image_data = rotate_fn(
+                            image_tensor, angle, interpolation=interp_bilinear
+                        ).numpy()
+
+                        geotiff_dtype = geotiff_data.dtype
+                        needs_f64 = geotiff_dtype in (
+                            np.int32,
+                            np.uint32,
+                            np.int64,
+                            np.uint64,
+                            np.float64,
+                        )
+                        work_dtype = np.float64 if needs_f64 else np.float32
+                        geo_tensor = torch.from_numpy(geotiff_data.astype(work_dtype))
+                        geo_aug = rotate_fn(
+                            geo_tensor, angle, interpolation=interp_bilinear
+                        ).numpy()
+                        if np.issubdtype(geotiff_dtype, np.integer):
+                            info = np.iinfo(geotiff_dtype)
+                            geotiff_data = np.clip(
+                                np.rint(geo_aug), info.min, info.max
+                            ).astype(geotiff_dtype)
+                        else:
+                            geotiff_data = geo_aug.astype(geotiff_dtype)
+
+                        label_tensor = torch.from_numpy(label_mask).unsqueeze(0)
+                        label_mask = (
+                            rotate_fn(label_tensor, angle, interpolation=interp_nearest)
+                            .squeeze(0)
+                            .numpy()
+                            .astype(np.uint8)
+                        )
                     has_features = bool(np.any(label_mask > 0))
 
                 # Create a processed version for regular image formats
@@ -3756,28 +3858,23 @@ def export_training_data(
                         f"{minx}, {miny}, {maxx}, {maxy}"
                     )
 
+                    clip_bounds = (
+                        unrotated_window_bounds.intersection(window_bounds)
+                        if rotation_angle != 0
+                        else window_bounds
+                    )
                     for _, feature in window_features.iterrows():
-                        # Convert feature geometry to pixel coordinates
-                        feature_bounds = feature.geometry.intersection(window_bounds)
-                        if feature_bounds.is_empty:
+                        pixel_bbox = _compute_feature_pixel_bbox(
+                            feature.geometry,
+                            clip_bounds,
+                            window_transform,
+                            tile_size_x,
+                            tile_size_y,
+                            rotation_angle=rotation_angle,
+                        )
+                        if pixel_bbox is None:
                             continue
-
-                        # Get pixel coordinates of bounds
-                        minx_f, miny_f, maxx_f, maxy_f = feature_bounds.bounds
-
-                        # Convert to pixel coordinates
-                        col_min, row_min = ~window_transform * (minx_f, maxy_f)
-                        col_max, row_max = ~window_transform * (maxx_f, miny_f)
-
-                        # Ensure coordinates are within bounds
-                        xmin = max(0, min(tile_size_x, int(col_min)))
-                        ymin = max(0, min(tile_size_y, int(row_min)))
-                        xmax = max(0, min(tile_size_x, int(col_max)))
-                        ymax = max(0, min(tile_size_y, int(row_max)))
-
-                        # Skip if box is too small
-                        if xmax - xmin < 1 or ymax - ymin < 1:
-                            continue
+                        xmin, ymin, xmax, ymax = pixel_bbox
 
                         obj = ET.SubElement(root, "object")
                         ET.SubElement(obj, "name").text = str(
@@ -3818,27 +3915,23 @@ def export_training_data(
                     )
 
                     # Add annotations for each feature
+                    clip_bounds = (
+                        unrotated_window_bounds.intersection(window_bounds)
+                        if rotation_angle != 0
+                        else window_bounds
+                    )
                     for _, feature in window_features.iterrows():
-                        feature_bounds = feature.geometry.intersection(window_bounds)
-                        if feature_bounds.is_empty:
+                        pixel_bbox = _compute_feature_pixel_bbox(
+                            feature.geometry,
+                            clip_bounds,
+                            window_transform,
+                            tile_size_x,
+                            tile_size_y,
+                            rotation_angle=rotation_angle,
+                        )
+                        if pixel_bbox is None:
                             continue
-
-                        # Get pixel coordinates of bounds
-                        minx_f, miny_f, maxx_f, maxy_f = feature_bounds.bounds
-
-                        # Convert to pixel coordinates
-                        col_min, row_min = ~window_transform * (minx_f, maxy_f)
-                        col_max, row_max = ~window_transform * (maxx_f, miny_f)
-
-                        # Ensure coordinates are within bounds
-                        xmin = max(0, min(tile_size_x, int(col_min)))
-                        ymin = max(0, min(tile_size_y, int(row_min)))
-                        xmax = max(0, min(tile_size_x, int(col_max)))
-                        ymax = max(0, min(tile_size_y, int(row_max)))
-
-                        # Skip if box is too small
-                        if xmax - xmin < 1 or ymax - ymin < 1:
-                            continue
+                        xmin, ymin, xmax, ymax = pixel_bbox
 
                         width = xmax - xmin
                         height = ymax - ymin
