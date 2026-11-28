@@ -98,12 +98,18 @@ def set_proj_lib_path(verbose=False):
                 if proj_set and gdal_set:
                     break
 
-        set_gdal_config("PROJ_LIB", os.environ["PROJ_LIB"])
-        set_gdal_config("GDAL_DATA", os.environ["GDAL_DATA"])
+        proj_lib = os.environ.get("PROJ_LIB")
+        if proj_lib:
+            set_gdal_config("PROJ_LIB", proj_lib)
+        gdal_data = os.environ.get("GDAL_DATA")
+        if gdal_data:
+            set_gdal_config("GDAL_DATA", gdal_data)
 
-    except (KeyError, OSError) as e:
+        return bool(proj_set and gdal_set)
+
+    except (ImportError, KeyError, OSError) as e:
         logger.error("Error setting projection library paths: %s", e)
-        return
+        return False
 
 
 # if ("google.colab" not in sys.modules) and (sys.platform != "windows"):
@@ -371,6 +377,22 @@ _LAZY_SYMBOL_MAP = {
     "predict_cloud_mask_batch": ("tools", None),
     "calculate_cloud_statistics": ("tools", None),
     "create_cloud_free_mask": ("tools", None),
+    # --- geoai.tools.timeseries ---
+    "validate_temporal_stack": ("tools", None),
+    "create_temporal_composite": ("tools", None),
+    "create_cloud_free_composite": ("tools", None),
+    "calculate_spectral_index_timeseries": ("tools", None),
+    "detect_change": ("tools", None),
+    "calculate_temporal_statistics": ("tools", None),
+    "extract_dates_from_filenames": ("tools", None),
+    "sort_by_date": ("tools", None),
+    "COMPOSITE_METHODS": ("tools", None),
+    "SPECTRAL_INDICES": ("tools", None),
+    "CHANGE_METHODS": ("tools", None),
+    "TEMPORAL_STATISTICS": ("tools", None),
+    "SENTINEL2_DATE_PATTERN": ("tools", None),
+    "LANDSAT_DATE_PATTERN": ("tools", None),
+    "GENERIC_DATE_PATTERN": ("tools", None),
     # --- geoai.onnx ---
     "ONNXGeoModel": ("onnx", None),
     "export_to_onnx": ("onnx", None),
@@ -500,28 +522,12 @@ _LAZY_SYMBOL_MAP = {
 
 # Submodules that can be imported via `from geoai import <submodule>`
 _LAZY_SUBMODULES = {
+    "agents",
     "cross_validation",
     "pipeline",
     "tools",
     "utils",
-    "classify",
-    "clip_classify",
-    "download",
-    "osd",
-    "extract",
-    "hf",
-    "inference",
-    "networks",
-    "segment",
-    "train",
-    "agents",
-    "landcover_utils",
-    "landcover_train",
-    "dinov3_finetune",
-    "esrgan",
-    "foundation_models",
-    "universat",
-    "progress",
+    *{m for m, _ in _LAZY_SYMBOL_MAP.values()},
 }
 
 

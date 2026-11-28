@@ -119,49 +119,68 @@ def download_ftw(
         url = FTW_BASE_URL.format(country=country)
         zip_path = os.path.join(output_dir, f"{country}.zip")
 
-        # Download the zip file
-        logger.info("Downloading FTW %s dataset...", country)
-        download_file(url, output_path=zip_path, overwrite=overwrite, unzip=False)
-
-        # Extract into a temporary directory, then move to country_dir
         import zipfile
 
-        if os.path.isfile(zip_path) and zipfile.is_zipfile(zip_path):
-            # Extract into a temp dir first to handle flat zip structure
-            tmp_dir = os.path.join(output_dir, f"_tmp_{country}")
-            os.makedirs(tmp_dir, exist_ok=True)
-            try:
-                logger.info("Extracting %s...", zip_path)
-                tmp_real = os.path.realpath(tmp_dir)
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    for member in zf.namelist():
-                        member_path = os.path.realpath(os.path.join(tmp_dir, member))
-                        if member_path == tmp_real and member.endswith("/"):
-                            continue
-                        if not member_path.startswith(tmp_real + os.sep):
-                            raise ValueError(
-                                f"Zip member {member!r} would extract outside "
-                                f"the target directory"
-                            )
-                    zf.extractall(tmp_dir)
+        # Re-download if an existing zip file is corrupted or invalid
+        download_overwrite = overwrite
+        if (
+            os.path.isfile(zip_path)
+            and not download_overwrite
+            and not zipfile.is_zipfile(zip_path)
+        ):
+            logger.warning(
+                "Existing FTW archive %s is not a valid ZIP file; re-downloading.",
+                zip_path,
+            )
+            download_overwrite = True
 
-                # Check if the zip contained a single top-level directory
-                top_items = os.listdir(tmp_dir)
-                if len(top_items) == 1 and os.path.isdir(
-                    os.path.join(tmp_dir, top_items[0])
-                ):
-                    # Single directory: move it
-                    shutil.move(os.path.join(tmp_dir, top_items[0]), country_dir)
-                    os.rmdir(tmp_dir)
-                else:
-                    # Flat structure: rename the temp dir
-                    shutil.move(tmp_dir, country_dir)
-            except BaseException:
-                if os.path.exists(tmp_dir):
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-                raise
+        # Download the zip file
+        logger.info("Downloading FTW %s dataset...", country)
+        download_file(
+            url, output_path=zip_path, overwrite=download_overwrite, unzip=False
+        )
 
-            logger.info("Extracted to %s", country_dir)
+        # Validate zip file before extracting (never silently skip invalid archives)
+        if not os.path.isfile(zip_path) or not zipfile.is_zipfile(zip_path):
+            raise ValueError(
+                f"Downloaded FTW archive for '{country}' is not a valid ZIP file: {zip_path}"
+            )
+
+        # Extract into a temporary directory, then move to country_dir
+        tmp_dir = os.path.join(output_dir, f"_tmp_{country}")
+        os.makedirs(tmp_dir, exist_ok=True)
+        try:
+            logger.info("Extracting %s...", zip_path)
+            tmp_real = os.path.realpath(tmp_dir)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                for member in zf.namelist():
+                    member_path = os.path.realpath(os.path.join(tmp_dir, member))
+                    if member_path == tmp_real and member.endswith("/"):
+                        continue
+                    if not member_path.startswith(tmp_real + os.sep):
+                        raise ValueError(
+                            f"Zip member {member!r} would extract outside "
+                            f"the target directory"
+                        )
+                zf.extractall(tmp_dir)
+
+            # Check if the zip contained a single top-level directory
+            top_items = os.listdir(tmp_dir)
+            if len(top_items) == 1 and os.path.isdir(
+                os.path.join(tmp_dir, top_items[0])
+            ):
+                # Single directory: move it
+                shutil.move(os.path.join(tmp_dir, top_items[0]), country_dir)
+                os.rmdir(tmp_dir)
+            else:
+                # Flat structure: rename the temp dir
+                shutil.move(tmp_dir, country_dir)
+        except BaseException:
+            if os.path.exists(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
+        logger.info("Extracted to %s", country_dir)
 
     return output_dir
 

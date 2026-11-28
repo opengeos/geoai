@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -362,6 +363,10 @@ class SemanticSegmentationStep(PipelineStep):
         self.batch_size = batch_size
         self.device = device
         self.suffix = suffix
+        self._model: Any = None
+        self._resolved_device: Any = None
+        self._norm_kwargs: Dict[str, Any] = {}
+        self._lock = threading.Lock()
 
     @property
     def device_str(self) -> Optional[str]:
@@ -372,15 +377,58 @@ class SemanticSegmentationStep(PipelineStep):
     def device_str(self, value: Optional[str]) -> None:
         self.device = value
 
-    def setup(self) -> None:
-        """Verify the segmentation dependency is importable.
+    def _has_local_model_files(self) -> bool:
+        """Return True if ``model_path`` points to existing local checkpoint file(s)."""
+        if isinstance(self.model_path, (list, tuple)):
+            return bool(self.model_path) and all(
+                isinstance(p, (str, os.PathLike)) and os.path.isfile(p)
+                for p in self.model_path
+            )
+        return isinstance(self.model_path, (str, os.PathLike)) and os.path.isfile(
+            self.model_path
+        )
 
-        Note:
-            The underlying :func:`geoai.train.semantic_segmentation`
-            handles model loading internally. This method only ensures
-            the dependency can be imported.
-        """
+    def _load_cached_model(self) -> None:
+        """Load and cache the segmentation model once for reuse across items."""
+        import torch
+        from geoai.train import (
+            _load_segmentation_model,
+            _resolve_inference_normalization,
+        )
+        from geoai.utils.device import get_device
+
+        device = torch.device(self.device) if self.device is not None else get_device()
+        norm_config = _resolve_inference_normalization(
+            model_path=self.model_path,
+            num_channels=self.num_channels,
+        )
+        norm_kwargs: Dict[str, Any] = {}
+        if norm_config is not None:
+            if norm_config["mode"] == "zscore":
+                norm_kwargs["channel_means"] = norm_config["means"]
+                norm_kwargs["channel_stds"] = norm_config["stds"]
+            elif norm_config["mode"] == "minmax":
+                norm_kwargs["channel_mins"] = norm_config["mins"]
+                norm_kwargs["channel_maxs"] = norm_config["maxs"]
+
+        self._model = _load_segmentation_model(
+            model_path=self.model_path,
+            architecture=self.architecture,
+            encoder_name=self.encoder_name,
+            num_channels=self.num_channels,
+            num_classes=self.num_classes,
+            device=device,
+        )
+        self._resolved_device = device
+        self._norm_kwargs = norm_kwargs
+
+    def setup(self) -> None:
+        """Load the segmentation model once when local checkpoint(s) exist."""
         from geoai.train import semantic_segmentation  # noqa: F401
+
+        with self._lock:
+            if self._model is None and self._has_local_model_files():
+                self._load_cached_model()
 
         logger.info("SemanticSegmentationStep ready (model_path=%s)", self.model_path)
 
@@ -393,7 +441,11 @@ class SemanticSegmentationStep(PipelineStep):
         Returns:
             Item with ``output_path`` key added.
         """
-        from geoai.train import semantic_segmentation
+        from geoai.train import (
+            semantic_inference_on_geotiff,
+            semantic_inference_on_image,
+            semantic_segmentation,
+        )
 
         input_path = item["input_path"]
         output_dir = item.get("output_dir", ".")
@@ -401,31 +453,79 @@ class SemanticSegmentationStep(PipelineStep):
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
-        kwargs: Dict[str, Any] = {}
-        if self.device is not None:
-            import torch
+        # Hold the lock during lazy model loading and inference on the shared
+        # PyTorch model so concurrent workers do not race on shared model or
+        # device state; run the non-cached fallback outside the lock.
+        with self._lock:
+            if self._model is None and self._has_local_model_files():
+                self._load_cached_model()
 
-            kwargs["device"] = torch.device(self.device)
+            if self._model is not None:
+                input_ext = os.path.splitext(input_path)[1].lower()
+                is_geotiff = input_ext in (".tif", ".tiff", ".jp2", ".img")
+                if is_geotiff:
+                    semantic_inference_on_geotiff(
+                        model=self._model,
+                        geotiff_path=input_path,
+                        output_path=output_path,
+                        window_size=self.window_size,
+                        overlap=self.overlap,
+                        batch_size=self.batch_size,
+                        num_channels=self.num_channels,
+                        num_classes=self.num_classes,
+                        device=self._resolved_device,
+                        quiet=True,
+                        **self._norm_kwargs,
+                    )
+                else:
+                    semantic_inference_on_image(
+                        model=self._model,
+                        image_path=input_path,
+                        output_path=output_path,
+                        window_size=self.window_size,
+                        overlap=self.overlap,
+                        batch_size=self.batch_size,
+                        num_channels=self.num_channels,
+                        num_classes=self.num_classes,
+                        device=self._resolved_device,
+                        binary_output=True,
+                        quiet=True,
+                        **self._norm_kwargs,
+                    )
+                used_cached_model = True
+            else:
+                used_cached_model = False
 
-        semantic_segmentation(
-            input_path=input_path,
-            output_path=output_path,
-            model_path=self.model_path,
-            architecture=self.architecture,
-            encoder_name=self.encoder_name,
-            num_channels=self.num_channels,
-            num_classes=self.num_classes,
-            window_size=self.window_size,
-            overlap=self.overlap,
-            batch_size=self.batch_size,
-            quiet=True,
-            **kwargs,
-        )
+        if not used_cached_model:
+            kwargs: Dict[str, Any] = {}
+            if self.device is not None:
+                import torch
+
+                kwargs["device"] = torch.device(self.device)
+
+            semantic_segmentation(
+                input_path=input_path,
+                output_path=output_path,
+                model_path=self.model_path,
+                architecture=self.architecture,
+                encoder_name=self.encoder_name,
+                num_channels=self.num_channels,
+                num_classes=self.num_classes,
+                window_size=self.window_size,
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                quiet=True,
+                **kwargs,
+            )
+
         item["output_path"] = output_path
         return item
 
     def teardown(self) -> None:
-        """Release GPU memory."""
+        """Release cached model and GPU memory."""
+        self._model = None
+        self._resolved_device = None
+        self._norm_kwargs = {}
         try:
             from geoai.utils.device import empty_cache
 
@@ -485,14 +585,15 @@ class RasterToVectorStep(PipelineStep):
 
         raster_path = item[self.input_key]
         base_name = os.path.splitext(os.path.basename(raster_path))[0]
-        output_dir = item.get("output_dir", os.path.dirname(raster_path))
+        output_dir = item.get("output_dir", os.path.dirname(raster_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         vector_path = os.path.join(output_dir, f"{base_name}{self.output_format}")
 
-        gdf = raster_to_vector(raster_path, output_path=vector_path)
-        if self.simplify_tolerance and gdf is not None:
-            gdf["geometry"] = gdf.geometry.simplify(self.simplify_tolerance)
-            gdf.to_file(vector_path)
+        raster_to_vector(
+            raster_path,
+            output_path=vector_path,
+            simplify_tolerance=self.simplify_tolerance,
+        )
 
         item[self.output_key] = vector_path
         return item
@@ -544,6 +645,7 @@ class ONNXInferenceStep(PipelineStep):
         self.input_key = input_key
         self.output_key = output_key
         self._model: Any = None
+        self._lock = threading.Lock()
 
     def setup(self) -> None:
         """Load the ONNX model once before processing items."""
@@ -560,20 +662,21 @@ class ONNXInferenceStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run ONNX inference on a single work item."""
-        if self._model is None:
-            self.setup()
         input_path = item[self.input_key]
         output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
-        result = self._model.predict(
-            input_path,
-            output_path=output_path,
-            threshold=self.threshold,
-            box_threshold=self.box_threshold,
-        )
+        with self._lock:
+            if self._model is None:
+                self.setup()
+            result = self._model.predict(
+                input_path,
+                output_path=output_path,
+                threshold=self.threshold,
+                box_threshold=self.box_threshold,
+            )
         if isinstance(result, dict):
             if "output_path" in result:
                 item[self.output_key] = result["output_path"]
@@ -642,6 +745,7 @@ class CanopyHeightStep(PipelineStep):
         self.input_key = input_key
         self.output_key = output_key
         self._model: Any = None
+        self._lock = threading.Lock()
 
     def setup(self) -> None:
         """Load the canopy height model once before processing items."""
@@ -656,22 +760,23 @@ class CanopyHeightStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run canopy height prediction on a single work item."""
-        if self._model is None:
-            self.setup()
         input_path = item[self.input_key]
         output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
-        self._model.predict(
-            input_path=input_path,
-            output_path=output_path,
-            tile_size=self.tile_size,
-            overlap=self.overlap,
-            batch_size=self.batch_size,
-            scale_factor=self.scale_factor,
-        )
+        with self._lock:
+            if self._model is None:
+                self.setup()
+            self._model.predict(
+                input_path=input_path,
+                output_path=output_path,
+                tile_size=self.tile_size,
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                scale_factor=self.scale_factor,
+            )
         item[self.output_key] = output_path
         return item
 
@@ -1194,7 +1299,7 @@ class Pipeline:
         Raises:
             ValueError: If neither *items* nor *input_dir* is provided.
         """
-        start_time = time.time()
+        start_time = time.perf_counter()
         result = PipelineResult()
 
         if items is None and input_dir is None:
@@ -1214,7 +1319,7 @@ class Pipeline:
 
         if not items:
             logger.warning("No items to process")
-            result.total_duration = time.time() - start_time
+            result.total_duration = time.perf_counter() - start_time
             return result
 
         if output_dir:
@@ -1262,7 +1367,7 @@ class Pipeline:
             if self._checkpoint:
                 self._checkpoint.save()
 
-        result.total_duration = time.time() - start_time
+        result.total_duration = time.perf_counter() - start_time
         if self._checkpoint:
             result.checkpoint_path = self._checkpoint.checkpoint_path
 
@@ -1326,7 +1431,8 @@ class Pipeline:
             items: Items to process.
             result: PipelineResult to populate.
         """
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=self.max_workers)
+        try:
             future_to_item = {
                 executor.submit(self._process_single_item, item): item for item in items
             }
@@ -1351,9 +1457,10 @@ class Pipeline:
                         if self.on_error == ErrorPolicy.FAIL:
                             if self._checkpoint:
                                 self._checkpoint.save()
-                            executor.shutdown(wait=False, cancel_futures=True)
+                            for pending in future_to_item:
+                                pending.cancel()
                             raise RuntimeError(
-                                f"Pipeline failed on '{key}': " f"{step_result.error}"
+                                f"Pipeline failed on '{key}': {step_result.error}"
                             )
                         result.failed.append((step_result.item, step_result.error))
 
@@ -1363,6 +1470,10 @@ class Pipeline:
                     processed = len(result.completed) + len(result.failed)
                     if self._checkpoint and processed % 10 == 0:
                         self._checkpoint.save()
+        finally:
+            # Cancel any queued items and wait for in-flight workers so
+            # Pipeline.run's teardown never races with an active worker thread.
+            executor.shutdown(wait=True, cancel_futures=True)
 
         if self._checkpoint:
             self._checkpoint.save()
@@ -1383,6 +1494,8 @@ class Pipeline:
             "max_workers": self.max_workers,
             "executor_type": self.executor_type,
             "on_error": self.on_error.value,
+            "checkpoint_dir": self.checkpoint_dir,
+            "quiet": self.quiet,
             "steps": [_step_to_dict(step) for step in self.steps],
         }
 
@@ -1466,6 +1579,13 @@ def load_pipeline(config_path: str, **overrides: Any) -> Pipeline:
             config = yaml.safe_load(f)
     else:
         raise ValueError(f"Unsupported config format: '{ext}'. Use .json or .yaml/.yml")
+
+    if config is None:
+        raise ValueError(f"Pipeline config file is empty: {config_path}")
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"Pipeline config must be a mapping, got {type(config).__name__}"
+        )
 
     # Apply overrides
     config.update(overrides)

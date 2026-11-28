@@ -16,7 +16,6 @@ import rasterio
 from shapely.geometry import MultiPolygon, Polygon, box, mapping
 
 from .conversion import coords_to_xy
-from .device import install_package
 from .download import download_file
 
 __all__ = [
@@ -512,9 +511,12 @@ def add_geometric_properties(
         )
 
     # Ensure we're working with a projected CRS for accurate measurements
+    original_crs = result.crs
+    was_reprojected = False
     if result.crs.is_geographic:
         # Reproject to a suitable projected CRS for accurate measurements
         result = result.to_crs(result.estimate_utm_crs())
+        was_reprojected = True
 
     # Basic area calculation with unit conversion
     if "area" in properties:
@@ -560,23 +562,11 @@ def add_geometric_properties(
         else:  # Default is m
             result.rename(columns={"perimeter": "perimeter_m"}, inplace=True)
 
-    # Centroid coordinates
-    if "centroid_x" in properties or "centroid_y" in properties:
-        centroids = result.geometry.centroid
-
-        if "centroid_x" in properties:
-            result["centroid_x"] = centroids.x
-
-        if "centroid_y" in properties:
-            result["centroid_y"] = centroids.y
-
-    # Bounding box properties
-    if "bounds" in properties:
-        bounds = result.geometry.bounds
-        result["minx"] = bounds.minx
-        result["miny"] = bounds.miny
-        result["maxx"] = bounds.maxx
-        result["maxy"] = bounds.maxy
+    # Precompute projected centroids while in projected CRS (avoids geographic
+    # centroid distortion and warnings), then transform back to original_crs.
+    projected_centroids = None
+    if was_reprojected and ("centroid_x" in properties or "centroid_y" in properties):
+        projected_centroids = result.geometry.centroid
 
     # Area of bounding box
     if "area_bbox" in properties:
@@ -734,8 +724,8 @@ def add_geometric_properties(
                 else:
                     eccentricity = 0
 
-                # Calculate elongation (ratio of minor to major axis)
-                elongation = major_length / minor_length if major_length > 0 else 1
+                # Calculate elongation (ratio of major to minor axis)
+                elongation = major_length / minor_length if minor_length > 0 else 1
 
                 return major_length, minor_length, eccentricity, orientation, elongation
 
@@ -841,6 +831,28 @@ def add_geometric_properties(
 
         result["complexity"] = result.geometry.apply(calc_complexity)
 
+    if was_reprojected:
+        result = result.to_crs(original_crs)
+
+    # Compute coordinate-valued properties in the returned (original) CRS
+    if "centroid_x" in properties or "centroid_y" in properties:
+        centroids = (
+            projected_centroids.to_crs(original_crs)
+            if projected_centroids is not None
+            else result.geometry.centroid
+        )
+        if "centroid_x" in properties:
+            result["centroid_x"] = centroids.x
+        if "centroid_y" in properties:
+            result["centroid_y"] = centroids.y
+
+    if "bounds" in properties:
+        bounds = result.geometry.bounds
+        result["minx"] = bounds.minx
+        result["miny"] = bounds.miny
+        result["maxx"] = bounds.maxx
+        result["maxy"] = bounds.maxy
+
     return result
 
 
@@ -881,17 +893,27 @@ def geojson_to_coords(
         list: A list of centroid coordinates in the format of [[x1, y1], [x2, y2], ...]
     """
 
+    import io
     import json
     import warnings
     from rasterio.warp import transform as transform_coords
 
     if isinstance(geojson, dict):
-        geojson = json.dumps(geojson)
+        source = io.StringIO(json.dumps(geojson))
+    elif isinstance(geojson, str) and geojson.lstrip().startswith("{"):
+        source = io.StringIO(geojson)
+    else:
+        source = geojson
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        gdf = gpd.read_file(geojson, driver="GeoJSON")
-        centroids = gdf.geometry.centroid
-    centroid_list = [[point.x, point.y] for point in centroids]
+        gdf = gpd.read_file(source, driver="GeoJSON")
+        valid_geoms = gdf.geometry[gdf.geometry.notna() & ~gdf.geometry.is_empty]
+        centroids = valid_geoms.centroid
+    centroid_list = [
+        [point.x, point.y]
+        for point in centroids
+        if point is not None and not point.is_empty
+    ]
     if src_crs != dst_crs and centroid_list:
         xs, ys = transform_coords(
             src_crs,
@@ -1005,9 +1027,11 @@ def smooth_vector(
     """
     try:
         from smoothify import smoothify
-    except ImportError:
-        install_package("smoothify")
-        from smoothify import smoothify
+    except ImportError as exc:
+        raise ImportError(
+            "The 'smoothify' package is required for smooth_vector(). "
+            "Install it with: pip install smoothify"
+        ) from exc
 
     if isinstance(vector_data, str):
         vector_data = leafmap.read_vector(vector_data)

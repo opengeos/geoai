@@ -1,117 +1,123 @@
+"""GeoAI Tools: utility functions and integrations for geospatial AI workflows.
+
+This subpackage uses PEP 562 lazy loading via ``__getattr__`` so importing
+``geoai.tools`` does not eagerly import optional or heavy dependencies such
+as PyTorch or OmegaConf (used by ``geoai.tools.sr``).
 """
-GeoAI Tools - Utility functions and integrations for geospatial AI workflows.
 
-This subpackage contains various tools and integrations for enhancing
-geospatial AI workflows, including post-processing utilities and
-third-party library integrations.
-"""
+import importlib
+import importlib.util
+import sys
 
-__all__ = []
+_LAZY_IMPORTS = {
+    # MultiClean integration (optional dependency)
+    "clean_segmentation_mask": "multiclean",
+    "clean_raster": "multiclean",
+    "clean_raster_batch": "multiclean",
+    "compare_masks": "multiclean",
+    "check_multiclean_available": "multiclean",
+    # OmniCloudMask integration (optional dependency)
+    "predict_cloud_mask": "cloudmask",
+    "predict_cloud_mask_from_raster": "cloudmask",
+    "predict_cloud_mask_batch": "cloudmask",
+    "calculate_cloud_statistics": "cloudmask",
+    "create_cloud_free_mask": "cloudmask",
+    "check_omnicloudmask_available": "cloudmask",
+    "CLEAR": "cloudmask",
+    "THICK_CLOUD": "cloudmask",
+    "THIN_CLOUD": "cloudmask",
+    "CLOUD_SHADOW": "cloudmask",
+    # Super Resolution integration (optional dependency; requires torch/omegaconf)
+    "super_resolution": "sr",
+    "plot_sr_comparison": "sr",
+    "plot_sr_uncertainty": "sr",
+    # Time-series analysis utilities
+    "validate_temporal_stack": "timeseries",
+    "create_temporal_composite": "timeseries",
+    "create_cloud_free_composite": "timeseries",
+    "calculate_spectral_index_timeseries": "timeseries",
+    "detect_change": "timeseries",
+    "calculate_temporal_statistics": "timeseries",
+    "extract_dates_from_filenames": "timeseries",
+    "sort_by_date": "timeseries",
+    "COMPOSITE_METHODS": "timeseries",
+    "SPECTRAL_INDICES": "timeseries",
+    "CHANGE_METHODS": "timeseries",
+    "TEMPORAL_STATISTICS": "timeseries",
+    "SENTINEL2_DATE_PATTERN": "timeseries",
+    "LANDSAT_DATE_PATTERN": "timeseries",
+    "GENERIC_DATE_PATTERN": "timeseries",
+}
 
-# MultiClean integration (optional dependency)
-try:
-    from .multiclean import (
-        clean_segmentation_mask,
-        clean_raster,
-        clean_raster_batch,
-        compare_masks,
-        check_multiclean_available,
-    )
+_LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries"}
 
-    __all__.extend(
-        [
-            "clean_segmentation_mask",
-            "clean_raster",
-            "clean_raster_batch",
-            "compare_masks",
-            "check_multiclean_available",
-        ]
-    )
-except (ImportError, OSError):
-    # MultiClean not installed - functions will not be available
-    pass
-
-# OmniCloudMask integration (optional dependency)
-try:
-    from .cloudmask import (
-        predict_cloud_mask,
-        predict_cloud_mask_from_raster,
-        predict_cloud_mask_batch,
-        calculate_cloud_statistics,
-        create_cloud_free_mask,
-        check_omnicloudmask_available,
-        CLEAR,
-        THICK_CLOUD,
-        THIN_CLOUD,
-        CLOUD_SHADOW,
-    )
-
-    __all__.extend(
-        [
-            "predict_cloud_mask",
-            "predict_cloud_mask_from_raster",
-            "predict_cloud_mask_batch",
-            "calculate_cloud_statistics",
-            "create_cloud_free_mask",
-            "check_omnicloudmask_available",
-            "CLEAR",
-            "THICK_CLOUD",
-            "THIN_CLOUD",
-            "CLOUD_SHADOW",
-        ]
-    )
-except (ImportError, OSError):
-    # OmniCloudMask not installed or torch DLL load failure
-    pass
+# Top-level non-optional dependencies required just to import each submodule.
+# Checked via importlib.util.find_spec without importing the dependency so
+# `import geoai.tools` stays lazy while `from geoai.tools import *` omits
+# integrations whose required top-level dependencies are absent.
+_SUBMODULE_REQUIRED_DEPS = {
+    "multiclean": ("numpy",),
+    "cloudmask": ("numpy",),
+    "sr": ("torch", "omegaconf", "rasterio", "requests"),
+    "timeseries": ("numpy",),
+}
 
 
-# Super Resolution integration (optional dependency)
+def _module_spec_available(module_name: str) -> bool:
+    """Return True if *module_name* is importable without importing it."""
+    if module_name in sys.modules:
+        return sys.modules[module_name] is not None
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ValueError):
+        return False
 
-try:
-    from .sr import super_resolution, plot_sr_comparison, plot_sr_uncertainty
 
-    __all__.extend(["super_resolution", "plot_sr_comparison", "plot_sr_uncertainty"])
-except (ImportError, OSError):
-    # Super resolution not installed or torch DLL load failure
-    pass
+def _submodule_available(submod_name: str) -> bool:
+    """Return True if *submod_name* and its required top-level deps exist."""
+    full_name = f"{__name__}.{submod_name}"
+    if full_name in sys.modules and sys.modules[full_name] is None:
+        return False
+    deps = _SUBMODULE_REQUIRED_DEPS.get(submod_name, ())
+    return all(_module_spec_available(dep) for dep in deps)
 
-# Time-series analysis utilities (rasterio required)
-try:
-    from .timeseries import (
-        validate_temporal_stack,
-        create_temporal_composite,
-        create_cloud_free_composite,
-        calculate_spectral_index_timeseries,
-        detect_change,
-        calculate_temporal_statistics,
-        extract_dates_from_filenames,
-        sort_by_date,
-        COMPOSITE_METHODS,
-        SPECTRAL_INDICES,
-        CHANGE_METHODS,
-        TEMPORAL_STATISTICS,
-        SENTINEL2_DATE_PATTERN,
-        LANDSAT_DATE_PATTERN,
-    )
 
-    __all__.extend(
-        [
-            "validate_temporal_stack",
-            "create_temporal_composite",
-            "create_cloud_free_composite",
-            "calculate_spectral_index_timeseries",
-            "detect_change",
-            "calculate_temporal_statistics",
-            "extract_dates_from_filenames",
-            "sort_by_date",
-            "COMPOSITE_METHODS",
-            "SPECTRAL_INDICES",
-            "CHANGE_METHODS",
-            "TEMPORAL_STATISTICS",
-            "SENTINEL2_DATE_PATTERN",
-            "LANDSAT_DATE_PATTERN",
-        ]
-    )
-except (ImportError, OSError):
-    # rasterio not installed - time-series functions will not be available
-    pass
+__all__ = [
+    name
+    for name, submod_name in _LAZY_IMPORTS.items()
+    if _submodule_available(submod_name)
+]
+
+
+def __getattr__(name: str):
+    """Lazily resolve tool submodules and symbols on first access."""
+    if name in _LAZY_SUBMODULES:
+        try:
+            mod = importlib.import_module(f".{name}", __name__)
+        except (ImportError, OSError) as exc:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r} "
+                f"(failed to import {__name__}.{name}: {exc})"
+            ) from exc
+        globals()[name] = mod
+        return mod
+
+    if name in _LAZY_IMPORTS:
+        submod_name = _LAZY_IMPORTS[name]
+        try:
+            mod = importlib.import_module(f".{submod_name}", __name__)
+        except (ImportError, OSError) as exc:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r} "
+                f"(failed to import {__name__}.{submod_name}: {exc})"
+            ) from exc
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    """List all public attributes including lazily-loaded symbols."""
+    return sorted(set(globals().keys()) | set(_LAZY_IMPORTS.keys()) | _LAZY_SUBMODULES)

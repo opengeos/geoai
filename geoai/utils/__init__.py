@@ -152,7 +152,15 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def __dir__():
+    """List all public attributes including lazily-loaded symbols."""
+    return sorted(set(globals().keys()) | set(_LAZY_IMPORTS.keys()) | set(__all__))
+
+
 __all__ = [
+    "RasterMetadata",
+    "read_raster_metadata",
+    "clean_instance_mask",
     "view_raster",
     "view_image",
     "plot_images",
