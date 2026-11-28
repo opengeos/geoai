@@ -1090,8 +1090,8 @@ class TestGroup7SecurityAndHttpHygiene(unittest.TestCase):
             ):
                 results = pc_stac_download(item, output_dir=td, max_workers=2)
 
-        # Each queued asset download signs inside the worker so SAS tokens stay fresh
-        self.assertEqual(mock_sign.call_count, 3)
+        # Item is signed once before downloading all of its assets
+        self.assertEqual(mock_sign.call_count, 1)
         self.assertEqual(set(results["scene1"].keys()), {"B02", "B03", "B04"})
 
     def test_download_pc_stac_item_closes_rioxarray_handles(self):

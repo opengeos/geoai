@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
@@ -21,10 +22,37 @@ import requests
 import rioxarray as rxr
 import xarray as xr
 from pystac_client import Client
+from requests.adapters import HTTPAdapter
 from shapely.geometry import box
+from urllib3.util.retry import Retry
 from .progress import tqdm
 
 logger = logging.getLogger(__name__)
+
+_ORIG_REQUESTS_GET = requests.get
+_HTTP_SESSION: Optional[requests.Session] = None
+_HTTP_SESSION_LOCK = threading.Lock()
+_DEFAULT_CHUNK_SIZE = 65536
+
+
+def _get_http_session() -> requests.Session:
+    """Return a shared ``requests.Session`` configured with retry adapters."""
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                session = requests.Session()
+                retry = Retry(
+                    total=3,
+                    backoff_factor=0.5,
+                    status_forcelist=(429, 500, 502, 503, 504),
+                    allowed_methods=("GET", "HEAD"),
+                )
+                adapter = HTTPAdapter(max_retries=retry)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                _HTTP_SESSION = session
+    return _HTTP_SESSION
 
 
 def download_naip(
@@ -201,6 +229,7 @@ def download_with_progress(
     output_path: str,
     max_size: Optional[int] = None,
     timeout: Union[float, Tuple[float, float]] = (30, 300),
+    session: Optional[requests.Session] = None,
 ) -> None:
     """Download a file with a progress bar.
 
@@ -212,12 +241,20 @@ def download_with_progress(
             streamed. Defaults to None (no limit).
         timeout: Request timeout in seconds, or a (connect, read) timeout
             tuple passed to ``requests.get``. Defaults to (30, 300).
+        session: Optional ``requests.Session`` to reuse for HTTP streaming.
+            Defaults to None (uses the module-level shared session with retry
+            adapters).
 
     Raises:
         ValueError: If the URL is invalid or the file exceeds *max_size*.
     """
     _validate_url(url)
-    response = requests.get(url, stream=True, timeout=timeout)
+    if session is not None:
+        response = session.get(url, stream=True, timeout=timeout)
+    elif requests.get is _ORIG_REQUESTS_GET:
+        response = _get_http_session().get(url, stream=True, timeout=timeout)
+    else:
+        response = requests.get(url, stream=True, timeout=timeout)
     temp_path = None
     try:
         response.raise_for_status()
@@ -229,7 +266,7 @@ def download_with_progress(
                 f"allowed size ({max_size} bytes)."
             )
 
-        block_size = 1024  # 1 Kibibyte
+        block_size = _DEFAULT_CHUNK_SIZE  # 64 KiB
 
         # Write to an exclusively created temporary file in the destination
         # directory and move it into place only once the download completes,
@@ -601,9 +638,19 @@ def download_pc_stac_item(
     """
     from rasterio.enums import Resampling
 
-    # Get the item ID from the URL
-    item_id = item_url.split("/")[-1]
-    collection = item_url.split("/collections/")[1].split("/items/")[0]
+    # Get the collection and item ID from the URL path (ignoring query/trailing slash)
+    parsed_item_url = urlparse(item_url)
+    path_parts = [part for part in parsed_item_url.path.split("/") if part]
+    try:
+        col_idx = path_parts.index("collections")
+        items_idx = path_parts.index("items", col_idx + 1)
+        collection = path_parts[col_idx + 1]
+        item_id = path_parts[items_idx + 1]
+    except (ValueError, IndexError) as exc:
+        raise ValueError(
+            f"Invalid Planetary Computer STAC item URL: {item_url!r}"
+        ) from exc
+    _validate_filename_component(item_id, "item_id")
 
     # Connect to the Planetary Computer STAC API
     catalog = Client.open(
@@ -666,9 +713,11 @@ def download_pc_stac_item(
                 continue
 
             band_url = item.assets[band].href
+            safe_item_id = _validate_filename_component(str(item.id), "item_id")
+            safe_band = _validate_filename_component(str(band), "band")
 
             if output_dir:
-                file_path = os.path.join(output_dir, f"{item.id}_{band}.tif")
+                file_path = os.path.join(output_dir, f"{safe_item_id}_{safe_band}.tif")
 
                 # Check if file exists and skip if overwrite is False
                 if os.path.exists(file_path) and not overwrite:
@@ -688,7 +737,7 @@ def download_pc_stac_item(
                 progress_iter.set_description(f"Downloading {band}")
 
             if output_dir and not merge_bands:
-                file_path = os.path.join(output_dir, f"{item.id}_{band}.tif")
+                file_path = os.path.join(output_dir, f"{safe_item_id}_{safe_band}.tif")
                 with rxr.open_rasterio(band_url) as band_data:
                     band_data.rio.to_raster(file_path)
                 result[band] = file_path
@@ -701,7 +750,9 @@ def download_pc_stac_item(
                     band_names.append(band)
 
                 if output_dir:
-                    file_path = os.path.join(output_dir, f"{item.id}_{band}.tif")
+                    file_path = os.path.join(
+                        output_dir, f"{safe_item_id}_{safe_band}.tif"
+                    )
                     band_data.rio.to_raster(file_path)
                     result[band] = file_path
                 else:
@@ -709,8 +760,9 @@ def download_pc_stac_item(
 
         # Merge bands if requested
         if merge_bands and output_dir:
+            safe_item_id = _validate_filename_component(str(item.id), "item_id")
             if merged_filename is None:
-                merged_filename = f"{item.id}_merged.tif"
+                merged_filename = f"{safe_item_id}_merged.tif"
 
             merged_path = os.path.join(output_dir, merged_filename)
 
@@ -722,68 +774,80 @@ def download_pc_stac_item(
                         merged_path,
                     )
                 result["merged"] = merged_path
-            else:
+            elif band_data_arrays:
                 if show_progress:
                     logger.info("Resampling and merging bands...")
 
-                # Determine target cell size if not provided
-                if cell_size is None and band_data_arrays:
-                    # Use the resolution of the first band (usually 10m for B02, B03, B04, B08)
-                    # Get the affine transform (containing resolution info)
-                    first_band_data = band_data_arrays[0][1]
-                    # Extract resolution from transform
-                    cell_size = abs(first_band_data.rio.transform()[0])
+                # Establish reference grid from the first band (optionally at cell_size)
+                ref_band = band_data_arrays[0][1]
+                ref_res = abs(ref_band.rio.transform()[0])
+                if cell_size is None:
+                    target_res = ref_res
                     if show_progress:
-                        logger.info("Using detected resolution: %sm", cell_size)
-                elif cell_size is None:
-                    # Default to 10m if no bands are available
-                    cell_size = 10
-                    if show_progress:
-                        logger.info("Using default resolution: %sm", cell_size)
+                        logger.info("Using detected resolution: %sm", target_res)
+                else:
+                    target_res = float(cell_size)
+                    if abs(ref_res - target_res) > 0.01:
+                        ref_resampling = (
+                            Resampling.bilinear
+                            if ref_res < target_res
+                            else Resampling.nearest
+                        )
+                        ref_band = ref_band.rio.reproject(
+                            ref_band.rio.crs,
+                            resolution=(target_res, target_res),
+                            resampling=ref_resampling,
+                        )
+                        resampled_arrays.append(ref_band)
 
-                # Process bands in memory-efficient way
+                # Align all bands onto the exact reference grid using reproject_match
+                aligned_arrays = []
                 for i, (band_name, data_array) in enumerate(band_data_arrays):
                     if show_progress:
                         logger.info("Processing band: %s", band_name)
 
-                    # Get current resolution
-                    current_res = abs(data_array.rio.transform()[0])
+                    if i == 0 and ref_band is not data_array:
+                        aligned_arrays.append(ref_band)
+                        continue
 
-                    # Resample if needed
-                    if (
-                        abs(current_res - cell_size) > 0.01
-                    ):  # Small tolerance for floating point comparison
+                    current_res = abs(data_array.rio.transform()[0])
+                    needs_match = (
+                        data_array.rio.crs != ref_band.rio.crs
+                        or data_array.rio.transform() != ref_band.rio.transform()
+                        or data_array.shape[-2:] != ref_band.shape[-2:]
+                    )
+                    if needs_match:
                         if show_progress:
                             logger.info(
                                 "Resampling %s from %sm to %sm",
                                 band_name,
                                 current_res,
-                                cell_size,
+                                target_res,
                             )
 
                         # Use bilinear for downsampling (higher to lower resolution)
                         # Use nearest for upsampling (lower to higher resolution)
                         resampling_method = (
                             Resampling.bilinear
-                            if current_res < cell_size
+                            if current_res < target_res
                             else Resampling.nearest
                         )
 
-                        resampled = data_array.rio.reproject(
-                            data_array.rio.crs,
-                            resolution=(cell_size, cell_size),
+                        resampled = data_array.rio.reproject_match(
+                            ref_band,
                             resampling=resampling_method,
                         )
                         resampled_arrays.append(resampled)
+                        aligned_arrays.append(resampled)
                     else:
-                        resampled_arrays.append(data_array)
+                        aligned_arrays.append(data_array)
 
                 if show_progress:
                     logger.info("Stacking bands...")
 
-                # Concatenate all resampled arrays along the band dimension
+                # Concatenate all aligned arrays along the band dimension
                 try:
-                    merged_data = xr.concat(resampled_arrays, dim="band")
+                    merged_data = xr.concat(aligned_arrays, dim="band")
 
                     if show_progress:
                         logger.info("Writing merged data to %s...", merged_path)
@@ -1045,12 +1109,13 @@ def pc_stac_search(
     items = []
     try:
         # Use max_items if specified, otherwise get all items
-        if max_items:
-            items_gen = search.items()
-            for item in items_gen:
-                items.append(item)
-                if len(items) >= max_items:
-                    break
+        if max_items is not None:
+            if max_items > 0:
+                items_gen = search.items()
+                for item in items_gen:
+                    items.append(item)
+                    if len(items) >= max_items:
+                        break
         else:
             items = list(search.items())
     except Exception as e:
@@ -1107,15 +1172,15 @@ def pc_stac_download(
     # Create output directory if it doesn't exist
     os.makedirs(output_dir, exist_ok=True)
 
-    # Function to download a single asset (signs inside worker for fresh SAS tokens)
+    # Function to download a single asset (signs original unsigned item inside
+    # the worker so each download starts with fresh SAS credentials)
     def download_asset(
-        item: "pystac.Item", asset_key: str, asset: "pystac.Asset"
-    ) -> str:
-        item = pc.sign(item)
-        item_id = item.id
+        unsigned_item: "pystac.Item", asset_key: str, asset: "pystac.Asset"
+    ) -> Tuple[str, Optional[str]]:
+        item_id = unsigned_item.id
 
-        # Get the signed asset URL
-        asset_url = item.assets[asset_key].href
+        # Derive file extension from media type or unsigned asset URL path
+        parsed_asset_url = urlparse(asset.href)
         # Determine output filename
         if asset.media_type:
             # Use appropriate file extension based on media type
@@ -1128,11 +1193,11 @@ def pc_stac_download(
             elif "json" in asset.media_type:
                 ext = ".json"
             else:
-                # Default extension based on the original URL
-                ext = os.path.splitext(asset_url.split("?")[0])[1] or ".data"
+                # Default extension based on the original URL path
+                ext = os.path.splitext(parsed_asset_url.path)[1] or ".data"
         else:
-            # Default extension based on the original URL
-            ext = os.path.splitext(asset_url.split("?")[0])[1] or ".data"
+            # Default extension based on the original URL path
+            ext = os.path.splitext(parsed_asset_url.path)[1] or ".data"
 
         safe_item_id = _validate_filename_component(str(item_id), "item_id")
         safe_asset_key = _validate_filename_component(str(asset_key), "asset_key")
@@ -1152,31 +1217,30 @@ def pc_stac_download(
             logger.info("Skipping existing asset: %s -> %s", asset_key, output_path)
             return asset_key, output_path
 
+        asset_url = asset.href
         try:
-            # Download the asset with progress bar
-            with requests.get(asset_url, stream=True, timeout=(30, 300)) as r:
-                r.raise_for_status()
-                total_size = int(r.headers.get("content-length", 0))
-                with open(output_path, "wb") as f:
-                    with tqdm(
-                        total=total_size,
-                        unit="B",
-                        unit_scale=True,
-                        unit_divisor=1024,
-                        desc=f"Downloading {item_id}_{asset_key}",
-                        ncols=100,
-                    ) as pbar:
-                        for chunk in r.iter_content(chunk_size=8192):
-                            f.write(chunk)
-                            pbar.update(len(chunk))
-
+            try:
+                download_with_progress(asset_url, output_path, timeout=(30, 300))
+            except requests.HTTPError as http_err:
+                status = getattr(
+                    getattr(http_err, "response", None), "status_code", None
+                )
+                if status in (401, 403):
+                    # Refresh SAS token from original unsigned item and retry once
+                    refreshed_item = pc.sign(unsigned_item)
+                    refreshed_url = refreshed_item.assets[asset_key].href
+                    download_with_progress(
+                        refreshed_url, output_path, timeout=(30, 300)
+                    )
+                else:
+                    raise
             return asset_key, output_path
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(
                 "Error downloading %s for item %s: %s", asset_key, item_id, str(e)
             )
-            if os.path.exists(output_path):
-                os.remove(output_path)  # Clean up partial download
             return asset_key, None
 
     # Process all items and their assets
@@ -1189,23 +1253,36 @@ def pc_stac_download(
         item_id = item.id
         logger.info("Processing STAC item: %s", item_id)
 
+        # Sign item once before downloading its assets; workers refresh from the
+        # original unsigned item on HTTP 401/403 if the SAS token expires mid-batch.
+        try:
+            signed_item = pc.sign(item)
+        except Exception as e:
+            logger.error("Error signing STAC item %s: %s", item_id, str(e))
+            results[item_id] = item_assets
+            continue
+
         # Determine which assets to download
         if assets:
-            assets_to_download = {k: v for k, v in item.assets.items() if k in assets}
+            assets_to_download = {
+                k: v for k, v in signed_item.assets.items() if k in assets
+            }
             if not assets_to_download:
                 logger.warning(
                     "None of the specified asset keys %s found in item %s",
                     assets,
                     item_id,
                 )
-                logger.warning("Available asset keys: %s", list(item.assets.keys()))
+                logger.warning(
+                    "Available asset keys: %s", list(signed_item.assets.keys())
+                )
                 continue
         else:
-            assets_to_download = item.assets
+            assets_to_download = signed_item.assets
 
         # Download assets concurrently
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Submit all download tasks
+            # Submit all download tasks with the unsigned item for 401/403 refresh
             future_to_asset = {
                 executor.submit(download_asset, item, asset_key, asset): (
                     asset_key,

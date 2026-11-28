@@ -325,9 +325,13 @@ class TestHarnessGeoAIContracts:
             return_value={"checkpoint_path": str(ckpt), "class_names": ["a", "b"]},
         )
         pred_fn = make_strict_callable(
-            "geoai.timm_train",
-            "predict_with_timm",
-            return_value=(np.array([1]), np.array([[0.2, 0.8]])),
+            "geoai.recognize",
+            "predict_images",
+            return_value={
+                "predictions": np.array([1]),
+                "probabilities": np.array([[0.2, 0.8]]),
+                "predicted_classes": ["water"],
+            },
         )
 
         class _FakeTimmClassifier:
@@ -337,9 +341,9 @@ class TestHarnessGeoAIContracts:
 
         fake_rec = types.ModuleType("geoai.recognize")
         fake_rec.train_image_classifier = train_cls_fn
+        fake_rec.predict_images = pred_fn
         fake_timm = types.ModuleType("geoai.timm_train")
         fake_timm.TimmClassifier = _FakeTimmClassifier
-        fake_timm.predict_with_timm = pred_fn
 
         with patch.dict(
             sys.modules,
@@ -349,12 +353,19 @@ class TestHarnessGeoAIContracts:
                 str(train_dir), output_dir=str(tmp_path / "cls_out"), num_epochs=5
             )
             pr = classify_mod.predict_classification(
-                str(img), str(ckpt), num_classes=2, class_names=["forest", "water"]
+                str(img),
+                str(ckpt),
+                num_classes=2,
+                class_names=["forest", "water"],
+                image_size=128,
+                in_channels=4,
             )
 
         assert train_cls_fn.calls[0]["data_dir"] == os.path.abspath(str(train_dir))
         assert tr["checkpoint_path"] == str(ckpt)
         assert pred_fn.calls[0]["image_paths"] == [os.path.abspath(str(img))]
+        assert pred_fn.calls[0]["image_size"] == 128
+        assert pred_fn.calls[0]["in_channels"] == 4
         assert pr["predicted_class"] == "water"
 
     def test_change_wrappers_match_real_signatures(self, tmp_path):

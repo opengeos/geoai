@@ -121,6 +121,8 @@ def tessera_download(
         import geopandas as gpd
 
         gdf = gpd.read_file(region_file)
+        if gdf.crs is not None and str(gdf.crs) != "EPSG:4326":
+            gdf = gdf.to_crs("EPSG:4326")
         bounds = gdf.total_bounds  # (minx, miny, maxx, maxy)
         bbox = (bounds[0], bounds[1], bounds[2], bounds[3])
     elif bbox is not None:
@@ -593,51 +595,60 @@ def tessera_sample_points(
         }
 
     # Sample each point
+    import math
+    from rasterio.warp import transform as transform_coords
+
+    def _sample_from_tile(tile, point_lon, point_lat):
+        if tile["crs"] and str(tile["crs"]) != "EPSG:4326":
+            xs, ys = transform_coords(
+                "EPSG:4326", tile["crs"], [point_lon], [point_lat]
+            )
+            px_x, px_y = ~tile["transform"] * (xs[0], ys[0])
+        else:
+            px_x, px_y = ~tile["transform"] * (point_lon, point_lat)
+
+        px_x, px_y = int(math.floor(px_x)), int(math.floor(px_y))
+        h, w = tile["embedding"].shape[:2]
+        if 0 <= px_x < w and 0 <= px_y < h:
+            return tile["embedding"][px_y, px_x, :].tolist()
+        return None
+
     embedding_values = []
     for _, row in gdf.iterrows():
         point_lon = row.geometry.x
         point_lat = row.geometry.y
 
-        # Find the tile containing this point
-        tile_lon = round(round(point_lon / 0.1) * 0.1 + 0.05, 2)
-        tile_lat = round(round(point_lat / 0.1) * 0.1 + 0.05, 2)
+        # Find the 0.1-degree tile containing this point using epsilon-guarded floor
+        # so exact decimal multiples like 0.3 / 0.1 (=2.9999999999999996) map cleanly.
+        tile_lon = round(math.floor((point_lon + 1e-9) / 0.1) * 0.1 + 0.05, 2)
+        tile_lat = round(math.floor((point_lat + 1e-9) / 0.1) * 0.1 + 0.05, 2)
 
-        tile = tile_data.get((tile_lon, tile_lat))
-        if tile is None:
-            # Try nearby tiles
-            found = False
+        # Try the exact tile first to avoid scanning all tiles on every point
+        sampled = None
+        exact_tile = tile_data.get((tile_lon, tile_lat))
+        if exact_tile is not None:
+            try:
+                sampled = _sample_from_tile(exact_tile, point_lon, point_lat)
+            except Exception:
+                logger.exception("Error sampling point (%s, %s)", point_lon, point_lat)
+
+        if sampled is None:
             for (tlon, tlat), tdata in tile_data.items():
-                if abs(tlon - point_lon) <= 0.1 and abs(tlat - point_lat) <= 0.1:
-                    tile = tdata
-                    found = True
-                    break
-            if not found:
-                embedding_values.append([np.nan] * 128)
-                continue
+                if tdata is exact_tile:
+                    continue
+                if abs(tlon - point_lon) <= 0.06 and abs(tlat - point_lat) <= 0.06:
+                    try:
+                        sampled = _sample_from_tile(tdata, point_lon, point_lat)
+                        if sampled is not None:
+                            break
+                    except Exception:
+                        logger.exception(
+                            "Error sampling point (%s, %s)", point_lon, point_lat
+                        )
 
-        # Convert point to pixel coordinates using the transform
-        try:
-            import rasterio
-            from rasterio.warp import transform as transform_coords
-
-            if tile["crs"] and str(tile["crs"]) != "EPSG:4326":
-                xs, ys = transform_coords(
-                    "EPSG:4326", tile["crs"], [point_lon], [point_lat]
-                )
-                px_x, px_y = ~tile["transform"] * (xs[0], ys[0])
-            else:
-                px_x, px_y = ~tile["transform"] * (point_lon, point_lat)
-
-            px_x, px_y = int(px_x), int(px_y)
-            h, w = tile["embedding"].shape[:2]
-
-            if 0 <= px_x < w and 0 <= px_y < h:
-                values = tile["embedding"][px_y, px_x, :].tolist()
-                embedding_values.append(values)
-            else:
-                embedding_values.append([np.nan] * TESSERA_EMBEDDING_DIM)
-        except Exception:
-            logger.exception("Error sampling point (%s, %s)", point_lon, point_lat)
+        if sampled is not None:
+            embedding_values.append(sampled)
+        else:
             embedding_values.append([np.nan] * TESSERA_EMBEDDING_DIM)
 
     # Add embedding columns to the GeoDataFrame

@@ -249,7 +249,8 @@ def predict_cloud_mask_from_raster(
 
     # Optionally write confidence map
     if export_confidence:
-        confidence_path = output_path.replace(".tif", "_confidence.tif")
+        base, ext = os.path.splitext(output_path)
+        confidence_path = f"{base}_confidence{ext or '.tif'}"
         profile.update(dtype=np.float32)
         with rasterio.open(confidence_path, "w", **profile) as dst:
             dst.write(confidence, 1)
@@ -388,15 +389,24 @@ def calculate_cloud_statistics(
 
     cloud_pixels = thick_cloud_pixels + thin_cloud_pixels
 
+    if total_pixels == 0:
+        clear_percent = 0.0
+        cloud_percent = 0.0
+        shadow_percent = 0.0
+    else:
+        clear_percent = float(clear_pixels / total_pixels * 100)
+        cloud_percent = float(cloud_pixels / total_pixels * 100)
+        shadow_percent = float(shadow_pixels / total_pixels * 100)
+
     return {
         "total_pixels": int(total_pixels),
         "clear_pixels": int(clear_pixels),
         "thick_cloud_pixels": int(thick_cloud_pixels),
         "thin_cloud_pixels": int(thin_cloud_pixels),
         "shadow_pixels": int(shadow_pixels),
-        "clear_percent": float(clear_pixels / total_pixels * 100),
-        "cloud_percent": float(cloud_pixels / total_pixels * 100),
-        "shadow_percent": float(shadow_pixels / total_pixels * 100),
+        "clear_percent": clear_percent,
+        "cloud_percent": cloud_percent,
+        "shadow_percent": shadow_percent,
     }
 
 

@@ -80,6 +80,13 @@ def validate_input_path(path: str | Path) -> Path:
         FileAccessError: If path is outside input directory or doesn't exist
     """
     config = get_config()
+    if "\x00" in str(path):
+        raise InputValidationError(
+            message="Path cannot contain NUL bytes",
+            parameter_name="path",
+            received_value=str(path),
+            expected="A valid file path without NUL bytes",
+        )
     path = Path(path)
 
     # If relative, make it relative to input directory
@@ -89,14 +96,23 @@ def validate_input_path(path: str | Path) -> Path:
         full_path = path
 
     full_path = full_path.resolve()
+    input_dir_resolved = config.input_dir.resolve()
 
     # Security check: ensure path is within input directory
-    if not _is_path_within_directory(full_path, config.input_dir):
+    if not _is_path_within_directory(full_path, input_dir_resolved):
         logger.warning(f"Path traversal attempt blocked: {path}")
         raise FileAccessError(
             message=f"Access denied: path is outside the allowed input directory",
             file_path=str(path),
             operation="access",
+        )
+
+    if _is_internal_staging_path(full_path, input_dir_resolved):
+        raise InputValidationError(
+            message=f"Input path uses a reserved internal staging name: {path}",
+            parameter_name="path",
+            received_value=str(path),
+            expected="A path outside reserved internal staging names",
         )
 
     # Check existence
@@ -321,8 +337,15 @@ def get_safe_output_path(
         InputValidationError: If filename contains path traversal
         FileAccessError: If resolved path is outside or equal to output directory
     """
-    # Check for traversal attempts
-    if ".." in filename:
+    # Check for NUL bytes and directory traversal path components
+    if "\x00" in filename:
+        raise InputValidationError(
+            message="Filename cannot contain NUL bytes",
+            parameter_name="filename",
+            received_value=filename,
+            expected="A valid filename without NUL bytes",
+        )
+    if ".." in Path(filename).parts:
         raise InputValidationError(
             message="Filename cannot contain '..'",
             parameter_name="filename",
@@ -344,6 +367,14 @@ def get_safe_output_path(
             message="Output path must be strictly inside the allowed directory",
             file_path=filename,
             operation="write",
+        )
+
+    if _is_internal_staging_path(full_path, output_dir_resolved):
+        raise InputValidationError(
+            message=f"Output path uses a reserved internal staging name: {filename}",
+            parameter_name="filename",
+            received_value=filename,
+            expected="A filename outside reserved internal staging names",
         )
 
     if create_subdirs:

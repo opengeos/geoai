@@ -54,6 +54,7 @@ __all__ = [
     "write_colormap",
     "get_raster_resolution",
     "stack_bands",
+    "clean_instance_mask",
 ]
 
 
@@ -201,7 +202,7 @@ def get_raster_info(raster_path: str) -> Dict[str, Any]:
             "crs": src.crs.to_string() if src.crs else "No CRS defined",
             "transform": src.transform,
             "bounds": src.bounds,
-            "resolution": (round(src.transform[0], 2), round(-src.transform[4], 2)),
+            "resolution": (abs(src.transform[0]), abs(src.transform[4])),
             "nodata": src.nodata,
         }
 
@@ -621,9 +622,23 @@ def raster_to_vector(
         # Initialize list to store features
         all_features = []
 
+        # Build valid-data mask excluding src.nodata (including NaN nodata)
+        nodata_val = src.nodata
+        if nodata_val is not None:
+            if isinstance(nodata_val, (float, np.floating)) and np.isnan(nodata_val):
+                valid_mask = ~np.isnan(data)
+            else:
+                valid_mask = data != nodata_val
+                if np.issubdtype(data.dtype, np.floating):
+                    valid_mask &= ~np.isnan(data)
+        elif np.issubdtype(data.dtype, np.floating):
+            valid_mask = ~np.isnan(data)
+        else:
+            valid_mask = np.ones(data.shape, dtype=bool)
+
         if class_values is not None:
             # Create a mask for each specified class value and vectorize per class
-            masks = {val: (data == val) for val in class_values}
+            masks = {val: ((data == val) & valid_mask) for val in class_values}
             shape_count = 1
             for class_val in class_values:
                 mask = masks[class_val]
@@ -649,13 +664,33 @@ def raster_to_vector(
                     shape_count += 1
         else:
             # No class_values specified: vectorize all pixels above threshold.
-            # Pass the raw data array (not a binary mask) so that adjacent regions
-            # with different pixel values (e.g. SAM unique-value masks) are kept as
-            # separate polygons rather than merged into one connected blob.
-            binary_mask = (data > threshold).astype(np.uint8)
+            # Pass an integer array when pixel values above threshold are
+            # discrete integer labels (including Float32/Float64 label masks)
+            # so adjacent regions with distinct labels stay separate; for
+            # continuous floating-point probability masks, vectorize
+            # binary_mask so values in (0, 1) are not truncated to 0.
+            binary_mask_bool = (data > threshold) & valid_mask
+            binary_mask = binary_mask_bool.astype(np.uint8)
+            if np.issubdtype(data.dtype, np.floating):
+                above_vals = data[binary_mask_bool]
+                i32_info = np.iinfo(np.int32)
+                if (
+                    above_vals.size > 0
+                    and np.all(np.isfinite(above_vals))
+                    and float(above_vals.min()) >= i32_info.min
+                    and float(above_vals.max()) <= i32_info.max
+                    and np.all(np.isclose(above_vals, np.rint(above_vals)))
+                    and np.all(np.rint(above_vals) != 0)
+                ):
+                    safe_vals = np.where(binary_mask_bool, data, 0.0)
+                    shape_source = np.rint(safe_vals).astype(np.int32)
+                else:
+                    shape_source = binary_mask
+            else:
+                shape_source = data.astype(np.int32)
             shape_count = 1
             for geom, value in features.shapes(
-                data.astype(np.int32), mask=binary_mask, transform=transform
+                shape_source, mask=binary_mask, transform=transform
             ):
                 class_val = int(value)
                 if class_val == 0:
@@ -830,11 +865,17 @@ def raster_to_vector_batch(
 
     # Merge output if requested
     if merge_output and gdfs:
-        merged_gdf = gpd.GeoDataFrame(pd.concat(gdfs, ignore_index=True))
+        target_crs = gdfs[0].crs
+        aligned_gdfs = []
+        for gdf in gdfs:
+            if target_crs is not None and gdf.crs is not None and gdf.crs != target_crs:
+                aligned_gdfs.append(gdf.to_crs(target_crs))
+            else:
+                aligned_gdfs.append(gdf)
 
-        # Set CRS to the CRS of the first GeoDataFrame
-        if merged_gdf.crs is None and gdfs:
-            merged_gdf.crs = gdfs[0].crs
+        merged_gdf = gpd.GeoDataFrame(
+            pd.concat(aligned_gdfs, ignore_index=True), crs=target_crs
+        )
 
         # Save merged output
         if output_format.lower() == "geojson":
@@ -993,10 +1034,17 @@ def vector_to_raster(
     # Create empty raster filled with fill_value
     raster_data = np.full(output_shape, fill_value, dtype=dtype)
 
+    # Validate attribute_field before burning
+    if attribute_field is not None and attribute_field not in gdf.columns:
+        raise ValueError(
+            f"Attribute field '{attribute_field}' not found in vector data. "
+            f"Available columns: {list(gdf.columns)}"
+        )
+
     # Burn vector features into raster
     if not gdf.empty:
         # Prepare shapes for burning
-        if attribute_field is not None and attribute_field in gdf.columns:
+        if attribute_field is not None:
             # Use attribute field for values
             shapes = [
                 (geom, value) for geom, value in zip(gdf.geometry, gdf[attribute_field])
@@ -1194,7 +1242,12 @@ def masks_to_vector(
         mask_path: Path to the building masks GeoTIFF
         output_path: Path to save the output GeoJSON (default: mask_path with .geojson extension)
         simplify_tolerance: Tolerance for polygon simplification (default: self.simplify_tolerance)
-        mask_threshold: Threshold for mask binarization (default: self.mask_threshold)
+        mask_threshold: Threshold for mask binarization (default: 0.5). The
+            mask value scale is auto-detected from finite pixels: if the
+            maximum finite pixel value is <= 1.0, the mask is treated as a
+            [0, 1] mask and compared directly against ``mask_threshold``;
+            otherwise, thresholds <= 1.0 are scaled by 255 for [0, 255]
+            masks while thresholds > 1.0 are used directly.
         min_object_area: Minimum area in pixels to keep a building (default: self.min_object_area)
         max_object_area: Maximum area in pixels to keep a building (default: self.max_object_area)
         nms_iou_threshold: IoU threshold for non-maximum suppression (default: self.nms_iou_threshold)
@@ -1225,9 +1278,26 @@ def masks_to_vector(
         logger.info("Mask dimensions: %s", mask_data.shape)
         logger.info("Mask value range: %s to %s", mask_data.min(), mask_data.max())
 
+        # Build validity mask excluding rasterio dataset mask, nodata, and non-finite pixels
+        valid_mask = (src.read_masks(1) > 0) & np.isfinite(mask_data)
+        if src.nodata is not None and not (
+            isinstance(src.nodata, (float, np.floating)) and np.isnan(src.nodata)
+        ):
+            valid_mask &= mask_data != src.nodata
+
         # Prepare for connected component analysis
-        # Binarize the mask based on threshold
-        binary_mask = (mask_data > (mask_threshold * 255)).astype(np.uint8)
+        # Detect mask value scale from valid pixels so [0, 1] masks compare
+        # directly to mask_threshold and [0, 255] masks scale thresholds in
+        # [0, 1] by 255.
+        valid_vals = mask_data[valid_mask]
+        mask_max = float(valid_vals.max()) if valid_vals.size > 0 else 0.0
+        if mask_max <= 1.0:
+            effective_threshold = mask_threshold
+        elif mask_threshold <= 1.0:
+            effective_threshold = mask_threshold * 255
+        else:
+            effective_threshold = mask_threshold
+        binary_mask = (valid_mask & (mask_data > effective_threshold)).astype(np.uint8)
 
         # Apply morphological operations for better results (optional)
         kernel = np.ones((3, 3), np.uint8)
@@ -1312,9 +1382,15 @@ def masks_to_vector(
         # Create GeoDataFrame
         if not all_polygons:
             logger.warning("No valid polygons found")
-            return gpd.GeoDataFrame(
+            empty_gdf = gpd.GeoDataFrame(
                 {"geometry": [], "confidence": [], "class": []}, crs=crs
             )
+            if output_path is not None:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(output_path)), exist_ok=True
+                )
+                empty_gdf.to_file(output_path)
+            return empty_gdf
 
         gdf = gpd.GeoDataFrame(
             {
@@ -1396,6 +1472,7 @@ def masks_to_vector(
 
         # Save to file
         if output_path is not None:
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
             gdf.to_file(output_path)
             logger.info("Saved %d building footprints to %s", len(gdf), output_path)
 
@@ -1444,8 +1521,9 @@ def read_vector(
     if not is_url and not os.path.exists(source):
         raise ValueError(f"File does not exist: {source}")
 
-    # Get file extension
-    _, ext = os.path.splitext(source)
+    # Get file extension (strip query parameters from URLs)
+    path_for_ext = parsed_url.path if is_url else source
+    _, ext = os.path.splitext(path_for_ext)
     ext = ext.lower()
 
     # Handle GeoParquet files
@@ -1596,10 +1674,18 @@ def mosaic_geotiffs(
     # Add COG-specific creation options
     creation_options.extend(["TILED=YES", "BLOCKXSIZE=512", "BLOCKYSIZE=512"])
 
-    # Check for nodata value in the first band of the first file
+    # Check for nodata value and data type in the first band of the first file
     band = ds.GetRasterBand(1)
     has_nodata = band.GetNoDataValue() is not None
     nodata_value = band.GetNoDataValue() if has_nodata else None
+    real_float_dtypes = {
+        gdal.GDT_Float32,
+        gdal.GDT_Float64,
+    }
+    if hasattr(gdal, "GDT_Float16"):
+        real_float_dtypes.add(gdal.GDT_Float16)
+    is_real_float_raster = band.DataType in real_float_dtypes
+    cog_predictor = "PREDICTOR=3" if is_real_float_raster else "PREDICTOR=2"
 
     # Close the dataset
     ds = None
@@ -1687,7 +1773,7 @@ def mosaic_geotiffs(
                 "TILED=YES",
                 "COPY_SRC_OVERVIEWS=YES",
                 "COMPRESS=DEFLATE",
-                "PREDICTOR=2",
+                cog_predictor,
                 "BLOCKXSIZE=512",
                 "BLOCKYSIZE=512",
             ],
@@ -1969,6 +2055,10 @@ def stack_bands(
                 _write_bands(dst)
 
     def _run_stack(vrt_path: str) -> None:
+        out_parent = os.path.dirname(os.path.abspath(output_file))
+        if out_parent:
+            os.makedirs(out_parent, exist_ok=True)
+
         # Step 1: Build VRT
         vrt_cmd = ["gdalbuildvrt", "-separate", vrt_path] + input_files
         subprocess.run(vrt_cmd, check=True)
@@ -2083,9 +2173,12 @@ def clean_instance_mask(
     # Work on a copy
     cleaned = mask.copy()
 
-    # Treat nodata as background
+    # Treat nodata as background (including NaN nodata)
     if nodata_val is not None:
-        cleaned[cleaned == nodata_val] = 0
+        if isinstance(nodata_val, (float, np.floating)) and np.isnan(nodata_val):
+            cleaned[np.isnan(cleaned)] = 0
+        else:
+            cleaned[cleaned == nodata_val] = 0
 
     h, w = cleaned.shape
 
@@ -2208,7 +2301,10 @@ def clean_instance_mask(
                 neighbor_ids = neighbor_ids[neighbor_ids > 0]
                 if len(neighbor_ids) > 0:
                     # Assign to the most frequent neighbor
-                    if np.issubdtype(neighbor_ids.dtype, np.integer):
+                    if (
+                        np.issubdtype(neighbor_ids.dtype, np.integer)
+                        and int(neighbor_ids.max()) <= 1_000_000
+                    ):
                         fill_id = np.bincount(neighbor_ids).argmax()
                     else:
                         vals, cnts = np.unique(neighbor_ids, return_counts=True)
@@ -2242,7 +2338,10 @@ def clean_instance_mask(
 
     # Restore nodata only for values distinct from background (0).
     if nodata_val is not None and nodata_val != 0:
-        cleaned[mask == nodata_val] = nodata_val
+        if isinstance(nodata_val, (float, np.floating)) and np.isnan(nodata_val):
+            cleaned[np.isnan(mask)] = nodata_val
+        else:
+            cleaned[mask == nodata_val] = nodata_val
 
     profile.update(dtype=cleaned.dtype, count=1, compress="lzw")
 

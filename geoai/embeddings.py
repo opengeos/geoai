@@ -1212,7 +1212,7 @@ def download_google_satellite_embedding(
     output_dir: str = ".",
     years: Optional[Union[int, List[int]]] = None,
     bands: Optional[List[str]] = None,
-    resolution: float = 10.0,
+    resolution: Optional[float] = None,
     crs: str = "EPSG:4326",
     dequantize: bool = True,
     overwrite: bool = False,
@@ -1486,24 +1486,32 @@ def download_google_satellite_embedding(
 
         # --- Reproject to target CRS if needed ---
         if crs is not None and str(merge_crs) != crs:
+            transform_kwargs: Dict[str, Any] = {}
+            if resolution is not None:
+                transform_kwargs["resolution"] = resolution
             dst_transform, dst_width, dst_height = calculate_default_transform(
                 merge_crs,
                 crs,
                 mosaic.shape[2],
                 mosaic.shape[1],
                 *mosaic_bounds,
-                resolution=resolution,
+                **transform_kwargs,
             )
 
-            dst_mosaic = np.empty((out_bands, dst_height, dst_width), dtype=out_dtype)
+            fill_value = np.nan if dequantize else -128
+            dst_mosaic = np.full(
+                (out_bands, dst_height, dst_width), fill_value, dtype=out_dtype
+            )
 
             reproject(
                 source=mosaic,
                 destination=dst_mosaic,
                 src_transform=mosaic_transform,
                 src_crs=merge_crs,
+                src_nodata=fill_value,
                 dst_transform=dst_transform,
                 dst_crs=crs,
+                dst_nodata=fill_value,
                 resampling=Resampling.nearest,
             )
             mosaic = dst_mosaic

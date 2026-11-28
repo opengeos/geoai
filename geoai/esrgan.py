@@ -168,13 +168,13 @@ class ESRGANGenerator(nn.Module):
 
 class Discriminator(nn.Module):
     """
-    Discriminator for ESRGAN.
+    Discriminator for ESRGAN. Outputs raw logits for ``BCEWithLogitsLoss``.
     """
 
-    def __init__(self):
+    def __init__(self, in_nc: int = 1):
         super().__init__()
         self.model = nn.Sequential(
-            nn.Conv2d(1, 64, 4, 2, 1),
+            nn.Conv2d(in_nc, 64, 4, 2, 1),
             nn.LeakyReLU(0.2, inplace=True),
             nn.Conv2d(64, 128, 4, 2, 1),
             nn.BatchNorm2d(128),
@@ -187,7 +187,6 @@ class Discriminator(nn.Module):
             nn.LeakyReLU(0.2, inplace=True),
             nn.AdaptiveAvgPool2d(1),
             nn.Conv2d(512, 1, 1),
-            nn.Sigmoid(),
         )
         self.apply(self.weights_init)
 
@@ -217,13 +216,20 @@ class VGGPerceptualLoss(nn.Module):
     the local torchvision cache, this may trigger a one-time weight download.
     """
 
-    def __init__(self, layer_index=9):
+    def __init__(self, layer_index=9, weights="DEFAULT"):
         """
         layer_index: index in features list to cut at
                      (e.g., 9 ≈ relu2_2 for VGG19)
+        weights: pretrained weights specification passed to ``models.vgg19``
+                 (``"DEFAULT"`` uses ``models.VGG19_Weights.IMAGENET1K_V1``,
+                 pass ``None`` for offline/uninitialized weights).
         """
         super(VGGPerceptualLoss, self).__init__()
-        vgg = models.vgg19().features
+        if weights == "DEFAULT":
+            vgg_weights = models.VGG19_Weights.IMAGENET1K_V1
+        else:
+            vgg_weights = weights
+        vgg = models.vgg19(weights=vgg_weights).features
         self.slice = nn.Sequential(*[vgg[i] for i in range(layer_index + 1)])
         for p in self.slice.parameters():
             p.requires_grad = False  # freeze VGG params
@@ -592,8 +598,8 @@ class ESRGANDataPreprocess:
                         continue  # Empty tile from target at this location
                     this_xmin = tile_range[0]
                     this_ymax = tile_range[1]
-                    xoff = (tile_range[0] - xmin) / xres + i * (tile_size - overlap)
-                    yoff = (tile_range[1] - ymax) / yres + j * (tile_size - overlap)
+                    xoff = (tile_range[0] - xmin) / xres
+                    yoff = (tile_range[1] - ymax) / yres
                     this_x_size = (
                         tile_size if xcells - xoff >= tile_size else xcells - xoff
                     )
@@ -614,21 +620,24 @@ class ESRGANDataPreprocess:
                     int(xoff), int(yoff), int(this_x_size), int(this_y_size)
                 )
                 if arr is None or arr.size == 0 or arr.max() == 0:
-                    tile_ranges.append([])
+                    if is_target:
+                        tile_ranges.append([])
                     continue  # No data found
-                this_xmin = xmin + i * (tile_size - overlap) * xres
-                this_ymax = ymax + j * (tile_size - overlap) * yres
+                if is_target:
+                    this_xmin = xmin + i * (tile_size - overlap) * xres
+                    this_ymax = ymax + j * (tile_size - overlap) * yres
                 out_ds = driver.Create(
                     f"{this_output_dir}/tile_{i}_{j}.tif",
-                    this_x_size,
-                    this_y_size,
+                    int(this_x_size),
+                    int(this_y_size),
                     1,
                     gdal.GDT_Float32,
                     options=["COMPRESS=LZW"],
                 )
                 out_band = out_ds.GetRasterBand(1)
                 out_band.WriteArray(arr)
-                out_band.SetNoDataValue(nodata)
+                if nodata is not None:
+                    out_band.SetNoDataValue(nodata)
                 out_ds.SetProjection(proj)
                 out_ds.SetGeoTransform([this_xmin, xres, 0, this_ymax, 0, yres])
                 out_ds = None
@@ -944,12 +953,11 @@ class ESRGANDataPreprocess:
                 chunk_y.append(
                     torch.from_numpy(in_a.reshape(1, *input_resolution)).float()
                 )
-                if len(chunk_x) >= int(chunk_size):
+                if save_tensor and len(chunk_x) >= int(chunk_size):
                     _flush_chunk()
 
-        _flush_chunk()
-
         if save_tensor:
+            _flush_chunk()
             torch.save(shards_index, os.path.join(save_dir, "shards_index.pt"))
             if verbose:
                 total = int(sum(n for _, _, n in shards_index))
@@ -957,12 +965,12 @@ class ESRGANDataPreprocess:
             return None, None
 
         x_all = (
-            torch.cat(chunk_x, dim=0)
+            torch.stack(chunk_x, dim=0)
             if chunk_x
             else torch.empty((0, 1, *target_resolution))
         )
         y_all = (
-            torch.cat(chunk_y, dim=0)
+            torch.stack(chunk_y, dim=0)
             if chunk_y
             else torch.empty((0, 1, *input_resolution))
         )
@@ -1207,7 +1215,7 @@ class ESRGAN:
             scale=self.scale,
         ).to(device)
         self.generator = gen
-        dis = Discriminator().to(device)
+        dis = Discriminator(in_nc=output_channels).to(device)
         self.discriminator = dis
 
         opt_gen = optim.Adam(gen.parameters(), lr=lr_generator, betas=(0.5, 0.99))
@@ -1301,8 +1309,9 @@ class ESRGAN:
                     "Mismatched weights on discriminator, check parameters."
                 )
 
-        scaler_G = GradScaler(device.type)
-        scaler_D = GradScaler(device.type)
+        use_cuda_amp = device.type == "cuda"
+        scaler_G = GradScaler("cuda", enabled=use_cuda_amp)
+        scaler_D = GradScaler("cuda", enabled=use_cuda_amp)
 
         # increment number of epochs without improvement
         non_improvement_counter = 0
@@ -1335,25 +1344,32 @@ class ESRGAN:
                 # =====================================================
                 opt_gen.zero_grad()
 
-                gen_hr = gen(imgs_lr)
-                # Pixel & perceptual losses
-                loss_pixel = criterion_pixel(gen_hr, imgs_hr)
-                loss_vgg = criterion_perceptual(
-                    norm_to_vgg(gen_hr), norm_to_vgg(imgs_hr)
-                )
-                # Adversarial loss
-                if adv_active:
-                    pred_fake = dis(gen_hr)
-                    valid = torch.full(pred_fake.shape, 1.0).to(device)
-                    loss_G_adv = criterion_adv(pred_fake, valid)
-                    loss_G = (
-                        (loss_pixel * lambda_pixel)
-                        + (loss_vgg * lambda_vgg)
-                        + (loss_G_adv * lambda_discriminator)
+                with torch.amp.autocast("cuda", enabled=use_cuda_amp):
+                    gen_hr = gen(imgs_lr)
+                    # Pixel & perceptual losses (scale [-1, 1] tensors to [0, 1] for ImageNet VGG19)
+                    loss_pixel = criterion_pixel(gen_hr, imgs_hr)
+                    if imgs_hr.min() < 0.0:
+                        vgg_gen = (gen_hr + 1.0) * 0.5
+                        vgg_hr = (imgs_hr + 1.0) * 0.5
+                    else:
+                        vgg_gen = gen_hr
+                        vgg_hr = imgs_hr
+                    loss_vgg = criterion_perceptual(
+                        norm_to_vgg(vgg_gen), norm_to_vgg(vgg_hr)
                     )
-                else:
-                    # initial iterations measuring pixel and perceptual loss only
-                    loss_G = (loss_pixel * lambda_pixel) + (loss_vgg * lambda_vgg)
+                    # Adversarial loss
+                    if adv_active:
+                        pred_fake = dis(gen_hr)
+                        valid = torch.full(pred_fake.shape, 1.0, device=device)
+                        loss_G_adv = criterion_adv(pred_fake, valid)
+                        loss_G = (
+                            (loss_pixel * lambda_pixel)
+                            + (loss_vgg * lambda_vgg)
+                            + (loss_G_adv * lambda_discriminator)
+                        )
+                    else:
+                        # initial iterations measuring pixel and perceptual loss only
+                        loss_G = (loss_pixel * lambda_pixel) + (loss_vgg * lambda_vgg)
 
                 scaler_G.scale(loss_G).backward()
                 scaler_G.unscale_(opt_gen)
@@ -1367,17 +1383,18 @@ class ESRGAN:
                 if adv_active:
                     opt_dis.zero_grad()
 
-                    # Real images
-                    pred_real = dis(imgs_hr)
-                    valid = torch.full(pred_real.shape, 1.0).to(device)
-                    loss_real = criterion_adv(pred_real, valid)
+                    with torch.amp.autocast("cuda", enabled=use_cuda_amp):
+                        # Real images
+                        pred_real = dis(imgs_hr)
+                        valid = torch.full(pred_real.shape, 1.0, device=device)
+                        loss_real = criterion_adv(pred_real, valid)
 
-                    # Fake/generated images
-                    pred_fake = dis(gen_hr.detach())
-                    fake = torch.full(pred_fake.shape, 0.0).to(device)
-                    loss_fake = criterion_adv(pred_fake, fake)
+                        # Fake/generated images
+                        pred_fake = dis(gen_hr.detach())
+                        fake = torch.full(pred_fake.shape, 0.0, device=device)
+                        loss_fake = criterion_adv(pred_fake, fake)
 
-                    loss_D = 0.5 * (loss_real + loss_fake)
+                        loss_D = 0.5 * (loss_real + loss_fake)
                     scaler_D.scale(loss_D).backward()
                     scaler_D.unscale_(opt_dis)
                     clip_grad_norm_(dis.parameters(), 1.0)

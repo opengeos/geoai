@@ -187,7 +187,8 @@ class ImageDataset(Dataset):
         # Values in (0, 1] are assumed already normalized.
         # Values > 1 and <= 255 are treated as uint8-range.
         # Values > 255 are rescaled by the per-array maximum.
-        arr_max = float(arr.max())
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+        arr_max = float(arr.max()) if arr.size > 0 else 0.0
         if arr_max > 1.0:
             arr = arr / 255.0 if arr_max <= 255.0 else arr / arr_max
 
@@ -528,10 +529,14 @@ def train_image_classifier(
         num_workers=num_workers,
         pin_memory=True,
     )
-    logger.info("Evaluating on test set...")
-    trainer.test(model, dataloaders=test_loader)
-
     best_path = checkpoint_callback.best_model_path
+    logger.info("Evaluating on test set...")
+    if best_path and os.path.exists(best_path):
+        trainer.test(model, dataloaders=test_loader, ckpt_path="best")
+        model = TimmClassifier.load_from_checkpoint(best_path)
+    else:
+        trainer.test(model, dataloaders=test_loader)
+
     logger.info(f"Best checkpoint: {best_path}")
 
     return {

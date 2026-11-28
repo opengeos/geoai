@@ -407,17 +407,28 @@ class DINOv3GeoProcessor:
             # Normalize each band using percentiles
             normalized_data = np.zeros_like(data, dtype=np.float32)
             for i in range(data.shape[0]):
-                band = data[i]
-                p2, p98 = np.percentile(band, [2, 98])
-                normalized_data[i] = np.clip((band - p2) / (p98 - p2), 0, 1)
+                band = data[i].astype(np.float32, copy=False)
+                valid = band[np.isfinite(band)]
+                if valid.size > 0:
+                    p2, p98 = np.percentile(valid, [2, 98])
+                    if p98 > p2:
+                        normalized_data[i] = np.clip(
+                            (np.nan_to_num(band, nan=p2) - p2) / (p98 - p2), 0, 1
+                        )
         else:
             # Simple min-max normalization
-            normalized_data = (data - data.min()) / (data.max() - data.min())
+            data_f = np.nan_to_num(data.astype(np.float32), nan=0.0)
+            dmin = float(data_f.min())
+            dmax = float(data_f.max())
+            if dmax > dmin:
+                normalized_data = (data_f - dmin) / (dmax - dmin)
+            else:
+                normalized_data = np.zeros_like(data_f, dtype=np.float32)
 
         # Convert to PIL Image
         if normalized_data.shape[0] == 1:
-            # Grayscale - repeat to 3 channels
-            img_array = np.repeat(normalized_data[0], 3, axis=0)
+            # Grayscale - repeat across channel axis to form (3, H, W)
+            img_array = np.repeat(normalized_data, 3, axis=0)
         else:
             img_array = normalized_data
 

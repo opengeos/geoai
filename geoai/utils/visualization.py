@@ -122,7 +122,9 @@ def view_raster(
                 if "layer_name" not in basemap_args:
                     basemap_args["layer_name"] = "Basemap"
                 m.add_raster(basemap, **basemap_args)
-    else:
+        else:
+            m.add_basemap(basemap, **basemap_args)
+    elif basemap is not None:
         m.add_basemap(basemap, **basemap_args)
 
     if isinstance(source, dict):
@@ -1181,13 +1183,19 @@ def create_overview_image(
                 [overview_data[0], overview_data[0], overview_data[0]], axis=-1
             )
 
-        # Normalize for display
-        for i in range(rgb.shape[-1]):
-            band = rgb[..., i]
-            non_zero = band[band > 0]
-            if len(non_zero) > 0:
-                p2, p98 = np.percentile(non_zero, (2, 98))
-                rgb[..., i] = np.clip((band - p2) / (p98 - p2), 0, 1)
+        # Normalize for display (preserve float64 precision during subtraction)
+        rgb_f = rgb.astype(np.float64)
+        rgb_out = np.zeros(rgb.shape, dtype=np.float32)
+        for i in range(rgb_f.shape[-1]):
+            band = rgb_f[..., i]
+            valid = band[np.isfinite(band) & (band > 0)]
+            if len(valid) > 0:
+                p2, p98 = np.percentile(valid, (2, 98))
+                if p98 > p2:
+                    rgb_out[..., i] = np.clip(
+                        (np.nan_to_num(band, nan=p2) - p2) / (p98 - p2), 0.0, 1.0
+                    ).astype(np.float32)
+        rgb = rgb_out
 
         # Apply gamma correction to brighten dark imagery
         rgb = np.clip(np.power(rgb, 0.7), 0, 1)

@@ -135,7 +135,11 @@ def setup_logging(config: GeoAIConfig) -> logging.Logger:
         Configured logger instance
     """
     logger = logging.getLogger("geoai_mcp")
-    logger.setLevel(getattr(logging, config.log_level.upper()))
+    level_name = str(config.log_level or "INFO").upper()
+    level = getattr(logging, level_name, None)
+    if not isinstance(level, int):
+        level = logging.INFO
+    logger.setLevel(level)
 
     # Clear any existing handlers
     logger.handlers.clear()

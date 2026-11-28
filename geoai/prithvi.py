@@ -698,9 +698,13 @@ class PrithviProcessor:
         self.model_name = model_name
         self.cache_dir = cache_dir
 
-        # Download or load config and checkpoint
+        # Download only missing config or checkpoint without overwriting custom paths
         if config_path is None or checkpoint_path is None:
-            config_path, checkpoint_path = self.download_model(model_name, cache_dir)
+            dl_config, dl_checkpoint = self.download_model(model_name, cache_dir)
+            if config_path is None:
+                config_path = dl_config
+            if checkpoint_path is None:
+                checkpoint_path = dl_checkpoint
 
         self.config_path = config_path
         self.checkpoint_path = checkpoint_path
@@ -1231,6 +1235,7 @@ class PrithviProcessor:
         mask_img: torch.Tensor,
         metas: List[dict],
         output_dir: str,
+        output_dtype: str = "int16",
     ):
         """Save reconstruction results.
 
@@ -1239,32 +1244,36 @@ class PrithviProcessor:
             mask_img: Mask image with shape (C, T, H, W)
             metas: List of metadata dicts
             output_dir: Output directory
+            output_dtype: Output raster dtype (default ``"int16"``; pass
+                ``"float32"`` to preserve floating-point reflectance values).
         """
         mean = torch.tensor(np.asarray(self.mean)[:, None, None])
         std = torch.tensor(np.asarray(self.std)[:, None, None])
+        np_out_dtype = np.dtype(output_dtype)
 
         for t in range(rec_img.shape[1]):
             # Denormalize
-            rec_img_t = ((rec_img[:, t, :, :] * std) + mean).to(torch.int16)
-            mask_img_t = mask_img[:, t, :, :].to(torch.int16)
+            rec_arr = ((rec_img[:, t, :, :] * std) + mean).numpy().astype(np_out_dtype)
+            mask_arr = mask_img[:, t, :, :].numpy().astype(np_out_dtype)
 
             # Update metadata
             meta = metas[t].copy()
+            meta.pop("photometric", None)
             meta.update(
-                dtype=str(rec_img_t.numpy().dtype),
-                count=rec_img_t.shape[0],
+                dtype=str(rec_arr.dtype),
+                count=rec_arr.shape[0],
                 compress="lzw",
-                nodata=0,
+                nodata=float("nan") if np.issubdtype(np_out_dtype, np.floating) else 0,
             )
 
             # Save files
             self._save_geotiff(
-                rec_img_t.numpy(),
+                rec_arr,
                 os.path.join(output_dir, f"reconstructed_t{t}.tif"),
                 meta,
             )
             self._save_geotiff(
-                mask_img_t.numpy(),
+                mask_arr,
                 os.path.join(output_dir, f"mask_t{t}.tif"),
                 meta,
             )

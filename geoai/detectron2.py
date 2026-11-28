@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import os
 import warnings
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -75,8 +75,10 @@ def load_detectron2_model(
 
     cfg = get_cfg()
 
-    # Load model configuration
-    if model_config.endswith(".yaml"):
+    # Load model configuration (prefer local file if it exists on disk)
+    if os.path.exists(model_config):
+        cfg.merge_from_file(model_config)
+    elif model_config.endswith(".yaml"):
         cfg.merge_from_file(model_zoo.get_config_file(model_config))
     else:
         cfg.merge_from_file(model_config)
@@ -120,6 +122,7 @@ def detectron2_segment(
     save_probability: bool = True,
     mask_prefix: str = "instance_masks",
     prob_prefix: str = "probability_mask",
+    predictor: Optional[Any] = None,
 ) -> Dict:
     """
     Perform instance segmentation on a remote sensing image using Detectron2.
@@ -135,6 +138,7 @@ def detectron2_segment(
         save_probability: Whether to save probability masks as GeoTIFF
         mask_prefix: Prefix for instance mask output file
         prob_prefix: Prefix for probability mask output file
+        predictor: Optional pre-loaded Detectron2 predictor to reuse across images
 
     Returns:
         Dict containing segmentation results and output file paths
@@ -143,13 +147,14 @@ def detectron2_segment(
 
     check_detectron2()
 
-    # Load the model
-    predictor = load_detectron2_model(
-        model_config=model_config,
-        model_weights=model_weights,
-        score_threshold=score_threshold,
-        device=device,
-    )
+    # Load the model only if a pre-loaded predictor was not supplied
+    if predictor is None:
+        predictor = load_detectron2_model(
+            model_config=model_config,
+            model_weights=model_weights,
+            score_threshold=score_threshold,
+            device=device,
+        )
 
     # Read the image
     image = cv2.imread(image_path)
@@ -286,7 +291,7 @@ def save_geotiff_mask(
         dtype: Data type for the output file
     """
     # Create output directory if it doesn't exist
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
     # Determine numpy dtype
     if dtype == "uint16":
@@ -429,7 +434,7 @@ def batch_detectron2_segment(
             mask_prefix = f"{base_name}_instance_masks"
             prob_prefix = f"{base_name}_probability_mask"
 
-            # Process image
+            # Process image reusing the pre-loaded predictor
             result = detectron2_segment(
                 image_path=image_path,
                 output_dir=output_dir,
@@ -441,6 +446,7 @@ def batch_detectron2_segment(
                 save_probability=save_probability,
                 mask_prefix=mask_prefix,
                 prob_prefix=prob_prefix,
+                predictor=predictor,
             )
 
             result["image_path"] = image_path

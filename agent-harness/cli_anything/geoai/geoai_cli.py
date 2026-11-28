@@ -899,14 +899,16 @@ def classify_train(
 )
 @click.option("--num-classes", "-n", type=int, default=None, help="Number of classes.")
 @click.option("--image-size", type=int, default=224, help="Input image size.")
+@click.option("--in-channels", type=int, default=3, help="Number of input channels.")
 @handle_error
-def classify_predict(image, model, num_classes, image_size):
+def classify_predict(image, model, num_classes, image_size, in_channels):
     """Classify an image with a trained model."""
     result = classify_mod.predict_classification(
         image_path=image,
         model_path=model,
         num_classes=num_classes,
         image_size=image_size,
+        in_channels=in_channels,
     )
     output(result, "Classification result:")
 
@@ -1169,6 +1171,7 @@ def repl(project_path):
 
             global _json_output
             prev_json = _json_output
+            prev_device = os.environ.get("GEOAI_DEVICE")
             try:
                 cli.main(args, standalone_mode=False)
             except (SystemExit, click.exceptions.Exit):
@@ -1179,6 +1182,10 @@ def repl(project_path):
                 skin.error(str(e))
             finally:
                 _json_output = prev_json
+                if prev_device is None:
+                    os.environ.pop("GEOAI_DEVICE", None)
+                else:
+                    os.environ["GEOAI_DEVICE"] = prev_device
 
         except (EOFError, KeyboardInterrupt):
             break
