@@ -388,6 +388,13 @@ def test_download_standalone_python_cleans_up_on_verify_or_extract_failure(
     )
 
     payload = _make_tar_bytes([("file", "python/bin/python3", b"not-a-binary")])
+    import hashlib
+
+    monkeypatch.setitem(
+        python_manager.KNOWN_SHA256,
+        "py.tar.gz",
+        hashlib.sha256(payload).hexdigest(),
+    )
 
     class FakeBytes:
         def __init__(self, data):

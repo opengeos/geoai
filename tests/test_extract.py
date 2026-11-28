@@ -32,22 +32,31 @@ class TestExtractModule(unittest.TestCase):
         )
 
     def test_extract_module_callable_functions(self):
-        """Test that extract module functions are callable."""
+        """Test that extract module functions and detectors exist and are callable."""
         extract_functions = [
             attr
             for attr in dir(extract)
             if not attr.startswith("_") and callable(getattr(extract, attr))
         ]
 
-        # Should have at least some callable functions
-        self.assertGreaterEqual(len(extract_functions), 0)
+        # Should have public callable exports
+        self.assertGreater(len(extract_functions), 0)
 
-        # Test a few functions if they exist
-        common_extract_functions = ["extract_chips", "extract_features"]
-        for func_name in common_extract_functions:
-            if hasattr(extract, func_name):
-                func = getattr(extract, func_name)
-                self.assertTrue(callable(func), f"{func_name} should be callable")
+        expected_exports = [
+            "ObjectDetector",
+            "BuildingFootprintExtractor",
+            "CarDetector",
+            "ShipDetector",
+            "SolarPanelDetector",
+            "get_raster_stats",
+        ]
+        for func_name in expected_exports:
+            self.assertTrue(
+                hasattr(extract, func_name),
+                f"{func_name} not found in extract module",
+            )
+            func = getattr(extract, func_name)
+            self.assertTrue(callable(func), f"{func_name} should be callable")
 
     def test_extract_with_test_data(self):
         """Test extract functions with test data."""

@@ -11,6 +11,10 @@ on:
 permissions:
     contents: read
 
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
     lint:
         name: Config, docs, and syntax checks
@@ -24,7 +28,7 @@ jobs:
                   python-version: "3.12"
 
             - name: Install lint tools
-              run: pip install pyyaml ruff
+              run: pip install pyyaml ruff bandit
 
             - name: Validate YAML and TOML files
               run: |
@@ -112,4 +116,10 @@ jobs:
                   PY
 
             - name: Run Ruff critical syntax and name checks
-              run: ruff check --select E9,F63,F7 geoai/ scripts/
+              run: |
+                  ruff check --select E9,F63,F7,F822,F823,B023 geoai/ scripts/ qgis_plugin/geoai/ geoai-mcp-server/src/ agent-harness/cli_anything/
+                  ruff check --select F821 scripts/ qgis_plugin/geoai/ geoai-mcp-server/src/ agent-harness/cli_anything/
+
+            - name: Run Bandit security checks on subpackages and QGIS plugin
+              run: |
+                  bandit -r geoai-mcp-server/src/ agent-harness/cli_anything/ qgis_plugin/geoai/ -x agent-harness/cli_anything/geoai/tests --severity-level medium

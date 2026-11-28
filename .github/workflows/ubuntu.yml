@@ -11,6 +11,10 @@ name: Linux build
 permissions:
     contents: read
 
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
     test-ubuntu:
         runs-on: ubuntu-latest
@@ -30,7 +34,7 @@ jobs:
               uses: astral-sh/setup-uv@v7
               with:
                   version: ""
-                  enable-cache: false
+                  enable-cache: true
 
             - name: Set up Python ${{ matrix.python-version }}
               run: uv python install ${{ matrix.python-version }}

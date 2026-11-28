@@ -11,6 +11,7 @@ Supported models:
 
 import logging
 import os
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import geopandas as gpd
@@ -21,12 +22,9 @@ import rasterio
 import torch
 from PIL import Image
 from shapely.geometry import Point, box
-from transformers.utils import logging as hf_logging
 
 from .progress import tqdm
 from .utils import get_device
-
-hf_logging.set_verbosity_error()  # silence HF load reports
 
 # Pinned moondream2 checkpoint used when no revision is requested.
 #
@@ -59,6 +57,7 @@ class MoondreamGeo:
         revision: Optional[str] = None,
         device: Optional[str] = None,
         compile_model: bool = False,
+        trust_remote_code: Optional[bool] = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the Moondream processor.
@@ -78,6 +77,11 @@ class MoondreamGeo:
                 If None, automatically selects the best available device.
             compile_model: Whether to compile the model (recommended for
                 moondream3-preview for faster inference).
+            trust_remote_code: Whether to allow executing custom code from the
+                model repository. If None (default), the pinned official
+                ``vikhyatk/moondream2`` revision is trusted automatically while
+                custom/third-party repositories default to False and require
+                explicit ``trust_remote_code=True`` opt-in.
             **kwargs: Additional arguments passed to from_pretrained.
 
         Raises:
@@ -102,12 +106,18 @@ class MoondreamGeo:
             revision = DEFAULT_MOONDREAM2_REVISION
 
         # Load the model
-        self.model = self._load_model(revision, compile_model, **kwargs)
+        self.model = self._load_model(
+            revision,
+            compile_model,
+            trust_remote_code=trust_remote_code,
+            **kwargs,
+        )
 
     def _load_model(
         self,
         revision: Optional[str],
         compile_model: bool,
+        trust_remote_code: Optional[bool] = None,
         **kwargs: Any,
     ) -> Any:
         """Load the Moondream model.
@@ -115,6 +125,7 @@ class MoondreamGeo:
         Args:
             revision: Model revision/checkpoint.
             compile_model: Whether to compile the model.
+            trust_remote_code: Optional explicit override for remote code trust.
             **kwargs: Additional arguments for from_pretrained.
 
         Returns:
@@ -126,9 +137,57 @@ class MoondreamGeo:
         try:
             from transformers import AutoModelForCausalLM
 
-            # Default kwargs
+            # Default trust_remote_code policy:
+            # - Pinned vikhyatk/moondream2 default revision is trusted seamlessly.
+            # - Official repos on an unpinned revision emit a warning.
+            # - Unpinned custom/third-party repositories require explicit
+            #   trust_remote_code=True opt-in to avoid executing unreviewed code.
+            is_pinned_default = (
+                self.model_name == "vikhyatk/moondream2"
+                and revision == DEFAULT_MOONDREAM2_REVISION
+            )
+            is_official_repo = self.model_name in (
+                "vikhyatk/moondream2",
+                "moondream/moondream3-preview",
+            )
+            explicit_trust = trust_remote_code
+
+            if is_pinned_default:
+                default_trust = True
+            elif is_official_repo:
+                default_trust = True
+                if explicit_trust is not False:
+                    warnings.warn(
+                        f"Loading '{self.model_name}' with unpinned revision "
+                        f"{revision!r} and trust_remote_code=True. Pin a commit "
+                        "SHA via revision=... for reproducible, auditable loads.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+            else:
+                if explicit_trust is True:
+                    default_trust = True
+                    if not revision:
+                        warnings.warn(
+                            f"Loading custom repository '{self.model_name}' "
+                            "without a pinned revision and trust_remote_code=True.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+                else:
+                    default_trust = False
+                    if explicit_trust is None:
+                        warnings.warn(
+                            f"Custom repository '{self.model_name}' is not pinned to a "
+                            "known trusted revision; disabling trust_remote_code by "
+                            "default. Pass trust_remote_code=True explicitly to opt in.",
+                            UserWarning,
+                            stacklevel=3,
+                        )
+
+            resolved_trust = default_trust if explicit_trust is None else explicit_trust
             load_kwargs = {
-                "trust_remote_code": True,
+                "trust_remote_code": resolved_trust,
             }
 
             # Try to use device_map with accelerate, fall back to manual device placement
@@ -1441,6 +1500,7 @@ def moondream_caption(
     length: str = "normal",
     bands: Optional[List[int]] = None,
     device: Optional[str] = None,
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> str:
     """Convenience function to generate a caption for an image.
@@ -1452,12 +1512,19 @@ def moondream_caption(
         length: Caption length ("short", "normal", "long").
         bands: Band indices for GeoTIFF.
         device: Device for inference.
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to caption().
 
     Returns:
         Generated caption string.
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     result = processor.caption(source, length=length, bands=bands, **kwargs)
     return result["caption"]
 
@@ -1470,6 +1537,7 @@ def moondream_query(
     reasoning: Optional[bool] = None,
     bands: Optional[List[int]] = None,
     device: Optional[str] = None,
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> str:
     """Convenience function to ask a question about an image.
@@ -1482,12 +1550,19 @@ def moondream_query(
         reasoning: Enable reasoning mode (moondream3 only).
         bands: Band indices for GeoTIFF.
         device: Device for inference.
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to query().
 
     Returns:
         Answer string.
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     result = processor.query(
         question, source=source, reasoning=reasoning, bands=bands, **kwargs
     )
@@ -1502,6 +1577,7 @@ def moondream_detect(
     output_path: Optional[str] = None,
     bands: Optional[List[int]] = None,
     device: Optional[str] = None,
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Convenience function to detect objects in an image.
@@ -1514,12 +1590,19 @@ def moondream_detect(
         output_path: Path to save results as vector file.
         bands: Band indices for GeoTIFF.
         device: Device for inference.
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to detect().
 
     Returns:
         Detection results dictionary with "objects" and optionally "gdf".
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     return processor.detect(
         source, object_type, output_path=output_path, bands=bands, **kwargs
     )
@@ -1533,6 +1616,7 @@ def moondream_point(
     output_path: Optional[str] = None,
     bands: Optional[List[int]] = None,
     device: Optional[str] = None,
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Convenience function to find points for objects in an image.
@@ -1545,12 +1629,19 @@ def moondream_point(
         output_path: Path to save results as vector file.
         bands: Band indices for GeoTIFF.
         device: Device for inference.
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to point().
 
     Returns:
         Point results dictionary with "points" and optionally "gdf".
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     return processor.point(
         source, object_description, output_path=output_path, bands=bands, **kwargs
     )
@@ -1568,6 +1659,7 @@ def moondream_detect_sliding_window(
     bands: Optional[List[int]] = None,
     device: Optional[str] = None,
     show_progress: bool = True,
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Convenience function to detect objects using sliding window.
@@ -1588,12 +1680,19 @@ def moondream_detect_sliding_window(
         bands: Band indices for GeoTIFF.
         device: Device for inference.
         show_progress: Whether to show progress bar.
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to detect_sliding_window().
 
     Returns:
         Detection results dictionary with "objects" and optionally "gdf".
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     return processor.detect_sliding_window(
         source,
         object_type,
@@ -1618,6 +1717,7 @@ def moondream_point_sliding_window(
     bands: Optional[List[int]] = None,
     device: Optional[str] = None,
     show_progress: bool = True,
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Convenience function to find points using sliding window.
@@ -1636,12 +1736,19 @@ def moondream_point_sliding_window(
         bands: Band indices for GeoTIFF.
         device: Device for inference.
         show_progress: Whether to show progress bar.
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to point_sliding_window().
 
     Returns:
         Point results dictionary with "points" and optionally "gdf".
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     return processor.point_sliding_window(
         source,
         object_description,
@@ -1666,6 +1773,7 @@ def moondream_query_sliding_window(
     device: Optional[str] = None,
     show_progress: bool = True,
     combine_strategy: str = "concatenate",
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Convenience function to query large images using sliding window.
@@ -1685,12 +1793,19 @@ def moondream_query_sliding_window(
         device: Device for inference.
         show_progress: Whether to show progress bar.
         combine_strategy: How to combine answers ("concatenate" or "summarize").
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to query_sliding_window().
 
     Returns:
         Dictionary with "answer" and "tile_answers" keys.
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     return processor.query_sliding_window(
         question,
         source,
@@ -1715,6 +1830,7 @@ def moondream_caption_sliding_window(
     device: Optional[str] = None,
     show_progress: bool = True,
     combine_strategy: str = "concatenate",
+    trust_remote_code: Optional[bool] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Convenience function to caption large images using sliding window.
@@ -1733,12 +1849,19 @@ def moondream_caption_sliding_window(
         device: Device for inference.
         show_progress: Whether to show progress bar.
         combine_strategy: How to combine captions ("concatenate" or "summarize").
-        **kwargs: Additional arguments.
+        trust_remote_code: Whether to trust remote model code when loading
+            from HuggingFace. Pass True explicitly for custom repositories.
+        **kwargs: Additional arguments forwarded to caption_sliding_window().
 
     Returns:
         Dictionary with "caption" and "tile_captions" keys.
     """
-    processor = MoondreamGeo(model_name=model_name, revision=revision, device=device)
+    processor = MoondreamGeo(
+        model_name=model_name,
+        revision=revision,
+        device=device,
+        trust_remote_code=trust_remote_code,
+    )
     return processor.caption_sliding_window(
         source,
         window_size=window_size,

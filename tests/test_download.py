@@ -3,6 +3,7 @@
 """Tests for `geoai.download` module."""
 
 import os
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -31,64 +32,60 @@ class TestDownloadModule(unittest.TestCase):
                 f"Function {func_name} not found in download module",
             )
 
-    @patch("geoai.download.requests.get")
-    def test_download_function_with_mock(self, mock_get):
-        """Test download functions with mocked requests."""
-        # Mock a successful response
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {"collections": []}
-        mock_get.return_value = mock_response
+    @patch("geoai.download.Client.open")
+    def test_download_function_with_mock(self, mock_client_open):
+        """Test pc_collection_list with a mocked STAC client."""
+        mock_catalog = MagicMock()
+        mock_catalog.get_collections.return_value = []
+        mock_client_open.return_value = mock_catalog
 
-        # Test that pc_collection_list exists and can be called
-        if hasattr(download, "pc_collection_list"):
-            try:
-                download.pc_collection_list()
-                # Should not raise an exception
-            except Exception as e:
-                # If it fails, it should be due to implementation details, not import issues
-                self.assertIsInstance(e, (AttributeError, TypeError, ValueError))
+        self.assertTrue(hasattr(download, "pc_collection_list"))
+        result = download.pc_collection_list()
+        mock_client_open.assert_called_once()
+        mock_catalog.get_collections.assert_called_once()
+        self.assertIsNotNone(result)
+        self.assertEqual(len(result), 0)
 
     def test_download_naip_signature(self):
         """Test that download_naip function has expected signature."""
-        if hasattr(download, "download_naip"):
-            func = getattr(download, "download_naip")
-            self.assertTrue(callable(func))
+        self.assertTrue(hasattr(download, "download_naip"))
+        func = getattr(download, "download_naip")
+        self.assertTrue(callable(func))
 
     def test_stac_search_signature(self):
         """Test that pc_stac_search function has expected signature."""
-        if hasattr(download, "pc_stac_search"):
-            func = getattr(download, "pc_stac_search")
-            self.assertTrue(callable(func))
+        self.assertTrue(hasattr(download, "pc_stac_search"))
+        func = getattr(download, "pc_stac_search")
+        self.assertTrue(callable(func))
 
     def test_download_naip_has_bbox_param(self):
         """Test that download_naip accepts a bbox parameter."""
         import inspect
 
-        if hasattr(download, "download_naip"):
-            sig = inspect.signature(download.download_naip)
-            self.assertIn("bbox", sig.parameters)
+        self.assertTrue(hasattr(download, "download_naip"))
+        sig = inspect.signature(download.download_naip)
+        self.assertIn("bbox", sig.parameters)
 
     def test_pc_stac_search_has_bbox_param(self):
         """Test that pc_stac_search accepts a bbox parameter."""
         import inspect
 
-        if hasattr(download, "pc_stac_search"):
-            sig = inspect.signature(download.pc_stac_search)
-            self.assertIn("bbox", sig.parameters)
+        self.assertTrue(hasattr(download, "pc_stac_search"))
+        sig = inspect.signature(download.pc_stac_search)
+        self.assertIn("bbox", sig.parameters)
 
     def test_download_overture_buildings_callable(self):
         """Test that download_overture_buildings is callable."""
-        if hasattr(download, "download_overture_buildings"):
-            self.assertTrue(callable(download.download_overture_buildings))
+        self.assertTrue(hasattr(download, "download_overture_buildings"))
+        self.assertTrue(callable(download.download_overture_buildings))
 
     def test_download_overture_buildings_signature(self):
         """Test that download_overture_buildings has expected parameters."""
         import inspect
 
-        if hasattr(download, "download_overture_buildings"):
-            sig = inspect.signature(download.download_overture_buildings)
-            self.assertIn("bbox", sig.parameters)
+        self.assertTrue(hasattr(download, "download_overture_buildings"))
+        sig = inspect.signature(download.download_overture_buildings)
+        self.assertIn("bbox", sig.parameters)
 
     def test_additional_functions_exist(self):
         """Test that additional download functions exist."""
@@ -98,34 +95,40 @@ class TestDownloadModule(unittest.TestCase):
             "download_with_progress",
         ]
         for func_name in additional_functions:
-            if hasattr(download, func_name):
-                self.assertTrue(
-                    callable(getattr(download, func_name)),
-                    f"{func_name} is not callable",
-                )
+            self.assertTrue(
+                hasattr(download, func_name),
+                f"{func_name} not found in download module",
+            )
+            self.assertTrue(
+                callable(getattr(download, func_name)),
+                f"{func_name} is not callable",
+            )
 
-    @patch("geoai.download.requests.get")
-    def test_pc_collection_list_returns_result(self, mock_get):
-        """Test that pc_collection_list parses response correctly."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "collections": [
-                {"id": "sentinel-2-l2a", "title": "Sentinel-2 L2A"},
-                {"id": "landsat-c2-l2", "title": "Landsat C2 L2"},
-            ]
-        }
-        mock_get.return_value = mock_response
+    @patch("geoai.download.Client.open")
+    def test_pc_collection_list_returns_result(self, mock_client_open):
+        """Test that pc_collection_list parses fixture collections offline."""
+        mock_catalog = MagicMock()
+        mock_catalog.get_collections.return_value = [
+            types.SimpleNamespace(
+                id="sentinel-2-l2a",
+                title="Sentinel-2 L2A",
+                description="Sentinel-2 Level-2A surface reflectance",
+            ),
+            types.SimpleNamespace(
+                id="landsat-c2-l2",
+                title="Landsat C2 L2",
+                description="Landsat Collection 2 Level-2 science products",
+            ),
+        ]
+        mock_client_open.return_value = mock_catalog
 
-        if hasattr(download, "pc_collection_list"):
-            try:
-                result = download.pc_collection_list()
-                # If it returns, should be a list or similar
-                if result is not None:
-                    self.assertIsNotNone(result)
-            except Exception:
-                # Implementation may differ; verify no crash
-                pass
+        self.assertTrue(hasattr(download, "pc_collection_list"))
+        result = download.pc_collection_list()
+        mock_client_open.assert_called_once()
+        mock_catalog.get_collections.assert_called_once()
+        self.assertIsNotNone(result)
+        self.assertEqual(list(result["id"]), ["landsat-c2-l2", "sentinel-2-l2a"])
+        self.assertEqual(list(result["title"]), ["Landsat C2 L2", "Sentinel-2 L2A"])
 
 
 class TestDownloadFileUnzip(unittest.TestCase):

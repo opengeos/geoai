@@ -186,38 +186,61 @@ def package_plugin(
     return output_path
 
 
-def verify_zip(zip_path: Path) -> None:
-    """Verify the contents of the created zip file."""
+def verify_zip(zip_path: Path, target_name: str = "geoai") -> None:
+    """Verify the contents of the created zip file.
+
+    Raises:
+        RuntimeError: If forbidden entries are present or required plugin
+            files (``<target_name>/metadata.txt``, ``<target_name>/__init__.py``)
+            are missing.
+    """
     print()
     print("Verifying zip contents:")
     print("-" * 50)
 
     with zipfile.ZipFile(zip_path, "r") as zipf:
-        # Check for any problematic entries
-        has_issues = False
-        for name in zipf.namelist():
-            # Check for unwanted patterns
+        issues: list[str] = []
+        normalized_names = [name.replace("\\", "/") for name in zipf.namelist()]
+        names_set = set(normalized_names)
+
+        for name in normalized_names:
             basename = os.path.basename(name)
-            dirname = os.path.dirname(name)
+            parts = name.split("/")
 
-            if "__pycache__" in name:
-                print(f"  WARNING: Found __pycache__: {name}")
-                has_issues = True
-            if "__MACOSX" in name:
-                print(f"  WARNING: Found __MACOSX: {name}")
-                has_issues = True
-            if ".git" in name.split("/"):
-                print(f"  WARNING: Found .git: {name}")
-                has_issues = True
+            if "__pycache__" in parts or "__pycache__" in name:
+                msg = f"Found __pycache__: {name}"
+                print(f"  ERROR: {msg}")
+                issues.append(msg)
+            if "__MACOSX" in parts or "__MACOSX" in name:
+                msg = f"Found __MACOSX: {name}"
+                print(f"  ERROR: {msg}")
+                issues.append(msg)
+            if ".git" in parts:
+                msg = f"Found .git: {name}"
+                print(f"  ERROR: {msg}")
+                issues.append(msg)
             if basename.startswith("ui_") and basename.endswith(".py"):
-                print(f"  WARNING: Found ui_*.py: {name}")
-                has_issues = True
+                msg = f"Found ui_*.py: {name}"
+                print(f"  ERROR: {msg}")
+                issues.append(msg)
             if basename == "resources_rc.py":
-                print(f"  WARNING: Found resources_rc.py: {name}")
-                has_issues = True
+                msg = f"Found resources_rc.py: {name}"
+                print(f"  ERROR: {msg}")
+                issues.append(msg)
 
-        if not has_issues:
-            print("  All checks passed!")
+        for required in (f"{target_name}/metadata.txt", f"{target_name}/__init__.py"):
+            if required not in names_set:
+                msg = f"Missing required file: {required}"
+                print(f"  ERROR: {msg}")
+                issues.append(msg)
+
+        if issues:
+            raise RuntimeError(
+                "Zip verification failed:\n"
+                + "\n".join(f"  - {issue}" for issue in issues)
+            )
+
+        print("  All checks passed!")
 
         # List contents
         print()

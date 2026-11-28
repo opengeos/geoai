@@ -50,9 +50,9 @@ networks = ["neatnet", "osmnx"]
 # Enforce minimum versions for transitive dependencies to resolve
 # Dependabot security alerts (aiohttp, requests, cryptography).
 constraint-dependencies = [
-    "aiohttp>=3.13.4",
-    "requests>=2.33.0",
-    "cryptography>=46.0.6",
+    "aiohttp>=3.14.5",
+    "requests>=2.34.2",
+    "cryptography>=50.0.2",
 ]
 
 
@@ -71,13 +71,6 @@ replace = 'version = "{new_version}"'
 filename = "geoai/__init__.py"
 search = '__version__ = "{current_version}"'
 replace = '__version__ = "{new_version}"'
-
-
-[tool.flake8]
-exclude = [
-    "docs",
-]
-max-line-length = 88
 
 
 [project.urls]
