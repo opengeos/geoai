@@ -2,13 +2,33 @@
 
 import logging
 import os
-from typing import Optional
+import shutil
+import tempfile
+from typing import Any, Optional
 
 import requests
 
 __all__ = ["download_file", "download_model_from_hf"]
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_zip_member(dest: str, dest_real: str, info: Any) -> Optional[str]:
+    """Validate that a zip archive member stays inside *dest_real*.
+
+    Returns the resolved extraction path, or ``None`` for root directory
+    entries (such as ``"."`` or ``"./"``) that map to *dest_real* itself.
+    Raises ``ValueError`` if the member would escape *dest_real* (Zip Slip).
+    """
+    member = info.filename
+    member_path = os.path.realpath(os.path.join(dest, member))
+    if member_path == dest_real and (member in (".", "./") or member.endswith("/")):
+        return None
+    if not member_path.startswith(dest_real + os.sep):
+        raise ValueError(
+            f"Zip member {member!r} would extract outside the target directory"
+        )
+    return member_path
 
 
 def download_file(
@@ -131,68 +151,71 @@ def download_file(
             # else: extract_dir stays as the zip stem
 
         if not os.path.exists(extract_dir) or overwrite:
-            with zipfile.ZipFile(output_path, "r") as zip_ref:
-                dest = (
-                    (os.path.dirname(extract_dir) or ".")
+            parent_dir = os.path.dirname(os.path.abspath(extract_dir)) or "."
+            os.makedirs(parent_dir, exist_ok=True)
+            stage_dir = tempfile.mkdtemp(prefix=".extract_", dir=parent_dir)
+            try:
+                stage_real = os.path.realpath(stage_dir)
+                with zipfile.ZipFile(output_path, "r") as zip_ref:
+                    total_uncompressed = 0
+                    # Validate paths (Zip Slip) and total uncompressed size (zip bomb)
+                    for info in zip_ref.infolist():
+                        if _validate_zip_member(stage_dir, stage_real, info) is None:
+                            continue
+                        total_uncompressed += info.file_size
+                        if (
+                            max_uncompressed_bytes is not None
+                            and total_uncompressed > max_uncompressed_bytes
+                        ):
+                            raise ValueError(
+                                f"Zip archive uncompressed size ({total_uncompressed} bytes) "
+                                f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
+                            )
+                    # Stream-extract into staging directory while tracking actual
+                    # decompressed bytes to defend against forged file_size headers.
+                    actual_extracted = 0
+                    for info in zip_ref.infolist():
+                        member_path = _validate_zip_member(stage_dir, stage_real, info)
+                        if member_path is None:
+                            continue
+                        if info.is_dir():
+                            os.makedirs(member_path, exist_ok=True)
+                            continue
+                        os.makedirs(os.path.dirname(member_path), exist_ok=True)
+                        with (
+                            zip_ref.open(info, "r") as src_f,
+                            open(member_path, "wb") as dst_f,
+                        ):
+                            while True:
+                                chunk = src_f.read(65536)
+                                if not chunk:
+                                    break
+                                actual_extracted += len(chunk)
+                                if (
+                                    max_uncompressed_bytes is not None
+                                    and actual_extracted > max_uncompressed_bytes
+                                ):
+                                    raise ValueError(
+                                        f"Zip archive extracted size ({actual_extracted} bytes) "
+                                        f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
+                                    )
+                                dst_f.write(chunk)
+
+                staged_target = (
+                    os.path.join(stage_dir, single_top_dir)
                     if single_top_dir
-                    else extract_dir
+                    else stage_dir
                 )
-                dest_real = os.path.realpath(dest)
-                total_uncompressed = 0
-                # Validate paths (Zip Slip) and total uncompressed size (zip bomb)
-                for info in zip_ref.infolist():
-                    member = info.filename
-                    member_path = os.path.realpath(os.path.join(dest, member))
-                    if member_path == dest_real and (
-                        member in (".", "./") or member.endswith("/")
-                    ):
-                        continue
-                    if not member_path.startswith(dest_real + os.sep):
-                        raise ValueError(
-                            f"Zip member {member!r} would extract outside "
-                            f"the target directory"
-                        )
-                    total_uncompressed += info.file_size
-                    if (
-                        max_uncompressed_bytes is not None
-                        and total_uncompressed > max_uncompressed_bytes
-                    ):
-                        raise ValueError(
-                            f"Zip archive uncompressed size ({total_uncompressed} bytes) "
-                            f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
-                        )
-                # Stream-extract while tracking actual decompressed bytes to defend
-                # against archives with forged central-directory file_size headers.
-                actual_extracted = 0
-                for info in zip_ref.infolist():
-                    member = info.filename
-                    member_path = os.path.realpath(os.path.join(dest, member))
-                    if member_path == dest_real and (
-                        member in (".", "./") or member.endswith("/")
-                    ):
-                        continue
-                    if info.is_dir():
-                        os.makedirs(member_path, exist_ok=True)
-                        continue
-                    os.makedirs(os.path.dirname(member_path), exist_ok=True)
-                    with (
-                        zip_ref.open(info, "r") as src_f,
-                        open(member_path, "wb") as dst_f,
-                    ):
-                        while True:
-                            chunk = src_f.read(65536)
-                            if not chunk:
-                                break
-                            actual_extracted += len(chunk)
-                            if (
-                                max_uncompressed_bytes is not None
-                                and actual_extracted > max_uncompressed_bytes
-                            ):
-                                raise ValueError(
-                                    f"Zip archive extracted size ({actual_extracted} bytes) "
-                                    f"exceeds maximum allowed ({max_uncompressed_bytes} bytes)."
-                                )
-                            dst_f.write(chunk)
+                if single_top_dir:
+                    os.makedirs(staged_target, exist_ok=True)
+                if os.path.isdir(extract_dir) and not os.path.islink(extract_dir):
+                    shutil.rmtree(extract_dir)
+                elif os.path.lexists(extract_dir):
+                    os.remove(extract_dir)
+                os.replace(staged_target, extract_dir)
+            finally:
+                if os.path.exists(stage_dir):
+                    shutil.rmtree(stage_dir, ignore_errors=True)
             logger.info("Extracted to: %s", extract_dir)
         return extract_dir
 

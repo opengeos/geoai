@@ -202,6 +202,21 @@ class TestRasterFixes(unittest.TestCase):
             gdf_u8 = masks_to_vector(u8_tif, mask_threshold=0.5, min_object_area=10)
             self.assertEqual(len(gdf_u8), 1)
 
+            # [0, 1] uint8 mask with nodata=255 must exclude nodata from both
+            # scale detection and foreground selection.
+            nd_arr = np.full((32, 32), 255, dtype=np.uint8)
+            nd_arr[4:28, 4:28] = 0
+            nd_arr[8:20, 8:20] = 1
+            nd_tif = _write_tif(
+                os.path.join(tmp, "bin_nodata255.tif"), nd_arr, nodata=255
+            )
+            gdf_nd = masks_to_vector(nd_tif, mask_threshold=0.5, min_object_area=10)
+            self.assertEqual(len(gdf_nd), 1)
+            # Polygon area should correspond to the 12x12 foreground square,
+            # not the 255 nodata border.
+            self.assertLess(gdf_nd.geometry.area.iloc[0], 200.0)
+            self.assertGreater(gdf_nd.geometry.area.iloc[0], 80.0)
+
     def test_read_vector_signed_geoparquet_url_dispatches_to_read_parquet(self):
         from geoai.utils.raster import read_vector
 
@@ -664,6 +679,171 @@ class TestTrainingFixes(unittest.TestCase):
             self.assertEqual(arr_45.dtype, np.uint32)
             self.assertEqual(int(arr_45[16, 16]), u32_val)
 
+    def test_export_training_data_rotated_subpixel_bounds_transform_and_nodata(self):
+        import xml.etree.ElementTree as ET
+        from geoai.utils.training import (
+            _compute_feature_pixel_bbox,
+            export_training_data,
+        )
+
+        # 1. Sub-pixel rotated feature must not collapse to zero width/height
+        wt = from_origin(0.0, 32.0, 1.0, 1.0)
+        tiny_poly = box(10.2, 20.2, 10.45, 20.45)
+        bbox_rot = _compute_feature_pixel_bbox(
+            tiny_poly,
+            box(0.0, 0.0, 32.0, 32.0),
+            wt,
+            32,
+            32,
+            rotation_angle=35.0,
+        )
+        self.assertIsNotNone(bbox_rot)
+        xmin, ymin, xmax, ymax = bbox_rot
+        self.assertGreaterEqual(xmax - xmin, 1)
+        self.assertGreaterEqual(ymax - ymin, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2. Rotated GeoTIFF transform maps rotated pixel centers back to
+            #    the exact source world coordinates (quarter-turn 90 deg)
+            img = np.zeros((1, 32, 32), dtype=np.uint8)
+            img[0, 3, 4] = 250  # single marker pixel at (row=3, col=4)
+            img_tif = _write_tif(
+                os.path.join(tmp, "marker.tif"),
+                img,
+                transform=from_origin(100.0, 200.0, 2.0, 2.0),
+            )
+            vec_gdf = gpd.GeoDataFrame(
+                {"class": [1]},
+                geometry=[box(106.0, 190.0, 112.0, 196.0)],
+                crs="EPSG:32617",
+            )
+            vec_path = os.path.join(tmp, "marker.geojson")
+            vec_gdf.to_file(vec_path, driver="GeoJSON")
+
+            out_90 = os.path.join(tmp, "out_90")
+            export_training_data(
+                in_raster=img_tif,
+                out_folder=out_90,
+                in_class_data=vec_path,
+                tile_size_x=32,
+                tile_size_y=32,
+                rotation_angle=90,
+                save_geotiff=True,
+                quiet=True,
+            )
+            with rasterio.open(img_tif) as src_orig:
+                orig_transform = src_orig.transform
+            with rasterio.open(
+                os.path.join(out_90, "images", "tile_000000.tif")
+            ) as ds_rot_img:
+                rot_arr = ds_rot_img.read(1)
+                rot_transform = ds_rot_img.transform
+            with rasterio.open(
+                os.path.join(out_90, "labels", "tile_000000.tif")
+            ) as ds_rot_lbl:
+                self.assertEqual(ds_rot_lbl.transform, rot_transform)
+
+            # In np.rot90(k=1), (row=3, col=4) moves to (row_out=27, col_out=3)
+            r_out, c_out = np.argwhere(rot_arr == 250)[0]
+            self.assertEqual((int(r_out), int(c_out)), (27, 3))
+            wx_in, wy_in = orig_transform * (4.5, 3.5)
+            wx_out, wy_out = rot_transform * (c_out + 0.5, r_out + 0.5)
+            self.assertAlmostEqual(wx_out, wx_in, places=6)
+            self.assertAlmostEqual(wy_out, wy_in, places=6)
+
+            # XML georeference transform matches rotated GeoTIFF transform
+            xml_root = ET.parse(
+                os.path.join(out_90, "annotations", "tile_000000.xml")
+            ).getroot()
+            self.assertEqual(
+                xml_root.find("georeference/transform").text,
+                str(rot_transform).replace("\n", ""),
+            )
+
+            # 3. Rectangular chip (64x32) rotated +30 deg CCW: feature in bottom-right
+            #    (x in [48, 56], y in [4, 12], i.e., col 48..56, row 20..28) rotates
+            #    into the visible chip and must be selected and rasterized.
+            rect_img = np.full((1, 32, 64), 100, dtype=np.uint8)
+            rect_tif = _write_tif(
+                os.path.join(tmp, "rect.tif"),
+                rect_img,
+                transform=from_origin(0.0, 32.0, 1.0, 1.0),
+            )
+            br_gdf = gpd.GeoDataFrame(
+                {"class": [1]},
+                geometry=[box(48.0, 4.0, 56.0, 12.0)],
+                crs="EPSG:32617",
+            )
+            br_path = os.path.join(tmp, "br.geojson")
+            br_gdf.to_file(br_path, driver="GeoJSON")
+
+            out_rect = os.path.join(tmp, "out_rect_30")
+            stats, _ = export_training_data(
+                in_raster=rect_tif,
+                out_folder=out_rect,
+                in_class_data=br_path,
+                tile_size_x=64,
+                tile_size_y=32,
+                rotation_angle=30,
+                metadata_format="COCO",
+                save_geotiff=True,
+                quiet=True,
+            )
+            self.assertEqual(stats["tiles_with_features"], 1)
+            with rasterio.open(
+                os.path.join(out_rect, "labels", "tile_000000.tif")
+            ) as ds_lbl_rect:
+                self.assertGreater(np.count_nonzero(ds_lbl_rect.read(1)), 10)
+                rect_rot_transform = ds_lbl_rect.transform
+            with open(os.path.join(out_rect, "annotations", "instances.json")) as f:
+                coco_rect = json.load(f)
+            self.assertEqual(len(coco_rect["annotations"]), 1)
+            self.assertEqual(
+                coco_rect["images"][0]["transform"], str(rect_rot_transform)
+            )
+
+            # 4. Non-quarter-turn (45 deg) with nodata=-9999 keeps nodata out of
+            #    bilinear interpolation and restores nodata in empty corners/nodata.
+            nd_img = np.full((1, 32, 32), 100, dtype=np.int16)
+            nd_img[0, :8, :] = -9999
+            nd_tif = _write_tif(
+                os.path.join(tmp, "nd_rot.tif"),
+                nd_img,
+                transform=from_origin(0.0, 32.0, 1.0, 1.0),
+                nodata=-9999,
+            )
+            center_gdf = gpd.GeoDataFrame(
+                {"class": [1]},
+                geometry=[box(12.0, 12.0, 20.0, 20.0)],
+                crs="EPSG:32617",
+            )
+            center_path = os.path.join(tmp, "center.geojson")
+            center_gdf.to_file(center_path, driver="GeoJSON")
+
+            out_nd45 = os.path.join(tmp, "out_nd_45")
+            export_training_data(
+                in_raster=nd_tif,
+                out_folder=out_nd45,
+                in_class_data=center_path,
+                tile_size_x=32,
+                tile_size_y=32,
+                rotation_angle=45,
+                save_geotiff=True,
+                quiet=True,
+            )
+            with rasterio.open(
+                os.path.join(out_nd45, "images", "tile_000000.tif")
+            ) as ds_nd45:
+                arr_nd45 = ds_nd45.read(1)
+            self.assertEqual(arr_nd45.dtype, np.int16)
+            # Every pixel must be either valid (~100) or exact nodata (-9999),
+            # never a blended negative value like -4950.
+            valid_pixels = arr_nd45[arr_nd45 != -9999]
+            self.assertGreater(valid_pixels.size, 0)
+            self.assertTrue(np.all(valid_pixels == 100))
+            # Rotated corners outside original tile must be restored to -9999
+            self.assertEqual(int(arr_nd45[0, 0]), -9999)
+
 
 # ---------------------------------------------------------------------------
 # 3. geoai/utils/geometry.py
@@ -1063,6 +1243,48 @@ class TestToolsFixes(unittest.TestCase):
                 self.assertEqual(src.dtypes[0], "float32")
                 self.assertEqual(src.nodata, -9999.0)
 
+            # Large int32 nodata sentinel (2147483646, unrepresentable in float32)
+            # must be preserved exactly without float32 rounding corruption.
+            sentinel = 2147483646
+            i32_arr = np.ones((10, 10), dtype=np.int32)
+            i32_arr[0, 0] = sentinel
+            i32_tif = _write_tif(
+                os.path.join(tmp, "in_i32.tif"), i32_arr, nodata=sentinel
+            )
+            out_i32 = os.path.join(tmp, "out_i32.tif")
+            with (
+                patch.object(multiclean, "check_multiclean_available"),
+                patch.object(
+                    multiclean,
+                    "clean_segmentation_mask",
+                    side_effect=lambda m, **kw: m.copy(),
+                ),
+            ):
+                multiclean.clean_raster(i32_tif, out_i32, fill_nan=False)
+            with rasterio.open(out_i32) as src:
+                out_data = src.read(1)
+                self.assertEqual(src.dtypes[0], "int32")
+                self.assertEqual(int(src.nodata), sentinel)
+                self.assertEqual(int(out_data[0, 0]), sentinel)
+                self.assertEqual(int(out_data[1, 1]), 1)
+
+            # When fill_nan=True fills NaN pixels, those filled values must not
+            # be overwritten back with nodata.
+            out_i32_filled = os.path.join(tmp, "out_i32_filled.tif")
+            with (
+                patch.object(multiclean, "check_multiclean_available"),
+                patch.object(
+                    multiclean,
+                    "clean_segmentation_mask",
+                    side_effect=lambda m, **kw: np.nan_to_num(m, nan=2.0),
+                ),
+            ):
+                multiclean.clean_raster(i32_tif, out_i32_filled, fill_nan=True)
+            with rasterio.open(out_i32_filled) as src:
+                filled_data = src.read(1)
+                self.assertEqual(src.dtypes[0], "int32")
+                self.assertEqual(int(filled_data[0, 0]), 2)
+
     def test_tools_init_is_lazy_without_importing_torch_or_sr(self):
         code = (
             "import sys; import geoai.tools; "
@@ -1315,6 +1537,54 @@ class TestDownloadAndFtwFixes(unittest.TestCase):
                     unzip=True,
                     max_uncompressed_bytes=1024,
                 )
+            self.assertFalse(os.path.exists(os.path.join(tmp, "bomb")))
+
+            # Forged central-directory file_size that passes header check but
+            # exceeds max_uncompressed_bytes during streaming must leave no
+            # partial extracted files or staging directories behind.
+            zip_forged = os.path.join(tmp, "forged.zip")
+            with zipfile.ZipFile(
+                zip_forged, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zf:
+                zf.writestr("ok.txt", "small")
+                zf.writestr("oversize.txt", "B" * 80000)
+
+            orig_infolist = zipfile.ZipFile.infolist
+            call_count = [0]
+
+            def _forged_infolist(zf_self):
+                import copy
+
+                call_count[0] += 1
+                infos = orig_infolist(zf_self)
+                if call_count[0] == 1:
+                    # First pass checks declared header sizes; simulate a forged
+                    # central-directory file_size so extraction proceeds to the
+                    # streaming byte-count guard.
+                    forged = []
+                    for inf in infos:
+                        c = copy.copy(inf)
+                        if c.filename == "oversize.txt":
+                            c.file_size = 1
+                        forged.append(c)
+                    return forged
+                return infos
+
+            with patch.object(zipfile.ZipFile, "infolist", _forged_infolist):
+                with self.assertRaisesRegex(
+                    ValueError, "extracted size.*exceeds maximum allowed"
+                ):
+                    download_file(
+                        "https://example.com/forged.zip",
+                        output_path=zip_forged,
+                        unzip=True,
+                        max_uncompressed_bytes=1024,
+                    )
+            self.assertFalse(os.path.exists(os.path.join(tmp, "forged")))
+            leftover_stage = [
+                name for name in os.listdir(tmp) if name.startswith(".extract_")
+            ]
+            self.assertEqual(leftover_stage, [])
 
     def test_ftw_validates_zip_and_rejects_corrupt_archive(self):
         from geoai.ftw import download_ftw
@@ -1453,13 +1723,41 @@ class TestPipelineFixesBatch3(unittest.TestCase):
             mock_load.assert_called_once()
             self.assertEqual(mock_infer.call_count, 3)
 
+            # Non-cached fallback (non-existent local path) must run outside self._lock
+            step_fallback = SemanticSegmentationStep(
+                model_path=os.path.join(tmp, "remote_or_missing.pth"), device="cpu"
+            )
+            lock_was_free = []
+
+            def _fake_fallback(**kwargs):
+                acquired = step_fallback._lock.acquire(blocking=False)
+                if acquired:
+                    step_fallback._lock.release()
+                lock_was_free.append(acquired)
+
+            with patch(
+                "geoai.train.semantic_segmentation", side_effect=_fake_fallback
+            ) as mock_fb:
+                step_fallback.process(
+                    {
+                        "input_path": os.path.join(tmp, "img_0.tif"),
+                        "output_dir": tmp,
+                    }
+                )
+            mock_fb.assert_called_once()
+            self.assertEqual(lock_was_free, [True])
+
     def test_run_parallel_fail_fast_cancels_queued_and_waits_before_teardown(self):
+        from concurrent.futures import Future
         from geoai.pipeline import Pipeline, PipelineStep
 
         events = []
         events_lock = threading.Lock()
         inflight_started = threading.Event()
+        release_inflight = threading.Event()
         started_items = []
+        shutdown_calls = []
+        submitted_futures = {}
 
         class TrackingStep(PipelineStep):
             def __init__(self):
@@ -1471,12 +1769,12 @@ class TestPipelineFixesBatch3(unittest.TestCase):
                     started_items.append(key)
                 if key == "in_flight":
                     inflight_started.set()
-                    time.sleep(0.1)
+                    release_inflight.wait(timeout=5.0)
                     with events_lock:
                         events.append("in_flight_end")
                     return item
                 if key == "fast_fail":
-                    inflight_started.wait(timeout=2.0)
+                    inflight_started.wait(timeout=5.0)
                     raise RuntimeError("boom")
                 return item
 
@@ -1484,24 +1782,62 @@ class TestPipelineFixesBatch3(unittest.TestCase):
                 with events_lock:
                     events.append("teardown")
 
+        class ControlledExecutor:
+            def __init__(self, max_workers=2):
+                self._threads = []
+
+            def submit(self, fn, item):
+                key = item["input_path"]
+                fut = Future()
+                submitted_futures[key] = fut
+                if key in ("in_flight", "fast_fail"):
+
+                    def _run():
+                        if not fut.set_running_or_notify_cancel():
+                            return
+                        try:
+                            fut.set_result(fn(item))
+                        except Exception as exc:
+                            fut.set_exception(exc)
+
+                    t = threading.Thread(target=_run, daemon=True)
+                    self._threads.append(t)
+                    t.start()
+                # Queued items intentionally remain pending until cancelled
+                return fut
+
+            def shutdown(self, wait=True, cancel_futures=False):
+                shutdown_calls.append((wait, cancel_futures))
+                if cancel_futures:
+                    for fut in submitted_futures.values():
+                        fut.cancel()
+                release_inflight.set()
+                if wait:
+                    for t in self._threads:
+                        t.join(timeout=5.0)
+
         pipe = Pipeline(
             steps=[TrackingStep()],
             max_workers=2,
             on_error="fail",
             quiet=True,
         )
-        with self.assertRaises(RuntimeError):
-            pipe.run(
-                items=[
-                    {"input_path": "in_flight"},
-                    {"input_path": "fast_fail"},
-                    {"input_path": "queued_1"},
-                    {"input_path": "queued_2"},
-                ]
-            )
-        # Queued items were cancelled and never started
+        with patch("geoai.pipeline.ThreadPoolExecutor", ControlledExecutor):
+            with self.assertRaises(RuntimeError):
+                pipe.run(
+                    items=[
+                        {"input_path": "in_flight"},
+                        {"input_path": "fast_fail"},
+                        {"input_path": "queued_1"},
+                        {"input_path": "queued_2"},
+                    ]
+                )
+        # Queued items were cancelled deterministically and never started
+        self.assertTrue(submitted_futures["queued_1"].cancelled())
+        self.assertTrue(submitted_futures["queued_2"].cancelled())
         self.assertNotIn("queued_1", started_items)
         self.assertNotIn("queued_2", started_items)
+        self.assertEqual(shutdown_calls, [(True, True)])
         # In-flight worker completed before teardown executed
         self.assertEqual(events, ["in_flight_end", "teardown"])
 

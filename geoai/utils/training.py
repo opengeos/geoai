@@ -22,8 +22,7 @@ import torch
 from PIL import Image
 from rasterio import features
 from rasterio.windows import Window
-from shapely.affinity import rotate
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 from ..progress import tqdm
 
 logger = logging.getLogger(__name__)
@@ -99,6 +98,10 @@ def _compute_feature_pixel_bbox(
         rad = math.radians(float(rotation_angle))
         cos_a = math.cos(rad)
         sin_a = math.sin(rad)
+        if abs(cos_a) < 1e-12:
+            cos_a = 0.0
+        if abs(sin_a) < 1e-12:
+            sin_a = 0.0
         cx = tile_size_x / 2.0
         cy = tile_size_y / 2.0
 
@@ -116,10 +119,11 @@ def _compute_feature_pixel_bbox(
         if rot_geom.is_empty:
             return None
         xmin_f, ymin_f, xmax_f, ymax_f = rot_geom.bounds
-        xmin = max(0, min(tile_size_x, int(round(xmin_f))))
-        ymin = max(0, min(tile_size_y, int(round(ymin_f))))
-        xmax = max(0, min(tile_size_x, int(round(xmax_f))))
-        ymax = max(0, min(tile_size_y, int(round(ymax_f))))
+        eps = 1e-9
+        xmin = max(0, min(tile_size_x, math.floor(xmin_f + eps)))
+        ymin = max(0, min(tile_size_y, math.floor(ymin_f + eps)))
+        xmax = max(0, min(tile_size_x, math.ceil(xmax_f - eps)))
+        ymax = max(0, min(tile_size_y, math.ceil(ymax_f - eps)))
 
     if xmax - xmin < 1 or ymax - ymin < 1:
         return None
@@ -3497,12 +3501,33 @@ def export_training_data(
                 )  # Add height (note: transform[4] is typically negative)
 
                 unrotated_window_bounds = box(minx, miny, maxx, maxy)
+                export_transform = window_transform
+                export_bounds_geom = unrotated_window_bounds
                 window_bounds = unrotated_window_bounds
 
-                # Apply rotation if specified
+                # Apply rotation if specified: export_transform maps rotated
+                # output pixels back to source world coordinates, and only
+                # features inside both the read window and the inverse-rotated
+                # output footprint remain visible after rotation.
                 if rotation_angle != 0:
-                    window_bounds = rotate(
-                        window_bounds, rotation_angle, origin="center"
+                    cx = tile_size_x / 2.0
+                    cy = tile_size_y / 2.0
+                    export_transform = (
+                        window_transform
+                        * rasterio.transform.Affine.translation(cx, cy)
+                        * rasterio.transform.Affine.rotation(float(rotation_angle))
+                        * rasterio.transform.Affine.translation(-cx, -cy)
+                    )
+                    export_bounds_geom = Polygon(
+                        [
+                            export_transform * (0, 0),
+                            export_transform * (tile_size_x, 0),
+                            export_transform * (tile_size_x, tile_size_y),
+                            export_transform * (0, tile_size_y),
+                        ]
+                    )
+                    window_bounds = unrotated_window_bounds.intersection(
+                        export_bounds_geom
                     )
 
                 # Find features that intersect with window
@@ -3626,8 +3651,9 @@ def export_training_data(
                         # Map class value through class_to_id for consistent IDs
                         class_id = class_to_id[class_val]
 
-                        # Get the geometry in pixel coordinates
-                        geom = feature.geometry.intersection(window_bounds)
+                        # Get the geometry in pixel coordinates (clip to the
+                        # unrotated read window so boundary pixels rotate cleanly)
+                        geom = feature.geometry.intersection(unrotated_window_bounds)
                         if not geom.is_empty:
                             try:
                                 # Rasterize the feature
@@ -3688,17 +3714,65 @@ def export_training_data(
                             np.float64,
                         )
                         work_dtype = np.float64 if needs_f64 else np.float32
-                        geo_tensor = torch.from_numpy(geotiff_data.astype(work_dtype))
-                        geo_aug = rotate_fn(
-                            geo_tensor, angle, interpolation=interp_bilinear
-                        ).numpy()
-                        if np.issubdtype(geotiff_dtype, np.integer):
-                            info = np.iinfo(geotiff_dtype)
-                            geotiff_data = np.clip(
-                                np.rint(geo_aug), info.min, info.max
-                            ).astype(geotiff_dtype)
+                        nodata_val = src.nodata
+                        nodata_is_nan = (
+                            nodata_val is not None
+                            and isinstance(nodata_val, (float, np.floating))
+                            and np.isnan(nodata_val)
+                        )
+                        geo_work = geotiff_data.astype(work_dtype)
+                        if nodata_val is not None:
+                            valid_mask = np.isfinite(geo_work)
+                            if not nodata_is_nan:
+                                valid_mask &= geotiff_data != nodata_val
+                            geo_masked = np.where(valid_mask, geo_work, 0.0)
+                            geo_aug = rotate_fn(
+                                torch.from_numpy(geo_masked),
+                                angle,
+                                interpolation=interp_bilinear,
+                            ).numpy()
+                            weight_aug = rotate_fn(
+                                torch.from_numpy(valid_mask.astype(work_dtype)),
+                                angle,
+                                interpolation=interp_bilinear,
+                            ).numpy()
+                            valid_rot = weight_aug > 0.5
+                            geo_norm = np.divide(
+                                geo_aug,
+                                weight_aug,
+                                out=np.zeros_like(geo_aug),
+                                where=valid_rot,
+                            )
+                            if np.issubdtype(geotiff_dtype, np.integer):
+                                info = np.iinfo(geotiff_dtype)
+                                geotiff_data = np.clip(
+                                    np.rint(geo_norm), info.min, info.max
+                                ).astype(geotiff_dtype)
+                                if (
+                                    not nodata_is_nan
+                                    and np.isfinite(nodata_val)
+                                    and info.min <= nodata_val <= info.max
+                                ):
+                                    geotiff_data[~valid_rot] = geotiff_dtype.type(
+                                        int(nodata_val)
+                                    )
+                            else:
+                                geotiff_data = geo_norm.astype(geotiff_dtype)
+                                geotiff_data[~valid_rot] = geotiff_dtype.type(
+                                    nodata_val
+                                )
                         else:
-                            geotiff_data = geo_aug.astype(geotiff_dtype)
+                            geo_tensor = torch.from_numpy(geo_work)
+                            geo_aug = rotate_fn(
+                                geo_tensor, angle, interpolation=interp_bilinear
+                            ).numpy()
+                            if np.issubdtype(geotiff_dtype, np.integer):
+                                info = np.iinfo(geotiff_dtype)
+                                geotiff_data = np.clip(
+                                    np.rint(geo_aug), info.min, info.max
+                                ).astype(geotiff_dtype)
+                            else:
+                                geotiff_data = geo_aug.astype(geotiff_dtype)
 
                         label_tensor = torch.from_numpy(label_mask).unsqueeze(0)
                         label_mask = (
@@ -3730,7 +3804,7 @@ def export_training_data(
                             "width": tile_size_x,
                             "count": geotiff_data.shape[0],
                             "dtype": geotiff_data.dtype,
-                            "transform": window_transform,
+                            "transform": export_transform,
                         }
                     )
 
@@ -3785,7 +3859,7 @@ def export_training_data(
                     "count": 1,
                     "dtype": "uint8",
                     "crs": src.crs,
-                    "transform": window_transform,
+                    "transform": export_transform,
                 }
 
                 # Save label GeoTIFF
@@ -3852,17 +3926,18 @@ def export_training_data(
                     geo = ET.SubElement(root, "georeference")
                     ET.SubElement(geo, "crs").text = str(src.crs)
                     ET.SubElement(geo, "transform").text = str(
-                        window_transform
+                        export_transform
                     ).replace("\n", "")
+                    exp_minx, exp_miny, exp_maxx, exp_maxy = (
+                        export_bounds_geom.bounds
+                        if rotation_angle != 0
+                        else (minx, miny, maxx, maxy)
+                    )
                     ET.SubElement(geo, "bounds").text = (
-                        f"{minx}, {miny}, {maxx}, {maxy}"
+                        f"{exp_minx}, {exp_miny}, {exp_maxx}, {exp_maxy}"
                     )
 
-                    clip_bounds = (
-                        unrotated_window_bounds.intersection(window_bounds)
-                        if rotation_angle != 0
-                        else window_bounds
-                    )
+                    clip_bounds = window_bounds
                     for _, feature in window_features.iterrows():
                         pixel_bbox = _compute_feature_pixel_bbox(
                             feature.geometry,
@@ -3910,16 +3985,12 @@ def export_training_data(
                             "width": tile_size_x,
                             "height": tile_size_y,
                             "crs": str(src.crs),
-                            "transform": str(window_transform),
+                            "transform": str(export_transform),
                         }
                     )
 
                     # Add annotations for each feature
-                    clip_bounds = (
-                        unrotated_window_bounds.intersection(window_bounds)
-                        if rotation_angle != 0
-                        else window_bounds
-                    )
+                    clip_bounds = window_bounds
                     for _, feature in window_features.iterrows():
                         pixel_bbox = _compute_feature_pixel_bbox(
                             feature.geometry,

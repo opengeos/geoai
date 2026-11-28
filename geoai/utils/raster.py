@@ -1278,18 +1278,26 @@ def masks_to_vector(
         logger.info("Mask dimensions: %s", mask_data.shape)
         logger.info("Mask value range: %s to %s", mask_data.min(), mask_data.max())
 
+        # Build validity mask excluding rasterio dataset mask, nodata, and non-finite pixels
+        valid_mask = (src.read_masks(1) > 0) & np.isfinite(mask_data)
+        if src.nodata is not None and not (
+            isinstance(src.nodata, (float, np.floating)) and np.isnan(src.nodata)
+        ):
+            valid_mask &= mask_data != src.nodata
+
         # Prepare for connected component analysis
-        # Detect mask value scale so [0, 1] masks compare directly to mask_threshold
-        # and [0, 255] masks scale thresholds in [0, 1] by 255.
-        finite_vals = mask_data[np.isfinite(mask_data)]
-        mask_max = float(finite_vals.max()) if finite_vals.size > 0 else 0.0
+        # Detect mask value scale from valid pixels so [0, 1] masks compare
+        # directly to mask_threshold and [0, 255] masks scale thresholds in
+        # [0, 1] by 255.
+        valid_vals = mask_data[valid_mask]
+        mask_max = float(valid_vals.max()) if valid_vals.size > 0 else 0.0
         if mask_max <= 1.0:
             effective_threshold = mask_threshold
         elif mask_threshold <= 1.0:
             effective_threshold = mask_threshold * 255
         else:
             effective_threshold = mask_threshold
-        binary_mask = (mask_data > effective_threshold).astype(np.uint8)
+        binary_mask = (valid_mask & (mask_data > effective_threshold)).astype(np.uint8)
 
         # Apply morphological operations for better results (optional)
         kernel = np.ones((3, 3), np.uint8)

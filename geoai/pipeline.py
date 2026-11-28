@@ -453,6 +453,9 @@ class SemanticSegmentationStep(PipelineStep):
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
+        # Hold the lock during lazy model loading and inference on the shared
+        # PyTorch model so concurrent workers do not race on shared model or
+        # device state; run the non-cached fallback outside the lock.
         with self._lock:
             if self._model is None and self._has_local_model_files():
                 self._load_cached_model()
@@ -489,27 +492,31 @@ class SemanticSegmentationStep(PipelineStep):
                         quiet=True,
                         **self._norm_kwargs,
                     )
+                used_cached_model = True
             else:
-                kwargs: Dict[str, Any] = {}
-                if self.device is not None:
-                    import torch
+                used_cached_model = False
 
-                    kwargs["device"] = torch.device(self.device)
+        if not used_cached_model:
+            kwargs: Dict[str, Any] = {}
+            if self.device is not None:
+                import torch
 
-                semantic_segmentation(
-                    input_path=input_path,
-                    output_path=output_path,
-                    model_path=self.model_path,
-                    architecture=self.architecture,
-                    encoder_name=self.encoder_name,
-                    num_channels=self.num_channels,
-                    num_classes=self.num_classes,
-                    window_size=self.window_size,
-                    overlap=self.overlap,
-                    batch_size=self.batch_size,
-                    quiet=True,
-                    **kwargs,
-                )
+                kwargs["device"] = torch.device(self.device)
+
+            semantic_segmentation(
+                input_path=input_path,
+                output_path=output_path,
+                model_path=self.model_path,
+                architecture=self.architecture,
+                encoder_name=self.encoder_name,
+                num_channels=self.num_channels,
+                num_classes=self.num_classes,
+                window_size=self.window_size,
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                quiet=True,
+                **kwargs,
+            )
 
         item["output_path"] = output_path
         return item
