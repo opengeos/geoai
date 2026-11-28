@@ -208,14 +208,46 @@ def download_file(
                 )
                 if single_top_dir:
                     os.makedirs(staged_target, exist_ok=True)
-                if not os.path.lexists(extract_dir):
-                    os.replace(staged_target, extract_dir)
-                elif os.path.isdir(extract_dir) and not os.path.islink(extract_dir):
-                    # Merge staged archive members without deleting unrelated files
-                    shutil.copytree(staged_target, extract_dir, dirs_exist_ok=True)
-                else:
+                if os.path.lexists(extract_dir) and (
+                    os.path.islink(extract_dir) or not os.path.isdir(extract_dir)
+                ):
                     os.remove(extract_dir)
-                    os.replace(staged_target, extract_dir)
+                os.makedirs(extract_dir, exist_ok=True)
+                # Validate file/directory conflicts before moving staged entries,
+                # preserving destination directory permissions and unrelated files.
+                for root, dirs, files in os.walk(staged_target):
+                    rel_root = os.path.relpath(root, staged_target)
+                    dst_root = (
+                        extract_dir
+                        if rel_root == "."
+                        else os.path.join(extract_dir, rel_root)
+                    )
+                    for d in dirs:
+                        dst_d = os.path.join(dst_root, d)
+                        if os.path.lexists(dst_d) and not os.path.isdir(dst_d):
+                            raise FileExistsError(
+                                f"Cannot extract directory over existing file: {dst_d}"
+                            )
+                    for fname in files:
+                        dst_f = os.path.join(dst_root, fname)
+                        if os.path.isdir(dst_f) and not os.path.islink(dst_f):
+                            raise IsADirectoryError(
+                                f"Cannot extract file over existing directory: {dst_f}"
+                            )
+                for root, dirs, files in os.walk(staged_target):
+                    rel_root = os.path.relpath(root, staged_target)
+                    dst_root = (
+                        extract_dir
+                        if rel_root == "."
+                        else os.path.join(extract_dir, rel_root)
+                    )
+                    os.makedirs(dst_root, exist_ok=True)
+                    for d in dirs:
+                        os.makedirs(os.path.join(dst_root, d), exist_ok=True)
+                    for fname in files:
+                        shutil.move(
+                            os.path.join(root, fname), os.path.join(dst_root, fname)
+                        )
             finally:
                 if os.path.exists(stage_dir):
                     shutil.rmtree(stage_dir, ignore_errors=True)

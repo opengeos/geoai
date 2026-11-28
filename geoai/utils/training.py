@@ -3677,6 +3677,9 @@ def export_training_data(
                                     pbar.write(f"Error rasterizing feature {idx}: {e}")
                                 stats["errors"] += 1
 
+                export_valid_mask = None
+                export_nodata_override = None
+
                 # Apply joint deterministic rotation to image_data, geotiff_data,
                 # and label_mask using the exact same angle.
                 if rotate_fn is not None:
@@ -3768,13 +3771,23 @@ def export_training_data(
                                 if nodata_val is not None
                                 else nodata2_is_nan
                             )
+                            distinct_src_nodata = src2 is not None and (
+                                nodata_val != nodata_val2
+                                and not (nodata_is_nan and nodata2_is_nan)
+                            )
+                            if distinct_src_nodata:
+                                export_valid_mask = np.all(valid_rot, axis=0)
+                                export_nodata_override = None
+                            elif nodata_val is None and nodata_val2 is not None:
+                                export_nodata_override = nodata_val2
                             if np.issubdtype(geotiff_dtype, np.integer):
                                 info = np.iinfo(geotiff_dtype)
                                 geotiff_data = np.clip(
                                     np.rint(geo_norm), info.min, info.max
                                 ).astype(geotiff_dtype)
                                 if (
-                                    fill_nodata is not None
+                                    not distinct_src_nodata
+                                    and fill_nodata is not None
                                     and not fill_is_nan
                                     and np.isfinite(fill_nodata)
                                     and info.min <= fill_nodata <= info.max
@@ -3784,9 +3797,10 @@ def export_training_data(
                                     )
                             else:
                                 geotiff_data = geo_norm.astype(geotiff_dtype)
-                                geotiff_data[~valid_rot] = geotiff_dtype.type(
-                                    np.nan if fill_is_nan else fill_nodata
-                                )
+                                if not distinct_src_nodata:
+                                    geotiff_data[~valid_rot] = geotiff_dtype.type(
+                                        np.nan if fill_is_nan else fill_nodata
+                                    )
                         else:
                             geo_tensor = torch.from_numpy(geo_work)
                             geo_aug = rotate_fn(
@@ -3833,11 +3847,19 @@ def export_training_data(
                             "transform": export_transform,
                         }
                     )
+                    if export_valid_mask is not None:
+                        profile["nodata"] = None
+                    elif export_nodata_override is not None:
+                        profile["nodata"] = export_nodata_override
 
                     # Save the GeoTIFF with transformed image data
                     try:
                         with rasterio.open(image_path, "w", **profile) as dst:
                             dst.write(geotiff_data)
+                            if export_valid_mask is not None:
+                                dst.write_mask(
+                                    (export_valid_mask.astype(np.uint8) * 255)
+                                )
                         stats["total_tiles"] += 1
                     except Exception as e:
                         if not quiet:
