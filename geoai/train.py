@@ -1288,6 +1288,32 @@ def _detection_optimizer_step(
     optimizer.zero_grad(set_to_none=True)
 
 
+def _atomic_torch_save(payload: Any, path: str) -> None:
+    """Atomically save a PyTorch checkpoint via a unique temp file and os.replace."""
+    import tempfile
+
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent or ".",
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, abs_path)
+        tmp_path = ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def train_one_epoch(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -1323,7 +1349,10 @@ def train_one_epoch(
     model.train()
     total_loss = 0.0
     num_batches = 0
-    total_steps = len(data_loader)
+    try:
+        total_steps: Optional[int] = len(data_loader)
+    except TypeError:
+        total_steps = None
 
     start_time = time.time()
     optimizer.zero_grad(set_to_none=True)
@@ -1355,7 +1384,7 @@ def train_one_epoch(
             scaled_loss.backward()
 
         accum_count += 1
-        is_last = (i + 1) == total_steps
+        is_last = total_steps is not None and (i + 1) == total_steps
         if accum_count >= grad_accum_steps or is_last:
             _detection_optimizer_step(
                 model, optimizer, scaler, grad_accum_steps, accum_count
@@ -1370,24 +1399,35 @@ def train_one_epoch(
         if i % print_freq == 0:
             elapsed_time = time.time() - start_time
             if verbose:
+                batch_label = (
+                    f"{i + 1}/{total_steps}" if total_steps is not None else f"{i + 1}"
+                )
                 logger.info(
-                    f"Epoch: {epoch + 1}, Batch: {i + 1}/{total_steps}, Loss: {losses.item():.4f}, Time: {elapsed_time:.2f}s"
+                    f"Epoch: {epoch + 1}, Batch: {batch_label}, Loss: {losses.item():.4f}, Time: {elapsed_time:.2f}s"
                 )
             start_time = time.time()
 
     # Flush any remaining accumulated gradients if the last batch was skipped
+    # or if data_loader does not implement __len__ (e.g., IterableDataset)
     if accum_count > 0:
         _detection_optimizer_step(
             model, optimizer, scaler, grad_accum_steps, accum_count
         )
 
     if skipped_batches > 0:
-        logger.warning(
-            "Epoch %d skipped %d/%d batches due to non-finite loss.",
-            epoch + 1,
-            skipped_batches,
-            total_steps,
-        )
+        if total_steps is not None:
+            logger.warning(
+                "Epoch %d skipped %d/%d batches due to non-finite loss.",
+                epoch + 1,
+                skipped_batches,
+                total_steps,
+            )
+        else:
+            logger.warning(
+                "Epoch %d skipped %d batches due to non-finite loss.",
+                epoch + 1,
+                skipped_batches,
+            )
 
     # Calculate average loss (only over non-skipped batches)
     avg_loss = total_loss / max(num_batches, 1)
@@ -2077,8 +2117,8 @@ def train_MaskRCNN_model(
             ):
                 should_stop = True
 
-        # Save resumable checkpoint after updating best_iou (and before any break)
-        torch.save(
+        # Save resumable checkpoint atomically after updating best_iou (and before any break)
+        _atomic_torch_save(
             {
                 "epoch": epoch,
                 "model_state_dict": model_to_save.state_dict(),
@@ -5455,7 +5495,9 @@ def train_segmentation_model(
             "val_precisions": val_precisions,
             "val_recalls": val_recalls,
         }
-        torch.save(resume_payload, os.path.join(output_dir, "last_checkpoint.pth"))
+        _atomic_torch_save(
+            resume_payload, os.path.join(output_dir, "last_checkpoint.pth")
+        )
 
         # Save checkpoint every 10 epochs (if not save_best_only)
         if not save_best_only and ((epoch + 1) % 10 == 0 or epoch == num_epochs - 1):

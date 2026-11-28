@@ -153,6 +153,7 @@ class TestStreamingTiledInference:
                 super().__init__()
                 self.conv = nn.Conv2d(3, 3, kernel_size=3, padding=1)
                 self.calls = 0
+                self.autocast_states: list[bool] = []
                 with torch.no_grad():
                     w = torch.zeros_like(self.conv.weight)
                     w[0, :, 0, 0] = 1.5
@@ -166,6 +167,7 @@ class TestStreamingTiledInference:
 
             def forward(self, x):
                 self.calls += 1
+                self.autocast_states.append(bool(torch.is_autocast_enabled("cpu")))
                 return self.conv(x)
 
         # Build independent reference for 4x rotations and 8x D4 dihedral views
@@ -217,6 +219,7 @@ class TestStreamingTiledInference:
             verbose=False,
         )
         assert model_4x.calls == 4
+        assert model_4x.autocast_states == [False] * 4
         ref_4x = _ref_tta(_OrientedClassifier(), img, 4)
 
         model_8x = _OrientedClassifier()
@@ -234,6 +237,7 @@ class TestStreamingTiledInference:
             verbose=False,
         )
         assert model_8x.calls == 8
+        assert model_8x.autocast_states == [False] * 8
         ref_8x = _ref_tta(_OrientedClassifier(), img, 8)
 
         # Verify 4x and 8x outputs match independent restored-and-averaged references
@@ -244,9 +248,10 @@ class TestStreamingTiledInference:
             np.testing.assert_allclose(p8, ref_8x, atol=1e-5)
             assert not np.allclose(p4, p8, atol=1e-4)
 
-        # Verify CPU AMP autocast path runs cleanly and preserves valid probabilities
+        # Verify CPU AMP autocast path actually enables autocast and preserves valid probabilities
+        model_amp = _OrientedClassifier()
         stream_predict_geotiff(
-            model=_OrientedClassifier(),
+            model=model_amp,
             input_raster=in_tif,
             output_raster=out_amp,
             tile_size=32,
@@ -258,6 +263,8 @@ class TestStreamingTiledInference:
             device="cpu",
             verbose=False,
         )
+        assert model_amp.calls == 4
+        assert model_amp.autocast_states == [True] * 4
         with rasterio.open(out_amp) as src_amp:
             probs_amp = src_amp.read()
             assert probs_amp.shape == (3, 32, 32)
@@ -1982,14 +1989,7 @@ class TestReviewRegressions:
         with pytest.raises(RuntimeError, match="boom"):
             p_fail.predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
         np.savez(f"{ckpt_c}.carry.npz", wrong_key=np.array([1]))
-        TiledRasterPredictor(
-            model=m_lin,
-            tile_size=32,
-            overlap=8,
-            num_classes=2,
-            device="cpu",
-            verbose=False,
-        ).predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
+        p_fail.predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
         with rasterio.open(clean_c) as sc, rasterio.open(res_c) as sr:
             np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
 
@@ -2234,16 +2234,17 @@ class TestReviewRegressions:
                     raise RuntimeError("stop1")
                 return self.inner(x)
 
+        p_ov = TiledRasterPredictor(
+            model=CrashStrip1(m_lin),
+            tile_size=32,
+            overlap=8,
+            batch_size=1,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        )
         with pytest.raises(RuntimeError, match="stop1"):
-            TiledRasterPredictor(
-                model=CrashStrip1(m_lin),
-                tile_size=32,
-                overlap=8,
-                batch_size=1,
-                num_classes=2,
-                device="cpu",
-                verbose=False,
-            ).predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
+            p_ov.predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
         np.savez(
             f"{ov_ckpt}.carry.npz",
             buf_row0=np.array(24, dtype=np.int64),
@@ -2252,14 +2253,7 @@ class TestReviewRegressions:
             weight_sum=np.zeros((1, 0, 32), dtype=np.float32),
             nodata_buf=np.zeros((0, 32), dtype=bool),
         )
-        TiledRasterPredictor(
-            model=m_lin,
-            tile_size=32,
-            overlap=8,
-            num_classes=2,
-            device="cpu",
-            verbose=False,
-        ).predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
+        p_ov.predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
         with rasterio.open(ov_clean) as sc, rasterio.open(ov_res) as sr:
             np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
 
@@ -2267,8 +2261,8 @@ class TestReviewRegressions:
         class DictDetModel(nn.Module):
             def forward(self, x):
                 return {
-                    "pred_boxes": torch.zeros((x.shape[0], 10, 4)),
-                    "logits": torch.zeros((x.shape[0], 10, 3)),
+                    "pred_boxes": torch.full((x.shape[0], 10, 4), 2.5),
+                    "logits": torch.full((x.shape[0], 10, 3), 1.25),
                 }
 
         fake_onnx = MagicMock()
@@ -2279,16 +2273,51 @@ class TestReviewRegressions:
         fake_sess.get_inputs.return_value = [fake_in]
         fake_ort.InferenceSession.return_value = fake_sess
 
+        exported_orders: list[tuple[tuple[int, ...], float, tuple[int, ...], float]] = (
+            []
+        )
+
+        def _fake_export_det(wrapped_m, dummy_in, out_p, **kw):
+            out_tuple = wrapped_m(dummy_in)
+            assert isinstance(out_tuple, tuple) and len(out_tuple) == 2
+            exported_orders.append(
+                (
+                    tuple(out_tuple[0].shape),
+                    float(out_tuple[0].mean().item()),
+                    tuple(out_tuple[1].shape),
+                    float(out_tuple[1].mean().item()),
+                )
+            )
+            Path(out_p).write_bytes(b"det")
+
+        # Finite control: verifies exported tuple order (logits, pred_boxes) and parity_ok=True
         fake_sess.run.return_value = [
-            np.zeros((1, 10, 3), dtype=np.float32),
+            np.full((1, 10, 3), 1.25, dtype=np.float32),
+            np.full((1, 10, 4), 2.5, dtype=np.float32),
+        ]
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch("torch.onnx.export", side_effect=_fake_export_det),
+        ):
+            rep_det_ok = geoai_onnx.export_pytorch_to_onnx(
+                DictDetModel(),
+                str(tmp_path / "dict_det_ok.onnx"),
+                input_shape=(1, 3, 16, 16),
+                task="object-detection",
+                has_background_class=True,
+                verify_parity=True,
+            )
+        assert rep_det_ok["parity_ok"] is True
+        assert exported_orders[-1] == ((1, 10, 3), 1.25, (1, 10, 4), 2.5)
+
+        # NaN in 2nd output (pred_boxes) must fail parity
+        fake_sess.run.return_value = [
+            np.full((1, 10, 3), 1.25, dtype=np.float32),
             np.full((1, 10, 4), np.nan, dtype=np.float32),
         ]
         with (
             patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
-            patch(
-                "torch.onnx.export",
-                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"det"),
-            ),
+            patch("torch.onnx.export", side_effect=_fake_export_det),
         ):
             rep_det = geoai_onnx.export_pytorch_to_onnx(
                 DictDetModel(),
@@ -2456,3 +2485,364 @@ class TestReviewRegressions:
             grad_accum_steps=2,
         )
         np.testing.assert_allclose(m_skip.w.detach().numpy(), [0.9], atol=1e-6)
+
+    def test_round4_review_regressions(self, tmp_path: Path):
+        """Regression tests covering Round-4 review fixes across inference, ONNX, and training."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        import geoai.onnx as geoai_onnx
+        from geoai.inference import (
+            TiledRasterPredictor,
+            rank_uncertain_tiles,
+            stream_predict_geotiff,
+        )
+        from geoai.timm_segment import timm_semantic_segmentation
+        from geoai.train import _atomic_torch_save, train_one_epoch
+
+        # 1. Binary TTA +inf logit must become NaN and map to uncertainty_nodata
+        class _PosInfBinaryModel(nn.Module):
+            def forward(self, x):
+                out = torch.zeros((x.shape[0], 1, x.shape[2], x.shape[3]))
+                out[:, :, 0, 0] = float("inf")
+                return out
+
+        in_inf = _write_geotiff(
+            tmp_path / "inf_in.tif", np.ones((3, 16, 16), dtype=np.float32)
+        )
+        out_inf = str(tmp_path / "inf_out.tif")
+        unc_inf = str(tmp_path / "inf_unc.tif")
+        stream_predict_geotiff(
+            model=_PosInfBinaryModel(),
+            input_raster=in_inf,
+            output_raster=out_inf,
+            uncertainty_path=unc_inf,
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="binary",
+            tta=4,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(unc_inf) as su:
+            u = su.read(1)
+            assert u[0, 0] == pytest.approx(-9999.0)
+            assert u[8, 8] == pytest.approx(np.log(2.0), abs=1e-4)
+
+        # 2. Overlapping large finite float32 predictions do not overflow in float64 buffer
+        class _HugeFiniteModel(nn.Module):
+            def forward(self, x):
+                return torch.full(
+                    (x.shape[0], 1, x.shape[2], x.shape[3]), 2e38, dtype=torch.float32
+                )
+
+        in_huge = _write_geotiff(
+            tmp_path / "huge_in.tif", np.ones((3, 32, 32), dtype=np.float32)
+        )
+        out_huge = str(tmp_path / "huge_out.tif")
+        stream_predict_geotiff(
+            model=_HugeFiniteModel(),
+            input_raster=in_huge,
+            output_raster=out_huge,
+            tile_size=24,
+            overlap=8,
+            num_classes=1,
+            task="regression",
+            blend_mode="none",
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(out_huge) as sh:
+            arr_h = sh.read(1)
+            assert np.all(np.isfinite(arr_h))
+            np.testing.assert_allclose(arr_h, 2e38, rtol=1e-5)
+
+        # 3. Checkpoint invalidates when model weights or preprocess closure stats change
+        fp_tif = _write_geotiff(
+            tmp_path / "fp_in.tif", np.ones((3, 48, 32), dtype=np.float32)
+        )
+        fp_out = str(tmp_path / "fp_out.tif")
+        fp_ckpt = str(tmp_path / "fp.ckpt.json")
+        m_a = _LinearConvModel(3, 1)
+        m_b = _LinearConvModel(3, 1)
+        with torch.no_grad():
+            m_b.conv.weight.add_(1.0)
+
+        def _make_scale_fn(factor: float):
+            def _fn(tile):
+                return tile.astype(np.float32) * factor
+
+            return _fn
+
+        TiledRasterPredictor(
+            model=m_a,
+            tile_size=32,
+            overlap=0,
+            num_classes=1,
+            preprocess_fn=_make_scale_fn(1.0),
+            device="cpu",
+            verbose=False,
+        ).predict(fp_tif, fp_out, checkpoint_path=fp_ckpt, resume=False)
+        with open(fp_ckpt, "r", encoding="utf-8") as fh:
+            ckpt_a = json.load(fh)
+        assert ckpt_a["model_fingerprint"]
+        assert ckpt_a["preprocess_fingerprint"]
+
+        # Changing weights must NOT no-op on completed checkpoint; it must recompute
+        calls_b = {"n": 0}
+
+        class _CountingWrap(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, x):
+                calls_b["n"] += 1
+                return self.inner(x)
+
+        TiledRasterPredictor(
+            model=_CountingWrap(m_b),
+            tile_size=32,
+            overlap=0,
+            num_classes=1,
+            preprocess_fn=_make_scale_fn(2.0),
+            device="cpu",
+            verbose=False,
+        ).predict(fp_tif, fp_out, checkpoint_path=fp_ckpt, resume=True)
+        assert calls_b["n"] > 0
+
+        # 4. rank_uncertain_tiles matches float32 nodata (0.1) & preserves CRS on empty result
+        nd_f32 = np.full((1, 16, 16), 0.1, dtype=np.float32)
+        nd_f32[0, :8, :8] = 0.5
+        nd_f32_tif = _write_geotiff(
+            tmp_path / "rank_f32.tif", nd_f32, nodata=0.1, crs="EPSG:4326"
+        )
+        ranked = rank_uncertain_tiles(
+            nd_f32_tif, tile_size=8, stride=8, as_geodataframe=True
+        )
+        assert len(ranked) == 1
+        assert float(ranked.iloc[0]["score"]) == pytest.approx(0.5, abs=1e-6)
+        empty_gdf = rank_uncertain_tiles(
+            nd_f32_tif, tile_size=8, stride=8, top_k=0, as_geodataframe=True
+        )
+        assert len(empty_gdf) == 0
+        assert empty_gdf.crs is not None
+
+        # 5. ONNX: percentile-before-zscore, squeezed 3D regression num_classes=1, int64 > 2**53 parity,
+        #    recursive external_data rewrite + checker, multi-band + scale + NoData in _prepare_input
+        norm_both = geoai_onnx._normalize_export_metadata_norm(
+            {"mean": [1.0], "std": [2.0], "p_low": [0.0], "p_high": [10.0]}
+        )
+        assert norm_both["method"] == "percentile"
+
+        class _Reg3DModel(nn.Module):
+            def forward(self, x):
+                return x[:, 0, :, :]
+
+        class _Int64Model(nn.Module):
+            def forward(self, x):
+                return torch.full((1, 2), (1 << 53), dtype=torch.int64)
+
+        fake_onnx = MagicMock()
+        fake_ort = MagicMock()
+        fake_sess = MagicMock()
+        fake_in = MagicMock()
+        fake_in.name = "pixel_values"
+        fake_sess.get_inputs.return_value = [fake_in]
+        fake_ort.InferenceSession.return_value = fake_sess
+        fake_sess.run.return_value = [np.zeros((1, 16, 16), dtype=np.float32)]
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"reg3d"),
+            ),
+        ):
+            rep_reg = geoai_onnx.export_pytorch_to_onnx(
+                _Reg3DModel(),
+                str(tmp_path / "reg3d.onnx"),
+                input_shape=(1, 3, 16, 16),
+                task="regression",
+                verify_parity=False,
+            )
+        reg_meta = json.loads(
+            Path(rep_reg["metadata_path"]).read_text(encoding="utf-8")
+        )
+        assert reg_meta["num_classes"] == 1
+
+        fake_sess.run.return_value = [np.full((1, 2), (1 << 53) + 1, dtype=np.int64)]
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"int64"),
+            ),
+        ):
+            rep_i64 = geoai_onnx.export_pytorch_to_onnx(
+                _Int64Model(),
+                str(tmp_path / "i64.onnx"),
+                input_shape=(1, 3, 4, 4),
+                verify_parity=True,
+                parity_atol=1e-4,
+            )
+        assert rep_i64["parity_ok"] is False
+        assert rep_i64["max_abs_diff"] == pytest.approx(1.0)
+
+        # Recursive external_data rewrite on Constant node attr.t + nested subgraph
+        ext_entry_const = SimpleNamespace(key="location", value="weights.data")
+        ext_entry_sub = SimpleNamespace(key="location", value="weights.data")
+        sub_init = SimpleNamespace(external_data=[ext_entry_sub])
+        sub_graph = SimpleNamespace(initializer=[sub_init], node=[])
+        const_attr = SimpleNamespace(
+            t=SimpleNamespace(external_data=[ext_entry_const]),
+            tensors=[],
+            g=sub_graph,
+            graphs=[],
+        )
+        fake_proto = SimpleNamespace(
+            graph=SimpleNamespace(
+                initializer=[],
+                node=[SimpleNamespace(attribute=[const_attr])],
+            )
+        )
+        fake_onnx.load.return_value = fake_proto
+        fake_onnx.checker.check_model.reset_mock()
+
+        def _export_with_ext(m, d, p, **kw):
+            Path(p).write_bytes(b"graph")
+            (Path(p).parent / "weights.data").write_bytes(b"w")
+
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch("torch.onnx.export", side_effect=_export_with_ext),
+        ):
+            geoai_onnx.export_pytorch_to_onnx(
+                _Reg3DModel(),
+                str(tmp_path / "ext_rec.onnx"),
+                input_shape=(1, 3, 8, 8),
+                verify_parity=False,
+            )
+        assert ext_entry_const.value == "ext_rec.onnx.ext_weights.data"
+        assert ext_entry_sub.value == "ext_rec.onnx.ext_weights.data"
+        assert fake_onnx.checker.check_model.call_count >= 2
+
+        # ONNXGeoModel._prepare_input: 4-band zscore+scale, 4-band without norm, GeoTIFF NoData
+        stub = object.__new__(geoai_onnx.ONNXGeoModel)
+        stub._model_height = 4
+        stub._model_width = 4
+        stub.input_shape = [1, 4, 4, 4]
+        stub.metadata = {
+            "in_channels": 4,
+            "normalization": {
+                "method": "zscore",
+                "mean": [0.1, 0.2, 0.3, 0.4],
+                "std": [0.1, 0.1, 0.1, 0.1],
+                "scale": 1.0 / 10000.0,
+            },
+        }
+        arr4 = np.full((4, 2, 2), 2000.0, dtype=np.float32)
+        arr4[:, 0, 0] = -9999.0
+        nd4 = np.zeros((4, 2, 2), dtype=bool)
+        nd4[:, 0, 0] = True
+        prep4 = stub._prepare_input(arr4, nodata_mask=nd4)
+        assert prep4.shape == (1, 4, 4, 4)
+        # Valid band 0: (2000/10000 - 0.1)/0.1 = 1.0; validity-weighted resize keeps valid pixels at 1.0
+        assert float(prep4[0, 0, -1, -1]) == pytest.approx(1.0, abs=1e-4)
+        assert float(prep4[0, 0, 0, 0]) == pytest.approx(0.0, abs=1e-4)
+
+        stub_no_norm = object.__new__(geoai_onnx.ONNXGeoModel)
+        stub_no_norm._model_height = 2
+        stub_no_norm._model_width = 2
+        stub_no_norm.input_shape = [1, 4, 2, 2]
+        stub_no_norm.metadata = {"in_channels": 4}
+        prep4_raw = stub_no_norm._prepare_input(
+            np.ones((4, 2, 2), dtype=np.float32) * 5.0
+        )
+        assert prep4_raw.shape == (1, 4, 2, 2)
+        np.testing.assert_allclose(prep4_raw, 5.0, atol=1e-6)
+
+        # 6. timm_semantic_segmentation honors per-checkpoint normalization contract
+        seg_tif = _write_geotiff(
+            tmp_path / "seg_norm.tif",
+            np.full((4, 8, 8), 2000.0, dtype=np.float32),
+        )
+        seg_ckpt = tmp_path / "seg_model.pth"
+        seen_inputs: list[np.ndarray] = []
+
+        class _CaptureSegModel(nn.Module):
+            def forward(self, x):
+                seen_inputs.append(x.detach().cpu().numpy().copy())
+                return torch.zeros((x.shape[0], 2, x.shape[2], x.shape[3]))
+
+        torch.save(_CaptureSegModel().state_dict(), seg_ckpt)
+        (tmp_path / "seg_model.pth.normalization.json").write_text(
+            json.dumps(
+                {
+                    "normalization_stats": {
+                        "method": "welford",
+                        "mean": [1000.0, 1000.0, 1000.0, 1000.0],
+                        "std": [500.0, 500.0, 500.0, 500.0],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch("timm.create_model", return_value=_CaptureSegModel()):
+            timm_semantic_segmentation(
+                input_path=seg_tif,
+                output_path=str(tmp_path / "seg_out.tif"),
+                model_path=str(seg_ckpt),
+                num_channels=4,
+                num_classes=2,
+                window_size=16,
+                overlap=0,
+                device="cpu",
+                quiet=True,
+                use_timm_model=True,
+            )
+        assert len(seen_inputs) == 1
+        # Valid 8x8 region normalized to (2000-1000)/500 = 2.0; padded region stays 0.0
+        np.testing.assert_allclose(seen_inputs[0][0, :, :8, :8], 2.0, atol=1e-5)
+        np.testing.assert_allclose(seen_inputs[0][0, :, 8:, :], 0.0, atol=1e-5)
+
+        # 7. train_one_epoch supports IterableDataset without __len__, and _atomic_torch_save preserves old file on error
+        class _NoLenLoader:
+            def __iter__(self):
+                for _ in range(3):
+                    yield (
+                        [torch.zeros(3, 4, 4)],
+                        [{"boxes": torch.zeros(0, 4)}],
+                    )
+
+        class _SimpleDet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.tensor([1.0]))
+
+            def forward(self, images, targets):
+                return {"loss": self.w.sum() * 0.1}
+
+        m_iter = _SimpleDet()
+        opt_iter = torch.optim.SGD(m_iter.parameters(), lr=1.0)
+        avg_l = train_one_epoch(
+            m_iter,
+            opt_iter,
+            _NoLenLoader(),
+            torch.device("cpu"),
+            epoch=0,
+            verbose=False,
+            grad_accum_steps=2,
+        )
+        assert np.isfinite(avg_l)
+        # 2 optimizer steps: 2 batches + 1 flushed remainder batch -> w = 1.0 - 0.1 - 0.1 = 0.8
+        np.testing.assert_allclose(m_iter.w.detach().numpy(), [0.8], atol=1e-6)
+
+        ckpt_atomic = tmp_path / "last_checkpoint.pth"
+        torch.save({"epoch": 1}, ckpt_atomic)
+        with (
+            patch("torch.save", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            _atomic_torch_save({"epoch": 2}, str(ckpt_atomic))
+        assert torch.load(ckpt_atomic, weights_only=True)["epoch"] == 1

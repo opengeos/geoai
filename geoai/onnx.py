@@ -518,12 +518,30 @@ def _load_pytorch_model_for_onnx(
                 "Install with: pip install segmentation-models-pytorch"
             ) from exc
 
+        smp_extra_kwargs: Dict[str, Any] = {}
+        for opt_key in (
+            "activation",
+            "decoder_channels",
+            "decoder_use_batchnorm",
+            "decoder_attention_type",
+            "encoder_depth",
+            "upsampling",
+            "aux_params",
+        ):
+            if opt_key in kwargs:
+                smp_extra_kwargs[opt_key] = kwargs[opt_key]
+            elif opt_key in checkpoint and checkpoint[opt_key] is not None:
+                smp_extra_kwargs[opt_key] = checkpoint[opt_key]
+            elif opt_key in hparams and hparams[opt_key] is not None:
+                smp_extra_kwargs[opt_key] = hparams[opt_key]
+
         model = smp.create_model(
             arch=arch,
             encoder_name=enc or "resnet34",
             encoder_weights=None,
             in_channels=resolved_in_ch,
             classes=resolved_num_cls,
+            **smp_extra_kwargs,
         )
         if task_norm == "regression" and resolved_num_cls == 1:
             wrap_regression_squeeze = True
@@ -612,10 +630,10 @@ def _normalize_export_metadata_norm(
     method = norm.get("method", norm.get("mode"))
     if method is not None:
         out["method"] = str(method)
-    elif "mean" in out and "std" in out:
-        out["method"] = "zscore"
     elif "p_low" in out and "p_high" in out:
         out["method"] = "percentile"
+    elif "mean" in out and "std" in out:
+        out["method"] = "zscore"
     elif "mins" in out and "maxs" in out:
         out["method"] = "minmax"
     return out
@@ -834,7 +852,9 @@ def export_pytorch_to_onnx(
         resolved_num_classes = num_classes
         if resolved_num_classes is None:
             first_out = pt_outputs[0]
-            if first_out.ndim >= 2:
+            if task_norm == "regression" and first_out.ndim == 3:
+                resolved_num_classes = 1
+            elif first_out.ndim >= 2:
                 resolved_num_classes = int(first_out.shape[1])
             else:
                 resolved_num_classes = int(inferred.get("num_classes", 1))
@@ -1038,6 +1058,28 @@ def export_pytorch_to_onnx(
                             diffs.append(0.0 if matched else float("inf"))
                             if not matched:
                                 parity_failed_nonfinite = True
+                        elif np.issubdtype(pt_arr.dtype, np.integer) and np.issubdtype(
+                            ort_arr.dtype, np.integer
+                        ):
+                            if pt_arr.dtype.kind == ort_arr.dtype.kind:
+                                if np.array_equal(pt_arr, ort_arr):
+                                    diffs.append(0.0)
+                                else:
+                                    hi = np.maximum(pt_arr, ort_arr).astype(np.uint64)
+                                    lo = np.minimum(pt_arr, ort_arr).astype(np.uint64)
+                                    diffs.append(float(int(np.max(hi - lo))))
+                            else:
+                                max_int_diff = max(
+                                    (
+                                        abs(int(a) - int(b))
+                                        for a, b in zip(
+                                            pt_arr.ravel().tolist(),
+                                            ort_arr.ravel().tolist(),
+                                        )
+                                    ),
+                                    default=0,
+                                )
+                                diffs.append(float(max_int_diff))
                         else:
                             pt_f = pt_arr.astype(np.float64, copy=False)
                             ort_f = ort_arr.astype(np.float64, copy=False)
@@ -1109,14 +1151,50 @@ def export_pytorch_to_onnx(
                 )
                 ext_rename_map[name] = new_name
             proto = onnx.load(staged_onnx, load_external_data=False)
-            rewritten = False
-            for init in getattr(getattr(proto, "graph", None), "initializer", ()):
-                for entry in getattr(init, "external_data", ()):
+
+            def _rewrite_tensor_ext(tensor_proto: Any) -> bool:
+                changed = False
+                for entry in getattr(tensor_proto, "external_data", ()):
                     if entry.key == "location":
                         loc_base = os.path.basename(entry.value)
                         if loc_base in ext_rename_map:
                             entry.value = ext_rename_map[loc_base]
-                            rewritten = True
+                            changed = True
+                return changed
+
+            def _rewrite_graph_ext(graph_proto: Any) -> bool:
+                if graph_proto is None:
+                    return False
+                changed = False
+                for init in getattr(graph_proto, "initializer", ()):
+                    if _rewrite_tensor_ext(init):
+                        changed = True
+                for sparse_init in getattr(graph_proto, "sparse_initializer", ()):
+                    for field in ("values", "indices"):
+                        tp = getattr(sparse_init, field, None)
+                        if tp is not None and _rewrite_tensor_ext(tp):
+                            changed = True
+                for node in getattr(graph_proto, "node", ()):
+                    for attr in getattr(node, "attribute", ()):
+                        attr_t = getattr(attr, "t", None)
+                        if attr_t is not None and _rewrite_tensor_ext(attr_t):
+                            changed = True
+                        for tp in getattr(attr, "tensors", ()):
+                            if _rewrite_tensor_ext(tp):
+                                changed = True
+                        attr_g = getattr(attr, "g", None)
+                        if attr_g is not None and (
+                            getattr(attr_g, "node", ())
+                            or getattr(attr_g, "initializer", ())
+                        ):
+                            if _rewrite_graph_ext(attr_g):
+                                changed = True
+                        for sub_g in getattr(attr, "graphs", ()):
+                            if _rewrite_graph_ext(sub_g):
+                                changed = True
+                return changed
+
+            rewritten = _rewrite_graph_ext(getattr(proto, "graph", None))
             if rewritten:
                 onnx.save(proto, staged_onnx)
             for old_name, new_name in ext_rename_map.items():
@@ -1125,6 +1203,8 @@ def export_pytorch_to_onnx(
                         os.path.join(staged_dir, old_name),
                         os.path.join(staged_dir, new_name),
                     )
+            if rewritten:
+                onnx.checker.check_model(staged_onnx)
             extra_names = [ext_rename_map[n] for n in extra_names]
 
         publish_pairs: List[Tuple[str, str]] = [
@@ -1147,7 +1227,8 @@ def export_pytorch_to_onnx(
         os.makedirs(backup_dir, exist_ok=True)
         backups_moved: List[Tuple[str, str]] = []
         newly_installed: List[str] = []
-        keep_backup_dir = False
+        committed = False
+        rollback_complete = False
         try:
             for idx_p, (src_p, dst_p) in enumerate(publish_pairs):
                 had_existing = os.path.lexists(dst_p)
@@ -1158,7 +1239,8 @@ def export_pytorch_to_onnx(
                 os.replace(src_p, dst_p)
                 if not had_existing:
                     newly_installed.append(dst_p)
-        except Exception as pub_exc:
+            committed = True
+        except BaseException as pub_exc:
             rollback_errors: List[str] = []
             for dst_p in reversed(newly_installed):
                 try:
@@ -1170,7 +1252,6 @@ def export_pytorch_to_onnx(
                 try:
                     os.replace(bak_p, dst_p)
                 except OSError as rb_exc:
-                    keep_backup_dir = True
                     rollback_errors.append(
                         f"restore {dst_p} from retained backup {bak_p}: {rb_exc}"
                     )
@@ -1181,15 +1262,24 @@ def export_pytorch_to_onnx(
                     backup_dir,
                     "; ".join(rollback_errors),
                 )
-                raise RuntimeError(
-                    f"ONNX publication failed ({pub_exc}) and rollback could "
-                    f"not restore all backups (retained in {backup_dir}): "
-                    + "; ".join(rollback_errors)
-                ) from pub_exc
+                if isinstance(pub_exc, Exception):
+                    raise RuntimeError(
+                        f"ONNX publication failed ({pub_exc}) and rollback could "
+                        f"not restore all backups (retained in {backup_dir}): "
+                        + "; ".join(rollback_errors)
+                    ) from pub_exc
+                raise
+            rollback_complete = True
             raise
     finally:
         if staged_dir is not None and os.path.isdir(staged_dir):
-            if "keep_backup_dir" in locals() and keep_backup_dir:
+            retain_backups = (
+                "backups_moved" in locals()
+                and bool(backups_moved)
+                and not committed
+                and not rollback_complete
+            )
+            if retain_backups:
                 for entry in os.listdir(staged_dir):
                     if entry == ".backups":
                         continue
@@ -1368,8 +1458,36 @@ class ONNXGeoModel:
         try:
             if bands:
                 data = src.read(bands, window=window)
+                band_indices = [int(b) for b in bands]
             else:
                 data = src.read(window=window)
+                band_indices = list(range(1, data.shape[0] + 1))
+
+            nodatavals = getattr(src, "nodatavals", None)
+            src_nd_fallback = getattr(src, "nodata", None)
+            nd_mask = (
+                ~np.isfinite(data)
+                if np.issubdtype(data.dtype, np.floating)
+                else np.zeros(data.shape, dtype=bool)
+            )
+            for out_idx, b_1based in enumerate(band_indices):
+                b_nd = (
+                    nodatavals[b_1based - 1]
+                    if nodatavals is not None and 0 <= b_1based - 1 < len(nodatavals)
+                    else src_nd_fallback
+                )
+                if b_nd is None:
+                    b_nd = src_nd_fallback
+                if b_nd is not None:
+                    try:
+                        is_nan = bool(np.isnan(b_nd))
+                    except (TypeError, ValueError):
+                        is_nan = False
+                    if not is_nan:
+                        if np.issubdtype(data.dtype, np.floating):
+                            nd_mask[out_idx] |= data[out_idx] == data.dtype.type(b_nd)
+                        else:
+                            nd_mask[out_idx] |= data[out_idx] == b_nd
 
             profile = src.profile.copy()
             if window:
@@ -1394,6 +1512,8 @@ class ONNXGeoModel:
                 "height": profile["height"],
                 "count": data.shape[0],
             }
+            if bool(np.any(nd_mask)):
+                metadata["nodata_mask"] = nd_mask
         finally:
             if should_close:
                 src.close()
@@ -1453,21 +1573,25 @@ class ONNXGeoModel:
         data: np.ndarray,
         target_height: Optional[int] = None,
         target_width: Optional[int] = None,
+        nodata_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Prepare a CHW uint‑capable array for the ONNX model.
+        """Prepare a CHW array for the ONNX model.
 
-        The method converts to 3‑channel RGB, normalizes to ``[0, 1]``
-        float32, resizes to the model's expected spatial dimensions and
-        adds a batch dimension.
+        Honors declared multi-band channel counts and shared raster
+        normalization metadata (including combined ``scale`` and z-score
+        statistics, plus GeoTIFF source NoData masking). Falls back to the
+        legacy 3-channel RGB image-processor path when no multi-band or
+        raster-normalization contract is present.
 
         Args:
-            data: Image array in CHW format.
+            data: Image array in CHW (or HW) format.
             target_height: Target height.  Defaults to model metadata.
             target_width: Target width.  Defaults to model metadata.
+            nodata_mask: Optional boolean mask (CHW or HW) marking invalid
+                source pixels to zero-fill and exclude from bilinear resize.
 
         Returns:
-            Numpy array of shape ``(1, 3, H, W)`` ready for the ONNX
-            session.
+            Numpy array of shape ``(1, C, H, W)`` ready for the ONNX session.
         """
         # Lazy import to avoid QGIS opencv conflicts
         import cv2
@@ -1488,14 +1612,32 @@ class ONNXGeoModel:
         has_zscore_stats = ("mean" in norm_meta and "std" in norm_meta) or (
             "means" in norm_meta and "stds" in norm_meta
         )
+
+        expected_c_raw = meta.get("in_channels", meta.get("input_channels"))
+        if expected_c_raw is None:
+            in_shape = getattr(self, "input_shape", None)
+            if (
+                isinstance(in_shape, (list, tuple))
+                and len(in_shape) == 4
+                and isinstance(in_shape[1], int)
+                and in_shape[1] > 0
+            ):
+                expected_c_raw = in_shape[1]
+        expected_c = int(expected_c_raw) if expected_c_raw is not None else None
+
         has_raster_norm = bool(norm_meta) and (
             has_range_bounds
             or (
-                rescale_factor is None
-                and norm_method in ("welford", "zscore", "both")
-                and has_zscore_stats
+                has_zscore_stats
+                and (
+                    norm_method in ("welford", "zscore", "both")
+                    or "scale" in norm_meta
+                    or rescale_factor is None
+                    or (expected_c is not None and expected_c != 3)
+                )
             )
         )
+        is_native_multiband = expected_c is not None and expected_c != 3
 
         # CHW -> HWC
         if data.ndim == 3:
@@ -1503,36 +1645,144 @@ class ONNXGeoModel:
         else:
             img = data
 
-        if has_raster_norm:
-            from .utils.normalization import apply_normalization
-
-            expected_c = meta.get("in_channels", meta.get("input_channels"))
+        if has_raster_norm or is_native_multiband:
             if img.ndim == 2:
                 img = img[..., np.newaxis]
-            if expected_c is not None and img.shape[-1] > int(expected_c):
-                img = img[..., : int(expected_c)]
 
-            if rescale_factor is not None and float(rescale_factor) != 1.0:
-                img = img.astype(np.float64) * float(rescale_factor)
+            # Align optional source NoData mask to HWC shape matching img
+            nd_hwc: Optional[np.ndarray] = None
+            if nodata_mask is not None:
+                nd_arr = np.asarray(nodata_mask, dtype=bool)
+                if nd_arr.ndim == 3:
+                    nd_hwc = nd_arr.transpose(1, 2, 0)
+                elif nd_arr.ndim == 2:
+                    nd_hwc = np.broadcast_to(nd_arr[..., np.newaxis], img.shape).copy()
 
-            img = apply_normalization(img, norm_meta, channel_first=False)
+            if expected_c is not None:
+                if img.shape[-1] > expected_c:
+                    img = img[..., :expected_c]
+                    if nd_hwc is not None:
+                        nd_hwc = nd_hwc[..., :expected_c]
+                elif img.shape[-1] < expected_c:
+                    pad_c = expected_c - img.shape[-1]
+                    pad_zeros = np.zeros(
+                        (img.shape[0], img.shape[1], pad_c), dtype=img.dtype
+                    )
+                    img = np.concatenate([img, pad_zeros], axis=-1)
+                    if nd_hwc is None:
+                        nd_hwc = np.zeros(img.shape, dtype=bool)
+                        nd_hwc[..., -pad_c:] = True
+                    else:
+                        nd_hwc = np.concatenate(
+                            [
+                                nd_hwc,
+                                np.ones(
+                                    (img.shape[0], img.shape[1], pad_c), dtype=bool
+                                ),
+                            ],
+                            axis=-1,
+                        )
+
+            # Capture non-finite and configured/source NoData mask BEFORE scaling
+            invalid_mask = (
+                ~np.isfinite(img)
+                if np.issubdtype(img.dtype, np.floating)
+                else np.zeros(img.shape, dtype=bool)
+            )
+            if nd_hwc is not None and nd_hwc.shape == img.shape:
+                invalid_mask |= nd_hwc
+            norm_nd = norm_meta.get("nodata")
+            if norm_nd is not None:
+                try:
+                    is_nan_nd = bool(np.isnan(norm_nd))
+                except (TypeError, ValueError):
+                    is_nan_nd = False
+                if not is_nan_nd:
+                    if np.issubdtype(img.dtype, np.floating):
+                        invalid_mask |= img == img.dtype.type(norm_nd)
+                    else:
+                        invalid_mask |= img == norm_nd
+
+            has_invalid = bool(np.any(invalid_mask))
+
+            if has_raster_norm:
+                from .utils.normalization import apply_normalization
+
+                if rescale_factor is not None and float(rescale_factor) != 1.0:
+                    img_work = img.astype(np.float64) * float(rescale_factor)
+                    # Strip nodata from norm_meta when passing pre-scaled values;
+                    # raw nodata pixels are already captured in invalid_mask.
+                    norm_for_apply = {
+                        k: v for k, v in norm_meta.items() if k != "nodata"
+                    }
+                    img = apply_normalization(
+                        img_work, norm_for_apply, channel_first=False
+                    )
+                else:
+                    img = apply_normalization(img, norm_meta, channel_first=False)
+            else:
+                if rescale_factor is not None:
+                    img = (img.astype(np.float64) * float(rescale_factor)).astype(
+                        np.float32
+                    )
+                elif img.dtype == np.uint8:
+                    img = img.astype(np.float32) / 255.0
+                else:
+                    img = img.astype(np.float32, copy=True)
+
+                do_normalize = meta.get("do_normalize", True)
+                image_mean = meta.get("image_mean")
+                image_std = meta.get("image_std")
+                if do_normalize and image_mean is not None and image_std is not None:
+                    mean_arr = np.asarray(image_mean, dtype=np.float32).reshape(
+                        1, 1, -1
+                    )
+                    std_arr = np.asarray(image_std, dtype=np.float32).reshape(1, 1, -1)
+                    if (
+                        mean_arr.shape[-1] == img.shape[-1]
+                        and std_arr.shape[-1] == img.shape[-1]
+                    ):
+                        img = (img - mean_arr) / np.where(std_arr == 0, 1.0, std_arr)
+
+            if has_invalid:
+                img = img.copy()
+                img[invalid_mask] = 0.0
 
             th = target_height or self._model_height
             tw = target_width or self._model_width
             if th and tw and (img.shape[0] != th or img.shape[1] != tw):
-                if img.shape[-1] <= 4:
-                    resized = cv2.resize(img, (tw, th), interpolation=cv2.INTER_LINEAR)
-                    if resized.ndim == 2:
-                        resized = resized[..., np.newaxis]
-                    img = resized.astype(np.float32, copy=False)
-                else:
-                    bands_r = [
-                        cv2.resize(
-                            img[..., c], (tw, th), interpolation=cv2.INTER_LINEAR
+
+                def _resize_hwc(arr_hwc: np.ndarray) -> np.ndarray:
+                    if arr_hwc.shape[-1] <= 4:
+                        res = cv2.resize(
+                            arr_hwc, (tw, th), interpolation=cv2.INTER_LINEAR
                         )
-                        for c in range(img.shape[-1])
-                    ]
-                    img = np.stack(bands_r, axis=-1).astype(np.float32, copy=False)
+                        if res.ndim == 2:
+                            res = res[..., np.newaxis]
+                        return res.astype(np.float32, copy=False)
+                    return np.stack(
+                        [
+                            cv2.resize(
+                                arr_hwc[..., c],
+                                (tw, th),
+                                interpolation=cv2.INTER_LINEAR,
+                            )
+                            for c in range(arr_hwc.shape[-1])
+                        ],
+                        axis=-1,
+                    ).astype(np.float32, copy=False)
+
+                if has_invalid:
+                    valid_w = (~invalid_mask).astype(np.float32)
+                    resized_num = _resize_hwc(img)
+                    resized_w = _resize_hwc(valid_w)
+                    img = np.where(
+                        resized_w > 1e-6,
+                        resized_num / np.maximum(resized_w, 1e-6),
+                        0.0,
+                    ).astype(np.float32, copy=False)
+                else:
+                    img = _resize_hwc(img)
 
             return img.transpose(2, 0, 1)[np.newaxis, ...]
 
@@ -1720,7 +1970,10 @@ class ONNXGeoModel:
         original_h = data.shape[1] if data.ndim == 3 else data.shape[0]
         original_w = data.shape[2] if data.ndim == 3 else data.shape[1]
 
-        input_tensor = self._prepare_input(data)
+        nodata_mask = (
+            metadata.get("nodata_mask") if isinstance(metadata, dict) else None
+        )
+        input_tensor = self._prepare_input(data, nodata_mask=nodata_mask)
         outputs = self.session.run(self.output_names, {self.input_name: input_tensor})
 
         result = self._process_outputs(
@@ -1763,6 +2016,19 @@ class ONNXGeoModel:
         n_y = max(1, int(np.ceil(height / effective)))
         total = n_x * n_y
 
+        src_nodata_mask = (
+            metadata.get("nodata_mask") if isinstance(metadata, dict) else None
+        )
+
+        def _slice_tile_meta(
+            y0: int, y1: int, x0: int, x1: int
+        ) -> Optional[Dict[str, Any]]:
+            if src_nodata_mask is None:
+                return None
+            if src_nodata_mask.ndim == 3:
+                return {"nodata_mask": src_nodata_mask[:, y0:y1, x0:x1]}
+            return {"nodata_mask": src_nodata_mask[y0:y1, x0:x1]}
+
         if self.task == "object-detection":
             effective_nms_iou = (
                 float(nms_iou_threshold)
@@ -1793,7 +2059,7 @@ class ONNXGeoModel:
                         )
                         tile_res = self._predict_single(
                             tile,
-                            None,
+                            _slice_tile_meta(y_start, y_end, x_start, x_end),
                             threshold=threshold,
                             return_probabilities=False,
                             box_threshold=box_threshold,
@@ -1891,7 +2157,7 @@ class ONNXGeoModel:
                     try:
                         tile_result = self._predict_single(
                             tile,
-                            None,
+                            _slice_tile_meta(y_start, y_end, x_start, x_end),
                             threshold=threshold,
                             return_probabilities=True,
                             box_threshold=box_threshold,

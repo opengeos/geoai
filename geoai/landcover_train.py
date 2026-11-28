@@ -1402,14 +1402,19 @@ def _train_with_custom_iou(
 
         resolved_norm_stats = resolve_normalization_stats(normalization_stats)
 
-    def _publish_normalization_sidecar() -> None:
-        """Persist normalization.json only when a checkpoint is actually written."""
-        if resolved_norm_stats is not None and save_normalization:
-            from .utils.normalization import (
-                NORMALIZATION_STATS_FILENAME,
-                save_normalization_stats,
-            )
+    def _publish_normalization_sidecar(ckpt_path: str) -> None:
+        """Persist per-checkpoint contract and optional normalization.json when a checkpoint is written."""
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            save_normalization_stats,
+        )
 
+        abs_ckpt = os.path.abspath(ckpt_path)
+        save_normalization_stats(
+            {"normalization_stats": resolved_norm_stats},
+            f"{abs_ckpt}.normalization.json",
+        )
+        if resolved_norm_stats is not None and save_normalization:
             save_normalization_stats(
                 resolved_norm_stats,
                 os.path.join(output_dir, NORMALIZATION_STATS_FILENAME),
@@ -1555,12 +1560,34 @@ def _train_with_custom_iou(
 
             if self.target_size is not None:
                 target_h, target_w = self.target_size
-                image_tensor = F.interpolate(
-                    image_tensor.unsqueeze(0),
-                    size=(target_h, target_w),
-                    mode="bilinear",
-                    align_corners=False,
-                ).squeeze(0)
+                if src_nodata_mask is not None and self.norm_stats is not None:
+                    # Validity-weighted bilinear resize prevents zeroed NoData pixels
+                    # from diluting adjacent valid normalized values.
+                    valid_w = torch.from_numpy((~src_nodata_mask).astype(np.float32))
+                    resized_num = F.interpolate(
+                        image_tensor.unsqueeze(0),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                    resized_w = F.interpolate(
+                        valid_w.unsqueeze(0),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
+                    image_tensor = torch.where(
+                        resized_w > 1e-6,
+                        resized_num / resized_w.clamp_min(1e-6),
+                        torch.zeros_like(resized_num),
+                    )
+                else:
+                    image_tensor = F.interpolate(
+                        image_tensor.unsqueeze(0),
+                        size=(target_h, target_w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(0)
                 label_tensor = (
                     F.interpolate(
                         label_tensor.unsqueeze(0).unsqueeze(0).float(),
@@ -1937,11 +1964,15 @@ def _train_with_custom_iou(
         if val_iou > best_iou:
             best_iou = val_iou
             logger.info("New best model! %s", iou_display)
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
-            _publish_normalization_sidecar()
+            best_ckpt_path = os.path.join(output_dir, "best_model.pth")
+            torch.save(model.state_dict(), best_ckpt_path)
+            _publish_normalization_sidecar(best_ckpt_path)
 
         # Save checkpoint every 10 epochs if not save_best_only
         if not save_best_only and ((epoch + 1) % 10 == 0 or epoch == num_epochs - 1):
+            epoch_ckpt_path = os.path.join(
+                output_dir, f"checkpoint_epoch_{epoch+1}.pth"
+            )
             torch.save(
                 {
                     "epoch": epoch,
@@ -1958,9 +1989,9 @@ def _train_with_custom_iou(
                     "val_ious": val_ious,
                     "validation_iou_mode": validation_iou_mode,
                 },
-                os.path.join(output_dir, f"checkpoint_epoch_{epoch+1}.pth"),
+                epoch_ckpt_path,
             )
-            _publish_normalization_sidecar()
+            _publish_normalization_sidecar(epoch_ckpt_path)
 
     # Mode-agnostic display labels
     mode_labels = {

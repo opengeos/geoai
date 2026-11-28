@@ -1104,6 +1104,177 @@ def _atomic_write_npz(path: str, **arrays: np.ndarray) -> None:
                 pass
 
 
+def _stable_digest_update(hasher: Any, obj: Any, seen: set[int]) -> None:
+    """Feed a deterministic, cross-process representation of ``obj`` into ``hasher``."""
+    import functools
+
+    if obj is None:
+        hasher.update(b"None;")
+        return
+    if isinstance(obj, bool):
+        hasher.update(b"bool:1;" if obj else b"bool:0;")
+        return
+    if isinstance(obj, int):
+        hasher.update(f"int:{obj};".encode("utf-8"))
+        return
+    if isinstance(obj, float):
+        hasher.update(f"float:{repr(obj)};".encode("utf-8"))
+        return
+    if isinstance(obj, str):
+        data = obj.encode("utf-8")
+        hasher.update(f"str:{len(data)}:".encode("utf-8"))
+        hasher.update(data)
+        hasher.update(b";")
+        return
+    if isinstance(obj, (bytes, bytearray)):
+        hasher.update(f"bytes:{len(obj)}:".encode("utf-8"))
+        hasher.update(bytes(obj))
+        hasher.update(b";")
+        return
+    if isinstance(obj, np.ndarray):
+        arr = np.ascontiguousarray(obj)
+        hasher.update(f"ndarray:{arr.shape}:{arr.dtype.str}:".encode("utf-8"))
+        hasher.update(arr.tobytes())
+        hasher.update(b";")
+        return
+
+    obj_id = id(obj)
+    if obj_id in seen:
+        hasher.update(b"cycle;")
+        return
+    seen.add(obj_id)
+    try:
+        # Handle torch.Tensor without requiring an unconditional top-level torch import
+        if hasattr(obj, "detach") and hasattr(obj, "cpu") and hasattr(obj, "numpy"):
+            try:
+                t_arr = np.ascontiguousarray(obj.detach().cpu().numpy())
+                hasher.update(
+                    f"tensor:{t_arr.shape}:{t_arr.dtype.str}:".encode("utf-8")
+                )
+                hasher.update(t_arr.tobytes())
+                hasher.update(b";")
+                return
+            except Exception:
+                pass
+
+        if isinstance(obj, dict):
+            hasher.update(b"dict:{")
+            for k in sorted(
+                obj.keys(), key=lambda item: (type(item).__name__, str(item))
+            ):
+                _stable_digest_update(hasher, k, seen)
+                hasher.update(b":")
+                _stable_digest_update(hasher, obj[k], seen)
+                hasher.update(b",")
+            hasher.update(b"};")
+            return
+        if isinstance(obj, (list, tuple)):
+            tag = b"list:[" if isinstance(obj, list) else b"tuple:("
+            hasher.update(tag)
+            for item in obj:
+                _stable_digest_update(hasher, item, seen)
+                hasher.update(b",")
+            hasher.update(b"];")
+            return
+        if isinstance(obj, (set, frozenset)):
+            hasher.update(b"set:{")
+            for item in sorted(obj, key=lambda x: (type(x).__name__, str(x))):
+                _stable_digest_update(hasher, item, seen)
+                hasher.update(b",")
+            hasher.update(b"};")
+            return
+        if isinstance(obj, functools.partial):
+            hasher.update(b"partial:")
+            _stable_digest_update(hasher, obj.func, seen)
+            _stable_digest_update(hasher, obj.args, seen)
+            _stable_digest_update(hasher, obj.keywords, seen)
+            return
+        if callable(obj):
+            mod = getattr(obj, "__module__", "") or ""
+            qual = getattr(obj, "__qualname__", type(obj).__qualname__) or ""
+            hasher.update(f"callable:{mod}.{qual}:".encode("utf-8"))
+            code = getattr(obj, "__code__", None)
+            if code is not None:
+                hasher.update(code.co_code)
+                for const in code.co_consts:
+                    if hasattr(const, "co_code"):
+                        hasher.update(const.co_code)
+                    else:
+                        _stable_digest_update(hasher, const, seen)
+                defaults = getattr(obj, "__defaults__", None)
+                if defaults is not None:
+                    _stable_digest_update(hasher, defaults, seen)
+                kwdefaults = getattr(obj, "__kwdefaults__", None)
+                if kwdefaults is not None:
+                    _stable_digest_update(hasher, kwdefaults, seen)
+                closure = getattr(obj, "__closure__", None)
+                if closure:
+                    for name, cell in zip(code.co_freevars, closure):
+                        hasher.update(f"free:{name}=".encode("utf-8"))
+                        try:
+                            _stable_digest_update(hasher, cell.cell_contents, seen)
+                        except ValueError:
+                            hasher.update(b"<empty>;")
+            elif hasattr(obj, "__dict__"):
+                _stable_digest_update(hasher, vars(obj), seen)
+            return
+
+        cls = type(obj)
+        hasher.update(f"obj:{cls.__module__}.{cls.__qualname__}:".encode("utf-8"))
+        if hasattr(obj, "__dict__") and vars(obj):
+            _stable_digest_update(hasher, vars(obj), seen)
+        else:
+            r = repr(obj)
+            if " at 0x" not in r:
+                hasher.update(r.encode("utf-8", errors="replace"))
+    finally:
+        seen.discard(obj_id)
+
+
+def _fingerprint_model(model: Any) -> str:
+    """Compute a stable cross-process SHA-256 fingerprint of model class and weights."""
+    import hashlib
+
+    hasher = hashlib.sha256()
+    cls = type(model)
+    hasher.update(f"{cls.__module__}.{cls.__qualname__};".encode("utf-8"))
+    if hasattr(model, "state_dict") and callable(model.state_dict):
+        state = model.state_dict()
+        for key in sorted(state.keys()):
+            val = state[key]
+            hasher.update(f"k:{key}:".encode("utf-8"))
+            if hasattr(val, "detach") and hasattr(val, "cpu"):
+                import torch
+
+                t_cpu = val.detach().cpu().contiguous()
+                raw_bytes = (
+                    t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+                    if t_cpu.numel() > 0
+                    else b""
+                )
+                hasher.update(
+                    f"{tuple(t_cpu.shape)}:{t_cpu.dtype}:{len(raw_bytes)}:".encode(
+                        "utf-8"
+                    )
+                )
+                hasher.update(raw_bytes)
+            else:
+                _stable_digest_update(hasher, val, set())
+            hasher.update(b";")
+    return hasher.hexdigest()
+
+
+def _fingerprint_callable(fn: Optional[Callable[..., Any]]) -> Optional[str]:
+    """Compute a stable cross-process SHA-256 fingerprint of a callback and its config."""
+    if fn is None:
+        return None
+    import hashlib
+
+    hasher = hashlib.sha256()
+    _stable_digest_update(hasher, fn, set())
+    return hasher.hexdigest()
+
+
 def _compute_tile_ranges(
     length: int, tile_size: int, stride: int
 ) -> List[Tuple[int, int]]:
@@ -1289,10 +1460,22 @@ class TiledRasterPredictor:
                         view_out = view_out.unsqueeze(1)
                     view_out = view_out.float()
                     if use_prob_tta:
+                        finite_view = torch.isfinite(view_out)
                         if resolved_task == "multiclass":
+                            finite_px = finite_view.all(dim=1, keepdim=True)
                             view_out = torch.softmax(view_out, dim=1)
+                            view_out = torch.where(
+                                finite_px,
+                                view_out,
+                                torch.full_like(view_out, float("nan")),
+                            )
                         elif resolved_task == "binary":
                             view_out = torch.sigmoid(view_out)
+                            view_out = torch.where(
+                                finite_view,
+                                view_out,
+                                torch.full_like(view_out, float("nan")),
+                            )
                     raw_outputs.append(view_out)
 
                 restored = _tta_inverse_views(raw_outputs, self.tta_views)
@@ -1499,13 +1682,15 @@ class TiledRasterPredictor:
             col_ranges = _compute_tile_ranges(width, self.tile_size, self.stride)
             num_strips = len(row_ranges)
 
-            # Ring buffer height is bounded strictly by tile_size (<= height)
+            # Ring buffer height is bounded strictly by tile_size (<= height);
+            # accumulate in float64 so overlapping large finite float32 predictions
+            # cannot overflow to inf before dividing by weight_sum.
             buf_h = min(self.tile_size, height)
-            output_sum = np.zeros((self.num_classes, buf_h, width), dtype=np.float32)
-            weight_sum = np.zeros((1, buf_h, width), dtype=np.float32)
+            output_sum = np.zeros((self.num_classes, buf_h, width), dtype=np.float64)
+            weight_sum = np.zeros((1, buf_h, width), dtype=np.float64)
             nodata_buf = np.zeros((buf_h, width), dtype=bool)
             unc_var_sum = (
-                np.zeros((buf_h, width), dtype=np.float32)
+                np.zeros((buf_h, width), dtype=np.float64)
                 if need_tta_variance
                 else None
             )
@@ -1551,6 +1736,9 @@ class TiledRasterPredictor:
                 "nodata": _norm_nodata_meta(src_nodata),
                 "has_preprocess_fn": self.preprocess_fn is not None,
                 "has_postprocess_fn": self.postprocess_fn is not None,
+                "model_fingerprint": _fingerprint_model(self.model),
+                "preprocess_fingerprint": _fingerprint_callable(self.preprocess_fn),
+                "postprocess_fingerprint": _fingerprint_callable(self.postprocess_fn),
             }
 
             def _checkpoint_matches(ckpt_data: Dict[str, Any]) -> bool:
@@ -1911,10 +2099,10 @@ class TiledRasterPredictor:
 
                         pred_crop = preds_np[
                             i, :, src_r_off : src_r_off + h_write, :actual_w
-                        ]
+                        ].astype(np.float64, copy=False)
                         w_crop = weight_masks[sides][
                             src_r_off : src_r_off + h_write, :actual_w
-                        ]
+                        ].astype(np.float64, copy=False)
 
                         output_sum[
                             :, dst_r_off : dst_r_off + h_write, col_start:col_end
@@ -1925,7 +2113,7 @@ class TiledRasterPredictor:
                         if unc_var_sum is not None and var_np is not None:
                             var_crop = var_np[
                                 i, src_r_off : src_r_off + h_write, :actual_w
-                            ]
+                            ].astype(np.float64, copy=False)
                             unc_var_sum[
                                 dst_r_off : dst_r_off + h_write, col_start:col_end
                             ] += (var_crop * w_crop)
@@ -2330,13 +2518,19 @@ def rank_uncertain_tiles(
             for col in range(0, width, stride):
                 win_w = min(tile_size, width - col)
                 win = Window(col, row, win_w, win_h)
-                arr = src.read(1, window=win).astype(np.float64, copy=False)
+                raw_arr = src.read(1, window=win)
 
-                valid = np.isfinite(arr)
+                if np.issubdtype(raw_arr.dtype, np.floating):
+                    valid = np.isfinite(raw_arr)
+                else:
+                    valid = np.ones(raw_arr.shape, dtype=bool)
                 if eff_nodata is not None and not _is_nan_scalar(eff_nodata):
-                    valid &= arr != eff_nodata
+                    if np.issubdtype(raw_arr.dtype, np.floating):
+                        valid &= raw_arr != raw_arr.dtype.type(eff_nodata)
+                    else:
+                        valid &= raw_arr != eff_nodata
 
-                total_px = arr.size
+                total_px = raw_arr.size
                 valid_count = int(np.sum(valid))
                 if valid_count == 0:
                     continue
@@ -2344,7 +2538,7 @@ def rank_uncertain_tiles(
                 if valid_fraction < min_valid_fraction:
                     continue
 
-                vals = arr[valid]
+                vals = raw_arr[valid].astype(np.float64, copy=False)
                 if metric_norm == "mean":
                     score = float(np.mean(vals))
                 elif metric_norm == "max":
@@ -2413,7 +2607,7 @@ def rank_uncertain_tiles(
                     "geometry": Polygon(poly_corners),
                 }
             )
-        crs_val = records[0]["crs"] if records else None
+        crs_val = crs
         if gdf_rows:
             gdf = gpd.GeoDataFrame(gdf_rows, crs=crs_val)
         else:

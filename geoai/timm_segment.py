@@ -1167,6 +1167,7 @@ def timm_semantic_segmentation(
     probability_path: Optional[str] = None,
     probability_threshold: Optional[float] = None,
     save_class_probabilities: bool = False,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     **kwargs: Any,
 ) -> None:
     """
@@ -1200,8 +1201,15 @@ def timm_semantic_segmentation(
         save_class_probabilities (bool): If True and probability_path is provided,
             save individual per-class probability files in addition to the
             multi-band probability raster.
+        normalization_stats (dict or str, optional): Optional per-band normalization
+            statistics dict or path to ``normalization.json``. When None,
+            automatically checks ``<model_path>.normalization.json`` (honoring an
+            explicit ``None`` contract) and then a sibling ``normalization.json``
+            next to ``model_path``; falls back to legacy ``/ 255.0`` scaling when
+            no sidecar is present.
         **kwargs: Additional arguments.
     """
+    import json
     import rasterio
     from rasterio.windows import Window
 
@@ -1286,6 +1294,39 @@ def timm_semantic_segmentation(
 
     model.eval()
     model = model.to(device)
+
+    # Resolve normalization stats once before the tile loop
+    from .utils.normalization import (
+        NORMALIZATION_STATS_FILENAME,
+        apply_normalization,
+        load_normalization_stats,
+        resolve_normalization_stats,
+    )
+
+    resolved_norm_stats: Optional[Dict[str, Any]] = None
+    if normalization_stats is not None:
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+    else:
+        abs_model_path = os.path.abspath(model_path)
+        per_ckpt_norm = f"{abs_model_path}.normalization.json"
+        if os.path.isfile(per_ckpt_norm):
+            with open(per_ckpt_norm, "r", encoding="utf-8") as fh:
+                contract = json.load(fh)
+            if isinstance(contract, dict) and "normalization_stats" in contract:
+                cfg_norm = contract["normalization_stats"]
+                resolved_norm_stats = (
+                    resolve_normalization_stats(cfg_norm)
+                    if cfg_norm is not None
+                    else None
+                )
+            elif isinstance(contract, dict):
+                resolved_norm_stats = resolve_normalization_stats(contract)
+        else:
+            sibling_norm = os.path.join(
+                os.path.dirname(abs_model_path), NORMALIZATION_STATS_FILENAME
+            )
+            if os.path.isfile(sibling_norm):
+                resolved_norm_stats = load_normalization_stats(sibling_norm)
 
     # Read input raster
     with rasterio.open(input_path) as src:
@@ -1386,22 +1427,70 @@ def timm_semantic_segmentation(
                     window = Window(
                         col_start, row_start, col_end - col_start, row_end - row_start
                     )
-                    img = src.read(window=window)
+                    raw_img = src.read(window=window)
 
-                    # Handle channel selection
+                    # Handle channel selection and build source NoData mask before padding
+                    src_nodata_mask: Optional[np.ndarray] = None
+                    if resolved_norm_stats is not None:
+                        src_c = min(raw_img.shape[0], num_channels)
+                        nodatavals = getattr(src, "nodatavals", None)
+                        src_nd_fallback = getattr(src, "nodata", None)
+                        nd_mask = np.zeros(
+                            (num_channels, raw_img.shape[1], raw_img.shape[2]),
+                            dtype=bool,
+                        )
+                        if np.issubdtype(raw_img.dtype, np.floating):
+                            nd_mask[:src_c] |= ~np.isfinite(raw_img[:src_c])
+                        for b_i in range(src_c):
+                            b_nd = (
+                                nodatavals[b_i]
+                                if nodatavals is not None and b_i < len(nodatavals)
+                                else src_nd_fallback
+                            )
+                            if b_nd is None:
+                                b_nd = src_nd_fallback
+                            if b_nd is not None:
+                                try:
+                                    is_nan = bool(np.isnan(b_nd))
+                                except (TypeError, ValueError):
+                                    is_nan = False
+                                if not is_nan:
+                                    if np.issubdtype(raw_img.dtype, np.floating):
+                                        nd_mask[b_i] |= raw_img[
+                                            b_i
+                                        ] == raw_img.dtype.type(b_nd)
+                                    else:
+                                        nd_mask[b_i] |= raw_img[b_i] == b_nd
+                        if src_c < num_channels:
+                            nd_mask[src_c:] = True
+                        if bool(np.any(nd_mask)):
+                            src_nodata_mask = nd_mask
+
+                    img = raw_img
                     if img.shape[0] > num_channels:
                         img = img[:num_channels]
                     elif img.shape[0] < num_channels:
-                        padded = np.zeros((num_channels, img.shape[1], img.shape[2]))
+                        padded = np.zeros(
+                            (num_channels, img.shape[1], img.shape[2]),
+                            dtype=img.dtype,
+                        )
                         padded[: img.shape[0]] = img
                         img = padded
 
-                    # Normalize
-                    if img.max() > 1.0:
-                        img = img / 255.0
-                    img = img.astype(np.float32)
+                    # Normalize before spatial edge padding
+                    if resolved_norm_stats is not None:
+                        img = apply_normalization(
+                            img, resolved_norm_stats, channel_first=True
+                        )
+                        if src_nodata_mask is not None:
+                            img = img.copy()
+                            img[src_nodata_mask] = 0.0
+                    else:
+                        if img.max() > 1.0:
+                            img = img / 255.0
+                        img = img.astype(np.float32)
 
-                    # Pad if necessary
+                    # Pad edge windows if necessary
                     h, w = img.shape[1], img.shape[2]
                     if h < window_size or w < window_size:
                         padded = np.zeros(
