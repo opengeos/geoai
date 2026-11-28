@@ -1388,7 +1388,9 @@ class TiledRasterPredictor:
             resume: If True and ``checkpoint_path`` exists, resume from the
                 next uncompleted row strip. Defaults to False.
             nodata: Optional explicit input nodata value overriding
-                ``src.nodata``.
+                ``src.nodata``. Any pixel where at least one selected input
+                band is non-finite or equals the effective nodata value is
+                masked as NoData in the output and uncertainty rasters.
 
         Returns:
             Path to the written ``output_raster``.
@@ -1581,8 +1583,11 @@ class TiledRasterPredictor:
             resuming_files = False
 
             if resume and checkpoint_path and os.path.isfile(checkpoint_path):
-                with open(checkpoint_path, "r", encoding="utf-8") as fh:
-                    ckpt = json.load(fh)
+                try:
+                    with open(checkpoint_path, "r", encoding="utf-8") as fh:
+                        ckpt = json.load(fh)
+                except (json.JSONDecodeError, OSError, ValueError):
+                    ckpt = None
                 if (
                     isinstance(ckpt, dict)
                     and _checkpoint_matches(ckpt)

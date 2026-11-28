@@ -208,7 +208,9 @@ def compute_raster_normalization_stats(
     maxs = [float("-inf")] * num_bands
 
     need_percentiles = method_norm in ("percentile", "both")
-    percentile_samples: List[List[np.ndarray]] = [[] for _ in range(num_bands)]
+    percentile_samples: List[List[Tuple[np.ndarray, int]]] = [
+        [] for _ in range(num_bands)
+    ]
 
     strip_height = 512
 
@@ -292,7 +294,9 @@ def compute_raster_normalization_stats(
                 for i in range(num_bands):
                     n_kept = min(seen_in_raster[i], max_samples_per_raster)
                     if n_kept > 0 and reservoirs[i] is not None:
-                        percentile_samples[i].append(reservoirs[i][:n_kept].copy())
+                        percentile_samples[i].append(
+                            (reservoirs[i][:n_kept].copy(), seen_in_raster[i])
+                        )
 
     for i in range(num_bands):
         if counts[i] == 0:
@@ -321,12 +325,32 @@ def compute_raster_normalization_stats(
         p_low_list: List[float] = []
         p_high_list: List[float] = []
         for i in range(num_bands):
-            all_band_samples = (
-                percentile_samples[i][0]
-                if len(percentile_samples[i]) == 1
-                else np.concatenate(percentile_samples[i])
-            )
-            lo, hi = np.percentile(all_band_samples, [p_low_q, p_high_q])
+            entries = percentile_samples[i]
+            if len(entries) == 1:
+                lo, hi = np.percentile(entries[0][0], [p_low_q, p_high_q])
+            else:
+                # Weight each raster's reservoir samples by valid-pixel count so
+                # small tiles do not outweigh large scenes in pooled percentiles.
+                all_vals = np.concatenate([arr for arr, _ in entries])
+                all_weights = np.concatenate(
+                    [
+                        np.full(
+                            arr.size, float(n_valid) / float(arr.size), dtype=np.float64
+                        )
+                        for arr, n_valid in entries
+                    ]
+                )
+                if np.all(all_weights == all_weights[0]):
+                    lo, hi = np.percentile(all_vals, [p_low_q, p_high_q])
+                else:
+                    order = np.argsort(all_vals)
+                    v_sorted = all_vals[order]
+                    w_sorted = all_weights[order]
+                    cum_w = np.cumsum(w_sorted)
+                    cdf = (cum_w - 0.5 * w_sorted) / cum_w[-1]
+                    lo, hi = np.interp(
+                        [p_low_q / 100.0, p_high_q / 100.0], cdf, v_sorted
+                    )
             p_low_list.append(float(lo))
             p_high_list.append(float(hi))
         stats["percentiles"] = [p_low_q, p_high_q]
