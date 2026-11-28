@@ -64,7 +64,7 @@ cli-anything-geoai vector rasterize labels.geojson -t template.tif -o labels.tif
 ```bash
 cli-anything-geoai data sources
 cli-anything-geoai data search --bbox "-84.0,35.9,-83.9,36.0" -c sentinel-2-l2a
-cli-anything-geoai data download naip --bbox "-84.0,35.9,-83.9,36.0" -o naip.tif
+cli-anything-geoai data download naip --bbox "-84.0,35.9,-83.9,36.0" -o ./naip_output/
 cli-anything-geoai data download overture --bbox "-84.0,35.9,-83.9,36.0" -o buildings.geojson
 ```
 
@@ -105,7 +105,7 @@ cli-anything-geoai detect list-models
 
 ```bash
 # Train a classifier
-cli-anything-geoai classify train -t train_dir/ -v val_dir/ -o model_output/ -m resnet50
+cli-anything-geoai classify train -t train_dir/ -o model_output/ -m resnet50
 
 # Predict
 cli-anything-geoai classify predict image.jpg -m model.pth

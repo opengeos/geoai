@@ -119,12 +119,14 @@ class STACTools:
 
             # Apply keyword filtering if specified
             if filter_keyword:
-                mask = df["id"].str.contains(filter_keyword, case=False, na=False) | df[
-                    "title"
-                ].str.contains(filter_keyword, case=False, na=False)
+                mask = df["id"].str.contains(
+                    filter_keyword, case=False, na=False, regex=False
+                ) | df["title"].str.contains(
+                    filter_keyword, case=False, na=False, regex=False
+                )
                 if "description" in df.columns:
                     mask |= df["description"].str.contains(
-                        filter_keyword, case=False, na=False
+                        filter_keyword, case=False, na=False, regex=False
                     )
                 df = df[mask]
 
@@ -189,8 +191,14 @@ class STACTools:
         """
         try:
 
+            def _parse_str_arg(val: str) -> Any:
+                try:
+                    return json.loads(val)
+                except json.JSONDecodeError:
+                    return ast.literal_eval(val)
+
             if isinstance(bbox, str):
-                bbox = ast.literal_eval(bbox)
+                bbox = _parse_str_arg(bbox)
             # Fix nested list issue: [[x,y,z,w]] -> [x,y,z,w]
             if isinstance(bbox, list) and len(bbox) == 1 and isinstance(bbox[0], list):
                 bbox = bbox[0]
@@ -210,11 +218,11 @@ class STACTools:
                     trim = min(extra_braces, trailing_braces)
                     if trim:
                         query_str = query_str[:-trim]
-                query = ast.literal_eval(query_str)
+                query = _parse_str_arg(query_str)
             if isinstance(limit, str):
-                limit = ast.literal_eval(limit)
+                limit = _parse_str_arg(limit)
             if isinstance(max_items, str):
-                max_items = ast.literal_eval(max_items)
+                max_items = _parse_str_arg(max_items)
 
             # Search using existing function
             items = pc_stac_search(

@@ -122,7 +122,9 @@ def view_raster(
                 if "layer_name" not in basemap_args:
                     basemap_args["layer_name"] = "Basemap"
                 m.add_raster(basemap, **basemap_args)
-    else:
+        else:
+            m.add_basemap(basemap, **basemap_args)
+    elif basemap is not None:
         m.add_basemap(basemap, **basemap_args)
 
     if isinstance(source, dict):
@@ -1182,12 +1184,20 @@ def create_overview_image(
             )
 
         # Normalize for display
+        rgb = rgb.astype(np.float32)
         for i in range(rgb.shape[-1]):
             band = rgb[..., i]
-            non_zero = band[band > 0]
-            if len(non_zero) > 0:
-                p2, p98 = np.percentile(non_zero, (2, 98))
-                rgb[..., i] = np.clip((band - p2) / (p98 - p2), 0, 1)
+            valid = band[np.isfinite(band) & (band > 0)]
+            if len(valid) > 0:
+                p2, p98 = np.percentile(valid, (2, 98))
+                if p98 > p2:
+                    rgb[..., i] = np.clip(
+                        (np.nan_to_num(band, nan=p2) - p2) / (p98 - p2), 0, 1
+                    )
+                else:
+                    rgb[..., i] = 0.0
+            else:
+                rgb[..., i] = 0.0
 
         # Apply gamma correction to brighten dark imagery
         rgb = np.clip(np.power(rgb, 0.7), 0, 1)

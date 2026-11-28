@@ -48,16 +48,18 @@ def dict_to_rioxarray(data_dict: Dict) -> xr.DataArray:
         bounds = BoundingBox(bounds.left, bounds.right, bounds.bottom, bounds.top)
 
     # Convert tensor to numpy array if needed
-    if hasattr(image_tensor, "numpy"):
-        # For PyTorch tensors
+    if hasattr(image_tensor, "detach"):
+        image_array = image_tensor.detach().cpu().numpy()
+    elif hasattr(image_tensor, "numpy"):
+        # For PyTorch tensors or tensor-like objects
         image_array = image_tensor.numpy()
     else:
         # If it's already a numpy array or similar
         image_array = np.array(image_tensor)
 
-    # Calculate pixel resolution
-    width = image_array.shape[2]  # Width is the size of the last dimension
-    height = image_array.shape[1]  # Height is the size of the middle dimension
+    # Calculate pixel resolution (supports both 3D (C, H, W) and 4D (T, C, H, W))
+    width = image_array.shape[-1]
+    height = image_array.shape[-2]
 
     res_x = (bounds.maxx - bounds.minx) / width
     res_y = (bounds.maxy - bounds.miny) / height
@@ -69,45 +71,28 @@ def dict_to_rioxarray(data_dict: Dict) -> xr.DataArray:
     x_coords = np.linspace(bounds.minx + res_x / 2, bounds.maxx - res_x / 2, width)
     y_coords = np.linspace(bounds.maxy - res_y / 2, bounds.miny + res_y / 2, height)
 
-    # If time dimension exists in the bounds
-    if hasattr(bounds, "mint") and hasattr(bounds, "maxt"):
-        # Create a single time value or range if needed
-        t_coords = [
-            bounds.mint
-        ]  # Or np.linspace(bounds.mint, bounds.maxt, num_time_steps)
-
-        # Create DataArray with time dimension
-        dims = (
-            ("band", "y", "x")
-            if image_array.shape[0] <= 10
-            else ("time", "band", "y", "x")
-        )
-
-        if dims[0] == "band":
-            # For multi-band single time
-            da = xr.DataArray(
-                image_array,
-                dims=dims,
-                coords={
-                    "band": np.arange(1, image_array.shape[0] + 1),
-                    "y": y_coords,
-                    "x": x_coords,
-                },
+    # If time dimension exists in the bounds and array is 4D (time, band, y, x)
+    if image_array.ndim == 4:
+        if hasattr(bounds, "mint") and hasattr(bounds, "maxt"):
+            t_coords = (
+                [bounds.mint]
+                if image_array.shape[0] == 1
+                else np.linspace(bounds.mint, bounds.maxt, image_array.shape[0])
             )
         else:
-            # For multi-time multi-band
-            da = xr.DataArray(
-                image_array,
-                dims=dims,
-                coords={
-                    "time": t_coords,
-                    "band": np.arange(1, image_array.shape[1] + 1),
-                    "y": y_coords,
-                    "x": x_coords,
-                },
-            )
+            t_coords = np.arange(image_array.shape[0])
+        da = xr.DataArray(
+            image_array,
+            dims=("time", "band", "y", "x"),
+            coords={
+                "time": t_coords,
+                "band": np.arange(1, image_array.shape[1] + 1),
+                "y": y_coords,
+                "x": x_coords,
+            },
+        )
     else:
-        # Create DataArray without time dimension
+        # Multi-band single time (band, y, x)
         da = xr.DataArray(
             image_array,
             dims=("band", "y", "x"),
@@ -325,18 +310,22 @@ def bbox_to_xy(
         gdf = gpd.read_file(coords)
         coords = gdf.geometry.bounds.values.tolist()
         if gdf.crs is not None:
-            coord_crs = f"epsg:{gdf.crs.to_epsg()}"
+            coord_crs = gdf.crs
     elif isinstance(coords, np.ndarray):
         coords = coords.tolist()
     if isinstance(coords, dict):
+        import io
         import json
 
         geojson = json.dumps(coords)
-        gdf = gpd.read_file(geojson, driver="GeoJSON")
+        gdf = gpd.read_file(io.StringIO(geojson), driver="GeoJSON")
         coords = gdf.geometry.bounds.values.tolist()
 
     elif not isinstance(coords, list):
         raise ValueError("coords must be a list of coordinates.")
+
+    if not coords:
+        return None
 
     if not isinstance(coords[0], list):
         coords = [coords]
@@ -350,30 +339,27 @@ def bbox_to_xy(
         for coord in coords:
             minx, miny, maxx, maxy = coord
 
-            if coord_crs != src.crs:
+            if coord_crs is not None and src.crs is not None and coord_crs != src.crs:
                 from rasterio.warp import transform as transform_coords
 
                 minx_list, miny_list = transform_coords(
-                    coord_crs, src.crs, [minx], [miny], **kwargs
+                    coord_crs, src.crs, [minx], [miny]
                 )
                 maxx_list, maxy_list = transform_coords(
-                    coord_crs, src.crs, [maxx], [maxy], **kwargs
+                    coord_crs, src.crs, [maxx], [maxy]
                 )
 
                 minx, miny = minx_list[0], miny_list[0]
                 maxx, maxy = maxx_list[0], maxy_list[0]
 
-                rows1, cols1 = rasterio.transform.rowcol(
-                    src.transform, minx, miny, **kwargs
-                )
-                rows2, cols2 = rasterio.transform.rowcol(
-                    src.transform, maxx, maxy, **kwargs
-                )
+            rows1, cols1 = rasterio.transform.rowcol(
+                src.transform, minx, miny, **kwargs
+            )
+            rows2, cols2 = rasterio.transform.rowcol(
+                src.transform, maxx, maxy, **kwargs
+            )
 
-                new_coords.append([cols1, rows1, cols2, rows2])
-
-            else:
-                new_coords.append([minx, miny, maxx, maxy])
+            new_coords.append([cols1, rows1, cols2, rows2])
 
     result = []
 

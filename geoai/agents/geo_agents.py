@@ -339,6 +339,28 @@ def create_vllm_model(
     return OpenAIModel(client_args=client_args, model_id=model_id, **kwargs)
 
 
+_BEDROCK_MODEL_PREFIXES = (
+    "anthropic.",
+    "amazon.",
+    "meta.",
+    "mistral.",
+    "cohere.",
+    "ai21.",
+    "stability.",
+    "deepseek.",
+    "twelvelabs.",
+    "us.",
+    "eu.",
+    "ap.",
+    "global.",
+)
+
+
+def _is_bedrock_model_id(model: str) -> bool:
+    """Return True if ``model`` looks like an AWS Bedrock model or inference profile ID."""
+    return model.lower().startswith(_BEDROCK_MODEL_PREFIXES)
+
+
 def _resolve_model(
     model: Any,
     model_args: Optional[dict] = None,
@@ -351,6 +373,8 @@ def _resolve_model(
     """
     args = dict(model_args or {})
 
+    if isinstance(model, str) and _is_bedrock_model_id(model):
+        return lambda m=model: create_bedrock_model(model_id=m, **args)
     if isinstance(model, str) and (":" in model or model.startswith("llama")):
         return lambda m=model: create_ollama_model(
             host="http://localhost:11434", model_id=m, **args
@@ -903,7 +927,9 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             callback_handler=None,
         )
 
-    def _extract_search_items_payload(self, result: Any) -> Optional[Dict[str, Any]]:
+    def _extract_search_items_payload(
+        self, result: Any, start_msg_index: int = 0
+    ) -> Optional[Dict[str, Any]]:
         """Return the parsed payload from the search_items tool, if available."""
         # Try to get tool_results from the result object
         tool_results = getattr(result, "tool_results", None)
@@ -925,9 +951,10 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
                 if isinstance(payload, dict):
                     return payload
 
-        # Alternative: check messages for tool results
+        # Alternative: check messages appended during this turn for tool results
         messages = getattr(self, "messages", [])
-        for msg in reversed(messages):  # Check recent messages first
+        turn_messages = messages[start_msg_index:] if start_msg_index > 0 else messages
+        for msg in reversed(turn_messages):  # Check recent messages first
             # Handle dict-style messages
             if isinstance(msg, dict):
                 role = msg.get("role")
@@ -969,9 +996,12 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             The agent's response as a string (JSON format for search queries).
         """
         # Use strands' built-in __call__ method which now supports multiple calls
+        prev_msg_count = len(getattr(self, "messages", []))
         result = self(prompt)
 
-        search_payload = self._extract_search_items_payload(result)
+        search_payload = self._extract_search_items_payload(
+            result, start_msg_index=prev_msg_count
+        )
         if search_payload is not None:
             if "error" in search_payload:
                 return json.dumps({"error": search_payload["error"]}, indent=2)
@@ -1018,9 +1048,12 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             >>> print(item['assets'][0]['key'])    # or 'title'
         """
         # Use strands' built-in __call__ method which now supports multiple calls
+        prev_msg_count = len(getattr(self, "messages", []))
         result = self(prompt)
 
-        search_payload = self._extract_search_items_payload(result)
+        search_payload = self._extract_search_items_payload(
+            result, start_msg_index=prev_msg_count
+        )
         if search_payload is not None:
             if "error" in search_payload:
                 logger.error("Search error: %s", search_payload["error"])
