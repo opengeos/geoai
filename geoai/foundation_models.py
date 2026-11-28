@@ -7,6 +7,7 @@ and supports optional model loading via TerraTorch
 (https://github.com/IBM/terratorch).
 """
 
+import inspect
 import logging
 import math
 import os
@@ -27,7 +28,12 @@ except ImportError:
     F = None  # type: ignore[assignment]
     _TORCH_AVAILABLE = False
 
-_ModuleBase: type = nn.Module if _TORCH_AVAILABLE else object
+
+class _FallbackModule:
+    """Placeholder base class used when PyTorch is not installed."""
+
+
+_ModuleBase: type = nn.Module if _TORCH_AVAILABLE else _FallbackModule
 
 logger = logging.getLogger(__name__)
 
@@ -747,7 +753,7 @@ def _infer_embed_dim(
 
     # Last resort: run a tiny dummy tensor through the module
     if _TORCH_AVAILABLE and isinstance(model, nn.Module):
-        was_training = model.training
+        training_states = [(submod, submod.training) for submod in model.modules()]
         try:
             model.eval()
             device = next(
@@ -773,7 +779,9 @@ def _infer_embed_dim(
                         out = out[key]
                         break
             if isinstance(out, (list, tuple)):
-                out = out[-1]
+                tensors = [item for item in out if isinstance(item, torch.Tensor)]
+                if tensors:
+                    out = tensors[-1]
             if isinstance(out, torch.Tensor):
                 if out.ndim == 4:
                     return int(out.shape[1])
@@ -782,8 +790,8 @@ def _infer_embed_dim(
         except Exception:
             pass
         finally:
-            if was_training:
-                model.train()
+            for submod, was_train in training_states:
+                submod.train(was_train)
 
     raise ValueError(
         "Unable to infer 'embed_dim' from the supplied backbone. "
@@ -1072,7 +1080,9 @@ class DINOv3BackboneAdapter(GeoFoundationBackbone):
         **kwargs: Any,
     ) -> "nn.Module":
         """Load a DINOv3 backbone via DINOv3Segmenter or timm."""
-        if weights_path is not None or model_name.startswith("dinov3_"):
+        if weights_path is not None or (
+            pretrained and model_name.startswith("dinov3_")
+        ):
             try:
                 from .dinov3_finetune import DINOv3Segmenter
 
@@ -1086,19 +1096,46 @@ class DINOv3BackboneAdapter(GeoFoundationBackbone):
 
         try:
             import timm
-        except ImportError as exc:
-            raise ImportError(
-                "Loading DINOv3 backbones requires timm or a local DINOv3 setup. "
-                "Install timm with: pip install timm"
-            ) from exc
 
-        return timm.create_model(
-            model_name,
-            pretrained=pretrained,
-            in_chans=in_channels,
-            num_classes=0,
-            **kwargs,
-        )
+            return timm.create_model(
+                model_name,
+                pretrained=pretrained,
+                in_chans=in_channels,
+                num_classes=0,
+                **kwargs,
+            )
+        except Exception as timm_exc:
+            if (
+                not pretrained
+                and weights_path is None
+                and model_name.startswith("dinov3_")
+            ):
+                try:
+                    dinov3_location = os.getenv(
+                        "DINOV3_LOCATION", "facebookresearch/dinov3"
+                    )
+                    source = (
+                        "local"
+                        if dinov3_location != "facebookresearch/dinov3"
+                        else "github"
+                    )
+                    return torch.hub.load(
+                        repo_or_dir=dinov3_location,
+                        model=model_name,
+                        source=source,
+                        pretrained=False,
+                        weights=None,
+                        trust_repo=True,
+                        skip_validation=True,
+                    )
+                except Exception:
+                    pass
+            if isinstance(timm_exc, ImportError):
+                raise ImportError(
+                    "Loading DINOv3 backbones requires timm or a local DINOv3 setup. "
+                    "Install timm with: pip install timm"
+                ) from timm_exc
+            raise
 
     def extract_features(self, x: "torch.Tensor") -> "torch.Tensor":
         """Extract dense patch feature maps ``(B, D, H', W')``."""
@@ -1156,7 +1193,10 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
 
             if pretrained:
                 loaded = load_prithvi_model(model_name=model_name, **kwargs)
-                raw_model = loaded[0] if isinstance(loaded, tuple) else loaded
+                if isinstance(loaded, tuple):
+                    loaded = loaded[0]
+                raw_model = getattr(loaded, "model", loaded)
+                model_name = getattr(loaded, "model_name", model_name)
             else:
                 vit_kwargs = dict(kwargs)
                 vit_patch = patch_size if patch_size is not None else 16
@@ -1206,16 +1246,47 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
             )
 
         height, width = int(x_in.shape[-2]), int(x_in.shape[-1])
+        supports_mask_ratio = False
         try:
-            out = self.backbone(x_in, mask_ratio=0.0)
-        except TypeError:
-            if hasattr(self.backbone, "forward_features"):
-                out = self.backbone.forward_features(x_in)
-            else:
-                out = self.backbone(x_in)
+            sig = inspect.signature(self.backbone.forward)
+            supports_mask_ratio = "mask_ratio" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_mask_ratio = False
 
+        if supports_mask_ratio:
+            out = self.backbone(x_in, mask_ratio=0.0)
+        elif hasattr(self.backbone, "forward_features"):
+            out = self.backbone.forward_features(x_in)
+        else:
+            out = self.backbone(x_in)
+
+        ids_restore = None
         if isinstance(out, (list, tuple)):
+            if len(out) >= 3 and isinstance(out[2], torch.Tensor):
+                ids_restore = out[2]
             out = out[0]
+
+        num_prefix_tokens = 1
+        if ids_restore is not None and isinstance(out, torch.Tensor) and out.ndim == 3:
+            num_patches = int(ids_restore.shape[1])
+            if out.shape[1] == num_patches + 1:
+                patch_tokens = out[:, 1:, :]
+            elif out.shape[1] == num_patches:
+                patch_tokens = out
+            else:
+                raise ValueError(
+                    f"Prithvi ids_restore length ({num_patches}) does not match "
+                    f"encoder token count ({out.shape[1]})."
+                )
+            restore_idx = (
+                ids_restore.to(patch_tokens.device)
+                .unsqueeze(-1)
+                .expand(-1, -1, patch_tokens.shape[-1])
+            )
+            out = torch.gather(patch_tokens, dim=1, index=restore_idx)
+            num_prefix_tokens = 0
 
         if out.ndim == 3 and num_t > 1:
             bsz, num_tokens, dim = out.shape
@@ -1235,7 +1306,7 @@ class PrithviBackboneAdapter(GeoFoundationBackbone):
             input_width=width,
             patch_size=self.patch_size,
             embed_dim=self.embed_dim,
-            num_prefix_tokens=1,
+            num_prefix_tokens=num_prefix_tokens,
         )
 
 
@@ -1300,6 +1371,7 @@ class UniverSatBackboneAdapter(GeoFoundationBackbone):
             height, width = int(x.shape[-2]), int(x.shape[-1])
             batch = {self.modality: x}
 
+        grid = None
         if hasattr(self.backbone, "encode"):
             grid = self.output_grid
             if grid is None and height == width and height >= self.patch_size:
@@ -1318,7 +1390,57 @@ class UniverSatBackboneAdapter(GeoFoundationBackbone):
                     out = out[key]
                     break
         if isinstance(out, (list, tuple)):
-            out = out[-1]
+            if not out:
+                raise ValueError("UniverSat backbone returned an empty sequence.")
+            if isinstance(out[0], torch.Tensor):
+                # Native UniverSat encode() returns (tokens, extras_dict)
+                out = out[0]
+            else:
+                tensors = [item for item in out if isinstance(item, torch.Tensor)]
+                if not tensors:
+                    raise ValueError(
+                        f"Expected a feature tensor from UniverSat backbone, got {type(out[0])}"
+                    )
+                out = tensors[0]
+
+        if isinstance(out, torch.Tensor) and out.ndim == 3:
+            bsz, num_tokens, dim = out.shape
+            if grid is not None:
+                if isinstance(grid, int):
+                    gh = gw = grid
+                elif isinstance(grid, (tuple, list)) and len(grid) == 2:
+                    gh, gw = int(grid[0]), int(grid[1])
+                else:
+                    raise ValueError(
+                        f"output_grid must be an int or 2-tuple, got {grid!r}"
+                    )
+                expected = gh * gw
+                if num_tokens == expected:
+                    patch_tokens = out
+                elif num_tokens == expected + 1:
+                    patch_tokens = out[:, 1:, :]
+                else:
+                    raise ValueError(
+                        f"UniverSat returned {num_tokens} tokens, which does not match "
+                        f"requested output_grid=({gh}, {gw}) (expected {expected})."
+                    )
+                return (
+                    patch_tokens.transpose(1, 2).reshape(bsz, dim, gh, gw).contiguous()
+                )
+
+            side = int(math.isqrt(num_tokens))
+            if side * side == num_tokens:
+                return out.transpose(1, 2).reshape(bsz, dim, side, side).contiguous()
+            if num_tokens > 1 and int(math.isqrt(num_tokens - 1)) ** 2 == (
+                num_tokens - 1
+            ):
+                side = int(math.isqrt(num_tokens - 1))
+                return (
+                    out[:, 1:, :]
+                    .transpose(1, 2)
+                    .reshape(bsz, dim, side, side)
+                    .contiguous()
+                )
 
         return _tokens_to_spatial(
             out,
@@ -1492,9 +1614,26 @@ def inject_lora(
     if rank <= 0:
         raise ValueError(f"LoRA rank must be positive, got {rank}")
 
+    parent_map: Dict[str, "nn.Module"] = {}
+    for mod_name, mod in module.named_modules():
+        for child_name, _child in mod.named_children():
+            full_name = f"{mod_name}.{child_name}" if mod_name else child_name
+            parent_map[full_name] = mod
+
     linear_entries: List[Tuple[str, "nn.Linear"]] = []
     for name, submod in list(module.named_modules()):
+        if not name:
+            continue
         if isinstance(submod, nn.Linear) and not name.endswith(".original"):
+            parent = parent_map.get(name)
+            attr_name = name.rsplit(".", 1)[-1]
+            if isinstance(parent, nn.MultiheadAttention) and attr_name == "out_proj":
+                logger.debug(
+                    "Skipping LoRA replacement for MultiheadAttention.out_proj '%s' "
+                    "because PyTorch accesses its weight and bias directly.",
+                    name,
+                )
+                continue
             linear_entries.append((name, submod))
 
     if target_modules is not None:
@@ -1502,9 +1641,7 @@ def inject_lora(
         selected = [
             (name, submod)
             for name, submod in linear_entries
-            if any(
-                name == t or name.endswith(f".{t}") or name.endswith(t) for t in targets
-            )
+            if any(name == t or name.endswith(f".{t}") for t in targets)
         ]
     else:
         selected = [
@@ -1520,10 +1657,10 @@ def inject_lora(
         if not name:
             continue
         parts = name.split(".")
-        parent: Any = module
+        parent_mod: Any = module
         for part in parts[:-1]:
-            parent = getattr(parent, part)
-        setattr(parent, parts[-1], LoRALinear(submod, rank=rank, alpha=alpha))
+            parent_mod = getattr(parent_mod, part)
+        setattr(parent_mod, parts[-1], LoRALinear(submod, rank=rank, alpha=alpha))
         replaced += 1
 
     return replaced
@@ -1587,6 +1724,7 @@ class FoundationSegmenter(_ModuleBase):
         freeze_backbone: bool = True,
         pretrained: bool = True,
         backend: Optional[str] = None,
+        device: Optional[Union[str, "torch.device"]] = None,
         **backbone_kwargs: Any,
     ) -> None:
         _require_torch("FoundationSegmenter")
@@ -1674,6 +1812,17 @@ class FoundationSegmenter(_ModuleBase):
                 hidden_dim=hidden_dim,
             )
 
+        if device is not None:
+            target_device = torch.device(device)
+            self.backbone.to(target_device)
+            self.decoder.to(target_device)
+        else:
+            backbone_tensor = next(self.backbone.parameters(), None)
+            if backbone_tensor is None:
+                backbone_tensor = next(self.backbone.buffers(), None)
+            if backbone_tensor is not None:
+                self.decoder.to(device=backbone_tensor.device)
+
     def forward(self, x: "torch.Tensor") -> "torch.Tensor":
         """Run backbone feature extraction, segmentation head, and upsampling."""
         target_size = (int(x.shape[-2]), int(x.shape[-1]))
@@ -1731,8 +1880,19 @@ class FoundationSegmenter(_ModuleBase):
     ) -> Dict[str, List[str]]:
         """Load LoRA adapter weights safely via ``_safe_torch_load``.
 
+        Checkpoints saved by :meth:`save_lora_weights` include ``lora_alpha`` in
+        their metadata, which is validated and restored onto the segmenter and
+        its :class:`LoRALinear` layers. Raw tensor dictionaries without metadata
+        retain the destination segmenter's configured ``lora_alpha`` scale.
+
+        Only LoRA adapter keys are written from ``lora_state_dict``, and all
+        tensor shapes are validated before mutating live weights. If any step
+        fails (including decoder restoration), the pre-load LoRA weights,
+        ``lora_alpha`` scale, and decoder state are restored atomically.
+
         Args:
-            path: Path to a checkpoint written by :meth:`save_lora_weights`.
+            path: Path to a checkpoint written by :meth:`save_lora_weights` or a
+                raw LoRA state dictionary.
             map_location: Device mapping forwarded to ``torch.load``.
             strict: If True, raise if any expected LoRA keys are missing or
                 unexpected keys are present.
@@ -1748,17 +1908,30 @@ class FoundationSegmenter(_ModuleBase):
                 f"Expected a checkpoint dict from {path!r}, got {type(checkpoint)}"
             )
 
+        saved_alpha: Optional[float] = None
         if "lora_state_dict" in checkpoint:
             lora_sd = checkpoint["lora_state_dict"]
             decoder_sd = checkpoint.get("decoder_state_dict")
+            metadata = checkpoint.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("lora_alpha") is not None:
+                saved_alpha = float(metadata["lora_alpha"])
+                if not math.isfinite(saved_alpha) or saved_alpha <= 0.0:
+                    raise ValueError(
+                        f"Invalid saved lora_alpha value in checkpoint: {saved_alpha!r}"
+                    )
         else:
             lora_sd = checkpoint
             decoder_sd = None
 
+        if not isinstance(lora_sd, dict):
+            raise ValueError(
+                f"Expected lora_state_dict to be a dict, got {type(lora_sd)}"
+            )
+
         current_sd = self.state_dict()
         expected_lora_keys = {k for k in current_sd if ".lora_A" in k or ".lora_B" in k}
         missing_keys = sorted(expected_lora_keys - set(lora_sd.keys()))
-        unexpected_keys = sorted(set(lora_sd.keys()) - set(current_sd.keys()))
+        unexpected_keys = sorted(set(lora_sd.keys()) - expected_lora_keys)
 
         if strict and (missing_keys or unexpected_keys):
             raise RuntimeError(
@@ -1766,15 +1939,62 @@ class FoundationSegmenter(_ModuleBase):
                 f"unexpected={unexpected_keys}"
             )
 
-        with torch.no_grad():
-            for key, tensor in lora_sd.items():
-                if key in current_sd:
-                    current_sd[key].copy_(tensor.to(current_sd[key].device))
+        # Validate tensor types and exact shapes before modifying any live weights
+        matched_keys = sorted(expected_lora_keys & set(lora_sd.keys()))
+        for key in matched_keys:
+            tensor = lora_sd[key]
+            if not isinstance(tensor, torch.Tensor):
+                raise TypeError(
+                    f"Expected torch.Tensor for LoRA key '{key}', got {type(tensor)}"
+                )
+            if tuple(tensor.shape) != tuple(current_sd[key].shape):
+                raise RuntimeError(
+                    f"Shape mismatch for LoRA parameter '{key}': checkpoint has "
+                    f"{tuple(tensor.shape)}, model expects {tuple(current_sd[key].shape)}."
+                )
 
-        if decoder_sd is not None:
-            dec_result = self.decoder.load_state_dict(decoder_sd, strict=strict)
-            missing_keys.extend(f"decoder.{k}" for k in dec_result.missing_keys)
-            unexpected_keys.extend(f"decoder.{k}" for k in dec_result.unexpected_keys)
+        # Snapshot current state so failures leave the segmenter completely unchanged
+        lora_backup = {k: current_sd[k].detach().clone() for k in matched_keys}
+        prev_alpha = self.lora_alpha
+        lora_modules = [m for m in self.modules() if isinstance(m, LoRALinear)]
+        prev_module_alphas = [(m, m.alpha) for m in lora_modules]
+        decoder_backup = (
+            {k: v.detach().clone() for k, v in self.decoder.state_dict().items()}
+            if decoder_sd is not None
+            else None
+        )
+
+        try:
+            with torch.no_grad():
+                for key in matched_keys:
+                    current_sd[key].copy_(
+                        lora_sd[key].to(
+                            device=current_sd[key].device,
+                            dtype=current_sd[key].dtype,
+                        )
+                    )
+
+            if saved_alpha is not None:
+                self.lora_alpha = saved_alpha
+                for mod in lora_modules:
+                    mod.alpha = saved_alpha
+
+            if decoder_sd is not None:
+                dec_result = self.decoder.load_state_dict(decoder_sd, strict=strict)
+                missing_keys.extend(f"decoder.{k}" for k in dec_result.missing_keys)
+                unexpected_keys.extend(
+                    f"decoder.{k}" for k in dec_result.unexpected_keys
+                )
+        except BaseException:
+            with torch.no_grad():
+                for key, orig_tensor in lora_backup.items():
+                    current_sd[key].copy_(orig_tensor)
+            self.lora_alpha = prev_alpha
+            for mod, orig_alpha in prev_module_alphas:
+                mod.alpha = orig_alpha
+            if decoder_backup is not None:
+                self.decoder.load_state_dict(decoder_backup, strict=True)
+            raise
 
         return {
             "missing_keys": missing_keys,

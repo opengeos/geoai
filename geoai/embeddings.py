@@ -1656,12 +1656,12 @@ class GeoEmbeddingIndex:
     @staticmethod
     def _l2_normalize(vectors: np.ndarray) -> np.ndarray:
         """L2-normalize rows of a 2D array while leaving zero vectors unchanged."""
-        arr = np.asarray(vectors, dtype=np.float32)
-        norms = np.linalg.norm(arr, axis=-1, keepdims=True)
-        out = np.zeros_like(arr, dtype=np.float32)
-        nonzero = norms > 1e-12
-        np.divide(arr, norms, out=out, where=nonzero)
-        return out
+        arr64 = np.asarray(vectors, dtype=np.float64)
+        norms = np.linalg.norm(arr64, axis=-1, keepdims=True)
+        out = np.zeros_like(arr64, dtype=np.float64)
+        nonzero = (norms > 0.0) & np.isfinite(norms)
+        np.divide(arr64, norms, out=out, where=nonzero)
+        return out.astype(np.float32)
 
     @staticmethod
     def _to_embedding_matrix(embeddings: Any) -> np.ndarray:
@@ -1700,17 +1700,18 @@ class GeoEmbeddingIndex:
         metadata: Optional[
             Union[pd.DataFrame, List[Dict[str, Any]], Dict[str, Sequence[Any]]]
         ] = None,
-        crs: Any = "EPSG:4326",
+        crs: Any = None,
     ) -> "GeoEmbeddingIndex":
         """Add embeddings, geometries, and optional metadata to the index.
 
         Args:
             embeddings: Array or tensor of shape ``(N, D)``.
             geometries: Sequence of ``N`` Shapely geometries.
-            ids: Optional sequence of ``N`` item identifiers.
+            ids: Optional sequence of ``N`` unique item identifiers.
             metadata: Optional metadata table (DataFrame, list of dicts, or dict).
-            crs: CRS of ``geometries``. Reprojected automatically to the index
-                CRS when adding to a non-empty index with a different CRS.
+            crs: Optional CRS of ``geometries``. Defaults to ``None`` (inherits
+                the index CRS). When provided and different from the index CRS,
+                geometries are reprojected automatically to the index CRS.
 
         Returns:
             ``self`` for method chaining.
@@ -1736,16 +1737,35 @@ class GeoEmbeddingIndex:
 
         if self.normalize:
             emb = self._l2_normalize(emb)
+        else:
+            emb = np.array(emb, dtype=np.float32, copy=True, order="C")
 
-        start_idx = len(self)
+        existing_ids = set(self._gdf["id"].tolist()) if self._gdf is not None else set()
         if ids is None:
-            id_list: List[Any] = [f"item_{start_idx + i}" for i in range(n_items)]
+            id_list: List[Any] = []
+            counter = len(self)
+            while len(id_list) < n_items:
+                candidate = f"item_{counter}"
+                counter += 1
+                if candidate not in existing_ids:
+                    id_list.append(candidate)
+                    existing_ids.add(candidate)
         else:
             id_list = list(ids)
             if len(id_list) != n_items:
                 raise ValueError(
                     f"Number of ids ({len(id_list)}) must match number of "
                     f"embeddings ({n_items})."
+                )
+            seen_batch: set = set()
+            duplicates: List[Any] = []
+            for item_id in id_list:
+                if item_id in existing_ids or item_id in seen_batch:
+                    duplicates.append(item_id)
+                seen_batch.add(item_id)
+            if duplicates:
+                raise ValueError(
+                    f"Duplicate item IDs are not allowed: {duplicates[:5]}"
                 )
 
         if metadata is None:
@@ -1765,44 +1785,63 @@ class GeoEmbeddingIndex:
             if reserved in meta_df.columns:
                 meta_df = meta_df.drop(columns=[reserved])
 
+        for output_col in ("score", "distance"):
+            if output_col in meta_df.columns:
+                logger.warning(
+                    "Metadata column '%s' will be overwritten by search() output values.",
+                    output_col,
+                )
+
         incoming_crs = crs if crs is not None else self.crs
         geom_series = gpd.GeoSeries(geom_list, crs=incoming_crs)
 
         if self._gdf is None:
-            if self.crs is None and incoming_crs is not None:
-                self.crs = incoming_crs
+            target_crs = self.crs
+            if target_crs is None and incoming_crs is not None:
+                target_crs = incoming_crs
             elif (
-                self.crs is not None
+                target_crs is not None
                 and incoming_crs is not None
-                and str(geom_series.crs) != str(gpd.GeoSeries([], crs=self.crs).crs)
+                and geom_series.crs != gpd.GeoSeries([], crs=target_crs).crs
             ):
-                geom_series = geom_series.to_crs(self.crs)
+                geom_series = geom_series.to_crs(target_crs)
         else:
+            target_crs = self.crs
+            if target_crs is None and incoming_crs is not None:
+                raise ValueError(
+                    "Cannot append geometries with a CRS to an existing unreferenced "
+                    "index (crs=None). Assign a CRS to the index before appending "
+                    "referenced geometries, or pass crs=None."
+                )
             if (
-                self.crs is not None
+                target_crs is not None
                 and incoming_crs is not None
                 and geom_series.crs != self._gdf.crs
             ):
-                geom_series = geom_series.to_crs(self.crs)
+                geom_series = geom_series.to_crs(target_crs)
 
         meta_df.insert(0, "id", id_list)
-        new_gdf = gpd.GeoDataFrame(meta_df, geometry=geom_series.values, crs=self.crs)
+        new_gdf = gpd.GeoDataFrame(meta_df, geometry=geom_series.values, crs=target_crs)
 
         if self._gdf is None:
-            self._gdf = new_gdf.reset_index(drop=True)
-            self.crs = self._gdf.crs
-            self._embeddings = emb
+            merged_gdf = new_gdf.reset_index(drop=True)
+            merged_emb = np.ascontiguousarray(emb, dtype=np.float32)
+            self._gdf = merged_gdf
+            self.crs = merged_gdf.crs
+            self._embeddings = merged_emb
             self._dim = dim
         else:
-            self._gdf = gpd.GeoDataFrame(
+            merged_gdf = gpd.GeoDataFrame(
                 pd.concat([self._gdf, new_gdf], ignore_index=True),
                 geometry="geometry",
-                crs=self.crs,
+                crs=target_crs,
             )
-            self.crs = self._gdf.crs
-            self._embeddings = np.ascontiguousarray(
+            merged_emb = np.ascontiguousarray(
                 np.vstack([self._embeddings, emb]), dtype=np.float32
             )
+            self._gdf = merged_gdf
+            self.crs = merged_gdf.crs
+            self._embeddings = merged_emb
 
         self._faiss_cache.clear()
         return self
@@ -1883,11 +1922,35 @@ class GeoEmbeddingIndex:
                     if col not in self._gdf.columns:
                         raise KeyError(f"Metadata column '{col}' not found in index.")
                     if isinstance(val, (list, tuple, set)):
-                        mask &= self._gdf[col].isin(val).to_numpy()
+                        cond = (
+                            self._gdf[col]
+                            .isin(val)
+                            .to_numpy(dtype=bool, na_value=False)
+                        )
                     else:
-                        mask &= (self._gdf[col] == val).to_numpy()
+                        cond = (self._gdf[col] == val).to_numpy(
+                            dtype=bool, na_value=False
+                        )
+                    mask &= cond
             elif callable(filter_expr):
-                cond = np.asarray(filter_expr(self._gdf), dtype=bool)
+                raw_cond = filter_expr(self._gdf.copy())
+                if isinstance(raw_cond, pd.Series):
+                    if len(raw_cond) != len(self._gdf):
+                        raise ValueError(
+                            "Callable filter_expr must return a boolean array matching index length."
+                        )
+                    if raw_cond.index.equals(self._gdf.index):
+                        cond = raw_cond.to_numpy(dtype=bool, na_value=False)
+                    elif raw_cond.index.is_unique and set(raw_cond.index) == set(
+                        self._gdf.index
+                    ):
+                        cond = raw_cond.reindex(
+                            self._gdf.index, fill_value=False
+                        ).to_numpy(dtype=bool, na_value=False)
+                    else:
+                        cond = raw_cond.to_numpy(dtype=bool, na_value=False)
+                else:
+                    cond = np.asarray(raw_cond, dtype=bool)
                 if cond.shape != (len(self._gdf),):
                     raise ValueError(
                         "Callable filter_expr must return a boolean array matching index length."
@@ -2014,25 +2077,32 @@ class GeoEmbeddingIndex:
         import duckdb
 
         subset = self._embeddings[candidates]
+        if metric == "cosine":
+            # Use L2-normalized dot product so zero vectors score 0.0 consistently
+            # with the NumPy and FAISS backends.
+            q_vec = self._l2_normalize(query.reshape(1, -1))[0]
+            sub_mat = subset if self.normalize else self._l2_normalize(subset)
+        else:
+            q_vec = query.astype(np.float32)
+            sub_mat = subset
+
         table_df = pd.DataFrame(
             {
                 "row_idx": candidates.astype(np.int64),
-                "emb": [row.tolist() for row in subset],
+                "emb": [row.tolist() for row in sub_mat],
             }
         )
-        q_list = query.astype(np.float32).tolist()
+        q_list = q_vec.astype(np.float32).tolist()
 
         con = duckdb.connect(":memory:")
         try:
             con.register("emb_table", table_df)
             if metric == "cosine":
                 sql = (
-                    "SELECT row_idx, "
-                    "COALESCE(CASE WHEN isnan(list_cosine_similarity(emb, ?)) "
-                    "THEN 0.0 ELSE list_cosine_similarity(emb, ?) END, 0.0) AS val "
+                    "SELECT row_idx, list_dot_product(emb, ?) AS val "
                     "FROM emb_table ORDER BY val DESC, row_idx ASC LIMIT ?"
                 )
-                rows = con.execute(sql, [q_list, q_list, int(top_k)]).fetchall()
+                rows = con.execute(sql, [q_list, int(top_k)]).fetchall()
                 hit_idx = np.array([r[0] for r in rows], dtype=np.int64)
                 top_scores = np.clip(
                     np.array([r[1] for r in rows], dtype=np.float32), -1.0, 1.0
@@ -2085,13 +2155,17 @@ class GeoEmbeddingIndex:
             bbox: Optional bounding box ``(minx, miny, maxx, maxy)`` spatial filter.
             geometry: Optional Shapely geometry spatial intersection filter.
             filter_expr: Optional metadata filter as a pandas query string,
-                column-value dict, or callable returning a boolean mask.
+                column-value dict, or callable returning a boolean mask aligned
+                to the index rows. Note: string expressions are evaluated with
+                ``DataFrame.query`` and must only be used with trusted inputs;
+                prefer dict or callable filters for untrusted user inputs.
             crs: Optional CRS of ``bbox`` / ``geometry``. Reprojected to index
                 CRS when needed.
 
         Returns:
             ``geopandas.GeoDataFrame`` sorted by relevance with ``score`` and
-            ``distance`` columns.
+            ``distance`` columns (which overwrite any metadata columns sharing
+            those names).
         """
         import geopandas as gpd
 
@@ -2123,7 +2197,9 @@ class GeoEmbeddingIndex:
             bbox=bbox, geometry=geometry, filter_expr=filter_expr, crs=crs
         )
         if candidates.size == 0:
-            empty_cols = list(self._gdf.columns) + ["score", "distance"]
+            empty_cols = list(self._gdf.columns) + [
+                c for c in ("score", "distance") if c not in self._gdf.columns
+            ]
             return gpd.GeoDataFrame(
                 columns=empty_cols, geometry="geometry", crs=self.crs
             )
@@ -2152,8 +2228,17 @@ class GeoEmbeddingIndex:
         import geopandas as gpd
 
         if self._gdf is None or len(self._gdf) == 0:
+            if embedding_col in ("id", "geometry"):
+                raise ValueError(
+                    f"embedding_col '{embedding_col}' conflicts with a reserved index column."
+                )
             return gpd.GeoDataFrame(
                 columns=["id", embedding_col, "geometry"], crs=self.crs
+            )
+        if embedding_col in self._gdf.columns:
+            raise ValueError(
+                f"embedding_col '{embedding_col}' already exists in index columns "
+                f"{list(self._gdf.columns)}. Choose a distinct embedding_col name."
             )
         gdf = self._gdf.copy().reset_index(drop=True)
         gdf[embedding_col] = [row.tolist() for row in self._embeddings]
@@ -2262,6 +2347,64 @@ class GeoEmbeddingIndex:
             backend=backend,
         )
 
+    @staticmethod
+    def _cells_to_geometries(
+        rows: np.ndarray,
+        cols: np.ndarray,
+        r_ends: np.ndarray,
+        c_ends: np.ndarray,
+        transform: Any,
+    ) -> np.ndarray:
+        """Build vectorized Shapely polygons for raster cells from all four corners."""
+        import shapely
+
+        a = float(transform.a)
+        b = float(transform.b)
+        c = float(transform.c)
+        d = float(transform.d)
+        e = float(transform.e)
+        f = float(transform.f)
+
+        r0 = rows.astype(np.float64)
+        c0 = cols.astype(np.float64)
+        r1 = r_ends.astype(np.float64)
+        c1 = c_ends.astype(np.float64)
+
+        if b == 0.0 and d == 0.0:
+            x0 = a * c0 + c
+            x1 = a * c1 + c
+            y0 = e * r0 + f
+            y1 = e * r1 + f
+            return shapely.box(
+                np.minimum(x0, x1),
+                np.minimum(y0, y1),
+                np.maximum(x0, x1),
+                np.maximum(y0, y1),
+            )
+
+        xs = np.stack(
+            [
+                a * c0 + b * r0 + c,
+                a * c1 + b * r0 + c,
+                a * c1 + b * r1 + c,
+                a * c0 + b * r1 + c,
+                a * c0 + b * r0 + c,
+            ],
+            axis=1,
+        )
+        ys = np.stack(
+            [
+                d * c0 + e * r0 + f,
+                d * c1 + e * r0 + f,
+                d * c1 + e * r1 + f,
+                d * c0 + e * r1 + f,
+                d * c0 + e * r0 + f,
+            ],
+            axis=1,
+        )
+        coords = np.stack([xs, ys], axis=2)
+        return shapely.polygons(coords)
+
     @classmethod
     def from_raster(
         cls,
@@ -2279,9 +2422,11 @@ class GeoEmbeddingIndex:
             grid_size: Optional cell window size in pixels (e.g. ``16``). When
                 ``None``, each valid pixel is indexed individually.
             stride: Step size in pixels between windows when ``grid_size`` is
-                set. Defaults to ``grid_size`` (non-overlapping tiles).
-            nodata: Optional nodata sentinel value (defaults to the raster's
-                nodata metadata).
+                set. Defaults to ``grid_size`` (non-overlapping tiles). Cannot
+                be specified when ``grid_size`` is ``None``.
+            nodata: Optional nodata sentinel value override. When ``None``,
+                per-band GeoTIFF validity masks and the raster's nodata
+                metadata are honored.
             normalize: Whether to L2-normalize stored embedding vectors.
             backend: Search backend name.
 
@@ -2289,34 +2434,79 @@ class GeoEmbeddingIndex:
             Populated :class:`GeoEmbeddingIndex` in the raster's CRS.
         """
         import rasterio
-        from rasterio.windows import Window, bounds as window_bounds
-        from shapely.geometry import box
 
         if grid_size is not None and grid_size <= 0:
             raise ValueError(f"grid_size must be positive, got {grid_size}")
         if stride is not None and stride <= 0:
             raise ValueError(f"stride must be positive, got {stride}")
+        if grid_size is None and stride is not None:
+            raise ValueError("stride can only be specified when grid_size is set.")
 
         with rasterio.open(embedding_raster_path) as src:
             data = src.read().astype(np.float32)  # (D, H, W)
             crs = src.crs
             transform = src.transform
+            band_masks = src.read_masks() if nodata is None else None
             eff_nodata = nodata if nodata is not None else src.nodata
 
         _, height, width = data.shape
         valid = np.all(np.isfinite(data), axis=0)
+        if band_masks is not None:
+            valid &= np.all(band_masks > 0, axis=0)
         if eff_nodata is not None and not np.isnan(eff_nodata):
             valid &= ~np.any(data == eff_nodata, axis=0)
 
-        cell_h = 1 if grid_size is None else int(grid_size)
-        cell_w = 1 if grid_size is None else int(grid_size)
+        source_name = os.path.basename(embedding_raster_path)
+        index = cls(crs=crs, normalize=normalize, backend=backend)
+
+        if grid_size is None:
+            valid_rows, valid_cols = np.nonzero(valid)
+            n_valid = int(valid_rows.size)
+            if n_valid == 0:
+                return index
+            if n_valid > 500_000:
+                logger.warning(
+                    "Indexing %d individual pixels from '%s' with grid_size=None. "
+                    "Consider setting grid_size (for example grid_size=16) to reduce "
+                    "memory usage.",
+                    n_valid,
+                    source_name,
+                )
+            embeddings_arr = np.ascontiguousarray(
+                data[:, valid_rows, valid_cols].T, dtype=np.float32
+            )
+            geoms = cls._cells_to_geometries(
+                valid_rows, valid_cols, valid_rows + 1, valid_cols + 1, transform
+            )
+            ids = [f"r{int(r)}_c{int(c)}" for r, c in zip(valid_rows, valid_cols)]
+            meta_df = pd.DataFrame(
+                {
+                    "row": valid_rows.astype(np.int64),
+                    "col": valid_cols.astype(np.int64),
+                    "valid_fraction": np.ones(n_valid, dtype=np.float64),
+                    "source": source_name,
+                }
+            )
+            index.add(
+                embeddings=embeddings_arr,
+                geometries=geoms,
+                ids=ids,
+                metadata=meta_df,
+                crs=crs,
+            )
+            return index
+
+        cell_h = int(grid_size)
+        cell_w = int(grid_size)
         step = cell_h if stride is None else int(stride)
 
         vectors: List[np.ndarray] = []
-        geoms: List[Any] = []
-        ids: List[str] = []
-        meta_rows: List[Dict[str, Any]] = []
-        source_name = os.path.basename(embedding_raster_path)
+        cell_rows: List[int] = []
+        cell_cols: List[int] = []
+        cell_r_ends: List[int] = []
+        cell_c_ends: List[int] = []
+        valid_fracs: List[float] = []
+        ids_grid: List[str] = []
 
         for row in range(0, height, step):
             r_end = min(row + cell_h, height)
@@ -2328,26 +2518,35 @@ class GeoEmbeddingIndex:
                     continue
                 sub_data = data[:, row:r_end, col:c_end]
                 vec = sub_data[:, sub_valid].mean(axis=1)
-                win = Window(col, row, c_end - col, r_end - row)
-                geoms.append(box(*window_bounds(win, transform)))
                 vectors.append(vec)
-                ids.append(f"r{row}_c{col}")
-                meta_rows.append(
-                    {
-                        "row": row,
-                        "col": col,
-                        "valid_fraction": float(valid_count / sub_valid.size),
-                        "source": source_name,
-                    }
-                )
+                cell_rows.append(row)
+                cell_cols.append(col)
+                cell_r_ends.append(r_end)
+                cell_c_ends.append(c_end)
+                valid_fracs.append(float(valid_count / sub_valid.size))
+                ids_grid.append(f"r{row}_c{col}")
 
-        index = cls(crs=crs, normalize=normalize, backend=backend)
         if vectors:
+            rows_arr = np.asarray(cell_rows, dtype=np.int64)
+            cols_arr = np.asarray(cell_cols, dtype=np.int64)
+            r_ends_arr = np.asarray(cell_r_ends, dtype=np.int64)
+            c_ends_arr = np.asarray(cell_c_ends, dtype=np.int64)
+            geoms = cls._cells_to_geometries(
+                rows_arr, cols_arr, r_ends_arr, c_ends_arr, transform
+            )
+            meta_df = pd.DataFrame(
+                {
+                    "row": rows_arr,
+                    "col": cols_arr,
+                    "valid_fraction": np.asarray(valid_fracs, dtype=np.float64),
+                    "source": source_name,
+                }
+            )
             index.add(
                 embeddings=np.stack(vectors, axis=0),
                 geometries=geoms,
-                ids=ids,
-                metadata=meta_rows,
+                ids=ids_grid,
+                metadata=meta_df,
                 crs=crs,
             )
         return index

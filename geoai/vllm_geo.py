@@ -1186,18 +1186,14 @@ class VLLMGeo:
         if crs1 is None and crs2 is None and bounds1 is None and bounds2 is None:
             return geo_info
 
-        if crs1 is not None:
-            geo_info["crs"] = crs1
-        elif crs2 is not None:
-            geo_info["crs"] = crs2
-
         if bounds1 is not None:
             geo_info["bounds_t1"] = tuple(bounds1)
         if bounds2 is not None:
             geo_info["bounds_t2"] = tuple(bounds2)
 
         if bounds1 is not None and bounds2 is not None:
-            if crs1 == crs2:
+            if crs1 is not None and crs1 == crs2:
+                geo_info["crs"] = crs1
                 left = max(bounds1.left, bounds2.left)
                 bottom = max(bounds1.bottom, bounds2.bottom)
                 right = min(bounds1.right, bounds2.right)
@@ -1206,12 +1202,27 @@ class VLLMGeo:
                     geo_info["bounds"] = (left, bottom, right, top)
                 else:
                     geo_info["bounds"] = tuple(bounds1)
+            elif crs1 is not None:
+                geo_info["crs"] = crs1
+                geo_info["bounds"] = tuple(bounds1)
+            elif crs2 is not None:
+                geo_info["crs"] = crs2
+                geo_info["bounds"] = tuple(bounds2)
             else:
                 geo_info["bounds"] = tuple(bounds1)
         elif bounds1 is not None:
             geo_info["bounds"] = tuple(bounds1)
+            if crs1 is not None:
+                geo_info["crs"] = crs1
         elif bounds2 is not None:
             geo_info["bounds"] = tuple(bounds2)
+            if crs2 is not None:
+                geo_info["crs"] = crs2
+        else:
+            if crs1 is not None:
+                geo_info["crs"] = crs1
+            elif crs2 is not None:
+                geo_info["crs"] = crs2
 
         return geo_info
 

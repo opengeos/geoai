@@ -797,11 +797,26 @@ class TestVLLMGeoCompare(unittest.TestCase):
         self.assertEqual(len(image_parts), 2)
         self.assertEqual(len(text_parts), 1)
 
-        # Verify T2 was resized to match T1 (64x64)
+        # Verify T1 is first (green) and T2 is second (gray), both 64x64
+        uri1 = image_parts[0]["image_url"]["url"]
+        decoded_img1 = Image.open(
+            io.BytesIO(base64.b64decode(uri1.split(",", 1)[1]))
+        ).convert("RGB")
+        self.assertEqual(decoded_img1.size, (64, 64))
+        r1, g1, b1 = decoded_img1.getpixel((32, 32))
+        self.assertLess(r1, 30)
+        self.assertGreater(g1, 100)
+        self.assertLess(b1, 30)
+
         uri2 = image_parts[1]["image_url"]["url"]
-        raw_bytes = base64.b64decode(uri2.split(",", 1)[1])
-        decoded_img2 = Image.open(io.BytesIO(raw_bytes))
+        decoded_img2 = Image.open(
+            io.BytesIO(base64.b64decode(uri2.split(",", 1)[1]))
+        ).convert("RGB")
         self.assertEqual(decoded_img2.size, (64, 64))
+        r2, g2, b2 = decoded_img2.getpixel((32, 32))
+        self.assertGreater(r2, 160)
+        self.assertGreater(g2, 160)
+        self.assertGreater(b2, 160)
 
     @patch("geoai.vllm_geo.requests.post")
     def test_compare_side_by_side_composite(self, mock_post):
@@ -905,6 +920,424 @@ class TestVLLMGeoCompare(unittest.TestCase):
             self.assertTrue(
                 hasattr(geoai, sym), f"Missing top-level export geoai.{sym}"
             )
+
+
+class TestBatch8ReviewFixes(unittest.TestCase):
+    """Regression tests covering all PR #1044 review findings."""
+
+    def test_fallback_module_mro_with_abc(self):
+        from abc import ABC
+        from geoai.foundation_models import _FallbackModule
+
+        class _NoTorchBackbone(_FallbackModule, ABC):
+            pass
+
+        self.assertTrue(issubclass(_NoTorchBackbone, _FallbackModule))
+        self.assertTrue(issubclass(_NoTorchBackbone, ABC))
+
+    def test_infer_embed_dim_preserves_mixed_child_training_modes(self):
+        from geoai.foundation_models import _infer_embed_dim
+
+        class _MixedModeNet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv2d(3, 12, kernel_size=4, stride=4)
+                self.bn = nn.BatchNorm2d(12)
+
+            def forward(self, x):
+                return self.bn(self.conv(x))
+
+        net = _MixedModeNet()
+        net.eval()
+        net.bn.train()
+        dim = _infer_embed_dim(net, in_channels=3)
+        self.assertEqual(dim, 12)
+        self.assertFalse(net.training)
+        self.assertFalse(net.conv.training)
+        self.assertTrue(net.bn.training)
+
+    def test_dinov3_pretrained_false_skips_native_checkpoint_loader(self):
+        from geoai.foundation_models import DINOv3BackboneAdapter
+
+        dummy = _DummyDINOv3Backbone(embed_dim=24, patch_size=8)
+        with patch("geoai.dinov3_finetune.DINOv3Segmenter._load_backbone") as mock_load:
+            with patch("timm.create_model", return_value=dummy) as mock_timm:
+                adapter = DINOv3BackboneAdapter(
+                    model_name="dinov3_vitl16", pretrained=False
+                )
+        mock_load.assert_not_called()
+        mock_timm.assert_called_once()
+        self.assertIs(adapter.backbone, dummy)
+
+    def test_prithvi_unwraps_processor_and_unshuffles_ids_restore(self):
+        from geoai.foundation_models import PrithviBackboneAdapter
+
+        class _ShufflingPrithviEncoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.in_chans = 6
+                self.embed_dim = 8
+                self.patch_size = (1, 8, 8)
+                self.num_frames = 1
+
+            def forward(self, x: torch.Tensor, mask_ratio: float = 0.0):
+                b, _c, t, h, w = x.shape
+                hp, wp = h // 8, w // 8
+                n_tok = t * hp * wp
+                # Distinct values per token index: token i has value float(i)
+                ordered = (
+                    torch.arange(n_tok, dtype=x.dtype, device=x.device)
+                    .view(1, n_tok, 1)
+                    .expand(b, n_tok, self.embed_dim)
+                )
+                perm = torch.arange(n_tok - 1, -1, -1, device=x.device)
+                shuffled = ordered[:, perm, :]
+                ids_restore = torch.argsort(perm).unsqueeze(0).expand(b, -1)
+                cls_tok = torch.full((b, 1, self.embed_dim), -99.0, device=x.device)
+                return torch.cat([cls_tok, shuffled], dim=1), None, ids_restore
+
+        encoder = _ShufflingPrithviEncoder()
+        mock_processor = MagicMock()
+        mock_processor.model = MagicMock(encoder=encoder)
+        mock_processor.model_name = "Prithvi-EO-2.0-300M-TL"
+
+        with patch("geoai.prithvi.load_prithvi_model", return_value=mock_processor):
+            adapter = PrithviBackboneAdapter(pretrained=True)
+
+        self.assertIs(adapter.backbone, encoder)
+        feats = adapter.extract_features(torch.zeros(1, 6, 16, 16))
+        self.assertEqual(tuple(feats.shape), (1, 8, 2, 2))
+        expected = torch.tensor([[0.0, 1.0], [2.0, 3.0]])
+        self.assertTrue(torch.allclose(feats[0, 0], expected))
+
+        # Verify 5D multi-temporal unshuffling averages matching spatial cells
+        feats_5d = adapter.extract_features(torch.zeros(1, 6, 2, 16, 16))
+        self.assertEqual(tuple(feats_5d.shape), (1, 8, 2, 2))
+        expected_5d = (
+            torch.tensor([[0.0, 1.0], [2.0, 3.0]])
+            + torch.tensor([[4.0, 5.0], [6.0, 7.0]])
+        ) / 2.0
+        self.assertTrue(torch.allclose(feats_5d[0, 0], expected_5d))
+
+    def test_universat_tuple_output_and_explicit_output_grid(self):
+        from geoai.foundation_models import UniverSatBackboneAdapter
+
+        class _NativeTupleUniverSat(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_dim = 12
+
+            def encode(self, batch, patch_size=40.0, output_grid=None):
+                tensor = next(iter(batch.values()))
+                b = tensor.shape[0]
+                g = output_grid or 2
+                tokens = torch.ones(b, g * g, self.embed_dim)
+                return tokens, {"meta": "extras"}
+
+        adapter = UniverSatBackboneAdapter(
+            model=_NativeTupleUniverSat(),
+            patch_size=16,
+            output_grid=4,
+            in_channels=3,
+        )
+        feats = adapter.extract_features(torch.zeros(2, 3, 32, 32))
+        self.assertEqual(tuple(feats.shape), (2, 12, 4, 4))
+
+    def test_inject_lora_exact_suffix_and_skips_mha_out_proj(self):
+        from geoai.foundation_models import LoRALinear, inject_lora
+
+        class _AttnBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(16, 16)
+                self.proj = nn.Linear(16, 16)
+                self.xfc1 = nn.Linear(16, 16)
+                self.mha = nn.MultiheadAttention(16, 2, batch_first=True)
+
+            def forward(self, x):
+                y, _ = self.mha(x, x, x)
+                return self.proj(self.q_proj(y)) + self.xfc1(y)
+
+        mod1 = _AttnBlock()
+        count1 = inject_lora(mod1, rank=2, target_modules=["proj", "fc1"])
+        self.assertEqual(count1, 1)
+        self.assertIsInstance(mod1.proj, LoRALinear)
+        self.assertIsInstance(mod1.q_proj, nn.Linear)
+        self.assertIsInstance(mod1.xfc1, nn.Linear)
+
+        mod2 = _AttnBlock()
+        inject_lora(mod2, rank=2)
+        # MultiheadAttention.out_proj must remain intact so forward works
+        self.assertNotIsInstance(mod2.mha.out_proj, LoRALinear)
+        out = mod2(torch.randn(2, 4, 16))
+        self.assertEqual(tuple(out.shape), (2, 4, 16))
+
+    def test_lora_load_alpha_restrict_writes_shape_and_rollback(self):
+        from geoai.foundation_models import FoundationSegmenter, TimmBackboneAdapter
+
+        torch.manual_seed(42)
+        raw1 = _DummyConvLinearBackbone(in_channels=3, embed_dim=32, patch_size=8)
+        seg1 = FoundationSegmenter(
+            backbone=TimmBackboneAdapter(model_name="dummy", model=raw1),
+            num_classes=3,
+            head_type="linear",
+            use_lora=True,
+            lora_rank=4,
+            lora_alpha=8.0,
+        )
+        with torch.no_grad():
+            for n, p in seg1.named_parameters():
+                if ".lora_A" in n or ".lora_B" in n:
+                    p.fill_(0.2)
+
+        raw2 = _DummyConvLinearBackbone(in_channels=3, embed_dim=32, patch_size=8)
+        raw2.load_state_dict(
+            {
+                k.replace(".original.", "."): v
+                for k, v in seg1.backbone.backbone.state_dict().items()
+                if ".lora_" not in k
+            }
+        )
+        seg2 = FoundationSegmenter(
+            backbone=TimmBackboneAdapter(model_name="dummy", model=raw2),
+            num_classes=3,
+            head_type="linear",
+            use_lora=True,
+            lora_rank=4,
+            lora_alpha=4.0,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = os.path.join(tmpdir, "lora_alpha8.pt")
+            seg1.save_lora_weights(ckpt, include_decoder=True)
+
+            # 1) Restores lora_alpha=8.0 so predictions match seg1
+            seg2.load_lora_weights(ckpt, strict=True)
+            self.assertEqual(seg2.lora_alpha, 8.0)
+            sample = torch.randn(1, 3, 32, 32)
+            with torch.no_grad():
+                self.assertTrue(torch.allclose(seg1(sample), seg2(sample), atol=1e-5))
+
+            # 2) Frozen backbone key inside lora_state_dict is rejected & never written
+            poisoned = torch.load(ckpt, weights_only=True)
+            stem_key = "backbone.backbone.stem.weight"
+            orig_stem = seg2.state_dict()[stem_key].clone()
+            poisoned["lora_state_dict"][stem_key] = torch.zeros_like(orig_stem)
+            poisoned_path = os.path.join(tmpdir, "poisoned.pt")
+            torch.save(poisoned, poisoned_path)
+
+            with self.assertRaises(RuntimeError):
+                seg2.load_lora_weights(poisoned_path, strict=True)
+            info = seg2.load_lora_weights(poisoned_path, strict=False)
+            self.assertIn(stem_key, info["unexpected_keys"])
+            self.assertTrue(torch.equal(seg2.state_dict()[stem_key], orig_stem))
+
+            # 3) Rank-1 checkpoint cannot broadcast-copy into rank-4 model
+            raw_r1 = _DummyConvLinearBackbone(in_channels=3, embed_dim=32, patch_size=8)
+            seg_r1 = FoundationSegmenter(
+                backbone=TimmBackboneAdapter(model_name="dummy", model=raw_r1),
+                num_classes=3,
+                head_type="linear",
+                use_lora=True,
+                lora_rank=1,
+            )
+            r1_path = os.path.join(tmpdir, "rank1.pt")
+            seg_r1.save_lora_weights(r1_path, include_decoder=False)
+            with self.assertRaises(RuntimeError):
+                seg2.load_lora_weights(r1_path, strict=True)
+
+            # 4) Failed decoder load rolls back LoRA weights and lora_alpha atomically
+            pre_lora = {k: v.clone() for k, v in seg2.lora_state_dict().items()}
+            pre_alpha = seg2.lora_alpha
+            bad_dec = torch.load(ckpt, weights_only=True)
+            for k in bad_dec["lora_state_dict"]:
+                bad_dec["lora_state_dict"][k] = torch.full_like(
+                    bad_dec["lora_state_dict"][k], 9.0
+                )
+            bad_dec["metadata"]["lora_alpha"] = 16.0
+            bad_dec["decoder_state_dict"]["weight"] = torch.zeros(7, 32, 1, 1)
+            bad_dec_path = os.path.join(tmpdir, "bad_dec.pt")
+            torch.save(bad_dec, bad_dec_path)
+
+            with self.assertRaises(RuntimeError):
+                seg2.load_lora_weights(bad_dec_path, strict=False)
+            self.assertEqual(seg2.lora_alpha, pre_alpha)
+            for k, orig_val in pre_lora.items():
+                self.assertTrue(torch.equal(seg2.lora_state_dict()[k], orig_val))
+
+    def test_geo_embedding_index_review_fixes(self):
+        from rasterio.transform import Affine
+        from geoai.embeddings import GeoEmbeddingIndex
+
+        # 1) Normalization preserves very small and very large finite vectors
+        vecs = np.array([[1e-13, 0.0], [1e20, 0.0], [0.0, 0.0]], dtype=np.float32)
+        normed = GeoEmbeddingIndex._l2_normalize(vecs)
+        np.testing.assert_allclose(normed[0], [1.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(normed[1], [1.0, 0.0], atol=1e-6)
+        np.testing.assert_array_equal(normed[2], [0.0, 0.0])
+
+        # 2) add() inherits UTM CRS when crs=None instead of assuming EPSG:4326
+        utm_idx = GeoEmbeddingIndex(crs="EPSG:32610", normalize=False, backend="numpy")
+        buf = np.array([[1.0, 0.0]], dtype=np.float32)
+        utm_idx.add(buf, [Point(500000.0, 4180000.0)], ids=["item_1"])
+        # Mutate caller buffer to ensure index copied ownership
+        buf[0, 0] = 999.0
+        self.assertAlmostEqual(float(utm_idx._embeddings[0, 0]), 1.0)
+        # Adding without crs keeps UTM coords intact and skips occupied item_1
+        utm_idx.add(
+            np.array([[0.0, 1.0]], dtype=np.float32), [Point(500100.0, 4180100.0)]
+        )
+        self.assertEqual(len(utm_idx), 2)
+        self.assertEqual(len(set(utm_idx._gdf["id"])), 2)
+        self.assertAlmostEqual(utm_idx._gdf.geometry.iloc[1].x, 500100.0, places=1)
+        # Duplicate explicit ID rejected
+        with self.assertRaises(ValueError):
+            utm_idx.add(
+                np.array([[1.0, 1.0]], dtype=np.float32),
+                [Point(500200.0, 4180200.0)],
+                ids=["item_1"],
+            )
+
+        # 3) Mixed-CRS append to unreferenced index rejected
+        unref = GeoEmbeddingIndex(crs=None, backend="numpy")
+        unref.add(np.array([[1.0, 0.0]], dtype=np.float32), [Point(1.0, 2.0)])
+        with self.assertRaises(ValueError):
+            unref.add(
+                np.array([[0.0, 1.0]], dtype=np.float32),
+                [Point(-122.0, 37.0)],
+                crs="EPSG:4326",
+            )
+
+        # 4) Nullable Int64 dict filter & callable filter immutability
+        meta_idx = GeoEmbeddingIndex(
+            embeddings=np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+            geometries=[Point(0, 0), Point(1, 1)],
+            ids=["a", "b"],
+            metadata=pd.DataFrame(
+                {"year": pd.Series([2024, pd.NA], dtype="Int64"), "embedding": [1, 2]}
+            ),
+            backend="numpy",
+        )
+        res_na = meta_idx.search([1.0, 0.0], filter_expr={"year": 2024})
+        self.assertEqual(list(res_na["id"]), ["a"])
+
+        def _mutating_filter(df):
+            df.sort_values("id", ascending=False, inplace=True)
+            return pd.Series([True, False], index=df.index)
+
+        res_cb = meta_idx.search([1.0, 0.0], filter_expr=_mutating_filter)
+        # Index order in meta_idx must be untouched; reindexed mask selects 'b'
+        self.assertEqual(list(meta_idx._gdf["id"]), ["a", "b"])
+        self.assertEqual(list(res_cb["id"]), ["b"])
+
+        # 5) Export rejects column collision with existing metadata column
+        with self.assertRaises(ValueError):
+            meta_idx.to_geodataframe(embedding_col="embedding")
+        with self.assertRaises(ValueError):
+            meta_idx.to_geodataframe(embedding_col="id")
+        exported = meta_idx.to_geodataframe(embedding_col="vec")
+        self.assertIn("vec", exported.columns)
+        self.assertIn("embedding", exported.columns)
+
+        # 6) DuckDB cosine ranking matches NumPy for zero vectors
+        duck_idx = GeoEmbeddingIndex(
+            embeddings=np.array([[0.0, 0.0], [-1.0, 1.0]], dtype=np.float32),
+            geometries=[Point(0, 0), Point(1, 1)],
+            ids=["zero", "neg"],
+            normalize=False,
+            backend="duckdb",
+        )
+        if duck_idx.backend == "duckdb":
+            res_duck = duck_idx.search(
+                np.array([1.0, 0.0], dtype=np.float32), top_k=1, metric="cosine"
+            )
+            self.assertEqual(res_duck["id"].iloc[0], "zero")
+            self.assertAlmostEqual(float(res_duck["score"].iloc[0]), 0.0, places=5)
+
+        # 7) from_raster: rotated affine 4-corner polygon, mask honoring, stride rejection
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rot_path = os.path.join(tmpdir, "rot.tif")
+            arr = np.ones((2, 2, 2), dtype=np.float32)
+            rot_transform = Affine(1.0, 1.0, 0.0, 1.0, -1.0, 0.0)
+            with rasterio.open(
+                rot_path,
+                "w",
+                driver="GTiff",
+                height=2,
+                width=2,
+                count=2,
+                dtype="float32",
+                transform=rot_transform,
+            ) as dst:
+                dst.write(arr)
+                # Mark pixel (1, 1) invalid via dataset mask (no numeric nodata)
+                mask = np.array([[255, 255], [255, 0]], dtype=np.uint8)
+                dst.write_mask(mask)
+
+            with self.assertRaises(ValueError):
+                GeoEmbeddingIndex.from_raster(rot_path, grid_size=None, stride=2)
+
+            rot_idx = GeoEmbeddingIndex.from_raster(
+                rot_path, grid_size=None, backend="numpy"
+            )
+            # 3 valid pixels (pixel (1,1) masked out)
+            self.assertEqual(len(rot_idx), 3)
+            # Point (0.5, 0.0) lies inside rotated pixel (0, 0) diamond
+            hit = rot_idx.search(
+                np.array([1.0, 1.0], dtype=np.float32),
+                top_k=5,
+                geometry=Point(0.5, 0.0),
+            )
+            self.assertIn("r0_c0", list(hit["id"]))
+
+    def test_change_detection_and_vllm_geo_review_fixes(self):
+        from rasterio.transform import from_bounds as _from_bounds
+        from geoai.change_detection import (
+            _compute_embedding_change_threshold,
+            embedding_change_detection,
+        )
+        from geoai.vllm_geo import VLLMGeo
+
+        # 1) Exact constant check (not np.allclose)
+        vals = np.array([100.0, 100.0005], dtype=np.float32)
+        thresh = _compute_embedding_change_threshold(
+            vals, threshold=None, threshold_method="percentile", percentile=50.0
+        )
+        self.assertLess(thresh, 100.0005)
+        self.assertGreater(thresh, 100.0)
+
+        # 2) Small nonzero embeddings preserve cosine distance 0.0
+        small = np.array([[[1e-7]], [[0.0]]], dtype=np.float32)
+        res_small = embedding_change_detection(
+            small, small, metric="cosine", threshold=0.5
+        )
+        self.assertAlmostEqual(float(res_small["change_map"][0, 0]), 0.0, places=5)
+        self.assertEqual(int(res_small["binary_mask"][0, 0]), 0)
+
+        # 3) Aligned warp masks entire pixel when any single band is nodata
+        with tempfile.TemporaryDirectory() as tmpdir:
+            t1_arr = np.ones((2, 2, 2), dtype=np.float32)
+            t2_arr = np.ones((2, 4, 4), dtype=np.float32)
+            t2_arr[0, :2, :2] = 100.0
+            t2_arr[1, :2, :2] = -9999.0  # single band nodata in top-left quarter
+            p1 = _write_embedding_geotiff(
+                os.path.join(tmpdir, "t1.tif"), t1_arr, nodata=-9999.0
+            )
+            p2 = _write_embedding_geotiff(
+                os.path.join(tmpdir, "t2.tif"), t2_arr, nodata=-9999.0
+            )
+            res_warp = embedding_change_detection(p1, p2, metric="l2")
+            self.assertTrue(np.isnan(res_warp["change_map"][0, 0]))
+
+        # 4) VLLMGeo._extract_shared_geo_metadata keeps bounds and CRS paired
+        b1 = rasterio.coords.BoundingBox(0.0, 0.0, 10.0, 10.0)
+        b2 = rasterio.coords.BoundingBox(-122.5, 37.7, -122.4, 37.8)
+        meta = VLLMGeo._extract_shared_geo_metadata(
+            {"crs": None, "bounds": b1},
+            {"crs": "EPSG:4326", "bounds": b2},
+        )
+        self.assertEqual(meta["crs"], "EPSG:4326")
+        self.assertEqual(meta["bounds"], tuple(b2))
 
 
 if __name__ == "__main__":

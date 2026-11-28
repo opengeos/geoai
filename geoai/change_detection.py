@@ -2652,8 +2652,10 @@ def _compute_embedding_change_threshold(
     if valid_values.size == 0:
         return 0.0
 
-    if np.allclose(valid_values, valid_values[0]):
-        return float(valid_values[0]) + 1e-6
+    val_min = float(np.min(valid_values))
+    val_max = float(np.max(valid_values))
+    if val_min == val_max:
+        return val_min + 1e-6
 
     if method == "otsu":
         from skimage.filters import threshold_otsu
@@ -2772,8 +2774,10 @@ def embedding_change_detection(
                         "rasters lack a CRS."
                     )
                 src2_data = src2.read().astype(np.float32)
+                invalid_src2 = ~np.all(np.isfinite(src2_data), axis=0)
                 if nodata2 is not None and not np.isnan(nodata2):
-                    src2_data[src2_data == nodata2] = np.nan
+                    invalid_src2 |= np.any(src2_data == nodata2, axis=0)
+                src2_data[:, invalid_src2] = np.nan
                 arr2 = np.full(
                     (t1_count, t1_height, t1_width), np.nan, dtype=np.float32
                 )
@@ -2819,16 +2823,26 @@ def embedding_change_detection(
     safe_a2 = np.where(valid_mask[np.newaxis, :, :], arr2, 0.0)
 
     if metric_key in ("cosine", "angular"):
-        norm1 = np.linalg.norm(safe_a1, axis=0)
-        norm2 = np.linalg.norm(safe_a2, axis=0)
-        denom = norm1 * norm2
-        dot = np.sum(safe_a1 * safe_a2, axis=0)
+        a1_64 = safe_a1.astype(np.float64)
+        a2_64 = safe_a2.astype(np.float64)
+        norm1 = np.linalg.norm(a1_64, axis=0)
+        norm2 = np.linalg.norm(a2_64, axis=0)
 
-        cos_sim = np.zeros((height, width), dtype=np.float32)
-        nonzero = valid_mask & (denom > 1e-12)
-        cos_sim[nonzero] = np.clip(dot[nonzero] / denom[nonzero], -1.0, 1.0)
+        nz1 = valid_mask & (norm1 > 0.0)
+        nz2 = valid_mask & (norm2 > 0.0)
+        both_nz = nz1 & nz2
 
-        both_zero = valid_mask & (norm1 <= 1e-12) & (norm2 <= 1e-12)
+        u1 = np.zeros_like(a1_64)
+        u2 = np.zeros_like(a2_64)
+        np.divide(a1_64, norm1[np.newaxis, :, :], out=u1, where=nz1[np.newaxis, :, :])
+        np.divide(a2_64, norm2[np.newaxis, :, :], out=u2, where=nz2[np.newaxis, :, :])
+
+        cos_sim = np.zeros((height, width), dtype=np.float64)
+        cos_sim[both_nz] = np.clip(
+            np.sum(u1[:, both_nz] * u2[:, both_nz], axis=0), -1.0, 1.0
+        )
+
+        both_zero = valid_mask & (norm1 == 0.0) & (norm2 == 0.0)
         cos_sim[both_zero] = 1.0
 
         if metric_key == "cosine":
@@ -2920,30 +2934,44 @@ def embedding_change_detection(
     gdf = None
     if vector_output_path is not None:
         import geopandas as gpd
-        from rasterio.features import geometry_mask, shapes
+        from rasterio.features import shapes
+        from scipy import ndimage
         from shapely.geometry import shape
 
         records: List[Dict[str, Any]] = []
         geoms: List[Any] = []
-        for geom_dict, val in shapes(
-            binary_mask, mask=(binary_mask == 1), transform=out_transform
-        ):
-            if val != 1:
-                continue
-            poly = shape(geom_dict)
-            area = float(poly.area)
-            if min_area > 0.0 and area < min_area:
-                continue
-            poly_mask = ~geometry_mask(
-                [geom_dict],
-                out_shape=(height, width),
-                transform=out_transform,
-                invert=False,
+        labeled, num_features = ndimage.label(binary_mask == 1)
+        if num_features > 0:
+            flat_labels = labeled.ravel()
+            flat_valid = valid_mask.ravel() & (flat_labels > 0)
+            valid_labels = flat_labels[flat_valid]
+            valid_changes = change_map.ravel()[flat_valid].astype(np.float64)
+            label_counts = np.bincount(valid_labels, minlength=num_features + 1)
+            label_sums = np.bincount(
+                valid_labels, weights=valid_changes, minlength=num_features + 1
             )
-            poly_vals = change_map[poly_mask & valid_mask]
-            mean_val = float(np.mean(poly_vals)) if poly_vals.size > 0 else 0.0
-            geoms.append(poly)
-            records.append({"area": area, "mean_change": mean_val})
+            label_means = np.zeros(num_features + 1, dtype=np.float64)
+            has_pixels = label_counts > 0
+            label_means[has_pixels] = label_sums[has_pixels] / label_counts[has_pixels]
+
+            labeled_i32 = labeled.astype(np.int32)
+            for geom_dict, val in shapes(
+                labeled_i32,
+                mask=(labeled_i32 > 0),
+                connectivity=4,
+                transform=out_transform,
+            ):
+                label_id = int(val)
+                if label_id <= 0 or label_id > num_features:
+                    continue
+                poly = shape(geom_dict)
+                area = float(poly.area)
+                if min_area > 0.0 and area < min_area:
+                    continue
+                geoms.append(poly)
+                records.append(
+                    {"area": area, "mean_change": float(label_means[label_id])}
+                )
 
         if geoms:
             gdf = gpd.GeoDataFrame(records, geometry=geoms, crs=crs)
