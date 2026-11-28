@@ -11,6 +11,10 @@ name: macOS build
 permissions:
     contents: read
 
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
     test-macOS:
         runs-on: macos-latest
@@ -28,7 +32,7 @@ jobs:
               uses: astral-sh/setup-uv@v7
               with:
                   version: ""
-                  enable-cache: false
+                  enable-cache: true
 
             - name: Set up Python ${{ matrix.python-version }}
               run: uv python install ${{ matrix.python-version }}
@@ -36,7 +40,7 @@ jobs:
             - name: Install dependencies
               run: |
                   uv venv --python ${{ matrix.python-version }}
-                  uv pip install . pytest
+                  uv pip install . pytest PyQt6
 
             - name: Test import and CLI
               run: |
@@ -45,4 +49,5 @@ jobs:
 
             - name: Run lightweight smoke tests
               run: |
-                  .venv/bin/python -m pytest tests/test_lazy_import.py tests/test_cli.py -v
+                  .venv/bin/python -m pytest tests/test_lazy_import.py tests/test_cli.py tests/test_pipeline.py -v
+                  .venv/bin/python -m pytest qgis_plugin/tests -v

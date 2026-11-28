@@ -1,6 +1,7 @@
 """Training data export and augmentation utilities."""
 
 # Standard Library
+import contextlib
 import glob
 import json
 import logging
@@ -18,16 +19,116 @@ import numpy as np
 import rasterio
 import rasterio.transform
 import torch
-import torchgeo
 from PIL import Image
 from rasterio import features
 from rasterio.windows import Window
-from shapely.affinity import rotate
-from shapely.geometry import box
-from torchvision.transforms import RandomRotation
+from shapely.geometry import Polygon, box
 from ..progress import tqdm
 
 logger = logging.getLogger(__name__)
+
+
+def _read_vector_data(path: Any) -> gpd.GeoDataFrame:
+    """Read vector data, using read_vector for GeoParquet and remote URLs."""
+    path_str = str(path)
+    ext = os.path.splitext(path_str.split("?", 1)[0])[1].lower()
+    if ext in (".parquet", ".pq", ".geoparquet") or path_str.startswith(
+        ("http://", "https://")
+    ):
+        from .raster import read_vector
+
+        return read_vector(path_str)
+    return gpd.read_file(path)
+
+
+def _query_intersecting(gdf: gpd.GeoDataFrame, geom: Any) -> gpd.GeoDataFrame:
+    """Filter rows of *gdf* intersecting *geom* using its spatial index."""
+    if gdf.empty:
+        return gdf.iloc[0:0]
+    try:
+        idx = gdf.sindex.query(geom, predicate="intersects")
+        if len(idx) == 0:
+            return gdf.iloc[0:0]
+        return gdf.iloc[np.sort(idx)]
+    except Exception:
+        return gdf[gdf.intersects(geom)]
+
+
+def _compute_feature_pixel_bbox(
+    feature_geom: Any,
+    clip_bounds: Any,
+    window_transform: Any,
+    tile_size_x: int,
+    tile_size_y: int,
+    rotation_angle: float = 0.0,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Compute a feature's pixel bounding box inside a chip, applying rotation.
+
+    Preserves exact original pixel coordinates when ``rotation_angle == 0``.
+    When ``rotation_angle != 0``, transforms the clipped geometry into pixel
+    coordinates, rotates it counterclockwise by ``rotation_angle`` degrees
+    around the chip center ``(tile_size_x / 2, tile_size_y / 2)`` (matching
+    ``torchvision.transforms.functional.rotate`` and ``np.rot90``), clips to
+    the chip extent, and returns ``(xmin, ymin, xmax, ymax)``.
+    """
+    clipped = feature_geom.intersection(clip_bounds)
+    if clipped.is_empty:
+        return None
+
+    if rotation_angle == 0:
+        minx_f, miny_f, maxx_f, maxy_f = clipped.bounds
+        col_min, row_min = ~window_transform * (minx_f, maxy_f)
+        col_max, row_max = ~window_transform * (maxx_f, miny_f)
+        xmin = max(0, min(tile_size_x, int(col_min)))
+        ymin = max(0, min(tile_size_y, int(row_min)))
+        xmax = max(0, min(tile_size_x, int(col_max)))
+        ymax = max(0, min(tile_size_y, int(row_max)))
+    else:
+        from shapely.ops import transform as shapely_transform
+
+        inv_transform = ~window_transform
+        a, b, c, d, e, f = (
+            inv_transform.a,
+            inv_transform.b,
+            inv_transform.c,
+            inv_transform.d,
+            inv_transform.e,
+            inv_transform.f,
+        )
+        rad = math.radians(float(rotation_angle))
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        if abs(cos_a) < 1e-12:
+            cos_a = 0.0
+        if abs(sin_a) < 1e-12:
+            sin_a = 0.0
+        cx = tile_size_x / 2.0
+        cy = tile_size_y / 2.0
+
+        def _to_rotated_pixel(x, y, z=None):
+            col = a * x + b * y + c
+            row = d * x + e * y + f
+            dx = col - cx
+            dy = row - cy
+            rx = cx + dx * cos_a + dy * sin_a
+            ry = cy - dx * sin_a + dy * cos_a
+            return (rx, ry) if z is None else (rx, ry, z)
+
+        rot_geom = shapely_transform(_to_rotated_pixel, clipped)
+        rot_geom = rot_geom.intersection(box(0, 0, tile_size_x, tile_size_y))
+        if rot_geom.is_empty:
+            return None
+        xmin_f, ymin_f, xmax_f, ymax_f = rot_geom.bounds
+        eps = 1e-9
+        xmin = max(0, min(tile_size_x, math.floor(xmin_f + eps)))
+        ymin = max(0, min(tile_size_y, math.floor(ymin_f + eps)))
+        xmax = max(0, min(tile_size_x, math.ceil(xmax_f - eps)))
+        ymax = max(0, min(tile_size_y, math.ceil(ymax_f - eps)))
+
+    if xmax - xmin < 1 or ymax - ymin < 1:
+        return None
+    return xmin, ymin, xmax, ymax
+
 
 __all__ = [
     "get_default_augmentation_transforms",
@@ -36,6 +137,8 @@ __all__ = [
     "export_training_data",
     "flipnslide_augmentation",
     "export_flipnslide_tiles",
+    "spatial_train_val_test_split",
+    "validate_training_dataset",
 ]
 
 
@@ -455,7 +558,7 @@ def export_flipnslide_tiles(
             else:
                 # Handle vector class data
                 try:
-                    gdf = gpd.read_file(in_class_data)
+                    gdf = _read_vector_data(in_class_data)
                     if not quiet:
                         logger.info(f"  Class data (vector): {in_class_data}")
                         logger.info(f"    Loaded {len(gdf)} features")
@@ -751,7 +854,7 @@ def _load_class_data_vector(
     """
     coco_categories = []
     try:
-        gdf = gpd.read_file(vector_path)
+        gdf = _read_vector_data(vector_path)
         if not quiet:
             logger.info(f"Loaded {len(gdf)} features from {vector_path}")
             logger.info(f"Vector CRS: {gdf.crs}")
@@ -853,7 +956,7 @@ def _collect_batch_class_mapping(
             else:
                 gdf = preloaded.get(mask_file)
                 if gdf is None:
-                    gdf = gpd.read_file(mask_file)
+                    gdf = _read_vector_data(mask_file)
                 if class_value_field in gdf.columns:
                     column = gdf[class_value_field]
                     # Null values cannot be used as a class, so they need the
@@ -963,7 +1066,8 @@ def _rasterize_label_from_raster(
     """Read and remap a label tile from a raster classification source.
 
     Args:
-        class_raster_path: Path to the classification raster.
+        class_raster_path: Path to the classification raster, or an already
+            open ``rasterio`` dataset reader.
         minx: Minimum x bound.
         miny: Minimum y bound.
         maxx: Maximum x bound.
@@ -974,7 +1078,12 @@ def _rasterize_label_from_raster(
     Returns:
         Tuple[np.ndarray, bool]: ``(label_mask, has_features)``.
     """
-    with rasterio.open(class_raster_path) as class_src:
+    with contextlib.ExitStack() as stack:
+        if hasattr(class_raster_path, "read") and hasattr(class_raster_path, "bounds"):
+            class_src = class_raster_path
+        else:
+            class_src = stack.enter_context(rasterio.open(class_raster_path))
+
         src_bounds = class_src.bounds
         if (
             minx > src_bounds.right
@@ -1036,7 +1145,7 @@ def _rasterize_label_from_vector(
     has_features = False
     errors = 0
 
-    window_features = gdf[gdf.intersects(window_bounds)]
+    window_features = _query_intersecting(gdf, window_bounds)
     if len(window_features) == 0:
         return label_mask, has_features, window_features, errors
 
@@ -1602,8 +1711,14 @@ def export_geotiff_tiles(
     # Determine if class data is raster or vector (only if class data provided)
     is_class_data_raster = _detect_class_data_type(in_class_data, quiet=quiet)
 
-    # Open the input raster
-    with rasterio.open(in_raster) as src:
+    # Open the input raster (and keep class raster open across tiles if raster)
+    with contextlib.ExitStack() as stack:
+        src = stack.enter_context(rasterio.open(in_raster))
+        class_src = (
+            stack.enter_context(rasterio.open(in_class_data))
+            if (in_class_data is not None and is_class_data_raster)
+            else None
+        )
         if not quiet:
             logger.info(f"Raster info for {in_raster}:")
             logger.info(f"  CRS: {src.crs}")
@@ -1712,7 +1827,7 @@ def export_geotiff_tiles(
                 if in_class_data is not None and is_class_data_raster:
                     try:
                         label_mask, has_features = _rasterize_label_from_raster(
-                            in_class_data,
+                            class_src if class_src is not None else in_class_data,
                             minx,
                             miny,
                             maxx,
@@ -1837,20 +1952,50 @@ def export_geotiff_tiles(
 
                 # Generate and save augmented tiles if enabled
                 if apply_augmentation:
+                    orig_dtype = image_data.dtype
                     for aug_idx in range(augmentation_count):
                         # Prepare image for augmentation (convert from CHW to HWC)
                         img_for_aug = np.transpose(image_data, (1, 2, 0))
+                        rescaled_range = None
 
-                        # Ensure uint8 data type for albumentations
-                        # Albumentations expects uint8 for most transforms
-                        if not np.issubdtype(img_for_aug.dtype, np.uint8):
-                            # If image is float, scale to 0-255 and convert to uint8
-                            if np.issubdtype(img_for_aug.dtype, np.floating):
-                                img_for_aug = (
-                                    (img_for_aug * 255).clip(0, 255).astype(np.uint8)
+                        # Scale non-uint8 data to [0, 255] uint8 without modulo
+                        # wraparound, remembering the range to restore original
+                        # value scale and dtype after augmentation.
+                        if not np.issubdtype(orig_dtype, np.uint8):
+                            img_float = img_for_aug.astype(np.float64)
+                            finite_mask = np.isfinite(img_float)
+                            if np.any(finite_mask):
+                                lo = float(img_float[finite_mask].min())
+                                hi = float(img_float[finite_mask].max())
+                            else:
+                                lo, hi = 0.0, 0.0
+
+                            if (
+                                np.issubdtype(orig_dtype, np.floating)
+                                and lo >= 0.0
+                                and hi <= 1.0
+                            ):
+                                rescaled_range = (0.0, 1.0)
+                                img_for_aug = np.clip(
+                                    np.rint(np.nan_to_num(img_float, nan=0.0) * 255.0),
+                                    0,
+                                    255,
+                                ).astype(np.uint8)
+                            elif hi > lo:
+                                rescaled_range = (lo, hi)
+                                scaled = (
+                                    (np.nan_to_num(img_float, nan=lo) - lo)
+                                    / (hi - lo)
+                                    * 255.0
+                                )
+                                img_for_aug = np.clip(np.rint(scaled), 0, 255).astype(
+                                    np.uint8
                                 )
                             else:
-                                img_for_aug = img_for_aug.astype(np.uint8)
+                                rescaled_range = (lo, lo)
+                                img_for_aug = np.zeros(
+                                    img_for_aug.shape, dtype=np.uint8
+                                )
 
                         # Apply augmentation
                         try:
@@ -1870,8 +2015,33 @@ def export_geotiff_tiles(
                             # Convert back from HWC to CHW
                             aug_image = np.transpose(aug_image, (2, 0, 1))
 
-                            # Ensure correct dtype for saving
-                            aug_image = aug_image.astype(image_data.dtype)
+                            # Restore original value scale and dtype
+                            if rescaled_range is not None:
+                                lo, hi = rescaled_range
+                                if hi > lo:
+                                    if aug_image.dtype == np.uint8:
+                                        restored = (
+                                            aug_image.astype(np.float64)
+                                            / 255.0
+                                            * (hi - lo)
+                                            + lo
+                                        )
+                                    else:
+                                        restored = aug_image.astype(np.float64)
+                                else:
+                                    restored = np.full(
+                                        aug_image.shape, lo, dtype=np.float64
+                                    )
+
+                                if np.issubdtype(orig_dtype, np.integer):
+                                    info = np.iinfo(orig_dtype)
+                                    aug_image = np.clip(
+                                        np.rint(restored), info.min, info.max
+                                    ).astype(orig_dtype)
+                                else:
+                                    aug_image = restored.astype(orig_dtype)
+                            else:
+                                aug_image = aug_image.astype(orig_dtype)
 
                             # Generate unique tile ID for augmented version
                             aug_tile_id = orig_tile_id + aug_idx + 1
@@ -2238,7 +2408,7 @@ def export_geotiff_tiles_batch(
             raise ValueError(f"Mask file not found: {masks_file}")
 
         # Load the single mask file once - will be spatially filtered per image
-        single_mask_gdf = gpd.read_file(masks_file)
+        single_mask_gdf = _read_vector_data(masks_file)
 
         if not quiet:
             logger.info(f"Using single mask file: {masks_file}")
@@ -2374,9 +2544,9 @@ def export_geotiff_tiles_batch(
         logger.info(f"Output folder: {output_folder}")
         logger.info("-" * 60)
 
-    # Global counters for unique tile naming and COCO annotation IDs
+    # Global counters for unique tile naming and COCO annotation IDs (1-based)
     global_tile_counter = 0
-    global_coco_ann_id = 0
+    global_coco_ann_id = 1
 
     # Process each image-mask pair
     for idx, (image_file, mask_file, mask_gdf) in enumerate(
@@ -2579,7 +2749,7 @@ def _process_image_mask_pair(
     ann_dir=None,
     class_to_id=None,
     unclassified_id=1,
-    coco_ann_id_start=0,
+    coco_ann_id_start=1,
 ):
     """
     Process a single image-mask pair and save tiles directly to output directories.
@@ -2616,8 +2786,14 @@ def _process_image_mask_pair(
     if metadata_format == "YOLO":
         stats["yolo_classes"] = set()
 
-    # Open the input raster
-    with rasterio.open(image_file) as src:
+    # Open the input raster (and keep class raster open across tiles if raster)
+    with contextlib.ExitStack() as stack:
+        src = stack.enter_context(rasterio.open(image_file))
+        class_src = (
+            stack.enter_context(rasterio.open(mask_file))
+            if (mask_file is not None and is_class_data_raster)
+            else None
+        )
         # Calculate number of tiles (always >= 1 even when raster is smaller than tile_size)
         num_tiles_x = (
             1
@@ -2644,14 +2820,13 @@ def _process_image_mask_pair(
         if mask_file is not None and is_class_data_raster:
             if use_batch_class_to_id:
                 # The batch scan already collected the classes, so only the CRS
-                # check is still needed here.
-                with rasterio.open(mask_file) as class_src:
-                    if class_src.crs != src.crs:
-                        warnings.warn(
-                            f"CRS mismatch: Class raster ({class_src.crs}) doesn't "
-                            f"match input raster ({src.crs}). Results may be "
-                            "misaligned."
-                        )
+                # check is still needed here (reusing the already-open class_src).
+                if class_src is not None and class_src.crs != src.crs:
+                    warnings.warn(
+                        f"CRS mismatch: Class raster ({class_src.crs}) doesn't "
+                        f"match input raster ({src.crs}). Results may be "
+                        "misaligned."
+                    )
             else:
                 class_to_id, _ = _load_class_data_raster(
                     mask_file,
@@ -2676,17 +2851,15 @@ def _process_image_mask_pair(
                         mask_gdf_reprojected = mask_gdf
 
                     # Spatially filter features that intersect with image bounds
-                    gdf = mask_gdf_reprojected[
-                        mask_gdf_reprojected.intersects(image_bounds)
-                    ].copy()
+                    gdf = _query_intersecting(mask_gdf_reprojected, image_bounds).copy()
 
                     if not quiet and len(gdf) > 0:
                         logger.info(
                             f"  Filtered to {len(gdf)} features intersecting image bounds"
                         )
                 else:
-                    # Load individual mask file
-                    gdf = gpd.read_file(mask_file)
+                    # Load individual mask file (supports GeoParquet via read_vector)
+                    gdf = _read_vector_data(mask_file)
 
                     # Always reproject to match raster CRS
                     if gdf.crs != src.crs:
@@ -2730,7 +2903,7 @@ def _process_image_mask_pair(
                 if mask_file is not None and is_class_data_raster:
                     try:
                         label_mask, has_features = _rasterize_label_from_raster(
-                            mask_file,
+                            class_src if class_src is not None else mask_file,
                             minx,
                             miny,
                             maxx,
@@ -2939,8 +3112,8 @@ def _process_image_mask_pair(
                             bbox = [
                                 int(xmin),
                                 int(ymin),
-                                int(xmax - xmin),
-                                int(ymax - ymin),
+                                int(xmax - xmin + 1),
+                                int(ymax - ymin + 1),
                             ]
                             area = int(np.sum(instance_mask))
 
@@ -3004,10 +3177,10 @@ def _process_image_mask_pair(
                                 ymax, xmax = coords.max(axis=0)
 
                                 # Convert to YOLO format (normalized center coordinates)
-                                x_center = ((xmin + xmax) / 2) / tile_size
-                                y_center = ((ymin + ymax) / 2) / tile_size
-                                width = (xmax - xmin) / tile_size
-                                height = (ymax - ymin) / tile_size
+                                x_center = ((xmin + xmax + 1) / 2) / tile_size
+                                y_center = ((ymin + ymax + 1) / 2) / tile_size
+                                width = (xmax - xmin + 1) / tile_size
+                                height = (ymax - ymin + 1) / tile_size
 
                                 # YOLO uses 0-based class indices
                                 yolo_class_id = class_id - 1
@@ -3073,7 +3246,9 @@ def export_training_data(
         class_value_field (str): Field name in in_class_data containing class values.
         buffer_radius (float): Buffer radius around features (in CRS units).
         in_mask_polygons (str): Path to vector file containing mask polygons.
-        rotation_angle (float): Rotation angle in degrees.
+        rotation_angle (float): Deterministic counterclockwise rotation angle
+            in degrees applied jointly to exported image chips, label masks,
+            and detection annotations. Defaults to 0 (no rotation).
         reference_system (str): Reference system code.
         blacken_around_feature (bool): Whether to mask areas outside of features.
         crop_mode (str): Crop mode (FIXED_SIZE, CENTERED_ON_FEATURE).
@@ -3110,8 +3285,9 @@ def export_training_data(
         "errors": 0,
     }
 
-    # Open raster
-    with rasterio.open(in_raster) as src:
+    # Open raster(s) with ExitStack so secondary raster is always closed
+    with contextlib.ExitStack() as stack:
+        src = stack.enter_context(rasterio.open(in_raster))
         if not quiet:
             logger.info(f"Raster info for {in_raster}:")
             logger.info(f"  CRS: {src.crs}")
@@ -3138,7 +3314,7 @@ def export_training_data(
         total_tiles = num_tiles_x * num_tiles_y
 
         # Read class data
-        gdf = gpd.read_file(in_class_data)
+        gdf = _read_vector_data(in_class_data)
         if not quiet:
             logger.info(f"Loaded {len(gdf)} features from {in_class_data}")
             logger.info(f"Available columns: {gdf.columns.tolist()}")
@@ -3216,7 +3392,7 @@ def export_training_data(
         # Load mask polygons if provided
         mask_gdf = None
         if in_mask_polygons:
-            mask_gdf = gpd.read_file(in_mask_polygons)
+            mask_gdf = _read_vector_data(in_mask_polygons)
             if reference_system:
                 mask_gdf = mask_gdf.to_crs(reference_system)
             elif mask_gdf.crs != src.crs:
@@ -3225,25 +3401,28 @@ def export_training_data(
         # Process instance data if provided
         instance_gdf = None
         if in_instance_data:
-            instance_gdf = gpd.read_file(in_instance_data)
+            instance_gdf = _read_vector_data(in_instance_data)
             if reference_system:
                 instance_gdf = instance_gdf.to_crs(reference_system)
             elif instance_gdf.crs != src.crs:
                 instance_gdf = instance_gdf.to_crs(src.crs)
 
-        # Load secondary raster if provided
+        # Load secondary raster if provided (managed by ExitStack)
         src2 = None
         if in_raster2:
-            src2 = rasterio.open(in_raster2)
+            src2 = stack.enter_context(rasterio.open(in_raster2))
 
-        # Set up augmentation if rotation is specified
-        augmentation = None
+        # Lazy-import torchvision functional rotation only when needed
+        rotate_fn = None
+        interp_bilinear = None
+        interp_nearest = None
         if rotation_angle != 0:
-            # Fixed: Added data_keys parameter to AugmentationSequential
-            augmentation = torchgeo.transforms.AugmentationSequential(
-                torch.nn.ModuleList([RandomRotation(rotation_angle)]),
-                data_keys=["image"],  # Add data_keys parameter
-            )
+            from torchvision.transforms import InterpolationMode
+            from torchvision.transforms import functional as TF
+
+            rotate_fn = TF.rotate
+            interp_bilinear = InterpolationMode.BILINEAR
+            interp_nearest = InterpolationMode.NEAREST
 
         # Initialize annotation ID for COCO format
         ann_id = 0
@@ -3323,23 +3502,43 @@ def export_training_data(
                     maxy + tile_size_y * window_transform[4]
                 )  # Add height (note: transform[4] is typically negative)
 
-                window_bounds = box(minx, miny, maxx, maxy)
+                unrotated_window_bounds = box(minx, miny, maxx, maxy)
+                export_transform = window_transform
+                export_bounds_geom = unrotated_window_bounds
+                window_bounds = unrotated_window_bounds
 
-                # Apply rotation if specified
+                # Apply rotation if specified: export_transform maps rotated
+                # output pixels back to source world coordinates, and only
+                # features inside both the read window and the inverse-rotated
+                # output footprint remain visible after rotation.
                 if rotation_angle != 0:
-                    window_bounds = rotate(
-                        window_bounds, rotation_angle, origin="center"
+                    cx = tile_size_x / 2.0
+                    cy = tile_size_y / 2.0
+                    export_transform = (
+                        window_transform
+                        * rasterio.transform.Affine.translation(cx, cy)
+                        * rasterio.transform.Affine.rotation(float(rotation_angle))
+                        * rasterio.transform.Affine.translation(-cx, -cy)
+                    )
+                    export_bounds_geom = Polygon(
+                        [
+                            export_transform * (0, 0),
+                            export_transform * (tile_size_x, 0),
+                            export_transform * (tile_size_x, tile_size_y),
+                            export_transform * (0, tile_size_y),
+                        ]
+                    )
+                    window_bounds = unrotated_window_bounds.intersection(
+                        export_bounds_geom
                     )
 
                 # Find features that intersect with window
-                window_features = gdf[gdf.intersects(window_bounds)]
+                window_features = _query_intersecting(gdf, window_bounds)
 
                 # Process instance data if provided
                 window_instances = None
                 if instance_gdf is not None and instance_class_value_field is not None:
-                    window_instances = instance_gdf[
-                        instance_gdf.intersects(window_bounds)
-                    ]
+                    window_instances = _query_intersecting(instance_gdf, window_bounds)
                     if len(window_instances) > 0:
                         if not quiet:
                             pbar.write(
@@ -3370,25 +3569,31 @@ def export_training_data(
 
                 # Apply mask if provided
                 if mask_gdf is not None:
-                    mask_features = mask_gdf[mask_gdf.intersects(window_bounds)]
+                    mask_features = _query_intersecting(mask_gdf, window_bounds)
                     if len(mask_features) == 0:
                         pbar.update(1)  # Still update progress bar
                         continue
 
                 # Read image data (boundless=True pads when raster is smaller than tile size)
                 orig_image_data = src.read(window=window, boundless=True)
+                primary_band_count = orig_image_data.shape[0]
                 geotiff_data = orig_image_data.copy()
 
                 # Create a normalized copy for regular image formats
                 image_data = orig_image_data.copy().astype(np.float32)
 
-                # Normalize image data for processing
+                # Normalize image data for processing (guarding constant bands)
                 for band in range(image_data.shape[0]):
                     band_min, band_max = np.percentile(image_data[band], (1, 99))
                     if band_max > band_min:
                         image_data[band] = np.clip(
                             (image_data[band] - band_min) / (band_max - band_min), 0, 1
                         )
+                    else:
+                        if 0.0 <= band_min <= 1.0 and 0.0 <= band_max <= 1.0:
+                            image_data[band] = np.clip(image_data[band], 0.0, 1.0)
+                        else:
+                            image_data[band] = 0.0
 
                 # Read secondary image data if provided
                 if src2:
@@ -3407,6 +3612,13 @@ def export_training_data(
                             image_data2_norm[band] = np.clip(
                                 (image_data2_norm[band] - bmin) / (bmax - bmin), 0, 1
                             )
+                        else:
+                            if 0.0 <= bmin <= 1.0 and 0.0 <= bmax <= 1.0:
+                                image_data2_norm[band] = np.clip(
+                                    image_data2_norm[band], 0.0, 1.0
+                                )
+                            else:
+                                image_data2_norm[band] = 0.0
                     # Stack the two images
                     image_data = np.vstack((image_data, image_data2_norm))
 
@@ -3426,37 +3638,8 @@ def export_training_data(
                     image_data[:, ~mask] = 0
                     geotiff_data[:, ~mask] = 0
 
-                # Apply rotation if specified
-                if augmentation:
-                    # Convert to torch tensor for augmentation
-                    image_tensor = torch.from_numpy(image_data).unsqueeze(
-                        0
-                    )  # Add batch dimension
-                    # Apply augmentation with proper data format
-                    augmented = augmentation({"image": image_tensor})
-                    image_data = (
-                        augmented["image"].squeeze(0).numpy()
-                    )  # Remove batch dimension
-
-                    geotiff_dtype = geotiff_data.dtype
-                    geo_tensor = torch.from_numpy(
-                        geotiff_data.astype(np.float32)
-                    ).unsqueeze(0)
-                    geo_aug = (
-                        augmentation({"image": geo_tensor})["image"].squeeze(0).numpy()
-                    )
-                    if np.issubdtype(geotiff_dtype, np.integer):
-                        info = np.iinfo(geotiff_dtype)
-                        geotiff_data = np.clip(
-                            np.rint(geo_aug), info.min, info.max
-                        ).astype(geotiff_dtype)
-                    else:
-                        geotiff_data = geo_aug.astype(geotiff_dtype)
-
-                # Create a processed version for regular image formats
-                processed_image = (image_data * 255).astype(np.uint8)
-
-                # Create label mask
+                # Create label mask before rotation so image, geotiff, and label
+                # are rotated jointly with the exact same deterministic angle.
                 label_mask = np.zeros((tile_size_y, tile_size_x), dtype=np.uint8)
                 has_features = False
 
@@ -3471,8 +3654,9 @@ def export_training_data(
                         # Map class value through class_to_id for consistent IDs
                         class_id = class_to_id[class_val]
 
-                        # Get the geometry in pixel coordinates
-                        geom = feature.geometry.intersection(window_bounds)
+                        # Get the geometry in pixel coordinates (clip to the
+                        # unrotated read window so boundary pixels rotate cleanly)
+                        geom = feature.geometry.intersection(unrotated_window_bounds)
                         if not geom.is_empty:
                             try:
                                 # Rasterize the feature
@@ -3495,6 +3679,155 @@ def export_training_data(
                                     pbar.write(f"Error rasterizing feature {idx}: {e}")
                                 stats["errors"] += 1
 
+                export_valid_mask = None
+                export_nodata_override = None
+
+                # Apply joint deterministic rotation to image_data, geotiff_data,
+                # and label_mask using the exact same angle.
+                if rotate_fn is not None:
+                    angle = float(rotation_angle)
+                    rem = angle % 90.0
+                    is_quarter_turn = math.isclose(
+                        rem, 0.0, abs_tol=1e-9
+                    ) or math.isclose(rem, 90.0, abs_tol=1e-9)
+                    k_quarter = int(round(angle / 90.0)) % 4 if is_quarter_turn else 0
+                    can_rot90 = is_quarter_turn and (
+                        k_quarter % 2 == 0 or tile_size_x == tile_size_y
+                    )
+
+                    if can_rot90:
+                        image_data = np.ascontiguousarray(
+                            np.rot90(image_data, k=k_quarter, axes=(-2, -1))
+                        )
+                        geotiff_data = np.ascontiguousarray(
+                            np.rot90(geotiff_data, k=k_quarter, axes=(-2, -1))
+                        )
+                        label_mask = np.ascontiguousarray(
+                            np.rot90(label_mask, k=k_quarter, axes=(-2, -1))
+                        ).astype(np.uint8)
+                    else:
+                        image_tensor = torch.from_numpy(image_data)
+                        image_data = rotate_fn(
+                            image_tensor, angle, interpolation=interp_bilinear
+                        ).numpy()
+
+                        geotiff_dtype = geotiff_data.dtype
+                        needs_f64 = geotiff_dtype in (
+                            np.int32,
+                            np.uint32,
+                            np.int64,
+                            np.uint64,
+                            np.float64,
+                        )
+                        work_dtype = np.float64 if needs_f64 else np.float32
+                        nodata_val = src.nodata
+                        nodata_val2 = src2.nodata if src2 else None
+                        nodata_is_nan = (
+                            nodata_val is not None
+                            and isinstance(nodata_val, (float, np.floating))
+                            and np.isnan(nodata_val)
+                        )
+                        nodata2_is_nan = (
+                            nodata_val2 is not None
+                            and isinstance(nodata_val2, (float, np.floating))
+                            and np.isnan(nodata_val2)
+                        )
+                        geo_work = geotiff_data.astype(work_dtype)
+                        if nodata_val is not None or nodata_val2 is not None:
+                            valid_mask = np.isfinite(geo_work)
+                            if nodata_val is not None and not nodata_is_nan:
+                                valid_mask[:primary_band_count] &= (
+                                    geotiff_data[:primary_band_count] != nodata_val
+                                )
+                            if (
+                                src2 is not None
+                                and nodata_val2 is not None
+                                and not nodata2_is_nan
+                            ):
+                                valid_mask[primary_band_count:] &= (
+                                    geotiff_data[primary_band_count:] != nodata_val2
+                                )
+                            geo_masked = np.where(valid_mask, geo_work, 0.0)
+                            geo_aug = rotate_fn(
+                                torch.from_numpy(geo_masked),
+                                angle,
+                                interpolation=interp_bilinear,
+                            ).numpy()
+                            weight_aug = rotate_fn(
+                                torch.from_numpy(valid_mask.astype(work_dtype)),
+                                angle,
+                                interpolation=interp_bilinear,
+                            ).numpy()
+                            valid_rot = weight_aug > 0.5
+                            geo_norm = np.divide(
+                                geo_aug,
+                                weight_aug,
+                                out=np.zeros_like(geo_aug),
+                                where=valid_rot,
+                            )
+                            fill_nodata = (
+                                nodata_val if nodata_val is not None else nodata_val2
+                            )
+                            fill_is_nan = (
+                                nodata_is_nan
+                                if nodata_val is not None
+                                else nodata2_is_nan
+                            )
+                            distinct_src_nodata = src2 is not None and (
+                                nodata_val != nodata_val2
+                                and not (nodata_is_nan and nodata2_is_nan)
+                            )
+                            if distinct_src_nodata:
+                                export_valid_mask = np.all(valid_rot, axis=0)
+                                export_nodata_override = None
+                            elif nodata_val is None and nodata_val2 is not None:
+                                export_nodata_override = nodata_val2
+                            if np.issubdtype(geotiff_dtype, np.integer):
+                                info = np.iinfo(geotiff_dtype)
+                                geotiff_data = np.clip(
+                                    np.rint(geo_norm), info.min, info.max
+                                ).astype(geotiff_dtype)
+                                if (
+                                    not distinct_src_nodata
+                                    and fill_nodata is not None
+                                    and not fill_is_nan
+                                    and np.isfinite(fill_nodata)
+                                    and info.min <= fill_nodata <= info.max
+                                ):
+                                    geotiff_data[~valid_rot] = geotiff_dtype.type(
+                                        int(fill_nodata)
+                                    )
+                            else:
+                                geotiff_data = geo_norm.astype(geotiff_dtype)
+                                if not distinct_src_nodata:
+                                    geotiff_data[~valid_rot] = geotiff_dtype.type(
+                                        np.nan if fill_is_nan else fill_nodata
+                                    )
+                        else:
+                            geo_tensor = torch.from_numpy(geo_work)
+                            geo_aug = rotate_fn(
+                                geo_tensor, angle, interpolation=interp_bilinear
+                            ).numpy()
+                            if np.issubdtype(geotiff_dtype, np.integer):
+                                info = np.iinfo(geotiff_dtype)
+                                geotiff_data = np.clip(
+                                    np.rint(geo_aug), info.min, info.max
+                                ).astype(geotiff_dtype)
+                            else:
+                                geotiff_data = geo_aug.astype(geotiff_dtype)
+
+                        label_tensor = torch.from_numpy(label_mask).unsqueeze(0)
+                        label_mask = (
+                            rotate_fn(label_tensor, angle, interpolation=interp_nearest)
+                            .squeeze(0)
+                            .numpy()
+                            .astype(np.uint8)
+                        )
+                    has_features = bool(np.any(label_mask > 0))
+
+                # Create a processed version for regular image formats
+                processed_image = np.clip(image_data * 255.0, 0, 255).astype(np.uint8)
+
                 # Save as GeoTIFF if requested
                 if save_geotiff or image_chip_format.upper() in [
                     "TIFF",
@@ -3513,14 +3846,22 @@ def export_training_data(
                             "width": tile_size_x,
                             "count": geotiff_data.shape[0],
                             "dtype": geotiff_data.dtype,
-                            "transform": window_transform,
+                            "transform": export_transform,
                         }
                     )
+                    if export_valid_mask is not None:
+                        profile["nodata"] = None
+                    elif export_nodata_override is not None:
+                        profile["nodata"] = export_nodata_override
 
                     # Save the GeoTIFF with transformed image data
                     try:
                         with rasterio.open(image_path, "w", **profile) as dst:
                             dst.write(geotiff_data)
+                            if export_valid_mask is not None:
+                                dst.write_mask(
+                                    (export_valid_mask.astype(np.uint8) * 255)
+                                )
                         stats["total_tiles"] += 1
                     except Exception as e:
                         if not quiet:
@@ -3568,7 +3909,7 @@ def export_training_data(
                     "count": 1,
                     "dtype": "uint8",
                     "crs": src.crs,
-                    "transform": window_transform,
+                    "transform": export_transform,
                 }
 
                 # Save label GeoTIFF
@@ -3635,34 +3976,30 @@ def export_training_data(
                     geo = ET.SubElement(root, "georeference")
                     ET.SubElement(geo, "crs").text = str(src.crs)
                     ET.SubElement(geo, "transform").text = str(
-                        window_transform
+                        export_transform
                     ).replace("\n", "")
+                    exp_minx, exp_miny, exp_maxx, exp_maxy = (
+                        export_bounds_geom.bounds
+                        if rotation_angle != 0
+                        else (minx, miny, maxx, maxy)
+                    )
                     ET.SubElement(geo, "bounds").text = (
-                        f"{minx}, {miny}, {maxx}, {maxy}"
+                        f"{exp_minx}, {exp_miny}, {exp_maxx}, {exp_maxy}"
                     )
 
+                    clip_bounds = window_bounds
                     for _, feature in window_features.iterrows():
-                        # Convert feature geometry to pixel coordinates
-                        feature_bounds = feature.geometry.intersection(window_bounds)
-                        if feature_bounds.is_empty:
+                        pixel_bbox = _compute_feature_pixel_bbox(
+                            feature.geometry,
+                            clip_bounds,
+                            window_transform,
+                            tile_size_x,
+                            tile_size_y,
+                            rotation_angle=rotation_angle,
+                        )
+                        if pixel_bbox is None:
                             continue
-
-                        # Get pixel coordinates of bounds
-                        minx_f, miny_f, maxx_f, maxy_f = feature_bounds.bounds
-
-                        # Convert to pixel coordinates
-                        col_min, row_min = ~window_transform * (minx_f, maxy_f)
-                        col_max, row_max = ~window_transform * (maxx_f, miny_f)
-
-                        # Ensure coordinates are within bounds
-                        xmin = max(0, min(tile_size_x, int(col_min)))
-                        ymin = max(0, min(tile_size_y, int(row_min)))
-                        xmax = max(0, min(tile_size_x, int(col_max)))
-                        ymax = max(0, min(tile_size_y, int(row_max)))
-
-                        # Skip if box is too small
-                        if xmax - xmin < 1 or ymax - ymin < 1:
-                            continue
+                        xmin, ymin, xmax, ymax = pixel_bbox
 
                         obj = ET.SubElement(root, "object")
                         ET.SubElement(obj, "name").text = str(
@@ -3698,32 +4035,24 @@ def export_training_data(
                             "width": tile_size_x,
                             "height": tile_size_y,
                             "crs": str(src.crs),
-                            "transform": str(window_transform),
+                            "transform": str(export_transform),
                         }
                     )
 
                     # Add annotations for each feature
+                    clip_bounds = window_bounds
                     for _, feature in window_features.iterrows():
-                        feature_bounds = feature.geometry.intersection(window_bounds)
-                        if feature_bounds.is_empty:
+                        pixel_bbox = _compute_feature_pixel_bbox(
+                            feature.geometry,
+                            clip_bounds,
+                            window_transform,
+                            tile_size_x,
+                            tile_size_y,
+                            rotation_angle=rotation_angle,
+                        )
+                        if pixel_bbox is None:
                             continue
-
-                        # Get pixel coordinates of bounds
-                        minx_f, miny_f, maxx_f, maxy_f = feature_bounds.bounds
-
-                        # Convert to pixel coordinates
-                        col_min, row_min = ~window_transform * (minx_f, maxy_f)
-                        col_max, row_max = ~window_transform * (maxx_f, miny_f)
-
-                        # Ensure coordinates are within bounds
-                        xmin = max(0, min(tile_size_x, int(col_min)))
-                        ymin = max(0, min(tile_size_y, int(row_min)))
-                        xmax = max(0, min(tile_size_x, int(col_max)))
-                        ymax = max(0, min(tile_size_y, int(row_max)))
-
-                        # Skip if box is too small
-                        if xmax - xmin < 1 or ymax - ymin < 1:
-                            continue
+                        xmin, ymin, xmax, ymax = pixel_bbox
 
                         width = xmax - xmin
                         height = ymax - ymin
@@ -3765,10 +4094,6 @@ def export_training_data(
                     logger.error(f"ERROR saving COCO annotations: {e}")
                 stats["errors"] += 1
 
-        # Close secondary raster if opened
-        if src2:
-            src2.close()
-
     # Log summary
     if not quiet:
         _log_export_summary(
@@ -3783,3 +4108,1357 @@ def export_training_data(
 
     # Return statistics
     return stats, out_folder
+
+
+# ===========================================================================
+# Spatial train/val/test splitting and pre-training dataset audit
+# ===========================================================================
+
+
+def _normalize_aoi_geometry(aoi: Any, target_crs: Any = None) -> Any:
+    """Convert a bbox, Shapely geometry, GeoJSON dict, GeoDataFrame, or file path to a Shapely geometry."""
+    from shapely.geometry import shape
+    from shapely.geometry.base import BaseGeometry
+    from shapely.ops import unary_union
+
+    geom = None
+    src_crs = None
+
+    if isinstance(aoi, BaseGeometry):
+        geom = aoi
+    elif isinstance(aoi, gpd.GeoDataFrame):
+        src_crs = aoi.crs
+        geom = unary_union(
+            [g for g in aoi.geometry if g is not None and not g.is_empty]
+        )
+    elif isinstance(aoi, (list, tuple)) and len(aoi) == 4:
+        minx, miny, maxx, maxy = (float(v) for v in aoi)
+        if minx >= maxx or miny >= maxy:
+            raise ValueError(
+                f"Invalid AOI bbox {aoi!r}: expected (minx, miny, maxx, maxy) with minx < maxx and miny < maxy"
+            )
+        geom = box(minx, miny, maxx, maxy)
+    elif isinstance(aoi, dict):
+        gtype = aoi.get("type")
+        if gtype == "FeatureCollection":
+            geoms = [
+                shape(feat["geometry"])
+                for feat in aoi.get("features", [])
+                if feat.get("geometry") is not None
+            ]
+            geom = unary_union(geoms) if geoms else Polygon()
+        elif gtype == "Feature":
+            geom = (
+                shape(aoi["geometry"]) if aoi.get("geometry") is not None else Polygon()
+            )
+        else:
+            geom = shape(aoi)
+    elif isinstance(aoi, (str, os.PathLike)):
+        gdf = _read_vector_data(aoi)
+        src_crs = gdf.crs
+        geom = unary_union(
+            [g for g in gdf.geometry if g is not None and not g.is_empty]
+        )
+    else:
+        raise ValueError(
+            f"Unsupported AOI type {type(aoi).__name__}. Expected bbox, Shapely "
+            "geometry, GeoJSON dict, GeoDataFrame, or vector file path."
+        )
+
+    if (
+        target_crs is not None
+        and src_crs is not None
+        and str(src_crs) != str(target_crs)
+        and not geom.is_empty
+    ):
+        gdf_tmp = gpd.GeoDataFrame(geometry=[geom], crs=src_crs).to_crs(target_crs)
+        geom = gdf_tmp.geometry.iloc[0]
+
+    return geom
+
+
+def _dominant_mask_class(mask_path: Union[str, os.PathLike]) -> int:
+    """Return the dominant non-zero class ID in a label mask (or 0 if all background)."""
+    try:
+        with rasterio.open(mask_path) as src:
+            arr = src.read(1)
+            nodata = src.nodata
+    except Exception:
+        arr = np.asarray(Image.open(mask_path))
+        if arr.ndim == 3:
+            arr = arr[:, :, 0]
+        nodata = None
+
+    valid = np.ones(arr.shape, dtype=bool)
+    if nodata is not None:
+        if isinstance(nodata, (float, np.floating)) and math.isnan(float(nodata)):
+            valid &= ~np.isnan(arr)
+        else:
+            valid &= arr != nodata
+    if np.issubdtype(arr.dtype, np.floating):
+        valid &= np.isfinite(arr)
+
+    vals = arr[valid]
+    if vals.size == 0:
+        return 0
+    nonzero = vals[vals != 0]
+    target_vals = nonzero if nonzero.size > 0 else vals
+    unique_vals, counts = np.unique(target_vals, return_counts=True)
+    return int(unique_vals[int(np.argmax(counts))])
+
+
+def _assign_groups_by_quota(
+    groups: List[Tuple[Any, List[int]]],
+    split_ratios: Tuple[float, float, float],
+    rng: np.random.Generator,
+) -> Dict[str, List[int]]:
+    """Assign spatial groups of tile indices to train/val/test matching target ratios."""
+    split_names = ["train", "val", "test"]
+    active = [
+        (name, ratio) for name, ratio in zip(split_names, split_ratios) if ratio > 0
+    ]
+    assigned: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
+    if not groups or not active:
+        return assigned
+
+    order = rng.permutation(len(groups))
+    shuffled_groups = [groups[i] for i in order]
+    total_tiles = sum(len(indices) for _, indices in shuffled_groups)
+    targets = {name: total_tiles * ratio for name, ratio in active}
+    current = {name: 0 for name, _ in active}
+
+    # First ensure every active split receives at least one group if enough groups exist
+    remaining_groups = list(shuffled_groups)
+    if len(remaining_groups) >= len(active):
+        # Assign smallest groups to smallest-quota non-train splits first so ratios stay tight
+        active_by_ratio = sorted(active, key=lambda x: x[1])
+        for name, _ in active_by_ratio:
+            _, idxs = remaining_groups.pop()
+            assigned[name].extend(idxs)
+            current[name] += len(idxs)
+
+    for _, idxs in remaining_groups:
+        # Pick the split with the largest relative deficit
+        best_name = max(
+            active,
+            key=lambda pair: (
+                (targets[pair[0]] - current[pair[0]]) / max(targets[pair[0]], 1e-9),
+                pair[1],
+            ),
+        )[0]
+        assigned[best_name].extend(idxs)
+        current[best_name] += len(idxs)
+
+    return assigned
+
+
+def spatial_train_val_test_split(
+    tile_paths: Any,
+    split_ratios: Tuple[float, float, float] = (0.7, 0.15, 0.15),
+    method: str = "block",
+    block_size: Optional[Union[float, Tuple[float, float]]] = None,
+    buffer_distance: float = 0.0,
+    aoi_splits: Optional[Dict[str, Any]] = None,
+    stratify_masks: Optional[Any] = None,
+    seed: int = 42,
+    bounds: Optional[Any] = None,
+    crs: Optional[Any] = None,
+    output_dir: Optional[Union[str, os.PathLike]] = None,
+    copy_mode: str = "json",
+) -> Dict[str, Any]:
+    """Split geospatial tiles into leakage-free train, validation, and test sets.
+
+    Extracts each tile's spatial footprint (from GeoTIFF metadata via
+    ``rasterio``, or from explicit ``bounds`` dicts/GeoDataFrames), reprojects
+    footprints into a common CRS when needed, partitions tiles spatially, and
+    optionally enforces an exclusion buffer halo between splits so no tile in
+    one split lies within ``buffer_distance`` of a tile in another split.
+
+    Args:
+        tile_paths: Sequence of tile file paths, sequence of dicts containing
+            ``{"path": ..., "bounds": (minx, miny, maxx, maxy), "crs": ...}``,
+            or a ``geopandas.GeoDataFrame`` of tile footprints.
+        split_ratios: Tuple of ``(train, val, test)`` fractions summing to 1.0
+            (non-negative; set ``test=0.0`` for a train/val split). Defaults to
+            ``(0.7, 0.15, 0.15)``.
+        method: Spatial splitting strategy:
+            - ``"block"``: Regular spatial grid blocks assigned deterministically
+              using ``seed`` (optionally class-stratified with ``stratify_masks``).
+            - ``"quadrant"``: Contiguous spatial bands/quadrants (west band for
+              train, east band split south/north for val and test).
+            - ``"aoi"``: Explicit polygons/bboxes provided in ``aoi_splits``.
+            Defaults to ``"block"``.
+        block_size: Block width (scalar) or ``(block_x, block_y)`` in CRS units
+            for ``method="block"``. When ``None``, automatically derived from
+            the spatial extent and tile count.
+        buffer_distance: Exclusion buffer halo in CRS units. When ``> 0``, any
+            tile whose footprint lies within ``buffer_distance`` of a tile in a
+            different split is excluded from the split and reported in
+            ``"excluded"``, guaranteeing zero spatial leakage across boundaries.
+            Defaults to ``0.0``.
+        aoi_splits: Mapping ``{"train": geom, "val": geom, "test": geom}``
+            required when ``method="aoi"``. Each value may be a bbox, Shapely
+            geometry, GeoJSON dict, GeoDataFrame, or vector file path.
+        stratify_masks: Optional label mask paths aligned with ``tile_paths``
+            (sequence of same length, or dict mapping tile path or basename to
+            mask path) for class-stratified spatial block assignment.
+        seed: Random seed for deterministic block assignment. Defaults to ``42``.
+        bounds: Optional explicit spatial bounds overriding raster metadata:
+            a ``GeoDataFrame``, a sequence of ``(minx, miny, maxx, maxy)``
+            tuples aligned with ``tile_paths``, or a dict mapping tile path to
+            ``(minx, miny, maxx, maxy)``.
+        crs: Optional target CRS for unifying mixed-CRS tiles. Defaults to the
+            first non-None CRS found among inputs.
+        output_dir: Optional directory where ``splits.json`` is written (and
+            optionally tile files are copied or symlinked into ``train/``,
+            ``val/``, ``test/`` subdirectories).
+        copy_mode: Action when ``output_dir`` is given: ``"json"`` (write
+            ``splits.json`` only), ``"copy"`` (also copy tile files), or
+            ``"symlink"`` (also symlink tile files). Defaults to ``"json"``.
+
+    Returns:
+        dict: Dictionary with keys:
+            - ``"train"``: List of tile paths assigned to training.
+            - ``"val"``: List of tile paths assigned to validation.
+            - ``"test"``: List of tile paths assigned to testing.
+            - ``"excluded"``: List of tile paths excluded by ``buffer_distance``
+              or outside all AOIs.
+            - ``"metadata"``: Dict recording method, ratios, buffer distance,
+              block size, seed, CRS, and per-split counts.
+
+    Raises:
+        ValueError: If parameters are invalid or footprints cannot be resolved.
+    """
+    import shutil
+    import tempfile
+    from rasterio.warp import transform_bounds
+
+    if len(split_ratios) != 3:
+        raise ValueError(
+            f"split_ratios must contain 3 values (train, val, test), got {len(split_ratios)}"
+        )
+    if any(r < 0 for r in split_ratios):
+        raise ValueError("split_ratios values must be non-negative")
+    ratio_sum = float(sum(split_ratios))
+    if ratio_sum <= 0 or abs(ratio_sum - 1.0) > 1e-3:
+        raise ValueError(
+            f"split_ratios must sum to 1.0, got {split_ratios} (sum={ratio_sum:.4f})"
+        )
+    norm_ratios = tuple(float(r) / ratio_sum for r in split_ratios)
+
+    if buffer_distance < 0:
+        raise ValueError(f"buffer_distance must be >= 0, got {buffer_distance}")
+
+    method_norm = method.lower()
+    if method_norm not in {"block", "quadrant", "aoi"}:
+        raise ValueError(
+            f"method must be 'block', 'quadrant', or 'aoi', got {method!r}"
+        )
+    if method_norm == "aoi" and not aoi_splits:
+        raise ValueError("aoi_splits must be provided when method='aoi'")
+
+    if copy_mode not in {"json", "copy", "symlink"}:
+        raise ValueError(
+            f"copy_mode must be 'json', 'copy', or 'symlink', got {copy_mode!r}"
+        )
+
+    # Extract per-tile records: (path_str, raw_geom_or_bounds, tile_crs)
+    records: List[Dict[str, Any]] = []
+    if isinstance(tile_paths, gpd.GeoDataFrame):
+        gdf_in = tile_paths
+        for idx, row in gdf_in.iterrows():
+            path_val = str(row["path"]) if "path" in gdf_in.columns else str(idx)
+            records.append(
+                {
+                    "path": path_val,
+                    "geom": row.geometry,
+                    "crs": gdf_in.crs,
+                }
+            )
+    else:
+        tile_list = list(tile_paths)
+        for i, entry in enumerate(tile_list):
+            tile_crs = None
+            tile_geom = None
+            if isinstance(entry, dict):
+                path_val = str(entry["path"])
+                tile_crs = entry.get("crs")
+                if "geometry" in entry and entry["geometry"] is not None:
+                    tile_geom = entry["geometry"]
+                elif "bounds" in entry and entry["bounds"] is not None:
+                    tile_geom = box(*entry["bounds"])
+            else:
+                path_val = os.fspath(entry)
+
+            # Check explicit bounds argument
+            if tile_geom is None and bounds is not None:
+                if isinstance(bounds, gpd.GeoDataFrame):
+                    tile_geom = bounds.geometry.iloc[i]
+                    tile_crs = bounds.crs
+                elif isinstance(bounds, dict):
+                    b_val = bounds.get(path_val, bounds.get(os.path.basename(path_val)))
+                    if b_val is not None:
+                        tile_geom = box(*b_val) if len(b_val) == 4 else b_val
+                else:
+                    b_val = bounds[i]
+                    tile_geom = box(*b_val) if len(b_val) == 4 else b_val
+
+            if tile_geom is None:
+                with rasterio.open(path_val) as src:
+                    b = src.bounds
+                    tile_geom = box(b.left, b.bottom, b.right, b.top)
+                    tile_crs = src.crs
+
+            records.append(
+                {
+                    "path": str(path_val),
+                    "geom": tile_geom,
+                    "crs": tile_crs,
+                }
+            )
+
+    if not records:
+        return {
+            "train": [],
+            "val": [],
+            "test": [],
+            "excluded": [],
+            "metadata": {
+                "method": method_norm,
+                "split_ratios": norm_ratios,
+                "buffer_distance": float(buffer_distance),
+                "block_size": block_size,
+                "seed": seed,
+                "crs": str(crs) if crs is not None else None,
+                "total_tiles": 0,
+                "counts": {"train": 0, "val": 0, "test": 0, "excluded": 0},
+                "stratified": stratify_masks is not None,
+            },
+        }
+
+    # Resolve common CRS and reproject footprints if tiles have mixed CRSs
+    common_crs = crs
+    if common_crs is None:
+        for rec in records:
+            if rec["crs"] is not None:
+                common_crs = rec["crs"]
+                break
+
+    for rec in records:
+        if (
+            common_crs is not None
+            and rec["crs"] is not None
+            and str(rec["crs"]) != str(common_crs)
+        ):
+            minx, miny, maxx, maxy = transform_bounds(
+                rec["crs"], common_crs, *rec["geom"].bounds
+            )
+            rec["geom"] = box(minx, miny, maxx, maxy)
+            rec["crs"] = common_crs
+
+    # Optional stratification class per tile
+    tile_classes: Optional[List[int]] = None
+    if stratify_masks is not None:
+        tile_classes = []
+        if isinstance(stratify_masks, dict):
+            for rec in records:
+                p = rec["path"]
+                mask_p = stratify_masks.get(p, stratify_masks.get(os.path.basename(p)))
+                if mask_p is None:
+                    raise ValueError(f"No stratification mask found for tile {p!r}")
+                tile_classes.append(_dominant_mask_class(mask_p))
+        else:
+            mask_list = list(stratify_masks)
+            if len(mask_list) != len(records):
+                raise ValueError(
+                    f"stratify_masks length ({len(mask_list)}) must match "
+                    f"tile_paths length ({len(records)})"
+                )
+            for mask_p in mask_list:
+                tile_classes.append(_dominant_mask_class(mask_p))
+
+    rng = np.random.default_rng(seed)
+    split_indices: Dict[str, List[int]] = {"train": [], "val": [], "test": []}
+    excluded_indices: List[int] = []
+    resolved_block_size: Optional[Tuple[float, float]] = None
+
+    if method_norm == "block":
+        all_bounds = np.array([rec["geom"].bounds for rec in records], dtype=float)
+        minx = float(all_bounds[:, 0].min())
+        miny = float(all_bounds[:, 1].min())
+        maxx = float(all_bounds[:, 2].max())
+        maxy = float(all_bounds[:, 3].max())
+        extent_x = maxx - minx
+        extent_y = maxy - miny
+
+        if block_size is not None:
+            if isinstance(block_size, (tuple, list)):
+                if len(block_size) != 2:
+                    raise ValueError("block_size tuple must have length 2")
+                bx, by = float(block_size[0]), float(block_size[1])
+            else:
+                bx = by = float(block_size)
+            if bx <= 0 or by <= 0:
+                raise ValueError(f"block_size must be positive, got {block_size}")
+        else:
+            n_tiles = len(records)
+            if extent_x > 0 and extent_y > 0:
+                n_axis = max(2, min(6, int(round(math.sqrt(max(n_tiles / 2.0, 4.0))))))
+                bx = extent_x / n_axis
+                by = extent_y / n_axis
+            elif extent_x > 0:
+                n_axis = max(2, min(6, n_tiles))
+                bx = extent_x / n_axis
+                by = 1.0
+            elif extent_y > 0:
+                n_axis = max(2, min(6, n_tiles))
+                bx = 1.0
+                by = extent_y / n_axis
+            else:
+                bx = by = 1.0
+
+        resolved_block_size = (bx, by)
+
+        blocks: Dict[Tuple[int, int], List[int]] = {}
+        for i, rec in enumerate(records):
+            centroid = rec["geom"].centroid
+            cx = int(math.floor((centroid.x - minx) / bx)) if bx > 0 else 0
+            cy = int(math.floor((centroid.y - miny) / by)) if by > 0 else 0
+            blocks.setdefault((cx, cy), []).append(i)
+
+        if tile_classes is not None:
+            # Group blocks by dominant class in each block, then assign within each stratum
+            strata: Dict[int, List[Tuple[Tuple[int, int], List[int]]]] = {}
+            for block_id in sorted(blocks.keys()):
+                idxs = blocks[block_id]
+                class_counts = Counter(tile_classes[i] for i in idxs)
+                dom_cls = class_counts.most_common(1)[0][0]
+                strata.setdefault(dom_cls, []).append((block_id, idxs))
+
+            for dom_cls in sorted(strata.keys()):
+                stratum_assigned = _assign_groups_by_quota(
+                    strata[dom_cls], norm_ratios, rng
+                )
+                for name in ("train", "val", "test"):
+                    split_indices[name].extend(stratum_assigned[name])
+        else:
+            group_list = [(bid, blocks[bid]) for bid in sorted(blocks.keys())]
+            split_indices = _assign_groups_by_quota(group_list, norm_ratios, rng)
+
+    elif method_norm == "quadrant":
+        centroids = [
+            (rec["geom"].centroid.x, rec["geom"].centroid.y) for rec in records
+        ]
+        xs = np.array([c[0] for c in centroids], dtype=float)
+        ys = np.array([c[1] for c in centroids], dtype=float)
+        r_train, r_val, r_test = norm_ratios
+        n_total = len(records)
+
+        if np.ptp(xs) >= np.ptp(ys) and np.ptp(xs) > 0:
+            # West-to-East for train, then split East South-to-North for val/test
+            order_x = sorted(range(n_total), key=lambda i: (xs[i], ys[i]))
+            n_train = int(round(n_total * r_train)) if r_train > 0 else 0
+            if r_train > 0 and n_train == 0 and n_total > 0:
+                n_train = 1
+            if (r_val + r_test) > 0 and n_train >= n_total and n_total > 1:
+                n_train = n_total - 1
+            split_indices["train"] = order_x[:n_train]
+            east = order_x[n_train:]
+            if r_val > 0 and r_test > 0 and east:
+                east_sorted = (
+                    sorted(east, key=lambda i: (ys[i], xs[i]))
+                    if np.ptp(ys[east]) > 0
+                    else east
+                )
+                val_frac = r_val / (r_val + r_test)
+                n_val = int(round(len(east_sorted) * val_frac))
+                if n_val == 0 and len(east_sorted) > 1:
+                    n_val = 1
+                elif n_val >= len(east_sorted) and len(east_sorted) > 1:
+                    n_val = len(east_sorted) - 1
+                split_indices["val"] = east_sorted[:n_val]
+                split_indices["test"] = east_sorted[n_val:]
+            elif r_val > 0:
+                split_indices["val"] = east
+            elif r_test > 0:
+                split_indices["test"] = east
+        else:
+            # South-to-North bands
+            order_y = sorted(range(n_total), key=lambda i: (ys[i], xs[i]))
+            n_train = int(round(n_total * r_train)) if r_train > 0 else 0
+            split_indices["train"] = order_y[:n_train]
+            rest = order_y[n_train:]
+            if r_val > 0 and r_test > 0 and rest:
+                n_val = int(round(len(rest) * (r_val / (r_val + r_test))))
+                split_indices["val"] = rest[:n_val]
+                split_indices["test"] = rest[n_val:]
+            elif r_val > 0:
+                split_indices["val"] = rest
+            elif r_test > 0:
+                split_indices["test"] = rest
+
+    elif method_norm == "aoi":
+        valid_split_keys = {"train", "val", "test"}
+        unknown_keys = set(aoi_splits.keys()) - valid_split_keys
+        if unknown_keys:
+            raise ValueError(
+                f"aoi_splits contains invalid keys {sorted(unknown_keys)}; "
+                f"expected subset of {sorted(valid_split_keys)}"
+            )
+        aoi_geoms = {
+            name: _normalize_aoi_geometry(geom_spec, target_crs=common_crs)
+            for name, geom_spec in aoi_splits.items()
+            if geom_spec is not None
+        }
+        for i, rec in enumerate(records):
+            t_geom = rec["geom"]
+            best_split = None
+            best_overlap = 0.0
+            for name in ("train", "val", "test"):
+                if name not in aoi_geoms:
+                    continue
+                inter = t_geom.intersection(aoi_geoms[name])
+                if not inter.is_empty:
+                    overlap = inter.area if inter.area > 0 else 1e-12
+                    if overlap > best_overlap:
+                        best_overlap = overlap
+                        best_split = name
+            if best_split is not None:
+                split_indices[best_split].append(i)
+            else:
+                excluded_indices.append(i)
+
+    # Enforce exclusion buffer halo between splits so zero spatial leakage occurs
+    if buffer_distance > 0:
+        from shapely.ops import unary_union
+
+        # Step 1: Remove val tiles within buffer_distance of any test tile
+        if split_indices["val"] and split_indices["test"]:
+            test_union = unary_union(
+                [records[i]["geom"] for i in split_indices["test"]]
+            )
+            kept_val: List[int] = []
+            for idx in split_indices["val"]:
+                if records[idx]["geom"].distance(test_union) < buffer_distance:
+                    excluded_indices.append(idx)
+                else:
+                    kept_val.append(idx)
+            split_indices["val"] = kept_val
+
+        # Step 2: Remove train tiles within buffer_distance of any remaining val or test tile
+        eval_indices = split_indices["val"] + split_indices["test"]
+        if split_indices["train"] and eval_indices:
+            eval_union = unary_union([records[i]["geom"] for i in eval_indices])
+            kept_train: List[int] = []
+            for idx in split_indices["train"]:
+                if records[idx]["geom"].distance(eval_union) < buffer_distance:
+                    excluded_indices.append(idx)
+                else:
+                    kept_train.append(idx)
+            split_indices["train"] = kept_train
+
+    # Preserve input order within each split
+    train_paths = [records[i]["path"] for i in sorted(split_indices["train"])]
+    val_paths = [records[i]["path"] for i in sorted(split_indices["val"])]
+    test_paths = [records[i]["path"] for i in sorted(split_indices["test"])]
+    excluded_paths = [records[i]["path"] for i in sorted(set(excluded_indices))]
+
+    result: Dict[str, Any] = {
+        "train": train_paths,
+        "val": val_paths,
+        "test": test_paths,
+        "excluded": excluded_paths,
+        "metadata": {
+            "method": method_norm,
+            "split_ratios": norm_ratios,
+            "buffer_distance": float(buffer_distance),
+            "block_size": resolved_block_size,
+            "seed": seed,
+            "crs": str(common_crs) if common_crs is not None else None,
+            "total_tiles": len(records),
+            "counts": {
+                "train": len(train_paths),
+                "val": len(val_paths),
+                "test": len(test_paths),
+                "excluded": len(excluded_paths),
+            },
+            "stratified": stratify_masks is not None,
+        },
+    }
+
+    if output_dir is not None:
+        out_root = os.fspath(output_dir)
+        os.makedirs(out_root, exist_ok=True)
+        splits_json_path = os.path.join(out_root, "splits.json")
+        fd, tmp_json = tempfile.mkstemp(dir=out_root, prefix=".splits_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(result, f, indent=2)
+            os.replace(tmp_json, splits_json_path)
+        except BaseException:
+            if os.path.exists(tmp_json):
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_json)
+            raise
+
+        if copy_mode in {"copy", "symlink"}:
+            for split_name in ("train", "val", "test"):
+                split_dir = os.path.join(out_root, split_name)
+                os.makedirs(split_dir, exist_ok=True)
+                for src_path in result[split_name]:
+                    if not os.path.exists(src_path):
+                        continue
+                    dst_path = os.path.join(split_dir, os.path.basename(src_path))
+                    if copy_mode == "copy":
+                        shutil.copy2(src_path, dst_path)
+                    else:
+                        if os.path.lexists(dst_path):
+                            os.remove(dst_path)
+                        os.symlink(os.path.abspath(src_path), dst_path)
+
+        result["metadata"]["splits_json"] = splits_json_path
+
+    return result
+
+
+def validate_training_dataset(
+    images_dir: Union[str, os.PathLike],
+    labels_dir: Optional[Union[str, os.PathLike]] = None,
+    annotations_dir: Optional[Union[str, os.PathLike]] = None,
+    annotation_format: Optional[str] = None,
+    check_crs: bool = True,
+    check_transform: bool = True,
+    max_nodata_fraction: float = 0.5,
+    sample_limit: Optional[int] = None,
+    imbalance_ratio_threshold: float = 100.0,
+    transform_tolerance: float = 1e-6,
+) -> Dict[str, Any]:
+    """Audit a geospatial training dataset before training begins.
+
+    Performs pre-flight checks on imagery tiles, optional raster segmentation
+    masks, and optional object-detection annotations (PASCAL_VOC XML, COCO JSON,
+    or YOLO TXT):
+
+    - Image/mask filename pairing (missing masks and orphan masks).
+    - Raster readability, ``(H, W)`` shape parity, CRS alignment, and affine
+      transform alignment between paired images and masks.
+    - NaN/Inf pixel detection and ``nodata`` pixel fractions per tile (flagging
+      all-nodata tiles as errors and tiles exceeding ``max_nodata_fraction`` as
+      warnings).
+    - Class distribution and severe class imbalance detection across label
+      masks, plus empty-label tile fraction.
+    - Optional bounding-box integrity checks for PASCAL_VOC XML, COCO JSON, and
+      YOLO TXT annotations (matching files/IDs, finite coordinates, non-zero
+      area, and bounds within image dimensions).
+
+    Args:
+        images_dir: Directory containing training image tiles.
+        labels_dir: Optional directory containing segmentation mask tiles.
+        annotations_dir: Optional directory (or COCO JSON file path) containing
+            object-detection annotations.
+        annotation_format: Optional annotation format string (``"PASCAL_VOC"``,
+            ``"COCO"``, or ``"YOLO"``). Auto-detected from ``annotations_dir``
+            when ``None``.
+        check_crs: Whether to verify CRS equality between paired image and mask
+            rasters. Defaults to ``True``.
+        check_transform: Whether to verify affine transform equality between
+            paired image and mask rasters. Defaults to ``True``.
+        max_nodata_fraction: Warning threshold for the fraction of nodata pixels
+            in a tile (0.0 to 1.0). Defaults to ``0.5``.
+        sample_limit: Optional maximum number of image tiles to inspect. When
+            ``None``, all tiles are audited.
+        imbalance_ratio_threshold: Maximum-to-minimum class pixel count ratio
+            above which a class imbalance warning is emitted. Defaults to
+            ``100.0``.
+        transform_tolerance: Maximum allowed numeric difference between affine
+            transform coefficients. Defaults to ``1e-6``.
+
+    Returns:
+        dict: Structured audit report with keys:
+            - ``"valid"`` (bool): ``True`` if no errors were detected.
+            - ``"summary"`` (dict): Aggregate counts and audit statistics.
+            - ``"errors"`` (list): Blocking dataset errors.
+            - ``"warnings"`` (list): Non-blocking quality warnings.
+            - ``"class_distribution"`` (dict): Per-class pixel counts,
+              fractions, and tile counts across label masks.
+            - ``"per_tile_issues"`` (dict): Mapping from tile filename to its
+              list of issues.
+    """
+    raster_exts = {".tif", ".tiff", ".img", ".jp2", ".png", ".jpg", ".jpeg"}
+    errors: List[str] = []
+    warnings_list: List[str] = []
+    per_tile_issues: Dict[str, List[str]] = {}
+
+    def _add_tile_issue(tile_name: str, msg: str, is_error: bool = True) -> None:
+        per_tile_issues.setdefault(tile_name, []).append(msg)
+        if is_error:
+            errors.append(msg)
+        else:
+            warnings_list.append(msg)
+
+    images_path = Path(images_dir)
+    if not images_path.exists() or not images_path.is_dir():
+        errors.append(f"Images directory does not exist: {images_dir}")
+        return {
+            "valid": False,
+            "summary": {
+                "num_images": 0,
+                "num_checked_images": 0,
+                "num_labels": 0,
+                "missing_masks": 0,
+                "orphan_masks": 0,
+                "unreadable_files": 0,
+                "shape_mismatches": 0,
+                "crs_mismatches": 0,
+                "transform_mismatches": 0,
+                "nan_inf_tiles": 0,
+                "high_nodata_tiles": 0,
+                "all_nodata_tiles": 0,
+                "empty_label_tiles": 0,
+                "empty_label_fraction": 0.0,
+                "annotation_format": annotation_format,
+                "num_annotations_checked": 0,
+                "invalid_annotations": 0,
+                "num_errors": len(errors),
+                "num_warnings": 0,
+            },
+            "errors": errors,
+            "warnings": warnings_list,
+            "class_distribution": {},
+            "per_tile_issues": per_tile_issues,
+        }
+
+    image_files = sorted(
+        p
+        for p in images_path.iterdir()
+        if p.is_file() and p.suffix.lower() in raster_exts
+    )
+    if not image_files:
+        errors.append(f"No image files found in {images_dir}")
+
+    checked_images = (
+        image_files[:sample_limit]
+        if sample_limit is not None and sample_limit > 0
+        else image_files
+    )
+
+    # Index label files by stem
+    label_map: Dict[str, Path] = {}
+    num_labels = 0
+    missing_masks = 0
+    orphan_masks = 0
+    if labels_dir is not None:
+        labels_path = Path(labels_dir)
+        if not labels_path.exists() or not labels_path.is_dir():
+            errors.append(f"Labels directory does not exist: {labels_dir}")
+        else:
+            label_files = sorted(
+                p
+                for p in labels_path.iterdir()
+                if p.is_file() and p.suffix.lower() in raster_exts
+            )
+            num_labels = len(label_files)
+            for lf in label_files:
+                label_map[lf.stem] = lf
+
+            all_image_stems = {p.stem for p in image_files}
+            for stem, lf in label_map.items():
+                if stem not in all_image_stems:
+                    orphan_masks += 1
+                    _add_tile_issue(
+                        lf.name,
+                        f"Orphan mask '{lf.name}' has no matching image in {images_dir}",
+                        is_error=False,
+                    )
+
+    unreadable_files = 0
+    shape_mismatches = 0
+    crs_mismatches = 0
+    transform_mismatches = 0
+    nan_inf_tiles = 0
+    high_nodata_tiles = 0
+    all_nodata_tiles = 0
+    empty_label_tiles = 0
+    checked_label_tiles = 0
+
+    class_pixel_counts: Counter = Counter()
+    class_tile_counts: Counter = Counter()
+    image_dims_by_name: Dict[str, Tuple[int, int]] = {}
+    image_dims_by_stem: Dict[str, Tuple[int, int]] = {}
+
+    def _read_raster_or_image(
+        path: Path,
+    ) -> Tuple[np.ndarray, Any, Any, Optional[float]]:
+        try:
+            with rasterio.open(path) as src:
+                arr = src.read()
+                return arr, src.crs, src.transform, src.nodata
+        except Exception:
+            with Image.open(path) as pil_img:
+                arr = np.asarray(pil_img)
+                if arr.ndim == 2:
+                    arr = arr[np.newaxis, :, :]
+                elif arr.ndim == 3:
+                    arr = np.transpose(arr, (2, 0, 1))
+                return arr, None, None, None
+
+    def _nodata_fraction(arr: np.ndarray, nodata_val: Optional[float]) -> float:
+        if nodata_val is None or arr.size == 0:
+            return 0.0
+        if isinstance(nodata_val, (float, np.floating)) and math.isnan(
+            float(nodata_val)
+        ):
+            mask = np.all(np.isnan(arr), axis=0)
+        else:
+            mask = np.all(arr == nodata_val, axis=0)
+        return float(mask.mean())
+
+    for img_path in checked_images:
+        tile_name = img_path.name
+        try:
+            img_arr, img_crs, img_transform, img_nodata = _read_raster_or_image(
+                img_path
+            )
+        except Exception as exc:
+            unreadable_files += 1
+            _add_tile_issue(
+                tile_name,
+                f"Unreadable image '{tile_name}': {exc}",
+                is_error=True,
+            )
+            continue
+
+        img_h, img_w = int(img_arr.shape[-2]), int(img_arr.shape[-1])
+        image_dims_by_name[tile_name] = (img_w, img_h)
+        image_dims_by_stem[img_path.stem] = (img_w, img_h)
+
+        # Check NaN/Inf in image (excluding explicit NaN nodata)
+        if np.issubdtype(img_arr.dtype, np.floating):
+            is_nan_nodata = img_nodata is not None and math.isnan(float(img_nodata))
+            has_inf = bool(np.isinf(img_arr).any())
+            has_unexpected_nan = bool(np.isnan(img_arr).any()) and not is_nan_nodata
+            if has_inf or has_unexpected_nan:
+                nan_inf_tiles += 1
+                bad_frac = float((~np.isfinite(img_arr)).mean())
+                _add_tile_issue(
+                    tile_name,
+                    f"Image '{tile_name}' contains NaN/Inf values ({bad_frac:.2%} of pixels)",
+                    is_error=True,
+                )
+
+        # Check nodata fraction
+        nd_frac = _nodata_fraction(img_arr, img_nodata)
+        if nd_frac >= 1.0 - 1e-12:
+            all_nodata_tiles += 1
+            _add_tile_issue(
+                tile_name,
+                f"Image '{tile_name}' is 100% nodata",
+                is_error=True,
+            )
+        elif nd_frac > max_nodata_fraction:
+            high_nodata_tiles += 1
+            _add_tile_issue(
+                tile_name,
+                f"Image '{tile_name}' has high nodata fraction ({nd_frac:.2%} > {max_nodata_fraction:.2%})",
+                is_error=False,
+            )
+
+        # Check paired label mask
+        if labels_dir is not None and Path(labels_dir).is_dir():
+            lbl_path = label_map.get(img_path.stem)
+            if lbl_path is None:
+                missing_masks += 1
+                _add_tile_issue(
+                    tile_name,
+                    f"Missing mask for image '{tile_name}'",
+                    is_error=True,
+                )
+                continue
+
+            try:
+                lbl_arr, lbl_crs, lbl_transform, lbl_nodata = _read_raster_or_image(
+                    lbl_path
+                )
+            except Exception as exc:
+                unreadable_files += 1
+                _add_tile_issue(
+                    tile_name,
+                    f"Unreadable mask '{lbl_path.name}': {exc}",
+                    is_error=True,
+                )
+                continue
+
+            checked_label_tiles += 1
+            lbl_h, lbl_w = int(lbl_arr.shape[-2]), int(lbl_arr.shape[-1])
+            if (lbl_h, lbl_w) != (img_h, img_w):
+                shape_mismatches += 1
+                _add_tile_issue(
+                    tile_name,
+                    f"Shape mismatch for '{tile_name}': image ({img_h}, {img_w}) vs mask ({lbl_h}, {lbl_w})",
+                    is_error=True,
+                )
+
+            if check_crs and (img_crs is not None or lbl_crs is not None):
+                if img_crs != lbl_crs:
+                    crs_mismatches += 1
+                    _add_tile_issue(
+                        tile_name,
+                        f"CRS mismatch for '{tile_name}': image ({img_crs}) vs mask ({lbl_crs})",
+                        is_error=True,
+                    )
+
+            if check_transform and (
+                img_transform is not None and lbl_transform is not None
+            ):
+                diffs = [
+                    abs(float(a) - float(b))
+                    for a, b in zip(tuple(img_transform)[:6], tuple(lbl_transform)[:6])
+                ]
+                if max(diffs) > transform_tolerance:
+                    transform_mismatches += 1
+                    _add_tile_issue(
+                        tile_name,
+                        f"Transform mismatch for '{tile_name}': max diff {max(diffs):.2e} > {transform_tolerance:.2e}",
+                        is_error=True,
+                    )
+
+            # Label NaN/Inf and class distribution
+            lbl_2d = lbl_arr[0]
+            valid_lbl = np.ones(lbl_2d.shape, dtype=bool)
+            if np.issubdtype(lbl_2d.dtype, np.floating):
+                is_lbl_nan_nodata = lbl_nodata is not None and math.isnan(
+                    float(lbl_nodata)
+                )
+                if np.isinf(lbl_2d).any() or (
+                    np.isnan(lbl_2d).any() and not is_lbl_nan_nodata
+                ):
+                    nan_inf_tiles += 1
+                    _add_tile_issue(
+                        tile_name,
+                        f"Mask '{lbl_path.name}' contains NaN/Inf values",
+                        is_error=True,
+                    )
+                valid_lbl &= np.isfinite(lbl_2d)
+            if lbl_nodata is not None and not (
+                isinstance(lbl_nodata, (float, np.floating))
+                and math.isnan(float(lbl_nodata))
+            ):
+                valid_lbl &= lbl_2d != lbl_nodata
+
+            valid_pixels = lbl_2d[valid_lbl]
+            if valid_pixels.size == 0 or np.all(valid_pixels == 0):
+                empty_label_tiles += 1
+
+            if valid_pixels.size > 0:
+                uvals, ucounts = np.unique(valid_pixels, return_counts=True)
+                for uv, uc in zip(uvals, ucounts):
+                    key = int(uv) if float(uv).is_integer() else float(uv)
+                    class_pixel_counts[key] += int(uc)
+                    class_tile_counts[key] += 1
+
+    # Class distribution and imbalance checks
+    class_distribution: Dict[Any, Dict[str, Any]] = {}
+    total_label_pixels = sum(class_pixel_counts.values())
+    if total_label_pixels > 0:
+        for cls_id, px_count in sorted(class_pixel_counts.items(), key=lambda x: x[0]):
+            class_distribution[cls_id] = {
+                "pixel_count": int(px_count),
+                "fraction": float(px_count / total_label_pixels),
+                "tile_count": int(class_tile_counts[cls_id]),
+            }
+        if len(class_pixel_counts) == 1:
+            only_cls = next(iter(class_pixel_counts.keys()))
+            warnings_list.append(
+                f"Only a single class ({only_cls}) was found across all label masks."
+            )
+        else:
+            max_cls, max_cnt = max(class_pixel_counts.items(), key=lambda x: x[1])
+            min_cls, min_cnt = min(class_pixel_counts.items(), key=lambda x: x[1])
+            if min_cnt > 0:
+                ratio = max_cnt / min_cnt
+                if ratio >= imbalance_ratio_threshold:
+                    warnings_list.append(
+                        f"Severe class imbalance detected: class {max_cls} has {ratio:.1f}x "
+                        f"more pixels than class {min_cls} ({max_cnt} vs {min_cnt})."
+                    )
+
+    empty_label_fraction = (
+        float(empty_label_tiles / checked_label_tiles)
+        if checked_label_tiles > 0
+        else 0.0
+    )
+    if checked_label_tiles > 0 and empty_label_fraction > 0.5:
+        warnings_list.append(
+            f"High fraction of empty-label tiles: {empty_label_tiles}/{checked_label_tiles} "
+            f"({empty_label_fraction:.1%}) contain only background pixels."
+        )
+
+    # Optional object-detection annotation integrity checks
+    detected_format = annotation_format.upper() if annotation_format else None
+    if detected_format in {"VOC", "XML"}:
+        detected_format = "PASCAL_VOC"
+    num_annotations_checked = 0
+    invalid_annotations = 0
+
+    if annotations_dir is not None:
+        ann_path = Path(annotations_dir)
+        if not ann_path.exists():
+            errors.append(f"Annotations path does not exist: {annotations_dir}")
+        else:
+            if detected_format is None:
+                if ann_path.is_file() and ann_path.suffix.lower() == ".json":
+                    detected_format = "COCO"
+                elif ann_path.is_dir():
+                    if any(ann_path.glob("*.json")):
+                        detected_format = "COCO"
+                    elif any(ann_path.glob("*.xml")):
+                        detected_format = "PASCAL_VOC"
+                    elif any(ann_path.glob("*.txt")):
+                        detected_format = "YOLO"
+
+            if detected_format == "PASCAL_VOC":
+                xml_files = (
+                    sorted(ann_path.glob("*.xml")) if ann_path.is_dir() else [ann_path]
+                )
+                for xml_file in xml_files:
+                    try:
+                        tree = ET.parse(xml_file)
+                        root = tree.getroot()
+                    except Exception as exc:
+                        invalid_annotations += 1
+                        _add_tile_issue(
+                            xml_file.name,
+                            f"Invalid PASCAL_VOC XML '{xml_file.name}': {exc}",
+                            is_error=True,
+                        )
+                        continue
+
+                    fname_el = root.find("filename")
+                    fname = (
+                        fname_el.text.strip()
+                        if fname_el is not None and fname_el.text
+                        else ""
+                    )
+                    dims = image_dims_by_name.get(fname) or image_dims_by_stem.get(
+                        xml_file.stem
+                    )
+                    if dims is None:
+                        _add_tile_issue(
+                            xml_file.name,
+                            f"PASCAL_VOC annotation '{xml_file.name}' has no matching image in {images_dir}",
+                            is_error=True,
+                        )
+                        invalid_annotations += 1
+                    size_el = root.find("size")
+                    img_w = dims[0] if dims else None
+                    img_h = dims[1] if dims else None
+                    if size_el is not None:
+                        w_el = size_el.find("width")
+                        h_el = size_el.find("height")
+                        if (
+                            w_el is not None
+                            and h_el is not None
+                            and w_el.text
+                            and h_el.text
+                        ):
+                            try:
+                                xml_w, xml_h = float(w_el.text), float(h_el.text)
+                                if img_w is None:
+                                    img_w, img_h = int(xml_w), int(xml_h)
+                                elif int(xml_w) != img_w or int(xml_h) != img_h:
+                                    _add_tile_issue(
+                                        xml_file.name,
+                                        f"PASCAL_VOC size mismatch in '{xml_file.name}': "
+                                        f"XML ({int(xml_w)}x{int(xml_h)}) vs image ({img_w}x{img_h})",
+                                        is_error=True,
+                                    )
+                            except ValueError:
+                                pass
+
+                    for obj in root.findall("object"):
+                        num_annotations_checked += 1
+                        bbox_el = obj.find("bndbox")
+                        if bbox_el is None:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                xml_file.name,
+                                f"Missing <bndbox> in '{xml_file.name}'",
+                                is_error=True,
+                            )
+                            continue
+                        try:
+                            xmin = float(bbox_el.findtext("xmin", "nan"))
+                            ymin = float(bbox_el.findtext("ymin", "nan"))
+                            xmax = float(bbox_el.findtext("xmax", "nan"))
+                            ymax = float(bbox_el.findtext("ymax", "nan"))
+                        except ValueError:
+                            xmin = ymin = xmax = ymax = float("nan")
+
+                        coords = (xmin, ymin, xmax, ymax)
+                        if not all(math.isfinite(v) for v in coords):
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                xml_file.name,
+                                f"Non-finite bounding box {coords} in '{xml_file.name}'",
+                                is_error=True,
+                            )
+                            continue
+                        if xmax <= xmin or ymax <= ymin:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                xml_file.name,
+                                f"Non-positive area bounding box {coords} in '{xml_file.name}'",
+                                is_error=True,
+                            )
+                            continue
+                        if (
+                            xmin < 0
+                            or ymin < 0
+                            or (img_w is not None and (xmax > img_w or ymax > img_h))
+                        ):
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                xml_file.name,
+                                f"Out-of-bounds box {coords} in '{xml_file.name}' for image {img_w}x{img_h}",
+                                is_error=True,
+                            )
+
+            elif detected_format == "COCO":
+                json_files = (
+                    [ann_path]
+                    if ann_path.is_file()
+                    else sorted(ann_path.glob("*.json"))
+                )
+                for json_file in json_files:
+                    try:
+                        with open(json_file, "r", encoding="utf-8") as f:
+                            coco_data = json.load(f)
+                    except Exception as exc:
+                        invalid_annotations += 1
+                        _add_tile_issue(
+                            json_file.name,
+                            f"Invalid COCO JSON '{json_file.name}': {exc}",
+                            is_error=True,
+                        )
+                        continue
+
+                    for req_key in ("images", "annotations", "categories"):
+                        if req_key not in coco_data:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                json_file.name,
+                                f"COCO file '{json_file.name}' missing required key '{req_key}'",
+                                is_error=True,
+                            )
+
+                    cat_ids = {
+                        c.get("id")
+                        for c in coco_data.get("categories", [])
+                        if isinstance(c, dict)
+                    }
+                    coco_imgs: Dict[Any, Dict[str, Any]] = {}
+                    for img_entry in coco_data.get("images", []):
+                        img_id = img_entry.get("id")
+                        coco_imgs[img_id] = img_entry
+                        fname = os.path.basename(str(img_entry.get("file_name", "")))
+                        if fname and fname not in image_dims_by_name:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                fname,
+                                f"COCO image '{fname}' (id={img_id}) not found in {images_dir}",
+                                is_error=True,
+                            )
+
+                    for ann in coco_data.get("annotations", []):
+                        num_annotations_checked += 1
+                        img_id = ann.get("image_id")
+                        cat_id = ann.get("category_id")
+                        bbox = ann.get("bbox")
+                        if img_id not in coco_imgs:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                json_file.name,
+                                f"COCO annotation id={ann.get('id')} references unknown image_id={img_id}",
+                                is_error=True,
+                            )
+                            continue
+                        if cat_ids and cat_id not in cat_ids:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                json_file.name,
+                                f"COCO annotation id={ann.get('id')} references unknown category_id={cat_id}",
+                                is_error=True,
+                            )
+                        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                json_file.name,
+                                f"COCO annotation id={ann.get('id')} has malformed bbox {bbox!r}",
+                                is_error=True,
+                            )
+                            continue
+                        try:
+                            x, y, bw, bh = (float(v) for v in bbox)
+                        except (TypeError, ValueError):
+                            x = y = bw = bh = float("nan")
+                        if not all(math.isfinite(v) for v in (x, y, bw, bh)):
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                json_file.name,
+                                f"COCO annotation id={ann.get('id')} has non-finite bbox {bbox!r}",
+                                is_error=True,
+                            )
+                            continue
+                        if bw <= 0 or bh <= 0:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                json_file.name,
+                                f"COCO annotation id={ann.get('id')} has non-positive area bbox {bbox!r}",
+                                is_error=True,
+                            )
+                            continue
+                        img_meta = coco_imgs[img_id]
+                        fname = os.path.basename(str(img_meta.get("file_name", "")))
+                        img_w, img_h = image_dims_by_name.get(
+                            fname,
+                            (img_meta.get("width"), img_meta.get("height")),
+                        )
+                        if (
+                            x < 0
+                            or y < 0
+                            or (
+                                img_w is not None
+                                and img_h is not None
+                                and (
+                                    x + bw > float(img_w) + 1e-6
+                                    or y + bh > float(img_h) + 1e-6
+                                )
+                            )
+                        ):
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                fname or json_file.name,
+                                f"COCO annotation id={ann.get('id')} bbox {bbox!r} exceeds image bounds ({img_w}x{img_h})",
+                                is_error=True,
+                            )
+
+            elif detected_format == "YOLO":
+                txt_files = sorted(
+                    p
+                    for p in (
+                        ann_path.glob("*.txt") if ann_path.is_dir() else [ann_path]
+                    )
+                    if p.name.lower() != "classes.txt"
+                )
+                for txt_file in txt_files:
+                    if txt_file.stem not in image_dims_by_stem:
+                        invalid_annotations += 1
+                        _add_tile_issue(
+                            txt_file.name,
+                            f"YOLO annotation '{txt_file.name}' has no matching image in {images_dir}",
+                            is_error=True,
+                        )
+                    try:
+                        lines = txt_file.read_text(encoding="utf-8").splitlines()
+                    except Exception as exc:
+                        invalid_annotations += 1
+                        _add_tile_issue(
+                            txt_file.name,
+                            f"Unreadable YOLO annotation '{txt_file.name}': {exc}",
+                            is_error=True,
+                        )
+                        continue
+                    for line_no, raw_line in enumerate(lines, start=1):
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        num_annotations_checked += 1
+                        parts = stripped.split()
+                        if len(parts) < 5:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                txt_file.name,
+                                f"YOLO line {line_no} in '{txt_file.name}' has fewer than 5 fields",
+                                is_error=True,
+                            )
+                            continue
+                        try:
+                            cls_id = int(parts[0])
+                            xc, yc, bw, bh = (float(p) for p in parts[1:5])
+                        except ValueError:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                txt_file.name,
+                                f"YOLO line {line_no} in '{txt_file.name}' has non-numeric values",
+                                is_error=True,
+                            )
+                            continue
+                        if cls_id < 0 or not all(
+                            math.isfinite(v) for v in (xc, yc, bw, bh)
+                        ):
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                txt_file.name,
+                                f"YOLO line {line_no} in '{txt_file.name}' has invalid class or non-finite coords",
+                                is_error=True,
+                            )
+                            continue
+                        if bw <= 0 or bh <= 0:
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                txt_file.name,
+                                f"YOLO line {line_no} in '{txt_file.name}' has non-positive width/height",
+                                is_error=True,
+                            )
+                            continue
+                        if not (
+                            0.0 <= xc <= 1.0
+                            and 0.0 <= yc <= 1.0
+                            and bw <= 1.0
+                            and bh <= 1.0
+                            and xc - bw / 2.0 >= -1e-5
+                            and yc - bh / 2.0 >= -1e-5
+                            and xc + bw / 2.0 <= 1.0 + 1e-5
+                            and yc + bh / 2.0 <= 1.0 + 1e-5
+                        ):
+                            invalid_annotations += 1
+                            _add_tile_issue(
+                                txt_file.name,
+                                f"YOLO line {line_no} in '{txt_file.name}' box {(xc, yc, bw, bh)} is outside [0, 1]",
+                                is_error=True,
+                            )
+            else:
+                errors.append(
+                    f"Unsupported or undetectable annotation format: {annotation_format!r}"
+                )
+
+    summary = {
+        "num_images": len(image_files),
+        "num_checked_images": len(checked_images),
+        "num_labels": num_labels,
+        "missing_masks": missing_masks,
+        "orphan_masks": orphan_masks,
+        "unreadable_files": unreadable_files,
+        "shape_mismatches": shape_mismatches,
+        "crs_mismatches": crs_mismatches,
+        "transform_mismatches": transform_mismatches,
+        "nan_inf_tiles": nan_inf_tiles,
+        "high_nodata_tiles": high_nodata_tiles,
+        "all_nodata_tiles": all_nodata_tiles,
+        "empty_label_tiles": empty_label_tiles,
+        "empty_label_fraction": empty_label_fraction,
+        "annotation_format": detected_format,
+        "num_annotations_checked": num_annotations_checked,
+        "invalid_annotations": invalid_annotations,
+        "num_errors": len(errors),
+        "num_warnings": len(warnings_list),
+    }
+
+    return {
+        "valid": len(errors) == 0,
+        "summary": summary,
+        "errors": errors,
+        "warnings": warnings_list,
+        "class_distribution": class_distribution,
+        "per_tile_issues": per_tile_issues,
+    }

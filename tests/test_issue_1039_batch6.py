@@ -2132,3 +2132,327 @@ class TestReviewRegressions:
         cx_b, _ = cls_ds[1]
         np.testing.assert_allclose(cx_a[:, 0, 0].numpy(), 0.0, atol=1e-6)
         np.testing.assert_allclose(cx_b[:, 0, 0].numpy(), 0.0, atol=1e-6)
+
+    def test_round3_final_regressions(self, tmp_path: Path):
+        from geoai import onnx as geoai_onnx
+        from geoai.inference import TiledRasterPredictor, stream_predict_geotiff
+        from geoai.onnx import ONNXGeoModel
+        from geoai.recognize import ImageDataset, push_classifier_to_hub
+        from geoai.train import train_one_epoch
+
+        # 1. Non-finite regression prediction without TTA writes uncertainty_nodata
+        reg_in = _write_geotiff(
+            tmp_path / "r3_reg.tif", np.ones((1, 16, 16), dtype=np.float32)
+        )
+        reg_unc = str(tmp_path / "r3_reg_unc.tif")
+
+        class NanRegModel(nn.Module):
+            def forward(self, x):
+                out = torch.ones((x.shape[0], 1, x.shape[2], x.shape[3]))
+                out[:, :, :, :8] = float("nan")
+                return out
+
+        stream_predict_geotiff(
+            model=NanRegModel(),
+            input_raster=reg_in,
+            output_raster=str(tmp_path / "r3_reg_out.tif"),
+            uncertainty_path=reg_unc,
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="regression",
+            uncertainty_nodata=-9999.0,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(reg_unc) as src:
+            u = src.read(1)
+            np.testing.assert_allclose(u[:, :8], -9999.0)
+            np.testing.assert_allclose(u[:, 8:], 0.0, atol=1e-6)
+
+        # 2. Invalid checkpoint next_strip (string) falls back to fresh run
+        ckpt_bad = tmp_path / "bad_prog.json"
+        out_fresh = str(tmp_path / "bad_prog_out.tif")
+        stream_predict_geotiff(
+            model=_LinearConvModel(1, 1),
+            input_raster=reg_in,
+            output_raster=out_fresh,
+            checkpoint_path=str(ckpt_bad),
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="regression",
+            device="cpu",
+            verbose=False,
+        )
+        bad_payload = json.loads(ckpt_bad.read_text(encoding="utf-8"))
+        bad_payload["next_strip"] = "invalid"
+        ckpt_bad.write_text(json.dumps(bad_payload), encoding="utf-8")
+        stream_predict_geotiff(
+            model=_LinearConvModel(1, 1),
+            input_raster=reg_in,
+            output_raster=out_fresh,
+            checkpoint_path=str(ckpt_bad),
+            resume=True,
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="regression",
+            device="cpu",
+            verbose=False,
+        )
+        assert json.loads(ckpt_bad.read_text(encoding="utf-8"))["next_strip"] == 1
+
+        # 3. Carry archive with keep_h=0 when pending overlap is 8 triggers replay
+        rng = np.random.default_rng(19)
+        ov_tif = _write_geotiff(
+            tmp_path / "ov_kh0.tif",
+            rng.integers(0, 255, size=(3, 56, 32), dtype=np.uint8),
+        )
+        ov_clean = str(tmp_path / "ov_clean.tif")
+        ov_res = str(tmp_path / "ov_res.tif")
+        ov_ckpt = str(tmp_path / "ov.ckpt.json")
+        m_lin = _LinearConvModel(3, 2)
+        TiledRasterPredictor(
+            model=m_lin,
+            tile_size=32,
+            overlap=8,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        ).predict(ov_tif, ov_clean)
+
+        class CrashStrip1(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+                self.calls = 0
+
+            def forward(self, x):
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("stop1")
+                return self.inner(x)
+
+        with pytest.raises(RuntimeError, match="stop1"):
+            TiledRasterPredictor(
+                model=CrashStrip1(m_lin),
+                tile_size=32,
+                overlap=8,
+                batch_size=1,
+                num_classes=2,
+                device="cpu",
+                verbose=False,
+            ).predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
+        np.savez(
+            f"{ov_ckpt}.carry.npz",
+            buf_row0=np.array(24, dtype=np.int64),
+            keep_h=np.array(0, dtype=np.int64),
+            output_sum=np.zeros((2, 0, 32), dtype=np.float32),
+            weight_sum=np.zeros((1, 0, 32), dtype=np.float32),
+            nodata_buf=np.zeros((0, 32), dtype=bool),
+        )
+        TiledRasterPredictor(
+            model=m_lin,
+            tile_size=32,
+            overlap=8,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        ).predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
+        with rasterio.open(ov_clean) as sc, rasterio.open(ov_res) as sr:
+            np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
+
+        # 4. ONNX: dict detector output ordering, foreground count, bool parity, NaN in 2nd output
+        class DictDetModel(nn.Module):
+            def forward(self, x):
+                return {
+                    "pred_boxes": torch.zeros((x.shape[0], 10, 4)),
+                    "logits": torch.zeros((x.shape[0], 10, 3)),
+                }
+
+        fake_onnx = MagicMock()
+        fake_ort = MagicMock()
+        fake_sess = MagicMock()
+        fake_in = MagicMock()
+        fake_in.name = "pixel_values"
+        fake_sess.get_inputs.return_value = [fake_in]
+        fake_ort.InferenceSession.return_value = fake_sess
+
+        fake_sess.run.return_value = [
+            np.zeros((1, 10, 3), dtype=np.float32),
+            np.full((1, 10, 4), np.nan, dtype=np.float32),
+        ]
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"det"),
+            ),
+        ):
+            rep_det = geoai_onnx.export_pytorch_to_onnx(
+                DictDetModel(),
+                str(tmp_path / "dict_det.onnx"),
+                input_shape=(1, 3, 16, 16),
+                task="object-detection",
+                has_background_class=True,
+                verify_parity=True,
+            )
+        assert rep_det["parity_ok"] is False
+        det_meta = json.loads(
+            Path(rep_det["metadata_path"]).read_text(encoding="utf-8")
+        )
+        assert det_meta["num_classes"] == 2
+        assert det_meta["num_labels"] == 2
+
+        class BoolModel(nn.Module):
+            def forward(self, x):
+                return x > 0
+
+        fake_sess.run.side_effect = lambda _out, feeds: [feeds["pixel_values"] > 0]
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"bool"),
+            ),
+        ):
+            rep_bool = geoai_onnx.export_pytorch_to_onnx(
+                BoolModel(),
+                str(tmp_path / "bool.onnx"),
+                input_shape=(1, 1, 8, 8),
+                verify_parity=True,
+            )
+        assert rep_bool["parity_ok"] is True
+        assert rep_bool["max_abs_diff"] == pytest.approx(0.0)
+
+        # 5. ONNXGeoModel._prepare_input honors minmax bounds when scale=1.0 is also set
+        gm = object.__new__(ONNXGeoModel)
+        gm._model_height = None
+        gm._model_width = None
+        gm.metadata = {
+            "rescale_factor": 1.0,
+            "normalization": {
+                "method": "minmax",
+                "mins": [50.0, 50.0, 50.0],
+                "maxs": [150.0, 150.0, 150.0],
+                "scale": 1.0,
+            },
+        }
+        out_mm = gm._prepare_input(np.full((3, 8, 8), 100, dtype=np.uint8))
+        np.testing.assert_allclose(out_mm, 0.5, atol=1e-5)
+
+        # 6. Per-checkpoint explicit None contract beats stale directory normalization.json
+        cdir = tmp_path / "per_ckpt_dir"
+        cdir.mkdir()
+        (cdir / "normalization.json").write_text(
+            json.dumps({"method": "welford", "mean": [50.0] * 3, "std": [5.0] * 3}),
+            encoding="utf-8",
+        )
+        new_ckpt = cdir / "new.ckpt"
+        new_ckpt.write_bytes(b"new")
+        (cdir / "new.ckpt.normalization.json").write_text(
+            json.dumps({"normalization_stats": None}), encoding="utf-8"
+        )
+        hub_out = tmp_path / "hub_per_ckpt"
+        hub_out.mkdir()
+
+        class _CaptureApi:
+            def __init__(self, token=None):
+                pass
+
+            def upload_folder(
+                self, folder_path, repo_id, commit_message, token, delete_patterns=None
+            ):
+                import shutil
+
+                for name in os.listdir(folder_path):
+                    shutil.copy2(os.path.join(folder_path, name), hub_out / name)
+
+        fake_hub = MagicMock()
+        fake_hub.HfApi = _CaptureApi
+        fake_hub.create_repo = MagicMock()
+        tiny_m = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2))
+        fake_lit = MagicMock()
+        fake_lit.model = tiny_m
+        with (
+            patch.dict(sys.modules, {"huggingface_hub": fake_hub}),
+            patch(
+                "geoai.timm_train.TimmClassifier.load_from_checkpoint",
+                return_value=fake_lit,
+            ),
+        ):
+            push_classifier_to_hub(
+                str(new_ckpt), repo_id="u/r2", model_name="resnet18", num_classes=2
+            )
+        cfg2 = json.loads((hub_out / "config.json").read_text(encoding="utf-8"))
+        assert cfg2["normalization_stats"] is None
+        assert not (hub_out / "normalization.json").exists()
+
+        # 7. ImageDataset resize preserves uint32 precision and excludes NoData from interpolation
+        u32_small = np.array(
+            [
+                [
+                    [1_000_000_000, 1_000_000_001],
+                    [1_000_000_000, 1_000_000_001],
+                ]
+            ],
+            dtype=np.uint32,
+        )
+        u32_small_tif = _write_geotiff(tmp_path / "u32_2x2.tif", u32_small)
+        ds_u32 = ImageDataset(
+            [u32_small_tif],
+            [0],
+            image_size=4,
+            in_channels=1,
+            normalization_stats={
+                "method": "welford",
+                "mean": [1_000_000_000.5],
+                "std": [0.5],
+            },
+        )
+        t_u32, _ = ds_u32[0]
+        assert float(t_u32[0, 0, 0]) == pytest.approx(-1.0, abs=1e-4)
+        assert float(t_u32[0, 0, -1]) == pytest.approx(1.0, abs=1e-4)
+
+        nd_2x2 = np.array([[[-9999.0, 100.0], [100.0, 100.0]]], dtype=np.float32)
+        nd_2x2_tif = _write_geotiff(tmp_path / "nd_2x2.tif", nd_2x2, nodata=-9999.0)
+        ds_nd = ImageDataset(
+            [nd_2x2_tif],
+            [0],
+            image_size=4,
+            in_channels=1,
+            normalization_stats={"method": "welford", "mean": [100.0], "std": [10.0]},
+        )
+        t_nd, _ = ds_nd[0]
+        np.testing.assert_allclose(t_nd.numpy(), 0.0, atol=1e-5)
+
+        # 8. train_one_epoch with grad_accum_steps=2 and a skipped NaN batch rescales properly
+        class _SkipSecondBatchDet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.tensor([1.0]))
+                self.step = 0
+
+            def forward(self, images, targets):
+                self.step += 1
+                if self.step == 2:
+                    return {"loss": torch.tensor(float("nan"))}
+                return {"loss": self.w.sum() * 0.1}
+
+        m_skip = _SkipSecondBatchDet()
+        opt_skip = torch.optim.SGD(m_skip.parameters(), lr=1.0)
+        two_batches = [
+            ([torch.zeros(3, 4, 4)], [{"boxes": torch.zeros(0, 4)}]),
+            ([torch.zeros(3, 4, 4)], [{"boxes": torch.zeros(0, 4)}]),
+        ]
+        train_one_epoch(
+            m_skip,
+            opt_skip,
+            two_batches,
+            torch.device("cpu"),
+            epoch=0,
+            verbose=False,
+            grad_accum_steps=2,
+        )
+        np.testing.assert_allclose(m_skip.w.detach().numpy(), [0.9], atol=1e-6)

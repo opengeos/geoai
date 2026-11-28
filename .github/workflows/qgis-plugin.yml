@@ -2,7 +2,7 @@ name: QGIS plugin Qt6 CI
 
 on:
     push:
-        branches: ["**"]
+        branches: [main]
         paths:
             - "qgis_plugin/**"
             - ".github/workflows/qgis-plugin.yml"
@@ -14,6 +14,10 @@ on:
 
 permissions:
     contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
     bandit:

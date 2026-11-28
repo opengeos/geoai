@@ -37,9 +37,12 @@ class GeoAIConfig:
     log_level: str = field(default_factory=lambda: os.getenv("GEOAI_LOG_LEVEL", "INFO"))
     log_file: Optional[str] = field(default_factory=lambda: os.getenv("GEOAI_LOG_FILE"))
 
-    # Model configuration
+    # Model and GPU concurrency configuration
     model_cache_size: int = field(
         default_factory=lambda: int(os.getenv("GEOAI_MODEL_CACHE_SIZE", "3"))
+    )
+    max_concurrent_gpu: int = field(
+        default_factory=lambda: int(os.getenv("GEOAI_MAX_CONCURRENT_GPU", "1"))
     )
 
     def __post_init__(self) -> None:
@@ -53,6 +56,25 @@ class GeoAIConfig:
         # Resolve to absolute paths
         self.input_dir = self.input_dir.resolve()
         self.output_dir = self.output_dir.resolve()
+
+        # Validate critical concurrency and cache limits eagerly so embedded
+        # MCP hosts and direct get_config() callers reject invalid settings.
+        if (
+            not isinstance(self.model_cache_size, int)
+            or isinstance(self.model_cache_size, bool)
+            or self.model_cache_size < 1
+        ):
+            raise ValueError(
+                f"model_cache_size must be at least 1, got {self.model_cache_size!r}"
+            )
+        if (
+            not isinstance(self.max_concurrent_gpu, int)
+            or isinstance(self.max_concurrent_gpu, bool)
+            or self.max_concurrent_gpu < 1
+        ):
+            raise ValueError(
+                f"max_concurrent_gpu must be at least 1, got {self.max_concurrent_gpu!r}"
+            )
 
     def validate(self) -> list[str]:
         """Validate configuration and return list of errors.
@@ -97,7 +119,32 @@ class GeoAIConfig:
                 f"Invalid log level '{self.log_level}'. Must be one of: {valid_levels}"
             )
 
+        # Validate model cache and GPU concurrency limits
+        if self.model_cache_size < 1:
+            errors.append(
+                f"model_cache_size must be at least 1: {self.model_cache_size}"
+            )
+        if self.max_concurrent_gpu < 1:
+            errors.append(
+                f"max_concurrent_gpu must be at least 1: {self.max_concurrent_gpu}"
+            )
+
         return errors
+
+    def to_sanitized_dict(self) -> dict:
+        """Return a JSON-safe, sanitized view of the active configuration."""
+        return {
+            "input_dir": str(self.input_dir),
+            "output_dir": str(self.output_dir),
+            "timeout": int(self.timeout),
+            "max_memory_gb": int(self.max_memory_gb),
+            "device": self.device,
+            "resolved_device": self.get_device(),
+            "log_level": self.log_level,
+            "log_file_configured": bool(self.log_file),
+            "model_cache_size": int(self.model_cache_size),
+            "max_concurrent_gpu": int(self.max_concurrent_gpu),
+        }
 
     def get_device(self) -> str:
         """Get the actual device to use, resolving 'auto' if needed.

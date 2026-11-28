@@ -21,7 +21,7 @@ from qgis.core import Qgis, QgsBlockingNetworkRequest, QgsMessageLog
 from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtNetwork import QNetworkRequest
 
-from .python_manager import verify_sha256
+from .python_manager import verify_known_asset_sha256, verify_sha256
 
 CACHE_DIR = (
     os.environ.get("GEOAI_CACHE_DIR")
@@ -170,9 +170,7 @@ def download_uv(progress_callback=None, cancel_check=None):
             f.write(content.data())
 
         asset_name = os.path.basename(url_str)
-        expected_sha256 = KNOWN_SHA256.get(asset_name)
-        if expected_sha256:
-            verify_sha256(temp_path, expected_sha256)
+        verify_known_asset_sha256(temp_path, asset_name, KNOWN_SHA256)
 
         _log(f"Download complete ({len(content)} bytes), extracting...")
 

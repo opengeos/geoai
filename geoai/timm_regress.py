@@ -67,13 +67,18 @@ class _NormalizationModelCheckpoint(_ModelCheckpointBase):
 
     def _save_checkpoint(self, trainer: Any, filepath: str) -> None:
         super()._save_checkpoint(trainer, filepath)
-        if self._normalization_stats is not None and self._save_normalization:
-            from .utils.normalization import (
-                NORMALIZATION_STATS_FILENAME,
-                save_normalization_stats,
-            )
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            save_normalization_stats,
+        )
 
-            ckpt_dir = os.path.dirname(os.path.abspath(filepath))
+        abs_ckpt = os.path.abspath(filepath)
+        save_normalization_stats(
+            {"normalization_stats": self._normalization_stats},
+            f"{abs_ckpt}.normalization.json",
+        )
+        if self._normalization_stats is not None and self._save_normalization:
+            ckpt_dir = os.path.dirname(abs_ckpt)
             save_normalization_stats(
                 self._normalization_stats,
                 os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),

@@ -2750,6 +2750,24 @@ def _run_pip_install(
             pass
 
 
+_ALLOW_INSECURE_TLS_ENV = "GEOAI_ALLOW_INSECURE_TLS"
+
+
+def _is_insecure_tls_allowed(
+    allow_insecure_tls: Optional[bool] = None,
+    env: Optional[dict] = None,
+) -> bool:
+    """Return True only when insecure TLS fallback is explicitly opted in."""
+    if allow_insecure_tls is not None:
+        return bool(allow_insecure_tls)
+    raw = (
+        (env.get(_ALLOW_INSECURE_TLS_ENV) if env is not None else None)
+        or os.environ.get(_ALLOW_INSECURE_TLS_ENV)
+        or ""
+    )
+    return str(raw).strip().lower() in ("1", "true", "yes")
+
+
 def _retry_uv_install_with_insecure_hosts(
     result: _PipResult,
     cmd: List[str],
@@ -2761,8 +2779,12 @@ def _retry_uv_install_with_insecure_hosts(
     progress_end: int,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    allow_insecure_tls: Optional[bool] = None,
 ) -> _PipResult:
     """Retry a failed uv install with explicit insecure package hosts.
+
+    Requires explicit opt-in via ``allow_insecure_tls=True`` or setting
+    ``GEOAI_ALLOW_INSECURE_TLS=1`` in the environment.
 
     Args:
         result: The failed install result to inspect.
@@ -2775,15 +2797,26 @@ def _retry_uv_install_with_insecure_hosts(
         progress_end: End percentage for this install's progress range.
         progress_callback: Optional progress callback.
         cancel_check: Optional cancellation check callback.
+        allow_insecure_tls: Explicit opt-in override for insecure TLS retry.
 
     Returns:
-        Original result if no SSL retry is needed, otherwise the retry result.
+        Original result if no SSL retry is needed or opt-in is not enabled,
+        otherwise the retry result.
     """
     if result.returncode == 0:
         return result
 
     error_output = result.stderr or result.stdout or ""
     if not _is_ssl_error(error_output):
+        return result
+
+    if not _is_insecure_tls_allowed(allow_insecure_tls, env):
+        _log(
+            "uv TLS verification failed; insecure host retry is disabled by "
+            f"default. Set {_ALLOW_INSECURE_TLS_ENV}=1 to explicitly opt in "
+            "to retrying with --allow-insecure-host exceptions.",
+            Qgis.Warning,
+        )
         return result
 
     _log(
@@ -2825,8 +2858,12 @@ def _retry_pip_install_with_insecure_hosts(
     progress_end: int,
     progress_callback: Optional[Callable[[int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    allow_insecure_tls: Optional[bool] = None,
 ) -> _PipResult:
     """Retry a failed pip install with explicit trusted package hosts.
+
+    Requires explicit opt-in via ``allow_insecure_tls=True`` or setting
+    ``GEOAI_ALLOW_INSECURE_TLS=1`` in the environment.
 
     Args:
         result: The failed install result to inspect.
@@ -2839,15 +2876,26 @@ def _retry_pip_install_with_insecure_hosts(
         progress_end: End percentage for this install's progress range.
         progress_callback: Optional progress callback.
         cancel_check: Optional cancellation check callback.
+        allow_insecure_tls: Explicit opt-in override for insecure TLS retry.
 
     Returns:
-        Original result if no SSL retry is needed, otherwise the retry result.
+        Original result if no SSL retry is needed or opt-in is not enabled,
+        otherwise the retry result.
     """
     if result.returncode == 0:
         return result
 
     error_output = result.stderr or result.stdout or ""
     if not _is_ssl_error(error_output):
+        return result
+
+    if not _is_insecure_tls_allowed(allow_insecure_tls, env):
+        _log(
+            "pip TLS verification failed; insecure host retry is disabled by "
+            f"default. Set {_ALLOW_INSECURE_TLS_ENV}=1 to explicitly opt in "
+            "to retrying with --trusted-host exceptions.",
+            Qgis.Warning,
+        )
         return result
 
     _log(

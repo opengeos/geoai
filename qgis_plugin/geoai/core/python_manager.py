@@ -83,10 +83,18 @@ def verify_sha256(file_path: str, expected_sha256: str) -> bool:
         True when the file digest matches ``expected_sha256``.
 
     Raises:
-        ValueError: When the computed digest does not match. The mismatched
-            file is removed before raising.
+        ValueError: When ``expected_sha256`` is missing/empty or the computed
+            digest does not match. The file is removed before raising.
     """
     expected = (expected_sha256 or "").strip().lower()
+    if not expected:
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+        raise ValueError(
+            f"No trusted SHA-256 checksum provided for {os.path.basename(file_path)}"
+        )
     hasher = hashlib.sha256()
     with open(file_path, "rb") as handle:
         for chunk in iter(lambda: handle.read(65536), b""):
@@ -102,6 +110,40 @@ def verify_sha256(file_path: str, expected_sha256: str) -> bool:
             f"expected {expected}, got {actual}"
         )
     return True
+
+
+def verify_known_asset_sha256(
+    file_path: str,
+    asset_name: str,
+    known_sha256: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Fail-closed SHA-256 verification against a registry of trusted assets.
+
+    Args:
+        file_path: Path to the downloaded archive.
+        asset_name: Archive filename used as the key in ``known_sha256``.
+        known_sha256: Mapping of asset names to expected SHA-256 hex digests.
+            Defaults to :data:`KNOWN_SHA256`.
+
+    Returns:
+        True if the asset is registered and its digest matches.
+
+    Raises:
+        ValueError: If ``asset_name`` is missing from ``known_sha256`` or its
+            checksum does not match.
+    """
+    registry = KNOWN_SHA256 if known_sha256 is None else known_sha256
+    expected_sha256 = registry.get(asset_name)
+    if not expected_sha256:
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+        raise ValueError(
+            f"No trusted SHA-256 checksum registered for {asset_name}; "
+            "refusing unverified download."
+        )
+    return verify_sha256(file_path, expected_sha256)
 
 
 def _log(message: str, level=Qgis.Info):
@@ -201,16 +243,39 @@ def get_qgis_python_version() -> Tuple[int, int]:
     return (sys.version_info.major, sys.version_info.minor)
 
 
+def get_target_standalone_python_version() -> Tuple[int, int]:
+    """Return the target standalone Python (major, minor) supported by RELEASE_TAG.
+
+    ``python-build-standalone`` release ``20241219`` ships Python 3.9 through
+    3.13. When QGIS runs on Python 3.14+, fall back cleanly to the latest
+    verified standalone Python 3.13 build so checksums remain verified.
+    """
+    version_tuple = get_qgis_python_version()
+    if version_tuple in PYTHON_VERSIONS:
+        return version_tuple
+    if version_tuple >= (3, 14):
+        return (3, 13)
+    return version_tuple
+
+
 def get_python_full_version() -> str:
     """Get the full Python version string for download.
 
     Returns:
         Full Python version string (e.g., '3.12.8').
     """
-    version_tuple = get_qgis_python_version()
-    if version_tuple in PYTHON_VERSIONS:
-        return PYTHON_VERSIONS[version_tuple]
-    return f"{version_tuple[0]}.{version_tuple[1]}.0"
+    qgis_version = get_qgis_python_version()
+    target_version = get_target_standalone_python_version()
+    if qgis_version != target_version:
+        _log(
+            f"Standalone Python {qgis_version[0]}.{qgis_version[1]} is not in "
+            f"release {RELEASE_TAG}; using verified Python "
+            f"{PYTHON_VERSIONS[target_version]} fallback.",
+            Qgis.Warning,
+        )
+    if target_version in PYTHON_VERSIONS:
+        return PYTHON_VERSIONS[target_version]
+    return f"{target_version[0]}.{target_version[1]}.0"
 
 
 def get_standalone_dir() -> str:
@@ -295,7 +360,7 @@ def standalone_python_matches_qgis() -> bool:
     version = get_standalone_python_version()
     if version is None:
         return True
-    return version == get_qgis_python_version()
+    return version == get_target_standalone_python_version()
 
 
 def _get_standalone_site_packages() -> str:
@@ -482,9 +547,7 @@ def download_python_standalone(
             f.write(content.data())
 
         asset_name = os.path.basename(url_str)
-        expected_sha256 = KNOWN_SHA256.get(asset_name)
-        if expected_sha256:
-            verify_sha256(temp_path, expected_sha256)
+        verify_known_asset_sha256(temp_path, asset_name, KNOWN_SHA256)
 
         _log(f"Download complete ({len(content)} bytes), extracting...", Qgis.Info)
 
@@ -590,9 +653,8 @@ def verify_standalone_python() -> Tuple[bool, str]:
         if result.returncode == 0:
             version_output = result.stdout.strip().split()[0]
 
-            if not version_output.startswith(
-                f"{sys.version_info.major}.{sys.version_info.minor}"
-            ):
+            target_major, target_minor = get_target_standalone_python_version()
+            if not version_output.startswith(f"{target_major}.{target_minor}"):
                 _log(
                     f"Python version mismatch: got {version_output}, "
                     f"expected {get_python_full_version()}",

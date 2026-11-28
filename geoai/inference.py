@@ -1356,7 +1356,8 @@ class TiledRasterPredictor:
                 )
             else:
                 unc = np.zeros(valid_mask_2d.shape, dtype=np.float32)
-            effective_valid = valid_mask_2d & np.isfinite(unc)
+            finite_pred = np.all(np.isfinite(strip_pred), axis=0)
+            effective_valid = valid_mask_2d & finite_pred & np.isfinite(unc)
 
         return np.where(effective_valid, unc, uncertainty_nodata).astype(np.float32)
 
@@ -1617,18 +1618,36 @@ class TiledRasterPredictor:
                     and os.path.isfile(output_raster)
                     and (uncertainty_path is None or os.path.isfile(uncertainty_path))
                 ):
+                    next_idx: Optional[int] = None
                     if "next_strip" in ckpt:
-                        next_idx = max(0, int(ckpt["next_strip"]))
-                    else:
-                        # Legacy list-format checkpoint: find contiguous prefix in one O(N) pass
-                        completed_set = {
-                            int(s) for s in ckpt.get("completed_strips", [])
-                        }
-                        next_idx = 0
-                        while next_idx in completed_set:
-                            next_idx += 1
+                        raw_next = ckpt["next_strip"]
+                        if (
+                            isinstance(raw_next, int)
+                            and not isinstance(raw_next, bool)
+                            and 0 <= raw_next <= num_strips
+                        ):
+                            next_idx = raw_next
+                    elif "completed_strips" in ckpt:
+                        raw_completed = ckpt["completed_strips"]
+                        if isinstance(raw_completed, list) and all(
+                            isinstance(s, int) and not isinstance(s, bool)
+                            for s in raw_completed
+                        ):
+                            # Legacy list-format checkpoint: find contiguous prefix in one O(N) pass
+                            completed_set = set(raw_completed)
+                            cand_idx = 0
+                            while cand_idx in completed_set:
+                                cand_idx += 1
+                            if 0 <= cand_idx <= num_strips:
+                                next_idx = cand_idx
 
-                    if next_idx > 0:
+                    if next_idx is None:
+                        logger.warning(
+                            "Checkpoint %s has invalid progress metadata; "
+                            "starting a fresh run.",
+                            checkpoint_path,
+                        )
+                    elif next_idx > 0:
                         start_strip = next_idx
                         if start_strip >= num_strips:
                             if self.verbose:
@@ -1934,10 +1953,14 @@ class TiledRasterPredictor:
                                     f"Missing carry keys: {sorted(required_keys - set(carry.files))}"
                                 )
                             if int(carry["buf_row0"]) == buf_row0:
+                                expected_keep_h = max(
+                                    0, row_ranges[start_strip - 1][1] - buf_row0
+                                )
                                 kh = int(carry["keep_h"])
-                                if not (0 <= kh <= buf_h):
+                                if kh != expected_keep_h or not (0 <= kh <= buf_h):
                                     raise ValueError(
-                                        f"Invalid carry keep_h={kh} for buf_h={buf_h}"
+                                        f"Carry keep_h={kh} does not match expected "
+                                        f"pending overlap {expected_keep_h} (buf_h={buf_h})"
                                     )
                                 if kh > 0:
                                     c_out = carry["output_sum"]

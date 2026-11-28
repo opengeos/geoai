@@ -21,7 +21,7 @@ jobs:
               uses: astral-sh/setup-uv@v7
               with:
                   version: ""
-                  enable-cache: false
+                  enable-cache: true
 
             - name: Create minimal environment
               run: |

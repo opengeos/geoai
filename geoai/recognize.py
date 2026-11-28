@@ -76,13 +76,21 @@ class _NormalizationModelCheckpoint(_ModelCheckpointBase):
 
     def _save_checkpoint(self, trainer: Any, filepath: str) -> None:
         super()._save_checkpoint(trainer, filepath)
-        if self._normalization_stats is not None and self._save_normalization:
-            from .utils.normalization import (
-                NORMALIZATION_STATS_FILENAME,
-                save_normalization_stats,
-            )
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            save_normalization_stats,
+        )
 
-            ckpt_dir = os.path.dirname(os.path.abspath(filepath))
+        abs_ckpt = os.path.abspath(filepath)
+        # Always record a per-checkpoint normalization contract (including explicit
+        # None) so reruns without stats never inherit a stale directory sidecar
+        # while older checkpoints in the same directory keep their own contracts.
+        save_normalization_stats(
+            {"normalization_stats": self._normalization_stats},
+            f"{abs_ckpt}.normalization.json",
+        )
+        if self._normalization_stats is not None and self._save_normalization:
+            ckpt_dir = os.path.dirname(abs_ckpt)
             save_normalization_stats(
                 self._normalization_stats,
                 os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
@@ -219,19 +227,83 @@ class ImageDataset(Dataset):
                 if np.any(mask):
                     nodata_mask = mask
 
-        if self.normalization_stats is not None and (
-            raw_arr.shape[1] == self.image_size and raw_arr.shape[2] == self.image_size
-        ):
-            # Preserve precision and mark source NoData as NaN so apply_normalization
-            # masks each raster's own sentinel cleanly to 0.0 after scaling.
-            arr = raw_arr.astype(np.float64, copy=nodata_mask is not None)
-            if nodata_mask is not None:
-                arr[nodata_mask] = np.nan
-            return arr
+        if self.normalization_stats is not None:
+            # Keep float64 precision through optional resizing and use
+            # validity-weighted interpolation so NoData never contaminates
+            # adjacent valid pixels and high-dynamic-range bands stay exact.
+            arr64 = raw_arr.astype(np.float64, copy=True)
+            if arr64.shape[1] != self.image_size or arr64.shape[2] != self.image_size:
+                if nodata_mask is not None:
+                    valid_w = (~nodata_mask).astype(np.float64)
+                    arr64[nodata_mask] = 0.0
+                else:
+                    valid_w = None
 
-        arr = raw_arr.astype(np.float32, copy=nodata_mask is not None)
-        if nodata_mask is not None:
-            arr[nodata_mask] = 0.0
+                try:
+                    import scipy.ndimage as _ndi
+
+                    zoom_factors = (
+                        1.0,
+                        float(self.image_size) / float(arr64.shape[1]),
+                        float(self.image_size) / float(arr64.shape[2]),
+                    )
+                    if valid_w is not None:
+                        num = _ndi.zoom(arr64, zoom=zoom_factors, order=1)
+                        den = _ndi.zoom(valid_w, zoom=zoom_factors, order=1)
+                        nd_out = _ndi.zoom(
+                            nodata_mask.astype(np.uint8),
+                            zoom=zoom_factors,
+                            order=0,
+                        ).astype(bool) | (den <= 1e-6)
+                        arr64 = np.where(
+                            den > 1e-6, num / np.where(den > 1e-6, den, 1.0), np.nan
+                        )
+                        arr64[nd_out] = np.nan
+                    else:
+                        arr64 = _ndi.zoom(arr64, zoom=zoom_factors, order=1)
+                except ImportError:
+                    # Pure-NumPy float64 bilinear fallback with validity weighting
+                    in_h, in_w = arr64.shape[1], arr64.shape[2]
+                    ys = np.linspace(0.0, max(in_h - 1, 0), self.image_size)
+                    xs = np.linspace(0.0, max(in_w - 1, 0), self.image_size)
+                    y0 = np.floor(ys).astype(np.int64)
+                    x0 = np.floor(xs).astype(np.int64)
+                    y1 = np.minimum(y0 + 1, in_h - 1)
+                    x1 = np.minimum(x0 + 1, in_w - 1)
+                    wy = (ys - y0)[None, :, None]
+                    wx = (xs - x0)[None, None, :]
+
+                    def _bilin(a: np.ndarray) -> np.ndarray:
+                        tl = a[:, y0[:, None], x0[None, :]]
+                        tr = a[:, y0[:, None], x1[None, :]]
+                        bl = a[:, y1[:, None], x0[None, :]]
+                        br = a[:, y1[:, None], x1[None, :]]
+                        return (
+                            tl * (1.0 - wy) * (1.0 - wx)
+                            + tr * (1.0 - wy) * wx
+                            + bl * wy * (1.0 - wx)
+                            + br * wy * wx
+                        )
+
+                    if valid_w is not None:
+                        num = _bilin(arr64)
+                        den = _bilin(valid_w)
+                        y_nn = np.round(ys).astype(np.int64)
+                        x_nn = np.round(xs).astype(np.int64)
+                        nd_out = nodata_mask[:, y_nn[:, None], x_nn[None, :]] | (
+                            den <= 1e-6
+                        )
+                        arr64 = np.where(
+                            den > 1e-6, num / np.where(den > 1e-6, den, 1.0), np.nan
+                        )
+                        arr64[nd_out] = np.nan
+                    else:
+                        arr64 = _bilin(arr64)
+            elif nodata_mask is not None:
+                arr64[nodata_mask] = np.nan
+            return arr64
+
+        arr = raw_arr.astype(np.float32)
 
         # Resize if needed (use scipy for float-aware resizing, PIL fallback)
         if arr.shape[1] != self.image_size or arr.shape[2] != self.image_size:
@@ -244,10 +316,6 @@ class ImageDataset(Dataset):
                     float(self.image_size) / float(arr.shape[2]),
                 )
                 arr = _ndi.zoom(arr, zoom=zoom_factors, order=1).astype(np.float32)
-                if nodata_mask is not None:
-                    nodata_mask = _ndi.zoom(
-                        nodata_mask.astype(np.uint8), zoom=zoom_factors, order=0
-                    ).astype(bool)
             except ImportError:
                 from PIL import Image as _PILImage
 
@@ -267,20 +335,6 @@ class ImageDataset(Dataset):
                     # Rescale back to original range
                     channels.append(band_resized * (bmax - bmin) + bmin)
                 arr = np.stack(channels, axis=0)
-                if nodata_mask is not None:
-                    mask_ch = []
-                    for c in range(nodata_mask.shape[0]):
-                        m_img = _PILImage.fromarray(
-                            nodata_mask[c].astype(np.uint8) * 255
-                        ).resize((self.image_size, self.image_size), _PILImage.NEAREST)
-                        mask_ch.append(np.array(m_img) > 0)
-                    nodata_mask = np.stack(mask_ch, axis=0)
-
-        if self.normalization_stats is not None:
-            if nodata_mask is not None:
-                arr = arr.copy()
-                arr[nodata_mask] = np.nan
-            return arr
 
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
         # Legacy [0, 1] scaling when explicit normalization stats are not provided.
@@ -1112,11 +1166,26 @@ def push_classifier_to_hub(
     if normalization_stats is not None:
         resolved_norm = resolve_normalization_stats(normalization_stats)
     else:
-        sibling_norm = os.path.join(
-            os.path.dirname(os.path.abspath(model_path)), NORMALIZATION_STATS_FILENAME
-        )
-        if os.path.isfile(sibling_norm):
-            resolved_norm = load_normalization_stats(sibling_norm)
+        abs_model_path = os.path.abspath(model_path)
+        per_ckpt_norm = f"{abs_model_path}.normalization.json"
+        if os.path.isfile(per_ckpt_norm):
+            with open(per_ckpt_norm, "r", encoding="utf-8") as fh:
+                contract = json.load(fh)
+            if isinstance(contract, dict) and "normalization_stats" in contract:
+                cfg_norm = contract["normalization_stats"]
+                resolved_norm = (
+                    resolve_normalization_stats(cfg_norm)
+                    if cfg_norm is not None
+                    else None
+                )
+            elif isinstance(contract, dict):
+                resolved_norm = resolve_normalization_stats(contract)
+        else:
+            sibling_norm = os.path.join(
+                os.path.dirname(abs_model_path), NORMALIZATION_STATS_FILENAME
+            )
+            if os.path.isfile(sibling_norm):
+                resolved_norm = load_normalization_stats(sibling_norm)
 
     # Load Lightning checkpoint and extract the raw timm model
     lightning_model = TimmClassifier.load_from_checkpoint(

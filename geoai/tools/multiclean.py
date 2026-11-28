@@ -181,9 +181,11 @@ def clean_raster(
         raise FileNotFoundError(f"Input file not found: {input_path}")
 
     # Read input raster
+    nodata_mask = None
     with rasterio.open(input_path) as src:
         # Read the specified band
         mask = src.read(band)
+        orig_dtype = mask.dtype
 
         # Get metadata
         profile = src.profile.copy()
@@ -193,9 +195,15 @@ def clean_raster(
             nodata = src.nodata
 
         # Convert nodata to NaN if specified
+        nodata_is_nan = isinstance(nodata, (float, np.floating)) and np.isnan(nodata)
         if nodata is not None:
+            if not nodata_is_nan:
+                # Record nodata positions before float32 casting so large
+                # integer sentinels (e.g., int32 2147483646) match exactly.
+                nodata_mask = mask == nodata
             mask = mask.astype(np.float32)
-            mask[mask == nodata] = np.nan
+            if nodata_mask is not None:
+                mask[nodata_mask] = np.nan
 
     # Clean the mask
     cleaned = clean_segmentation_mask(
@@ -208,11 +216,53 @@ def clean_raster(
         fill_nan=fill_nan,
     )
 
+    # Track remaining NaN positions before filling back with nodata so integer
+    # nodata sentinels can be restored without float32 rounding error.
+    remaining_nan_mask = (
+        np.isnan(cleaned) if np.issubdtype(cleaned.dtype, np.floating) else None
+    )
+
     # Convert NaN back to nodata if needed
-    if nodata is not None:
+    if nodata is not None and not nodata_is_nan:
         # Convert any remaining NaN values back to nodata value
-        if np.isnan(cleaned).any():
+        if remaining_nan_mask is not None and remaining_nan_mask.any():
             cleaned = np.nan_to_num(cleaned, nan=nodata)
+
+    # Preserve original integer dtype only when no NaN values remain and the
+    # configured nodata value (if any) can be represented by orig_dtype.
+    if np.issubdtype(orig_dtype, np.integer) and not (
+        np.issubdtype(cleaned.dtype, np.floating) and np.isnan(cleaned).any()
+    ):
+        info = np.iinfo(orig_dtype)
+        nodata_is_exact_int = nodata is not None and (
+            isinstance(nodata, (int, np.integer))
+            or (
+                not nodata_is_nan and np.isfinite(nodata) and float(nodata).is_integer()
+            )
+        )
+        nodata_fits_int = nodata is None or (
+            nodata_is_exact_int and info.min <= nodata <= info.max
+        )
+        if nodata_fits_int:
+            nodata_int = int(nodata) if nodata is not None else None
+            cleaned = np.clip(
+                np.rint(cleaned.astype(np.float64, copy=False)),
+                info.min,
+                info.max,
+            ).astype(orig_dtype)
+            if nodata_int is not None:
+                restore_mask = remaining_nan_mask
+                if not fill_nan and nodata_mask is not None:
+                    restore_mask = (
+                        nodata_mask
+                        if restore_mask is None
+                        else (restore_mask | nodata_mask)
+                    )
+                if restore_mask is not None and restore_mask.any():
+                    cleaned[restore_mask] = orig_dtype.type(nodata_int)
+                nodata = nodata_int
+        elif not np.issubdtype(cleaned.dtype, np.floating):
+            cleaned = cleaned.astype(np.float32)
 
     # Update profile for output
     profile.update(

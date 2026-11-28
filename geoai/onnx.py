@@ -374,16 +374,31 @@ def _load_pytorch_model_for_onnx(
 
     checkpoint = _safe_torch_load(ckpt_path, map_location="cpu")
 
-    # Auto-discover sibling normalization.json sidecar if present
-    sidecar_norm_path = os.path.join(
-        os.path.dirname(os.path.abspath(ckpt_path)), "normalization.json"
-    )
-    if os.path.isfile(sidecar_norm_path):
+    # Auto-discover per-checkpoint normalization contract first, then sibling
+    # normalization.json sidecar if present.
+    abs_ckpt = os.path.abspath(ckpt_path)
+    per_ckpt_norm = f"{abs_ckpt}.normalization.json"
+    if os.path.isfile(per_ckpt_norm):
         try:
-            with open(sidecar_norm_path, "r", encoding="utf-8") as fh:
-                inferred["normalization"] = json.load(fh)
+            with open(per_ckpt_norm, "r", encoding="utf-8") as fh:
+                contract = json.load(fh)
+            if isinstance(contract, dict) and "normalization_stats" in contract:
+                if contract["normalization_stats"] is not None:
+                    inferred["normalization"] = contract["normalization_stats"]
+            elif isinstance(contract, dict):
+                inferred["normalization"] = contract
         except (OSError, ValueError):
             pass
+    else:
+        sidecar_norm_path = os.path.join(
+            os.path.dirname(abs_ckpt), "normalization.json"
+        )
+        if os.path.isfile(sidecar_norm_path):
+            try:
+                with open(sidecar_norm_path, "r", encoding="utf-8") as fh:
+                    inferred["normalization"] = json.load(fh)
+            except (OSError, ValueError):
+                pass
 
     if isinstance(checkpoint, torch.nn.Module):
         return checkpoint, inferred
@@ -748,25 +763,82 @@ def export_pytorch_to_onnx(
     )
     dummy_input = torch.randn(*resolved_shape, dtype=torch.float32)
 
+    task_norm = str(task).lower()
+
     with torch.no_grad():
         dry_output = export_model(dummy_input)
 
-    if isinstance(dry_output, (tuple, list)):
+    if isinstance(dry_output, dict) and task_norm == "object-detection":
+        logits_key = (
+            "logits"
+            if "logits" in dry_output
+            else ("pred_logits" if "pred_logits" in dry_output else None)
+        )
+        boxes_key = (
+            "pred_boxes"
+            if "pred_boxes" in dry_output
+            else ("boxes" if "boxes" in dry_output else None)
+        )
+        if logits_key is not None and boxes_key is not None:
+            ordered_keys = [logits_key, boxes_key]
+
+            class _OrderedDictOutputWrapper(torch.nn.Module):
+                """Emit detector dict outputs in canonical (logits, pred_boxes) order."""
+
+                def __init__(self, inner: torch.nn.Module, keys: List[str]) -> None:
+                    super().__init__()
+                    self.inner = inner
+                    self._keys = tuple(keys)
+
+                def forward(self, x: torch.Tensor):
+                    out = self.inner(x)
+                    return tuple(out[k] for k in self._keys)
+
+            export_model = _OrderedDictOutputWrapper(export_model, ordered_keys)
+            pt_outputs = [dry_output[k].detach().cpu().numpy() for k in ordered_keys]
+        else:
+            pt_outputs = [v.detach().cpu().numpy() for v in dry_output.values()]
+    elif isinstance(dry_output, (tuple, list)):
         pt_outputs = [t.detach().cpu().numpy() for t in dry_output]
     elif isinstance(dry_output, dict):
         pt_outputs = [v.detach().cpu().numpy() for v in dry_output.values()]
     else:
         pt_outputs = [dry_output.detach().cpu().numpy()]
 
-    resolved_num_classes = num_classes
-    if resolved_num_classes is None:
-        first_out = pt_outputs[0]
-        if first_out.ndim >= 2:
-            resolved_num_classes = int(first_out.shape[1])
+    det_has_bg: Optional[bool] = None
+    if task_norm == "object-detection":
+        explicit_bg = kwargs.get("has_background_class")
+        logits_dim = int(pt_outputs[0].shape[-1]) if pt_outputs[0].ndim >= 2 else None
+        if explicit_bg is not None:
+            det_has_bg = bool(explicit_bg)
+        elif num_classes is not None and logits_dim is not None:
+            det_has_bg = logits_dim == int(num_classes) + 1
+        else:
+            det_has_bg = False
+
+        if num_classes is not None:
+            resolved_num_classes = int(num_classes)
+            if logits_dim is not None:
+                expected_dim = resolved_num_classes + (1 if det_has_bg else 0)
+                if logits_dim != expected_dim:
+                    raise ValueError(
+                        f"Object-detection logits last dimension ({logits_dim}) "
+                        f"conflicts with num_classes={resolved_num_classes} and "
+                        f"has_background_class={det_has_bg} (expected {expected_dim})."
+                    )
+        elif logits_dim is not None:
+            resolved_num_classes = max(1, logits_dim - (1 if det_has_bg else 0))
         else:
             resolved_num_classes = int(inferred.get("num_classes", 1))
+    else:
+        resolved_num_classes = num_classes
+        if resolved_num_classes is None:
+            first_out = pt_outputs[0]
+            if first_out.ndim >= 2:
+                resolved_num_classes = int(first_out.shape[1])
+            else:
+                resolved_num_classes = int(inferred.get("num_classes", 1))
 
-    task_norm = str(task).lower()
     input_names = ["pixel_values"]
     if len(pt_outputs) == 1:
         output_names = (
@@ -899,17 +971,7 @@ def export_pytorch_to_onnx(
             "box_format": resolved_box_format,
         }
         if task_norm == "object-detection":
-            explicit_bg = kwargs.get("has_background_class")
-            logits_dim = (
-                int(pt_outputs[0].shape[-1]) if pt_outputs[0].ndim >= 2 else None
-            )
-            if explicit_bg is not None:
-                has_bg = bool(explicit_bg)
-            elif num_classes is not None and logits_dim is not None:
-                has_bg = logits_dim == int(num_classes) + 1
-            else:
-                has_bg = False
-            meta["has_background_class"] = has_bg
+            meta["has_background_class"] = bool(det_has_bg)
             meta["num_labels"] = int(resolved_num_classes)
         if architecture or inferred.get("architecture"):
             meta["architecture"] = architecture or inferred.get("architecture")
@@ -962,16 +1024,62 @@ def export_pytorch_to_onnx(
                         [arr.shape for arr in ort_arrays],
                     )
                 else:
-                    diffs = [
-                        (
-                            0.0
-                            if pt_arr.size == 0
-                            else float(np.max(np.abs(pt_arr - ort_arr)))
-                        )
-                        for pt_arr, ort_arr in zip(pt_outputs, ort_arrays)
-                    ]
-                    max_abs_diff = max(diffs) if diffs else 0.0
-                    parity_ok = bool(max_abs_diff <= parity_atol)
+                    diffs: List[float] = []
+                    parity_failed_nonfinite = False
+                    for pt_arr, ort_arr in zip(pt_outputs, ort_arrays):
+                        if pt_arr.size == 0:
+                            diffs.append(0.0)
+                        elif pt_arr.dtype == np.bool_ or ort_arr.dtype == np.bool_:
+                            matched = bool(
+                                np.array_equal(
+                                    pt_arr.astype(bool), ort_arr.astype(bool)
+                                )
+                            )
+                            diffs.append(0.0 if matched else float("inf"))
+                            if not matched:
+                                parity_failed_nonfinite = True
+                        else:
+                            pt_f = pt_arr.astype(np.float64, copy=False)
+                            ort_f = ort_arr.astype(np.float64, copy=False)
+                            pt_fin = np.isfinite(pt_f)
+                            ort_fin = np.isfinite(ort_f)
+                            if not np.array_equal(pt_fin, ort_fin):
+                                parity_failed_nonfinite = True
+                                diffs.append(float("inf"))
+                            else:
+                                if not np.all(pt_fin):
+                                    nonfin_ok = (
+                                        np.array_equal(np.isnan(pt_f), np.isnan(ort_f))
+                                        and np.array_equal(
+                                            np.isposinf(pt_f), np.isposinf(ort_f)
+                                        )
+                                        and np.array_equal(
+                                            np.isneginf(pt_f), np.isneginf(ort_f)
+                                        )
+                                    )
+                                    if not nonfin_ok:
+                                        parity_failed_nonfinite = True
+                                        diffs.append(float("inf"))
+                                        continue
+                                if np.any(pt_fin):
+                                    diffs.append(
+                                        float(
+                                            np.max(
+                                                np.abs(pt_f[pt_fin] - ort_f[ort_fin])
+                                            )
+                                        )
+                                    )
+                                else:
+                                    diffs.append(0.0)
+
+                    if parity_failed_nonfinite or any(
+                        not np.isfinite(d) for d in diffs
+                    ):
+                        max_abs_diff = float("inf")
+                        parity_ok = False
+                    else:
+                        max_abs_diff = max(diffs) if diffs else 0.0
+                        parity_ok = bool(max_abs_diff <= parity_atol)
                     if not parity_ok:
                         logger.warning(
                             "ONNX numerical parity exceeded tolerance: max_abs_diff=%.6g > atol=%.6g",
@@ -983,14 +1091,42 @@ def export_pytorch_to_onnx(
                     "onnxruntime not installed; skipping ONNX parity verification."
                 )
 
-        # Collect any external weight files written next to staged_onnx so they
-        # are published and rolled back alongside the graph and sidecar.
+        # Scope any external weight files written next to staged_onnx with the
+        # graph basename prefix and rewrite external_data locations (without
+        # loading >2 GiB weights into RAM) so sibling exports never collide.
         extra_names = sorted(
             name
             for name in os.listdir(staged_dir)
             if name not in (onnx_basename, meta_basename)
             and not name.startswith(".int8.")
         )
+        ext_prefix = f"{onnx_basename}.ext_"
+        ext_rename_map: Dict[str, str] = {}
+        if extra_names:
+            for name in extra_names:
+                new_name = (
+                    name if name.startswith(ext_prefix) else f"{ext_prefix}{name}"
+                )
+                ext_rename_map[name] = new_name
+            proto = onnx.load(staged_onnx, load_external_data=False)
+            rewritten = False
+            for init in getattr(getattr(proto, "graph", None), "initializer", ()):
+                for entry in getattr(init, "external_data", ()):
+                    if entry.key == "location":
+                        loc_base = os.path.basename(entry.value)
+                        if loc_base in ext_rename_map:
+                            entry.value = ext_rename_map[loc_base]
+                            rewritten = True
+            if rewritten:
+                onnx.save(proto, staged_onnx)
+            for old_name, new_name in ext_rename_map.items():
+                if old_name != new_name:
+                    os.replace(
+                        os.path.join(staged_dir, old_name),
+                        os.path.join(staged_dir, new_name),
+                    )
+            extra_names = [ext_rename_map[n] for n in extra_names]
+
         publish_pairs: List[Tuple[str, str]] = [
             (os.path.join(staged_dir, name), os.path.join(out_dir or ".", name))
             for name in extra_names
@@ -1004,32 +1140,69 @@ def export_pytorch_to_onnx(
                     f"ONNX publication target is a directory: {dst_p}"
                 )
 
-        # Backup existing targets and publish with rollback on failure so a
-        # failed sidecar replacement never leaves the previous graph lost.
+        # Backup existing targets before installing replacements; record each
+        # backup immediately so rollback restores it even if installation fails,
+        # and retain unrestored backups if rollback itself cannot restore them.
         backup_dir = os.path.join(staged_dir, ".backups")
         os.makedirs(backup_dir, exist_ok=True)
-        published: List[Tuple[str, Optional[str]]] = []
+        backups_moved: List[Tuple[str, str]] = []
+        newly_installed: List[str] = []
+        keep_backup_dir = False
         try:
             for idx_p, (src_p, dst_p) in enumerate(publish_pairs):
-                bak_p: Optional[str] = None
-                if os.path.lexists(dst_p):
+                had_existing = os.path.lexists(dst_p)
+                if had_existing:
                     bak_p = os.path.join(backup_dir, f"bak_{idx_p}")
                     os.replace(dst_p, bak_p)
+                    backups_moved.append((dst_p, bak_p))
                 os.replace(src_p, dst_p)
-                published.append((dst_p, bak_p))
-        except Exception:
-            for dst_p, bak_p in reversed(published):
+                if not had_existing:
+                    newly_installed.append(dst_p)
+        except Exception as pub_exc:
+            rollback_errors: List[str] = []
+            for dst_p in reversed(newly_installed):
                 try:
-                    if bak_p is not None and os.path.lexists(bak_p):
-                        os.replace(bak_p, dst_p)
-                    elif os.path.lexists(dst_p):
+                    if os.path.lexists(dst_p):
                         os.remove(dst_p)
-                except OSError:
-                    pass
+                except OSError as rb_exc:
+                    rollback_errors.append(f"remove {dst_p}: {rb_exc}")
+            for dst_p, bak_p in reversed(backups_moved):
+                try:
+                    os.replace(bak_p, dst_p)
+                except OSError as rb_exc:
+                    keep_backup_dir = True
+                    rollback_errors.append(
+                        f"restore {dst_p} from retained backup {bak_p}: {rb_exc}"
+                    )
+            if rollback_errors:
+                logger.error(
+                    "ONNX publish rollback could not restore all artifacts; "
+                    "backups retained in %s: %s",
+                    backup_dir,
+                    "; ".join(rollback_errors),
+                )
+                raise RuntimeError(
+                    f"ONNX publication failed ({pub_exc}) and rollback could "
+                    f"not restore all backups (retained in {backup_dir}): "
+                    + "; ".join(rollback_errors)
+                ) from pub_exc
             raise
     finally:
         if staged_dir is not None and os.path.isdir(staged_dir):
-            shutil.rmtree(staged_dir, ignore_errors=True)
+            if "keep_backup_dir" in locals() and keep_backup_dir:
+                for entry in os.listdir(staged_dir):
+                    if entry == ".backups":
+                        continue
+                    entry_p = os.path.join(staged_dir, entry)
+                    try:
+                        if os.path.isdir(entry_p):
+                            shutil.rmtree(entry_p, ignore_errors=True)
+                        else:
+                            os.remove(entry_p)
+                    except OSError:
+                        pass
+            else:
+                shutil.rmtree(staged_dir, ignore_errors=True)
 
     logger.info("PyTorch model exported to ONNX: %s", out_abs)
     logger.info("Metadata sidecar saved to: %s", meta_abs)
@@ -1307,20 +1480,20 @@ class ONNXGeoModel:
         )
         rescale_factor = meta.get("rescale_factor", norm_meta.get("scale"))
         norm_method = str(norm_meta.get("method", norm_meta.get("mode", ""))).lower()
-        has_raster_norm = (
-            bool(norm_meta)
-            and rescale_factor is None
-            and (
-                ("p_low" in norm_meta and "p_high" in norm_meta)
-                or ("mins" in norm_meta and "maxs" in norm_meta)
-                or ("min" in norm_meta and "max" in norm_meta)
-                or (
-                    norm_method in ("welford", "zscore", "percentile", "minmax", "both")
-                    and (
-                        ("mean" in norm_meta and "std" in norm_meta)
-                        or ("means" in norm_meta and "stds" in norm_meta)
-                    )
-                )
+        has_range_bounds = (
+            ("p_low" in norm_meta and "p_high" in norm_meta)
+            or ("mins" in norm_meta and "maxs" in norm_meta)
+            or ("min" in norm_meta and "max" in norm_meta)
+        )
+        has_zscore_stats = ("mean" in norm_meta and "std" in norm_meta) or (
+            "means" in norm_meta and "stds" in norm_meta
+        )
+        has_raster_norm = bool(norm_meta) and (
+            has_range_bounds
+            or (
+                rescale_factor is None
+                and norm_method in ("welford", "zscore", "both")
+                and has_zscore_stats
             )
         )
 
@@ -1338,6 +1511,9 @@ class ONNXGeoModel:
                 img = img[..., np.newaxis]
             if expected_c is not None and img.shape[-1] > int(expected_c):
                 img = img[..., : int(expected_c)]
+
+            if rescale_factor is not None and float(rescale_factor) != 1.0:
+                img = img.astype(np.float64) * float(rescale_factor)
 
             img = apply_normalization(img, norm_meta, channel_first=False)
 

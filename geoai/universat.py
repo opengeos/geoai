@@ -1,5 +1,6 @@
 """UniverSat integration module for GeoAI."""
 
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -26,9 +27,35 @@ __all__ = [
 
 # UniverSat repo cache and setup
 UNIVERSAT_CACHE_DIR = os.path.expanduser("~/.cache/geoai/UniverSat")
+UNIVERSAT_PINNED_COMMIT = "f6df2eec54955b0f7524cc95fe21a5e80c0239d9"
 _src = os.path.join(UNIVERSAT_CACHE_DIR, "src")
 _repo_ready = False
 _setup_lock = threading.Lock()
+
+
+_UNIVERSAT_HUBCONF_MODULE = "geoai._universat_hubconf"
+_UNIVERSAT_MODALITY_MODULE = "geoai._universat_modality_registry"
+
+
+def _load_module_from_path(module_name: str, file_path: str):
+    """Load a Python module explicitly from a pinned checkout file path."""
+    if not os.path.isfile(file_path):
+        raise FileNotFoundError(f"Expected UniverSat module not found: {file_path}")
+    spec = importlib.util.spec_from_file_location(module_name, file_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not create module spec for {file_path}")
+    module = importlib.util.module_from_spec(spec)
+    prev_mod = sys.modules.get(module_name)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        if prev_mod is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = prev_mod
+        raise
+    return module
 
 
 def _setup():
@@ -68,7 +95,7 @@ def _setup():
                         "-C",
                         tmp_dir,
                         "checkout",
-                        "f6df2eec54955b0f7524cc95fe21a5e80c0239d9",
+                        UNIVERSAT_PINNED_COMMIT,
                     ],
                     check=True,
                     timeout=60,
@@ -77,22 +104,79 @@ def _setup():
             except BaseException:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise
+        else:
+            head_proc = subprocess.run(
+                [git, "-C", UNIVERSAT_CACHE_DIR, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            actual_commit = head_proc.stdout.strip()
+            if head_proc.returncode != 0 or actual_commit != UNIVERSAT_PINNED_COMMIT:
+                raise RuntimeError(
+                    f"Cached UniverSat repository at '{UNIVERSAT_CACHE_DIR}' is at "
+                    f"commit {actual_commit!r}, expected pinned commit "
+                    f"{UNIVERSAT_PINNED_COMMIT!r}. Remove the cache directory and retry."
+                )
 
-        sys.path = [UNIVERSAT_CACHE_DIR, _src] + [
-            p for p in sys.path if p not in (UNIVERSAT_CACHE_DIR, _src)
-        ]
+        cache_src = os.path.join(UNIVERSAT_CACHE_DIR, "src")
+        prev_path = list(sys.path)
+        cache_paths = [UNIVERSAT_CACHE_DIR, cache_src]
+        prev_modality = sys.modules.get(_UNIVERSAT_MODALITY_MODULE)
+        prev_hubconf = sys.modules.get(_UNIVERSAT_HUBCONF_MODULE)
 
+        # Temporarily place checkout directories first so internal UniverSat
+        # imports resolve from the pinned repo, while loading hubconf and
+        # modality_registry from explicit paths so earlier sys.path entries
+        # cannot hijack them.
+        sys.path[:] = cache_paths + [p for p in prev_path if p not in cache_paths]
         try:
-            import torch._dynamo
+            modality_mod = _load_module_from_path(
+                _UNIVERSAT_MODALITY_MODULE,
+                os.path.join(cache_src, "modality_registry.py"),
+            )
+            hubconf_mod = _load_module_from_path(
+                _UNIVERSAT_HUBCONF_MODULE,
+                os.path.join(UNIVERSAT_CACHE_DIR, "hubconf.py"),
+            )
+            universat_cls = getattr(hubconf_mod, "UniverSat", None)
+            if universat_cls is None:
+                raise ImportError(
+                    "UniverSat class not found in "
+                    f"{os.path.join(UNIVERSAT_CACHE_DIR, 'hubconf.py')}"
+                )
+            if not hasattr(modality_mod, "WAVELENGTHS"):
+                raise ImportError(
+                    "WAVELENGTHS not found in "
+                    f"{os.path.join(cache_src, 'modality_registry.py')}"
+                )
+            wavelengths = modality_mod.WAVELENGTHS
+        except BaseException:
+            if prev_modality is None:
+                sys.modules.pop(_UNIVERSAT_MODALITY_MODULE, None)
+            else:
+                sys.modules[_UNIVERSAT_MODALITY_MODULE] = prev_modality
+            if prev_hubconf is None:
+                sys.modules.pop(_UNIVERSAT_HUBCONF_MODULE, None)
+            else:
+                sys.modules[_UNIVERSAT_HUBCONF_MODULE] = prev_hubconf
+            sys.path[:] = prev_path
+            raise
 
-            torch._dynamo.config.disable = True
-        except ImportError:
-            pass
+        # Restore original sys.path ordering with checkout directories appended
+        # so runtime lazy imports inside UniverSat still work without shadowing
+        # earlier entries.
+        restored = list(prev_path)
+        for path in cache_paths:
+            if path not in restored:
+                restored.append(path)
+        sys.path[:] = restored
 
         global UniverSat, hubconf, WAVELENGTHS
-        from hubconf import UniverSat  # noqa: F811
-        import hubconf  # noqa: F811
-        from modality_registry import WAVELENGTHS  # noqa: F811
+        UniverSat = universat_cls
+        hubconf = hubconf_mod
+        WAVELENGTHS = wavelengths
 
         _repo_ready = True
 

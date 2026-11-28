@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -71,6 +72,7 @@ class StepResult:
     success: bool
     error: Optional[str] = None
     duration: float = 0.0
+    completed_steps: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -83,6 +85,8 @@ class PipelineResult:
         skipped: List of items skipped (already checkpointed).
         total_duration: Total wall-clock time in seconds.
         checkpoint_path: Path to the checkpoint file, if any.
+        dry_run: Whether this result was produced by a dry run.
+        plan: Optional execution plan dictionary populated when ``dry_run=True``.
     """
 
     completed: List[Dict[str, Any]] = field(default_factory=list)
@@ -90,6 +94,8 @@ class PipelineResult:
     skipped: List[Dict[str, Any]] = field(default_factory=list)
     total_duration: float = 0.0
     checkpoint_path: Optional[str] = None
+    dry_run: bool = False
+    plan: Optional[Dict[str, Any]] = None
 
     @property
     def summary(self) -> Dict[str, Any]:
@@ -97,15 +103,23 @@ class PipelineResult:
 
         Returns:
             Dict with counts of completed, failed, skipped, total items
-            and total_duration.
+            and total_duration (plus dry-run plan counts when ``dry_run=True``).
         """
-        return {
+        data: Dict[str, Any] = {
             "completed": len(self.completed),
             "failed": len(self.failed),
             "skipped": len(self.skipped),
             "total": len(self.completed) + len(self.failed) + len(self.skipped),
             "total_duration": round(self.total_duration, 2),
         }
+        if self.dry_run:
+            data["dry_run"] = True
+            if self.plan is not None:
+                data["planned_items"] = self.plan.get("planned_items", 0)
+                data["total_step_executions"] = self.plan.get(
+                    "total_step_executions", 0
+                )
+        return data
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +168,16 @@ class PipelineStep(ABC):
 
         Override to release resources, close connections, etc.
         """
+
+    def validate(self) -> List[str]:
+        """Validate this step's configuration before running.
+
+        Override in subclasses to return a list of configuration error strings.
+
+        Returns:
+            List of error messages (empty if configuration is valid).
+        """
+        return []
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}(name={self.name!r})"
@@ -362,6 +386,10 @@ class SemanticSegmentationStep(PipelineStep):
         self.batch_size = batch_size
         self.device = device
         self.suffix = suffix
+        self._model: Any = None
+        self._resolved_device: Any = None
+        self._norm_kwargs: Dict[str, Any] = {}
+        self._lock = threading.Lock()
 
     @property
     def device_str(self) -> Optional[str]:
@@ -372,15 +400,58 @@ class SemanticSegmentationStep(PipelineStep):
     def device_str(self, value: Optional[str]) -> None:
         self.device = value
 
-    def setup(self) -> None:
-        """Verify the segmentation dependency is importable.
+    def _has_local_model_files(self) -> bool:
+        """Return True if ``model_path`` points to existing local checkpoint file(s)."""
+        if isinstance(self.model_path, (list, tuple)):
+            return bool(self.model_path) and all(
+                isinstance(p, (str, os.PathLike)) and os.path.isfile(p)
+                for p in self.model_path
+            )
+        return isinstance(self.model_path, (str, os.PathLike)) and os.path.isfile(
+            self.model_path
+        )
 
-        Note:
-            The underlying :func:`geoai.train.semantic_segmentation`
-            handles model loading internally. This method only ensures
-            the dependency can be imported.
-        """
+    def _load_cached_model(self) -> None:
+        """Load and cache the segmentation model once for reuse across items."""
+        import torch
+        from geoai.train import (
+            _load_segmentation_model,
+            _resolve_inference_normalization,
+        )
+        from geoai.utils.device import get_device
+
+        device = torch.device(self.device) if self.device is not None else get_device()
+        norm_config = _resolve_inference_normalization(
+            model_path=self.model_path,
+            num_channels=self.num_channels,
+        )
+        norm_kwargs: Dict[str, Any] = {}
+        if norm_config is not None:
+            if norm_config["mode"] == "zscore":
+                norm_kwargs["channel_means"] = norm_config["means"]
+                norm_kwargs["channel_stds"] = norm_config["stds"]
+            elif norm_config["mode"] == "minmax":
+                norm_kwargs["channel_mins"] = norm_config["mins"]
+                norm_kwargs["channel_maxs"] = norm_config["maxs"]
+
+        self._model = _load_segmentation_model(
+            model_path=self.model_path,
+            architecture=self.architecture,
+            encoder_name=self.encoder_name,
+            num_channels=self.num_channels,
+            num_classes=self.num_classes,
+            device=device,
+        )
+        self._resolved_device = device
+        self._norm_kwargs = norm_kwargs
+
+    def setup(self) -> None:
+        """Load the segmentation model once when local checkpoint(s) exist."""
         from geoai.train import semantic_segmentation  # noqa: F401
+
+        with self._lock:
+            if self._model is None and self._has_local_model_files():
+                self._load_cached_model()
 
         logger.info("SemanticSegmentationStep ready (model_path=%s)", self.model_path)
 
@@ -393,7 +464,11 @@ class SemanticSegmentationStep(PipelineStep):
         Returns:
             Item with ``output_path`` key added.
         """
-        from geoai.train import semantic_segmentation
+        from geoai.train import (
+            semantic_inference_on_geotiff,
+            semantic_inference_on_image,
+            semantic_segmentation,
+        )
 
         input_path = item["input_path"]
         output_dir = item.get("output_dir", ".")
@@ -401,31 +476,79 @@ class SemanticSegmentationStep(PipelineStep):
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
-        kwargs: Dict[str, Any] = {}
-        if self.device is not None:
-            import torch
+        # Hold the lock during lazy model loading and inference on the shared
+        # PyTorch model so concurrent workers do not race on shared model or
+        # device state; run the non-cached fallback outside the lock.
+        with self._lock:
+            if self._model is None and self._has_local_model_files():
+                self._load_cached_model()
 
-            kwargs["device"] = torch.device(self.device)
+            if self._model is not None:
+                input_ext = os.path.splitext(input_path)[1].lower()
+                is_geotiff = input_ext in (".tif", ".tiff", ".jp2", ".img")
+                if is_geotiff:
+                    semantic_inference_on_geotiff(
+                        model=self._model,
+                        geotiff_path=input_path,
+                        output_path=output_path,
+                        window_size=self.window_size,
+                        overlap=self.overlap,
+                        batch_size=self.batch_size,
+                        num_channels=self.num_channels,
+                        num_classes=self.num_classes,
+                        device=self._resolved_device,
+                        quiet=True,
+                        **self._norm_kwargs,
+                    )
+                else:
+                    semantic_inference_on_image(
+                        model=self._model,
+                        image_path=input_path,
+                        output_path=output_path,
+                        window_size=self.window_size,
+                        overlap=self.overlap,
+                        batch_size=self.batch_size,
+                        num_channels=self.num_channels,
+                        num_classes=self.num_classes,
+                        device=self._resolved_device,
+                        binary_output=True,
+                        quiet=True,
+                        **self._norm_kwargs,
+                    )
+                used_cached_model = True
+            else:
+                used_cached_model = False
 
-        semantic_segmentation(
-            input_path=input_path,
-            output_path=output_path,
-            model_path=self.model_path,
-            architecture=self.architecture,
-            encoder_name=self.encoder_name,
-            num_channels=self.num_channels,
-            num_classes=self.num_classes,
-            window_size=self.window_size,
-            overlap=self.overlap,
-            batch_size=self.batch_size,
-            quiet=True,
-            **kwargs,
-        )
+        if not used_cached_model:
+            kwargs: Dict[str, Any] = {}
+            if self.device is not None:
+                import torch
+
+                kwargs["device"] = torch.device(self.device)
+
+            semantic_segmentation(
+                input_path=input_path,
+                output_path=output_path,
+                model_path=self.model_path,
+                architecture=self.architecture,
+                encoder_name=self.encoder_name,
+                num_channels=self.num_channels,
+                num_classes=self.num_classes,
+                window_size=self.window_size,
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                quiet=True,
+                **kwargs,
+            )
+
         item["output_path"] = output_path
         return item
 
     def teardown(self) -> None:
-        """Release GPU memory."""
+        """Release cached model and GPU memory."""
+        self._model = None
+        self._resolved_device = None
+        self._norm_kwargs = {}
         try:
             from geoai.utils.device import empty_cache
 
@@ -485,14 +608,15 @@ class RasterToVectorStep(PipelineStep):
 
         raster_path = item[self.input_key]
         base_name = os.path.splitext(os.path.basename(raster_path))[0]
-        output_dir = item.get("output_dir", os.path.dirname(raster_path))
+        output_dir = item.get("output_dir", os.path.dirname(raster_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         vector_path = os.path.join(output_dir, f"{base_name}{self.output_format}")
 
-        gdf = raster_to_vector(raster_path, output_path=vector_path)
-        if self.simplify_tolerance and gdf is not None:
-            gdf["geometry"] = gdf.geometry.simplify(self.simplify_tolerance)
-            gdf.to_file(vector_path)
+        raster_to_vector(
+            raster_path,
+            output_path=vector_path,
+            simplify_tolerance=self.simplify_tolerance,
+        )
 
         item[self.output_key] = vector_path
         return item
@@ -544,6 +668,7 @@ class ONNXInferenceStep(PipelineStep):
         self.input_key = input_key
         self.output_key = output_key
         self._model: Any = None
+        self._lock = threading.Lock()
 
     def setup(self) -> None:
         """Load the ONNX model once before processing items."""
@@ -560,20 +685,21 @@ class ONNXInferenceStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run ONNX inference on a single work item."""
-        if self._model is None:
-            self.setup()
         input_path = item[self.input_key]
         output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
-        result = self._model.predict(
-            input_path,
-            output_path=output_path,
-            threshold=self.threshold,
-            box_threshold=self.box_threshold,
-        )
+        with self._lock:
+            if self._model is None:
+                self.setup()
+            result = self._model.predict(
+                input_path,
+                output_path=output_path,
+                threshold=self.threshold,
+                box_threshold=self.box_threshold,
+            )
         if isinstance(result, dict):
             if "output_path" in result:
                 item[self.output_key] = result["output_path"]
@@ -642,6 +768,7 @@ class CanopyHeightStep(PipelineStep):
         self.input_key = input_key
         self.output_key = output_key
         self._model: Any = None
+        self._lock = threading.Lock()
 
     def setup(self) -> None:
         """Load the canopy height model once before processing items."""
@@ -656,22 +783,23 @@ class CanopyHeightStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run canopy height prediction on a single work item."""
-        if self._model is None:
-            self.setup()
         input_path = item[self.input_key]
         output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
 
-        self._model.predict(
-            input_path=input_path,
-            output_path=output_path,
-            tile_size=self.tile_size,
-            overlap=self.overlap,
-            batch_size=self.batch_size,
-            scale_factor=self.scale_factor,
-        )
+        with self._lock:
+            if self._model is None:
+                self.setup()
+            self._model.predict(
+                input_path=input_path,
+                output_path=output_path,
+                tile_size=self.tile_size,
+                overlap=self.overlap,
+                batch_size=self.batch_size,
+                scale_factor=self.scale_factor,
+            )
         item[self.output_key] = output_path
         return item
 
@@ -755,10 +883,611 @@ class CleanMaskStep(PipelineStep):
         item[self.output_key] = cleaned_path
         return item
 
+    def validate(self) -> List[str]:
+        """Validate morphological cleaning parameters."""
+        errs: List[str] = []
+        if self.connectivity not in (4, 8):
+            errs.append(
+                f"Step '{self.name}': connectivity must be 4 or 8, got {self.connectivity}"
+            )
+        if self.min_island_size < 0:
+            errs.append(
+                f"Step '{self.name}': min_island_size must be >= 0, got {self.min_island_size}"
+            )
+        return errs
+
+
+class STACDownloadStep(PipelineStep):
+    """Search and download AOI-clipped STAC assets for each item.
+
+    Wraps :func:`geoai.download.stac_search` and
+    :func:`geoai.download.stac_download_aoi` using lazy imports.
+
+    Args:
+        name: Step name.
+        endpoint: STAC provider alias or custom STAC API URL.
+        collection: STAC collection ID or list of collection IDs.
+        assets: Optional list of asset keys to download.
+        aoi: Default Area of Interest (bbox, geometry, GeoJSON, or file path).
+            Can be overridden per item via ``item["aoi"]``.
+        aoi_crs: CRS of ``aoi``. Defaults to ``"EPSG:4326"``.
+        time_range: Optional temporal filter string or ``(start, end)`` tuple.
+        query: Optional STAC query filter dictionary.
+        max_items: Maximum number of STAC items to fetch.
+        dst_crs: Optional destination CRS for reprojection.
+        resolution: Optional output pixel resolution.
+        clip_to_aoi: Whether to mask pixels outside the exact AOI polygon.
+        cog: Whether to write Cloud Optimized GeoTIFFs.
+        skip_existing: Skip downloading if output files already exist.
+        max_workers: Concurrent asset download workers.
+        sign_urls: Optional override for Planetary Computer URL signing.
+        output_key: Item key storing the list of downloaded raster paths.
+    """
+
+    def __init__(
+        self,
+        name: str = "stac_download",
+        endpoint: str = "planetary_computer",
+        collection: Optional[Any] = None,
+        assets: Optional[List[str]] = None,
+        aoi: Optional[Any] = None,
+        aoi_crs: str = "EPSG:4326",
+        time_range: Optional[Any] = None,
+        query: Optional[Dict[str, Any]] = None,
+        max_items: int = 10,
+        dst_crs: Optional[str] = None,
+        resolution: Optional[float] = None,
+        clip_to_aoi: bool = True,
+        cog: bool = True,
+        skip_existing: bool = True,
+        max_workers: int = 4,
+        sign_urls: Optional[bool] = None,
+        output_key: str = "downloaded_paths",
+    ) -> None:
+        super().__init__(name)
+        self.endpoint = endpoint
+        self.collection = collection
+        self.assets = assets
+        self.aoi = aoi
+        self.aoi_crs = aoi_crs
+        self.time_range = time_range
+        self.query = query
+        self.max_items = max_items
+        self.dst_crs = dst_crs
+        self.resolution = resolution
+        self.clip_to_aoi = clip_to_aoi
+        self.cog = cog
+        self.skip_existing = skip_existing
+        self.max_workers = max_workers
+        self.sign_urls = sign_urls
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate STAC download configuration."""
+        errs: List[str] = []
+        if self.max_items is not None and self.max_items < 1:
+            errs.append(
+                f"Step '{self.name}': max_items must be >= 1, got {self.max_items}"
+            )
+        if self.max_workers < 1:
+            errs.append(
+                f"Step '{self.name}': max_workers must be >= 1, got {self.max_workers}"
+            )
+        return errs
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Search and download AOI-clipped STAC assets for one work item."""
+        from geoai.download import stac_download_aoi, stac_search
+
+        aoi = item.get("aoi", self.aoi)
+        if aoi is None:
+            raise ValueError(
+                f"Step '{self.name}' requires 'aoi' in step config or work item."
+            )
+        collection = item.get("collection", self.collection)
+        time_range = item.get("time_range", self.time_range)
+        query = item.get("query", self.query)
+        endpoint = item.get("endpoint", self.endpoint)
+        output_dir = item.get("output_dir", ".")
+        assets = item.get("assets", self.assets)
+        stac_items = item.get("stac_items")
+
+        if stac_items is None:
+            search_kwargs: Dict[str, Any] = {
+                "endpoint": endpoint,
+                "collection": collection,
+                "time_range": time_range,
+                "query": query,
+                "max_items": self.max_items,
+                "sign_urls": self.sign_urls,
+            }
+            if isinstance(aoi, (list, tuple)) and len(aoi) == 4:
+                search_kwargs["bbox"] = list(aoi)
+            else:
+                search_kwargs["intersects"] = aoi
+            stac_items = stac_search(**search_kwargs)
+
+        downloaded_map = stac_download_aoi(
+            items=stac_items,
+            aoi=aoi,
+            output_dir=output_dir,
+            assets=assets,
+            aoi_crs=item.get("aoi_crs", self.aoi_crs),
+            endpoint=endpoint,
+            sign_urls=self.sign_urls,
+            dst_crs=self.dst_crs,
+            resolution=self.resolution,
+            clip_to_aoi=self.clip_to_aoi,
+            cog=self.cog,
+            skip_existing=self.skip_existing,
+            max_workers=self.max_workers,
+        )
+
+        flat_paths: List[str] = []
+        for asset_dict in downloaded_map.values():
+            flat_paths.extend(asset_dict.values())
+
+        item[self.output_key] = flat_paths
+        item["stac_downloads"] = downloaded_map
+        item["input_paths"] = flat_paths
+        if flat_paths and "input_path" not in item:
+            item["input_path"] = flat_paths[0]
+        return item
+
+
+class CloudMaskStep(PipelineStep):
+    """Run OmniCloudMask cloud and shadow detection on a raster.
+
+    Wraps :func:`geoai.tools.cloudmask.predict_cloud_mask_from_raster` lazily.
+
+    Args:
+        name: Step name.
+        red_band: 1-based Red band index.
+        green_band: 1-based Green band index.
+        nir_band: 1-based NIR band index.
+        batch_size: Inference patch batch size.
+        inference_device: Torch device string, or ``None`` for auto-detect.
+        inference_dtype: Inference dtype (``"fp32"``, ``"fp16"``, ``"bf16"``).
+        patch_size: Patch size for inference.
+        export_confidence: Whether to export a confidence raster.
+        model_version: Optional OmniCloudMask model version.
+        suffix: Filename suffix appended to the output cloud mask raster.
+        input_key: Item key for the input raster path.
+        output_key: Item key for the output cloud mask path.
+    """
+
+    def __init__(
+        self,
+        name: str = "cloud_mask",
+        red_band: int = 1,
+        green_band: int = 2,
+        nir_band: int = 3,
+        batch_size: int = 1,
+        inference_device: Optional[str] = None,
+        inference_dtype: str = "fp32",
+        patch_size: int = 1000,
+        export_confidence: bool = False,
+        model_version: Optional[int] = None,
+        suffix: str = "_cloudmask",
+        input_key: str = "input_path",
+        output_key: str = "cloud_mask_path",
+    ) -> None:
+        super().__init__(name)
+        self.red_band = red_band
+        self.green_band = green_band
+        self.nir_band = nir_band
+        self.batch_size = batch_size
+        self.inference_device = inference_device
+        self.inference_dtype = inference_dtype
+        self.patch_size = patch_size
+        self.export_confidence = export_confidence
+        self.model_version = model_version
+        self.suffix = suffix
+        self.input_key = input_key
+        self.output_key = output_key
+
+    def setup(self) -> None:
+        """Verify the cloudmask helper is importable."""
+        from geoai.tools.cloudmask import predict_cloud_mask_from_raster  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Generate a cloud mask GeoTIFF for a single raster item."""
+        from geoai.tools.cloudmask import predict_cloud_mask_from_raster
+
+        input_path = item[self.input_key]
+        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(input_path))[0]
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+
+        predict_cloud_mask_from_raster(
+            input_path=input_path,
+            output_path=output_path,
+            red_band=self.red_band,
+            green_band=self.green_band,
+            nir_band=self.nir_band,
+            batch_size=self.batch_size,
+            inference_device=self.inference_device,
+            inference_dtype=self.inference_dtype,
+            patch_size=self.patch_size,
+            export_confidence=self.export_confidence,
+            model_version=self.model_version,
+        )
+        item[self.output_key] = output_path
+        return item
+
+
+class TemporalCompositeStep(PipelineStep):
+    """Create a pixel-wise temporal composite from multiple aligned rasters.
+
+    Wraps :func:`geoai.tools.timeseries.create_temporal_composite` lazily.
+
+    Args:
+        name: Step name.
+        method: Compositing method (``"median"``, ``"mean"``, ``"min"``,
+            ``"max"``, ``"medoid"``).
+        cloud_clear_value: Value in cloud masks indicating clear pixels.
+        bands: Optional list of 1-based band indices to composite.
+        nodata: Optional nodata value.
+        output_filename: Output filename inside ``output_dir``.
+        input_key: Item key containing the list of input raster paths.
+        cloud_masks_key: Optional item key containing matching cloud mask paths.
+        output_key: Item key storing the resulting composite raster path.
+    """
+
+    def __init__(
+        self,
+        name: str = "temporal_composite",
+        method: str = "median",
+        cloud_clear_value: int = 0,
+        bands: Optional[List[int]] = None,
+        nodata: Optional[float] = None,
+        output_filename: str = "composite.tif",
+        input_key: str = "input_paths",
+        cloud_masks_key: str = "cloud_mask_paths",
+        output_key: str = "composite_path",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.cloud_clear_value = cloud_clear_value
+        self.bands = bands
+        self.nodata = nodata
+        self.output_filename = output_filename
+        self.input_key = input_key
+        self.cloud_masks_key = cloud_masks_key
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate compositing method name."""
+        valid_methods = {"median", "mean", "min", "max", "medoid"}
+        if self.method not in valid_methods:
+            return [
+                f"Step '{self.name}': method must be one of {sorted(valid_methods)}, got {self.method!r}"
+            ]
+        return []
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a temporal composite raster for an item's raster stack."""
+        from geoai.tools.timeseries import create_temporal_composite
+
+        input_paths = item[self.input_key]
+        cloud_masks = item.get(self.cloud_masks_key)
+        default_dir = os.path.dirname(input_paths[0]) if input_paths else "."
+        output_dir = item.get("output_dir", default_dir or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        out_name = item.get("composite_filename", self.output_filename)
+        output_path = os.path.join(output_dir, out_name)
+
+        result_path = create_temporal_composite(
+            input_paths=list(input_paths),
+            output_path=output_path,
+            method=self.method,
+            cloud_masks=cloud_masks,
+            cloud_clear_value=self.cloud_clear_value,
+            bands=self.bands,
+            nodata=self.nodata,
+            verbose=False,
+        )
+        item[self.output_key] = result_path
+        return item
+
+
+class RegularizeVectorStep(PipelineStep):
+    """Regularize building or polygon footprints in a vector file.
+
+    Wraps :func:`geoai.utils.geometry.regularize` lazily.
+
+    Args:
+        name: Step name.
+        parallel_threshold: Distance threshold for merging nearly parallel edges.
+        target_crs: Optional projected CRS for regularization.
+        simplify: Whether to simplify geometries before regularization.
+        simplify_tolerance: Simplification tolerance in CRS units.
+        allow_45_degree: Allow 45-degree edges in regularized polygons.
+        diagonal_threshold_reduction: Reduction factor in degrees for diagonals.
+        allow_circles: Replace near-circular polygons with circles.
+        circle_threshold: IoU threshold for circle detection.
+        num_cores: Number of CPU cores for regularization.
+        include_metadata: Include regularization metadata columns.
+        suffix: Suffix appended to the output filename.
+        output_format: Optional output extension (e.g. ``".geojson"``,
+            ``".gpkg"``, ``".parquet"``). Preserves input extension if ``None``.
+        input_key: Item key for the input vector file path.
+        output_key: Item key for the regularized output vector file path.
+    """
+
+    def __init__(
+        self,
+        name: str = "regularize_vector",
+        parallel_threshold: float = 1.0,
+        target_crs: Optional[str] = None,
+        simplify: bool = True,
+        simplify_tolerance: float = 0.5,
+        allow_45_degree: bool = True,
+        diagonal_threshold_reduction: float = 15.0,
+        allow_circles: bool = True,
+        circle_threshold: float = 0.9,
+        num_cores: int = 1,
+        include_metadata: bool = False,
+        suffix: str = "_regularized",
+        output_format: Optional[str] = None,
+        input_key: str = "vector_path",
+        output_key: str = "regularized_path",
+    ) -> None:
+        super().__init__(name)
+        self.parallel_threshold = parallel_threshold
+        self.target_crs = target_crs
+        self.simplify = simplify
+        self.simplify_tolerance = simplify_tolerance
+        self.allow_45_degree = allow_45_degree
+        self.diagonal_threshold_reduction = diagonal_threshold_reduction
+        self.allow_circles = allow_circles
+        self.circle_threshold = circle_threshold
+        self.num_cores = num_cores
+        self.include_metadata = include_metadata
+        self.suffix = suffix
+        self.output_format = output_format
+        self.input_key = input_key
+        self.output_key = output_key
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Regularize vector polygons for a single work item."""
+        from geoai.utils.geometry import regularize
+        from geoai.utils.vector import write_vector
+
+        vector_path = item[self.input_key]
+        base_name, in_ext = os.path.splitext(os.path.basename(vector_path))
+        ext = self.output_format or in_ext or ".geojson"
+        output_dir = item.get("output_dir", os.path.dirname(vector_path) or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}{ext}")
+
+        gdf = regularize(
+            data=vector_path,
+            parallel_threshold=self.parallel_threshold,
+            target_crs=self.target_crs,
+            simplify=self.simplify,
+            simplify_tolerance=self.simplify_tolerance,
+            allow_45_degree=self.allow_45_degree,
+            diagonal_threshold_reduction=self.diagonal_threshold_reduction,
+            allow_circles=self.allow_circles,
+            circle_threshold=self.circle_threshold,
+            num_cores=self.num_cores,
+            include_metadata=self.include_metadata,
+            output_path=None,
+        )
+        write_vector(gdf, output_path)
+        item[self.output_key] = output_path
+        return item
+
+
+class SmoothVectorStep(PipelineStep):
+    """Smooth jagged polygon edges in a vector file.
+
+    Wraps :func:`geoai.utils.vector.smooth_vector` lazily.
+
+    Args:
+        name: Step name.
+        segment_length: Optional raster resolution in map units.
+        smooth_iterations: Number of smoothing iterations.
+        num_cores: Number of CPU cores (0 uses all available cores).
+        merge_collection: Dissolve adjacent geometries before smoothing.
+        merge_field: Optional attribute column for grouped dissolving.
+        merge_multipolygons: Merge adjacent polygons inside MultiPolygons.
+        preserve_area: Restore original polygon area after smoothing.
+        area_tolerance: Allowed relative area error percentage.
+        suffix: Suffix appended to the output filename.
+        output_format: Optional output extension (e.g. ``".geojson"``,
+            ``".gpkg"``, ``".parquet"``). Preserves input extension if ``None``.
+        input_key: Item key for the input vector file path.
+        output_key: Item key for the smoothed output vector file path.
+    """
+
+    def __init__(
+        self,
+        name: str = "smooth_vector",
+        segment_length: Optional[float] = None,
+        smooth_iterations: int = 3,
+        num_cores: int = 0,
+        merge_collection: bool = True,
+        merge_field: Optional[str] = None,
+        merge_multipolygons: bool = True,
+        preserve_area: bool = True,
+        area_tolerance: float = 0.01,
+        suffix: str = "_smoothed",
+        output_format: Optional[str] = None,
+        input_key: str = "vector_path",
+        output_key: str = "smoothed_path",
+    ) -> None:
+        super().__init__(name)
+        self.segment_length = segment_length
+        self.smooth_iterations = smooth_iterations
+        self.num_cores = num_cores
+        self.merge_collection = merge_collection
+        self.merge_field = merge_field
+        self.merge_multipolygons = merge_multipolygons
+        self.preserve_area = preserve_area
+        self.area_tolerance = area_tolerance
+        self.suffix = suffix
+        self.output_format = output_format
+        self.input_key = input_key
+        self.output_key = output_key
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Smooth vector geometries for a single work item."""
+        from geoai.utils.vector import smooth_vector, write_vector
+
+        vector_path = item[self.input_key]
+        base_name, in_ext = os.path.splitext(os.path.basename(vector_path))
+        ext = self.output_format or in_ext or ".geojson"
+        output_dir = item.get("output_dir", os.path.dirname(vector_path) or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}{ext}")
+
+        smoothed = smooth_vector(
+            vector_data=vector_path,
+            output_path=None,
+            segment_length=self.segment_length,
+            smooth_iterations=self.smooth_iterations,
+            num_cores=self.num_cores,
+            merge_collection=self.merge_collection,
+            merge_field=self.merge_field,
+            merge_multipolygons=self.merge_multipolygons,
+            preserve_area=self.preserve_area,
+            area_tolerance=self.area_tolerance,
+        )
+        write_vector(smoothed, output_path)
+        item[self.output_key] = output_path
+        return item
+
+
+class MosaicStep(PipelineStep):
+    """Mosaic multiple GeoTIFF rasters into a single Cloud Optimized GeoTIFF.
+
+    Accepts either a directory path (delegating to
+    :func:`geoai.utils.raster.mosaic_geotiffs` when GDAL is available, with a
+    pure-rasterio merge fallback) or a list of GeoTIFF paths (merged with
+    ``rasterio.merge.merge`` and written via :func:`geoai.utils.raster.write_cog`).
+
+    Args:
+        name: Step name.
+        output_filename: Output mosaic filename inside ``output_dir``.
+        mask_file: Optional mask GeoTIFF path for clipping directory mosaics.
+        nodata: Optional nodata override for the merged mosaic.
+        compress: Compression codec passed to ``write_cog``.
+        cog: Whether to write the output as a Cloud Optimized GeoTIFF.
+        input_key: Item key holding either a directory path or list of raster paths.
+        output_key: Item key storing the resulting mosaic path.
+    """
+
+    def __init__(
+        self,
+        name: str = "mosaic",
+        output_filename: str = "mosaic.tif",
+        mask_file: Optional[str] = None,
+        nodata: Optional[float] = None,
+        compress: str = "DEFLATE",
+        cog: bool = True,
+        input_key: str = "input_paths",
+        output_key: str = "mosaic_path",
+    ) -> None:
+        super().__init__(name)
+        self.output_filename = output_filename
+        self.mask_file = mask_file
+        self.nodata = nodata
+        self.compress = compress
+        self.cog = cog
+        self.input_key = input_key
+        self.output_key = output_key
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Mosaic input rasters into a single GeoTIFF or COG."""
+        import rasterio
+        from rasterio.merge import merge as rio_merge
+
+        from geoai.utils.raster import mosaic_geotiffs, write_cog
+
+        source = item[self.input_key]
+        out_name = item.get("mosaic_filename", self.output_filename)
+
+        if isinstance(source, (str, os.PathLike)) and os.path.isdir(source):
+            output_dir = item.get("output_dir", str(source))
+            os.makedirs(output_dir, exist_ok=True)
+            output_path = os.path.join(output_dir, out_name)
+            try:
+                ok = mosaic_geotiffs(str(source), output_path, mask_file=self.mask_file)
+                if ok:
+                    item[self.output_key] = output_path
+                    return item
+            except ImportError:
+                pass
+            raster_paths = sorted(glob_module.glob(os.path.join(str(source), "*.tif")))
+        else:
+            raster_paths = list(source)
+            default_dir = os.path.dirname(raster_paths[0]) if raster_paths else "."
+            output_dir = item.get("output_dir", default_dir or ".")
+            os.makedirs(output_dir, exist_ok=True)
+            output_path = os.path.join(output_dir, out_name)
+
+        if not raster_paths:
+            raise ValueError(f"Step '{self.name}': no input rasters to mosaic.")
+
+        datasets = [rasterio.open(p) for p in raster_paths]
+        try:
+            mosaic_arr, mosaic_transform = rio_merge(datasets, nodata=self.nodata)
+            ref_crs = datasets[0].crs
+            ref_nodata = self.nodata if self.nodata is not None else datasets[0].nodata
+        finally:
+            for ds in datasets:
+                ds.close()
+
+        if self.cog:
+            write_cog(
+                mosaic_arr,
+                output_path,
+                transform=mosaic_transform,
+                crs=ref_crs,
+                nodata=ref_nodata,
+                compress=self.compress,
+            )
+        else:
+            profile = {
+                "driver": "GTiff",
+                "height": mosaic_arr.shape[1],
+                "width": mosaic_arr.shape[2],
+                "count": mosaic_arr.shape[0],
+                "dtype": str(mosaic_arr.dtype),
+                "crs": ref_crs,
+                "transform": mosaic_transform,
+                "compress": self.compress,
+                "tiled": True,
+            }
+            if ref_nodata is not None:
+                profile["nodata"] = ref_nodata
+            with rasterio.open(output_path, "w", **profile) as dst:
+                dst.write(mosaic_arr)
+
+        item[self.output_key] = output_path
+        return item
+
 
 # ---------------------------------------------------------------------------
 # Checkpoint manager
 # ---------------------------------------------------------------------------
+
+
+def _sanitize_item_state(item: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Keep only JSON-serializable key/value pairs from an item dict."""
+    if not item:
+        return {}
+    safe: Dict[str, Any] = {}
+    for k, v in item.items():
+        try:
+            json.dumps(v)
+            safe[k] = v
+        except (TypeError, ValueError):
+            continue
+    return safe
 
 
 @dataclass
@@ -771,6 +1500,8 @@ class CheckpointEntry:
         error: Error message if failed.
         completed_steps: List of step names completed for this item.
         timestamp: ISO-format timestamp of last status change.
+        item_state: JSON-serializable intermediate item state persisted after
+            each completed step so resumed items can continue from the next step.
     """
 
     item_key: str
@@ -778,13 +1509,15 @@ class CheckpointEntry:
     error: Optional[str] = None
     completed_steps: List[str] = field(default_factory=list)
     timestamp: str = ""
+    item_state: Dict[str, Any] = field(default_factory=dict)
 
 
 class CheckpointManager:
     """Manages checkpoint state for pipeline resume functionality.
 
-    Stores a JSON file tracking which items have been processed, enabling
-    resume-from-checkpoint for long-running batch jobs.
+    Stores a JSON file tracking which items and per-item steps have been
+    processed, enabling step-level resume-from-checkpoint for long-running
+    batch jobs.
 
     Args:
         checkpoint_path: Path to the checkpoint JSON file.
@@ -801,6 +1534,7 @@ class CheckpointManager:
         self.checkpoint_path = checkpoint_path
         self.config_hash = config_hash
         self._entries: Dict[str, CheckpointEntry] = {}
+        self._lock = threading.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -825,8 +1559,9 @@ class CheckpointManager:
                 item_key=key,
                 status=ItemStatus(entry_data["status"]),
                 error=entry_data.get("error"),
-                completed_steps=entry_data.get("completed_steps", []),
+                completed_steps=list(entry_data.get("completed_steps", [])),
                 timestamp=entry_data.get("timestamp", ""),
+                item_state=dict(entry_data.get("item_state", {})),
             )
         logger.info(
             "Loaded checkpoint with %d entries (%d completed)",
@@ -836,33 +1571,54 @@ class CheckpointManager:
 
     def save(self) -> None:
         """Persist checkpoint state to disk atomically."""
-        data: Dict[str, Any] = {
-            "config_hash": self.config_hash,
-            "last_updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "entries": {},
-        }
-        for key, entry in self._entries.items():
-            data["entries"][key] = {
-                "status": entry.status.value,
-                "error": entry.error,
-                "completed_steps": entry.completed_steps,
-                "timestamp": entry.timestamp,
+        with self._lock:
+            data: Dict[str, Any] = {
+                "config_hash": self.config_hash,
+                "last_updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "entries": {},
             }
-        parent = os.path.dirname(os.path.abspath(self.checkpoint_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".ckpt_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            os.replace(tmp_path, self.checkpoint_path)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
+            for key, entry in self._entries.items():
+                entry_dict: Dict[str, Any] = {
+                    "status": entry.status.value,
+                    "error": entry.error,
+                    "completed_steps": list(entry.completed_steps),
+                    "timestamp": entry.timestamp,
+                }
+                if entry.item_state:
+                    entry_dict["item_state"] = entry.item_state
+                data["entries"][key] = entry_dict
+            parent = os.path.dirname(os.path.abspath(self.checkpoint_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".ckpt_", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+                os.replace(tmp_path, self.checkpoint_path)
+            except BaseException:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+
+    def get_entry(self, item_key: str) -> Optional[CheckpointEntry]:
+        """Return the checkpoint entry for ``item_key``, if present."""
+        with self._lock:
+            return self._entries.get(item_key)
+
+    def get_completed_steps(self, item_key: str) -> List[str]:
+        """Return a copy of completed step names recorded for ``item_key``."""
+        with self._lock:
+            entry = self._entries.get(item_key)
+            return list(entry.completed_steps) if entry is not None else []
+
+    def get_item_state(self, item_key: str) -> Dict[str, Any]:
+        """Return a copy of persisted intermediate item state for ``item_key``."""
+        with self._lock:
+            entry = self._entries.get(item_key)
+            return dict(entry.item_state) if entry is not None else {}
 
     def is_completed(self, item_key: str) -> bool:
         """Check if an item was already completed.
@@ -873,38 +1629,94 @@ class CheckpointManager:
         Returns:
             ``True`` if the item completed in a previous run.
         """
-        entry = self._entries.get(item_key)
-        return entry is not None and entry.status == ItemStatus.COMPLETED
+        with self._lock:
+            entry = self._entries.get(item_key)
+            return entry is not None and entry.status == ItemStatus.COMPLETED
 
-    def mark_completed(self, item_key: str, steps: List[str]) -> None:
+    def mark_step_completed(
+        self,
+        item_key: str,
+        step_name: str,
+        item_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Record a single step as completed for an in-progress item.
+
+        Args:
+            item_key: Unique key for the item.
+            step_name: Name of the step that just finished.
+            item_state: Optional intermediate item dict to persist.
+        """
+        with self._lock:
+            existing = self._entries.get(item_key)
+            steps = list(existing.completed_steps) if existing is not None else []
+            if step_name not in steps:
+                steps.append(step_name)
+            state = (
+                _sanitize_item_state(item_state)
+                if item_state is not None
+                else (dict(existing.item_state) if existing is not None else {})
+            )
+            self._entries[item_key] = CheckpointEntry(
+                item_key=item_key,
+                status=ItemStatus.PENDING,
+                error=None,
+                completed_steps=steps,
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                item_state=state,
+            )
+
+    def mark_completed(
+        self,
+        item_key: str,
+        steps: List[str],
+        item_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Mark an item as completed.
 
         Args:
             item_key: Unique key for the item.
             steps: List of step names that completed.
+            item_state: Optional final item state dict to persist.
         """
-        self._entries[item_key] = CheckpointEntry(
-            item_key=item_key,
-            status=ItemStatus.COMPLETED,
-            completed_steps=steps,
-            timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
-        )
+        with self._lock:
+            self._entries[item_key] = CheckpointEntry(
+                item_key=item_key,
+                status=ItemStatus.COMPLETED,
+                completed_steps=list(steps),
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                item_state=_sanitize_item_state(item_state),
+            )
 
-    def mark_failed(self, item_key: str, error: str, steps: List[str]) -> None:
-        """Mark an item as failed.
+    def mark_failed(
+        self,
+        item_key: str,
+        error: str,
+        steps: List[str],
+        item_state: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Mark an item as failed while preserving completed steps and state.
 
         Args:
             item_key: Unique key for the item.
             error: Error description.
             steps: Steps that completed before failure.
+            item_state: Optional intermediate item state dict to persist.
         """
-        self._entries[item_key] = CheckpointEntry(
-            item_key=item_key,
-            status=ItemStatus.FAILED,
-            error=error,
-            completed_steps=steps,
-            timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
-        )
+        with self._lock:
+            existing = self._entries.get(item_key)
+            state = (
+                _sanitize_item_state(item_state)
+                if item_state is not None
+                else (dict(existing.item_state) if existing is not None else {})
+            )
+            self._entries[item_key] = CheckpointEntry(
+                item_key=item_key,
+                status=ItemStatus.FAILED,
+                error=error,
+                completed_steps=list(steps),
+                timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                item_state=state,
+            )
 
     @property
     def stats(self) -> Dict[str, int]:
@@ -913,10 +1725,11 @@ class CheckpointManager:
         Returns:
             Dict mapping status names to counts.
         """
-        counts: Dict[str, int] = {s.value: 0 for s in ItemStatus}
-        for entry in self._entries.values():
-            counts[entry.status.value] += 1
-        return counts
+        with self._lock:
+            counts: Dict[str, int] = {s.value: 0 for s in ItemStatus}
+            for entry in self._entries.values():
+                counts[entry.status.value] += 1
+            return counts
 
 
 # ---------------------------------------------------------------------------
@@ -991,6 +1804,12 @@ register_step(RasterToVectorStep)
 register_step(ONNXInferenceStep)
 register_step(CanopyHeightStep)
 register_step(CleanMaskStep)
+register_step(STACDownloadStep)
+register_step(CloudMaskStep)
+register_step(TemporalCompositeStep)
+register_step(RegularizeVectorStep)
+register_step(SmoothVectorStep)
+register_step(MosaicStep)
 
 
 # ---------------------------------------------------------------------------
@@ -1101,7 +1920,7 @@ class Pipeline:
         )
         return hashlib.md5(config_str.encode()).hexdigest()[:12]
 
-    def _init_checkpoint(self) -> Optional[CheckpointManager]:
+    def _init_checkpoint(self, create_dir: bool = True) -> Optional[CheckpointManager]:
         """Initialize checkpoint manager if checkpoint_dir is set."""
         if not self.checkpoint_dir:
             return None
@@ -1117,7 +1936,8 @@ class Pipeline:
                 f"Invalid pipeline name {self.name!r} for checkpoint filename: "
                 "must not contain path separators or parent directory references."
             )
-        os.makedirs(self.checkpoint_dir, exist_ok=True)
+        if create_dir:
+            os.makedirs(self.checkpoint_dir, exist_ok=True)
         checkpoint_dir_abs = os.path.abspath(self.checkpoint_dir)
         checkpoint_path = os.path.abspath(
             os.path.join(checkpoint_dir_abs, f"{self.name}_checkpoint.json")
@@ -1131,23 +1951,179 @@ class Pipeline:
             )
         return CheckpointManager(checkpoint_path, self._config_hash())
 
+    def validate(self) -> Dict[str, Any]:
+        """Validate pipeline structure, step configs, key flow, and checkpoint settings.
+
+        Returns:
+            dict: Validation report with keys:
+                - ``"valid"`` (bool): ``True`` if no errors were found.
+                - ``"errors"`` (list): Blocking configuration errors.
+                - ``"warnings"`` (list): Non-blocking advisory warnings.
+                - ``"steps"`` (list): Names of configured steps in order.
+        """
+        errors: List[str] = []
+        warnings_list: List[str] = []
+
+        if not self.steps:
+            errors.append("Pipeline must contain at least one step.")
+
+        if not isinstance(self.max_workers, int) or self.max_workers < 1:
+            errors.append(
+                f"max_workers must be an integer >= 1, got {self.max_workers!r}."
+            )
+
+        proc_steps = self._processing_steps()
+        if self.steps and not proc_steps:
+            warnings_list.append(
+                "Pipeline contains only GlobStep(s) and no processing steps."
+            )
+
+        seen_names: set = set()
+        seen_non_glob = False
+        produced_keys: set = {
+            "input_path",
+            "input_paths",
+            "input_dir",
+            "output_dir",
+            "aoi",
+            "stac_items",
+        }
+
+        for step in self.steps:
+            if not isinstance(step, PipelineStep):
+                errors.append(
+                    f"All pipeline steps must inherit from PipelineStep, got {type(step).__name__}."
+                )
+                continue
+
+            if not step.name or not isinstance(step.name, str):
+                errors.append(
+                    f"Step {step.__class__.__name__} must have a non-empty string name."
+                )
+            elif step.name in seen_names:
+                errors.append(
+                    f"Duplicate step name {step.name!r}; step names must be unique for checkpoint resume."
+                )
+            else:
+                seen_names.add(step.name)
+
+            if isinstance(step, GlobStep):
+                if seen_non_glob:
+                    warnings_list.append(
+                        f"GlobStep '{step.name}' appears after processing steps; place GlobStep first."
+                    )
+                produced_keys.add("input_path")
+                continue
+
+            seen_non_glob = True
+
+            # Delegate step-specific config validation
+            step_errors = step.validate()
+            if step_errors:
+                errors.extend(step_errors)
+
+            # Check key dependency flow for steps declaring input_key / output_key
+            in_key = getattr(step, "input_key", None)
+            if in_key and in_key not in produced_keys:
+                warnings_list.append(
+                    f"Step '{step.name}' expects item key '{in_key}', which is not "
+                    "produced by any preceding step (ensure input items provide it)."
+                )
+            out_key = getattr(step, "output_key", None)
+            if out_key:
+                produced_keys.add(out_key)
+            elif isinstance(step, SemanticSegmentationStep):
+                produced_keys.add("output_path")
+            if isinstance(step, STACDownloadStep):
+                produced_keys.update({"input_path", "input_paths", "stac_downloads"})
+
+        # Validate checkpoint_dir if configured
+        if self.checkpoint_dir is not None:
+            if (
+                not self.name
+                or "/" in self.name
+                or "\\" in self.name
+                or self.name in (".", "..")
+                or "\x00" in self.name
+                or os.path.basename(self.name) != self.name
+            ):
+                errors.append(
+                    f"Invalid pipeline name {self.name!r} for checkpoint filename."
+                )
+            ckpt_abs = os.path.abspath(self.checkpoint_dir)
+            if os.path.exists(ckpt_abs):
+                if not os.path.isdir(ckpt_abs):
+                    errors.append(
+                        f"checkpoint_dir is not a directory: {self.checkpoint_dir}"
+                    )
+                elif not os.access(ckpt_abs, os.W_OK):
+                    errors.append(
+                        f"checkpoint_dir is not writable: {self.checkpoint_dir}"
+                    )
+            else:
+                # Find nearest existing ancestor to verify writability
+                probe = os.path.dirname(ckpt_abs)
+                while probe and not os.path.exists(probe):
+                    parent = os.path.dirname(probe)
+                    if parent == probe:
+                        break
+                    probe = parent
+                if not probe or not os.access(probe, os.W_OK):
+                    errors.append(
+                        f"checkpoint_dir parent is not writable: {self.checkpoint_dir}"
+                    )
+
+        return {
+            "valid": len(errors) == 0,
+            "errors": errors,
+            "warnings": warnings_list,
+            "steps": [s.name for s in self.steps if isinstance(s, PipelineStep)],
+        }
+
     def _processing_steps(self) -> List[PipelineStep]:
         """Return steps that run per-item (excludes GlobStep)."""
         return [s for s in self.steps if not isinstance(s, GlobStep)]
 
-    def _process_single_item(self, item: Dict[str, Any]) -> StepResult:
-        """Run all processing steps on a single item.
+    def _process_single_item(
+        self,
+        item: Dict[str, Any],
+        item_key: Optional[str] = None,
+    ) -> StepResult:
+        """Run all processing steps on a single item with step-level checkpoint resume.
 
         Args:
             item: Work item dict.
+            item_key: Optional pre-computed item key for checkpoint lookup.
 
         Returns:
-            StepResult with final item state and success/error info.
+            StepResult with final item state, completed steps, and success/error info.
         """
         start = time.time()
         current_item = dict(item)
+        key = item_key
+        completed_steps: List[str] = []
+
+        if self._checkpoint is not None:
+            if key is None:
+                try:
+                    key = self.item_key_fn(item)
+                except Exception:
+                    key = None
+            if key is not None:
+                completed_steps = self._checkpoint.get_completed_steps(key)
+                saved_state = self._checkpoint.get_item_state(key)
+                if saved_state:
+                    current_item.update(saved_state)
 
         for step in self._processing_steps():
+            if step.name in completed_steps:
+                logger.debug(
+                    "Skipping already-completed step '%s' for item '%s'",
+                    step.name,
+                    key or current_item.get("input_path", "?"),
+                )
+                continue
+
             try:
                 current_item = step.process(current_item)
             except Exception as e:
@@ -1162,12 +2138,19 @@ class Pipeline:
                     success=False,
                     error=f"Step '{step.name}': {e}",
                     duration=time.time() - start,
+                    completed_steps=list(completed_steps),
                 )
+
+            completed_steps.append(step.name)
+            if self._checkpoint is not None and key is not None:
+                self._checkpoint.mark_step_completed(key, step.name, current_item)
+                self._checkpoint.save()
 
         return StepResult(
             item=current_item,
             success=True,
             duration=time.time() - start,
+            completed_steps=list(completed_steps),
         )
 
     def run(
@@ -1175,6 +2158,7 @@ class Pipeline:
         items: Optional[List[Dict[str, Any]]] = None,
         input_dir: Optional[str] = None,
         output_dir: Optional[str] = None,
+        dry_run: bool = False,
     ) -> PipelineResult:
         """Execute the pipeline on a list of items.
 
@@ -1186,16 +2170,21 @@ class Pipeline:
             items: List of work item dicts.
             input_dir: Directory of input files.
             output_dir: Default output directory injected into each item.
+            dry_run: If ``True``, validate the pipeline, resolve items, and
+                inspect checkpoint state to report which items and steps would
+                execute vs skip without calling ``step.setup()`` or running any
+                steps. Defaults to ``False``.
 
         Returns:
             :class:`PipelineResult` with completed, failed, and skipped
-            lists.
+            lists (and ``dry_run=True`` with ``plan`` populated on dry runs).
 
         Raises:
-            ValueError: If neither *items* nor *input_dir* is provided.
+            ValueError: If neither *items* nor *input_dir* is provided, or if
+                ``dry_run=True`` and :meth:`validate` reports errors.
         """
-        start_time = time.time()
-        result = PipelineResult()
+        start_time = time.perf_counter()
+        result = PipelineResult(dry_run=dry_run)
 
         if items is None and input_dir is None:
             raise ValueError("Provide either 'items' or 'input_dir'")
@@ -1212,9 +2201,48 @@ class Pipeline:
             for item in items:
                 item.setdefault("output_dir", output_dir)
 
+        if dry_run:
+            validation = self.validate()
+            if not validation["valid"]:
+                raise ValueError(
+                    "Pipeline validation failed: " + "; ".join(validation["errors"])
+                )
+            ckpt = self._init_checkpoint(create_dir=False)
+            proc_step_names = self._step_names()
+            items_to_run: List[Dict[str, Any]] = []
+            for item in items:
+                key = self.item_key_fn(item)
+                if ckpt and ckpt.is_completed(key):
+                    result.skipped.append(item)
+                else:
+                    done_steps = ckpt.get_completed_steps(key) if ckpt else []
+                    steps_to_skip = [s for s in proc_step_names if s in done_steps]
+                    steps_to_run = [s for s in proc_step_names if s not in done_steps]
+                    items_to_run.append(
+                        {
+                            "item_key": key,
+                            "steps_to_run": steps_to_run,
+                            "steps_to_skip": steps_to_skip,
+                        }
+                    )
+            result.plan = {
+                "validation": validation,
+                "total_items": len(items),
+                "planned_items": len(items_to_run),
+                "skipped_items": len(result.skipped),
+                "items_to_run": items_to_run,
+                "total_step_executions": sum(
+                    len(entry["steps_to_run"]) for entry in items_to_run
+                ),
+            }
+            if ckpt is not None:
+                result.checkpoint_path = ckpt.checkpoint_path
+            result.total_duration = time.perf_counter() - start_time
+            return result
+
         if not items:
             logger.warning("No items to process")
-            result.total_duration = time.time() - start_time
+            result.total_duration = time.perf_counter() - start_time
             return result
 
         if output_dir:
@@ -1262,7 +2290,7 @@ class Pipeline:
             if self._checkpoint:
                 self._checkpoint.save()
 
-        result.total_duration = time.time() - start_time
+        result.total_duration = time.perf_counter() - start_time
         if self._checkpoint:
             result.checkpoint_path = self._checkpoint.checkpoint_path
 
@@ -1292,23 +2320,37 @@ class Pipeline:
         """
         for item in tqdm(items, desc=self.name, disable=self.quiet):
             key = self.item_key_fn(item)
-            step_result = self._process_single_item(item)
+            step_result = self._process_single_item(item, item_key=key)
 
             if step_result.success:
                 result.completed.append(step_result.item)
                 if self._checkpoint:
-                    self._checkpoint.mark_completed(key, self._step_names())
+                    self._checkpoint.mark_completed(
+                        key,
+                        step_result.completed_steps or self._step_names(),
+                        step_result.item,
+                    )
             else:
                 if self.on_error == ErrorPolicy.FAIL:
                     if self._checkpoint:
-                        self._checkpoint.mark_failed(key, step_result.error or "", [])
+                        self._checkpoint.mark_failed(
+                            key,
+                            step_result.error or "",
+                            step_result.completed_steps,
+                            step_result.item,
+                        )
                         self._checkpoint.save()
                     raise RuntimeError(
-                        f"Pipeline failed on item '{key}': " f"{step_result.error}"
+                        f"Pipeline failed on item '{key}': {step_result.error}"
                     )
                 result.failed.append((step_result.item, step_result.error))
                 if self._checkpoint:
-                    self._checkpoint.mark_failed(key, step_result.error or "", [])
+                    self._checkpoint.mark_failed(
+                        key,
+                        step_result.error or "",
+                        step_result.completed_steps,
+                        step_result.item,
+                    )
 
             # Periodic checkpoint save
             processed = len(result.completed) + len(result.failed)
@@ -1326,7 +2368,8 @@ class Pipeline:
             items: Items to process.
             result: PipelineResult to populate.
         """
-        with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=self.max_workers)
+        try:
             future_to_item = {
                 executor.submit(self._process_single_item, item): item for item in items
             }
@@ -1342,18 +2385,26 @@ class Pipeline:
                     if step_result.success:
                         result.completed.append(step_result.item)
                         if self._checkpoint:
-                            self._checkpoint.mark_completed(key, self._step_names())
+                            self._checkpoint.mark_completed(
+                                key,
+                                step_result.completed_steps or self._step_names(),
+                                step_result.item,
+                            )
                     else:
                         if self._checkpoint:
                             self._checkpoint.mark_failed(
-                                key, step_result.error or "", []
+                                key,
+                                step_result.error or "",
+                                step_result.completed_steps,
+                                step_result.item,
                             )
                         if self.on_error == ErrorPolicy.FAIL:
                             if self._checkpoint:
                                 self._checkpoint.save()
-                            executor.shutdown(wait=False, cancel_futures=True)
+                            for pending in future_to_item:
+                                pending.cancel()
                             raise RuntimeError(
-                                f"Pipeline failed on '{key}': " f"{step_result.error}"
+                                f"Pipeline failed on '{key}': {step_result.error}"
                             )
                         result.failed.append((step_result.item, step_result.error))
 
@@ -1363,6 +2414,10 @@ class Pipeline:
                     processed = len(result.completed) + len(result.failed)
                     if self._checkpoint and processed % 10 == 0:
                         self._checkpoint.save()
+        finally:
+            # Cancel any queued items and wait for in-flight workers so
+            # Pipeline.run's teardown never races with an active worker thread.
+            executor.shutdown(wait=True, cancel_futures=True)
 
         if self._checkpoint:
             self._checkpoint.save()
@@ -1383,6 +2438,8 @@ class Pipeline:
             "max_workers": self.max_workers,
             "executor_type": self.executor_type,
             "on_error": self.on_error.value,
+            "checkpoint_dir": self.checkpoint_dir,
+            "quiet": self.quiet,
             "steps": [_step_to_dict(step) for step in self.steps],
         }
 
@@ -1467,6 +2524,13 @@ def load_pipeline(config_path: str, **overrides: Any) -> Pipeline:
     else:
         raise ValueError(f"Unsupported config format: '{ext}'. Use .json or .yaml/.yml")
 
+    if config is None:
+        raise ValueError(f"Pipeline config file is empty: {config_path}")
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"Pipeline config must be a mapping, got {type(config).__name__}"
+        )
+
     # Apply overrides
     config.update(overrides)
 
@@ -1491,6 +2555,12 @@ __all__ = [
     "ONNXInferenceStep",
     "CanopyHeightStep",
     "CleanMaskStep",
+    "STACDownloadStep",
+    "CloudMaskStep",
+    "TemporalCompositeStep",
+    "RegularizeVectorStep",
+    "SmoothVectorStep",
+    "MosaicStep",
     "PipelineResult",
     "StepResult",
     "ErrorPolicy",

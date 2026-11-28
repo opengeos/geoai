@@ -44,7 +44,7 @@ jobs:
               uses: astral-sh/setup-uv@v7
               with:
                   version: ""
-                  enable-cache: false
+                  enable-cache: true
 
             - name: Set up Python ${{ matrix.python-version }}
               run: uv python install ${{ matrix.python-version }}
@@ -54,22 +54,6 @@ jobs:
                   uv venv --python ${{ matrix.python-version }}
                   uv pip install ".[extra]"
                   uv pip install pystac_client planetary_computer tqdm overturemaps
-
-            - name: Install optional dependencies
-              run: |
-                  # uv pip install --find-links https://girder.github.io/large_image_wheels GDAL pyproj
-                  uv pip install pytest
-
-            # - name: Test import
-            #   run: |
-            #       uv run python -c "import geoai; print('geoai import successful')"
-            #       uv run python -c "from osgeo import gdal; print('gdal import successful')"
-            #       uv run gdalinfo --version
-
-            - name: Running pytest
-              run: |
-                  export PYTHONPATH=$(pwd)
-                  .venv/bin/python -m pytest tests --verbose
 
             - name: Build docs with Zensical
               run: |

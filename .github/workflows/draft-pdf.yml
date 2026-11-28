@@ -19,7 +19,7 @@ jobs:
             - name: Checkout
               uses: actions/checkout@v7
             - name: Build draft PDF
-              uses: openjournals/openjournals-draft-action@master
+              uses: openjournals/openjournals-draft-action@af22ceb4b8f9eff6b3a13c05747ccc2f573cf2e6 # master
               with:
                   journal: joss
                   # This should be the path to the paper within your repo.

@@ -1259,6 +1259,35 @@ def _validate_grad_accum_steps(grad_accum_steps: int) -> int:
     return grad_accum_steps
 
 
+def _detection_optimizer_step(
+    model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scaler: Optional[Any],
+    grad_accum_steps: int,
+    accum_count: int,
+    max_norm: float = 1.0,
+) -> None:
+    """Unscale, normalize partial accumulation windows, clip, and step optimizer."""
+    grad_scale = (
+        float(grad_accum_steps) / float(accum_count)
+        if accum_count < grad_accum_steps
+        else 1.0
+    )
+    if scaler is not None:
+        scaler.unscale_(optimizer)
+    if grad_scale != 1.0:
+        for param in model.parameters():
+            if param.grad is not None:
+                param.grad.mul_(grad_scale)
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=max_norm)
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+
 def train_one_epoch(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -1328,28 +1357,9 @@ def train_one_epoch(
         accum_count += 1
         is_last = (i + 1) == total_steps
         if accum_count >= grad_accum_steps or is_last:
-            grad_scale = (
-                float(grad_accum_steps) / float(accum_count)
-                if accum_count < grad_accum_steps
-                else 1.0
+            _detection_optimizer_step(
+                model, optimizer, scaler, grad_accum_steps, accum_count
             )
-            if scaler is not None:
-                scaler.unscale_(optimizer)
-                if grad_scale != 1.0:
-                    for param in model.parameters():
-                        if param.grad is not None:
-                            param.grad.mul_(grad_scale)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                if grad_scale != 1.0:
-                    for param in model.parameters():
-                        if param.grad is not None:
-                            param.grad.mul_(grad_scale)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
             accum_count = 0
 
         # Track loss
@@ -1367,28 +1377,9 @@ def train_one_epoch(
 
     # Flush any remaining accumulated gradients if the last batch was skipped
     if accum_count > 0:
-        grad_scale = (
-            float(grad_accum_steps) / float(accum_count)
-            if accum_count < grad_accum_steps
-            else 1.0
+        _detection_optimizer_step(
+            model, optimizer, scaler, grad_accum_steps, accum_count
         )
-        if scaler is not None:
-            scaler.unscale_(optimizer)
-            if grad_scale != 1.0:
-                for param in model.parameters():
-                    if param.grad is not None:
-                        param.grad.mul_(grad_scale)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            if grad_scale != 1.0:
-                for param in model.parameters():
-                    if param.grad is not None:
-                        param.grad.mul_(grad_scale)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
 
     if skipped_batches > 0:
         logger.warning(

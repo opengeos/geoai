@@ -163,10 +163,14 @@ def test_uv_insecure_host_retry_only_after_ssl_error(monkeypatch):
         calls.append(kwargs["cmd"])
         return venv_manager._PipResult(0, "ok", "")
 
+    monkeypatch.delenv("GEOAI_ALLOW_INSECURE_TLS", raising=False)
     monkeypatch.setattr(venv_manager, "_run_pip_install", fake_run_pip_install)
 
-    result = venv_manager._retry_uv_install_with_insecure_hosts(
-        result=venv_manager._PipResult(1, "", "CERTIFICATE_VERIFY_FAILED"),
+    ssl_err = venv_manager._PipResult(1, "", "CERTIFICATE_VERIFY_FAILED")
+
+    # Without explicit opt-in, TLS failures do not retry insecurely.
+    no_opt_in = venv_manager._retry_uv_install_with_insecure_hosts(
+        result=ssl_err,
         cmd=["uv", "pip", "install", "--native-tls", "torch"],
         timeout=1,
         env={},
@@ -174,6 +178,21 @@ def test_uv_insecure_host_retry_only_after_ssl_error(monkeypatch):
         label="torch",
         progress_start=0,
         progress_end=1,
+    )
+    assert no_opt_in is ssl_err
+    assert calls == []
+
+    # With explicit opt-in, SSL errors retry with insecure host flags.
+    result = venv_manager._retry_uv_install_with_insecure_hosts(
+        result=ssl_err,
+        cmd=["uv", "pip", "install", "--native-tls", "torch"],
+        timeout=1,
+        env={},
+        subprocess_kwargs={},
+        label="torch",
+        progress_start=0,
+        progress_end=1,
+        allow_insecure_tls=True,
     )
 
     assert result.returncode == 0
