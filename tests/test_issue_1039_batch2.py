@@ -196,7 +196,7 @@ class TestVisionAndFoundationModelFixes:
         ):
             out = tessera.tessera_sample_points(pts, year=2024)
 
-        assert float(out["emb_0"].iloc[0]) == pytest.approx(7.0, abs=1e-5)
+        assert float(out["tessera_0"].iloc[0]) == pytest.approx(7.0, abs=1e-5)
 
     def test_rfdetr_batch_reprojects_mixed_crs_gdfs(self, tmp_path):
         from geoai import rfdetr
