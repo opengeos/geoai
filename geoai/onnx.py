@@ -337,6 +337,552 @@ def export_to_onnx(
     return os.path.abspath(output_path)
 
 
+def _load_pytorch_model_for_onnx(
+    model_or_checkpoint: Union[str, os.PathLike, Any],
+    task: str,
+    architecture: Optional[str],
+    encoder_name: Optional[str],
+    num_classes: Optional[int],
+    in_channels: Optional[int],
+    **kwargs: Any,
+) -> Tuple[Any, Dict[str, Any]]:
+    """Resolve an ``nn.Module`` or GeoAI checkpoint path into an eval model.
+
+    Returns:
+        Tuple ``(model, inferred_meta)`` with ``inferred_meta`` containing any
+        resolved ``architecture``, ``encoder_name``, ``num_classes``,
+        ``in_channels``, and sidecar ``normalization`` loaded from disk.
+    """
+    import torch
+
+    inferred: Dict[str, Any] = {}
+    if isinstance(model_or_checkpoint, torch.nn.Module):
+        return model_or_checkpoint, inferred
+
+    if not isinstance(model_or_checkpoint, (str, os.PathLike)):
+        raise TypeError(
+            "model_or_checkpoint must be a torch.nn.Module or a checkpoint file path, "
+            f"got {type(model_or_checkpoint).__name__}."
+        )
+
+    ckpt_path = os.fspath(model_or_checkpoint)
+    if not os.path.isfile(ckpt_path):
+        raise FileNotFoundError(f"Checkpoint file not found: {ckpt_path}")
+
+    from ._torch_io import _safe_torch_load
+
+    checkpoint = _safe_torch_load(ckpt_path, map_location="cpu")
+
+    # Auto-discover sibling normalization.json sidecar if present
+    sidecar_norm_path = os.path.join(
+        os.path.dirname(os.path.abspath(ckpt_path)), "normalization.json"
+    )
+    if os.path.isfile(sidecar_norm_path):
+        try:
+            with open(sidecar_norm_path, "r", encoding="utf-8") as fh:
+                inferred["normalization"] = json.load(fh)
+        except (OSError, ValueError):
+            pass
+
+    if isinstance(checkpoint, torch.nn.Module):
+        return checkpoint, inferred
+
+    if not isinstance(checkpoint, dict):
+        raise ValueError(
+            f"Unsupported checkpoint payload type: {type(checkpoint).__name__}."
+        )
+
+    # Extract hyperparameters / metadata when present
+    hparams = checkpoint.get("hyper_parameters", {})
+    if not isinstance(hparams, dict):
+        hparams = {}
+
+    arch = architecture or checkpoint.get("architecture") or hparams.get("architecture")
+    enc = (
+        encoder_name
+        or checkpoint.get("encoder_name")
+        or hparams.get("encoder_name")
+        or hparams.get("model_name")
+    )
+    cls_count = (
+        num_classes
+        if num_classes is not None
+        else checkpoint.get("num_classes", hparams.get("num_classes"))
+    )
+    ch_count = (
+        in_channels
+        if in_channels is not None
+        else checkpoint.get(
+            "num_channels",
+            checkpoint.get("in_channels", hparams.get("in_channels")),
+        )
+    )
+
+    if "model_state_dict" in checkpoint and isinstance(
+        checkpoint["model_state_dict"], dict
+    ):
+        raw_state = checkpoint["model_state_dict"]
+    elif "state_dict" in checkpoint and isinstance(checkpoint["state_dict"], dict):
+        raw_state = checkpoint["state_dict"]
+    else:
+        raw_state = checkpoint
+
+    # Strip common wrappers (DataParallel "module." or Lightning "model.")
+    cleaned_state: Dict[str, Any] = {}
+    for k, v in raw_state.items():
+        if not isinstance(v, torch.Tensor):
+            continue
+        new_k = k[7:] if k.startswith("module.") else k
+        cleaned_state[new_k] = v
+
+    if not cleaned_state:
+        raise ValueError(f"No tensor weights found in checkpoint {ckpt_path!r}.")
+
+    # Check if Lightning wrapped the inner module under "model."
+    if all(
+        k.startswith("model.")
+        or k.startswith("criterion.")
+        or k.startswith("loss_fn.")
+        or k.startswith("val_")
+        or k.startswith("train_")
+        or k.startswith("test_")
+        for k in cleaned_state
+    ):
+        model_only = {
+            k[6:]: v for k, v in cleaned_state.items() if k.startswith("model.")
+        }
+        if model_only:
+            cleaned_state = model_only
+
+    task_norm = str(task).lower()
+    resolved_in_ch = int(ch_count) if ch_count is not None else 3
+    resolved_num_cls = (
+        int(cls_count)
+        if cls_count is not None
+        else (1 if task_norm == "regression" else 2)
+    )
+
+    if (
+        arch is not None
+        and str(arch).lower() == "esrgan"
+        or task_norm
+        in (
+            "super_resolution",
+            "super-resolution",
+        )
+    ):
+        from .esrgan import ESRGANGenerator
+
+        model = ESRGANGenerator(
+            in_channels=resolved_in_ch,
+            out_channels=kwargs.get("out_channels", resolved_in_ch),
+            scale=kwargs.get("scale", 4),
+            num_features=kwargs.get("num_features", 64),
+            num_blocks=kwargs.get("num_blocks", 23),
+        )
+    elif arch is not None:
+        try:
+            import segmentation_models_pytorch as smp
+        except ImportError as exc:
+            raise ImportError(
+                "segmentation-models-pytorch is required to reconstruct "
+                f"architecture={arch!r} from checkpoint. "
+                "Install with: pip install segmentation-models-pytorch"
+            ) from exc
+
+        model = smp.create_model(
+            arch=arch,
+            encoder_name=enc or "resnet34",
+            encoder_weights=None,
+            in_channels=resolved_in_ch,
+            classes=resolved_num_cls,
+        )
+    elif task_norm in ("classification", "image-classification") and enc is not None:
+        try:
+            import timm
+        except ImportError as exc:
+            raise ImportError(
+                "timm is required to reconstruct classification checkpoint. "
+                "Install with: pip install timm"
+            ) from exc
+
+        model = timm.create_model(
+            enc,
+            pretrained=False,
+            in_chans=resolved_in_ch,
+            num_classes=resolved_num_cls,
+        )
+    else:
+        raise ValueError(
+            "Cannot infer model architecture from checkpoint. Pass "
+            "architecture= (e.g., 'unet', 'esrgan') and/or encoder_name= "
+            "(e.g., 'resnet34'), or pass an instantiated torch.nn.Module."
+        )
+
+    model.load_state_dict(cleaned_state, strict=kwargs.get("strict", True))
+    inferred.update(
+        {
+            "architecture": arch,
+            "encoder_name": enc,
+            "num_classes": resolved_num_cls,
+            "in_channels": resolved_in_ch,
+        }
+    )
+    return model, inferred
+
+
+def _normalize_export_metadata_norm(
+    normalization: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Canonicalize normalization metadata for ``.onnx.json`` sidecar."""
+    if normalization is None:
+        return None
+    norm = dict(normalization)
+    out: Dict[str, Any] = {}
+    mean = norm.get("mean", norm.get("means"))
+    std = norm.get("std", norm.get("stds"))
+    if mean is not None:
+        out["mean"] = [float(v) for v in mean]
+    if std is not None:
+        out["std"] = [float(v) for v in std]
+    if "scale" in norm and norm["scale"] is not None:
+        out["scale"] = float(norm["scale"])
+    elif "rescale_factor" in norm and norm["rescale_factor"] is not None:
+        out["scale"] = float(norm["rescale_factor"])
+    if "p_low" in norm and norm["p_low"] is not None:
+        out["p_low"] = [float(v) for v in norm["p_low"]]
+    if "p_high" in norm and norm["p_high"] is not None:
+        out["p_high"] = [float(v) for v in norm["p_high"]]
+    if "mins" in norm and norm["mins"] is not None:
+        out["mins"] = [float(v) for v in norm["mins"]]
+    if "maxs" in norm and norm["maxs"] is not None:
+        out["maxs"] = [float(v) for v in norm["maxs"]]
+    method = norm.get("method", norm.get("mode"))
+    if method is not None:
+        out["method"] = str(method)
+    elif "mean" in out and "std" in out:
+        out["method"] = "zscore"
+    elif "p_low" in out and "p_high" in out:
+        out["method"] = "percentile"
+    elif "mins" in out and "maxs" in out:
+        out["method"] = "minmax"
+    return out
+
+
+def export_pytorch_to_onnx(
+    model_or_checkpoint: Union[str, os.PathLike, Any],
+    output_path: str,
+    input_shape: Tuple[int, int, int, int] = (1, 3, 256, 256),
+    task: str = "segmentation",
+    architecture: Optional[str] = None,
+    encoder_name: Optional[str] = None,
+    num_classes: Optional[int] = None,
+    in_channels: Optional[int] = None,
+    normalization: Optional[Dict[str, Any]] = None,
+    box_format: Optional[str] = None,
+    opset_version: int = 17,
+    dynamic_axes: Union[bool, Dict[str, Dict[int, str]]] = True,
+    quantize: Optional[str] = None,
+    verify_parity: bool = True,
+    parity_atol: float = 1e-3,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Export a native PyTorch model or GeoAI checkpoint to ONNX format.
+
+    Supports passing a live ``torch.nn.Module`` directly or a saved GeoAI
+    checkpoint path (SMP, timm, regression, or ESRGAN loaded safely via
+    ``weights_only=True``). Writes a companion ``<output_path>.json`` metadata
+    sidecar describing task, input shape, channels, classes, normalization,
+    box format, and opset version, and optionally quantizes and verifies
+    numerical parity against ONNX Runtime.
+
+    Args:
+        model_or_checkpoint: Instantiated ``torch.nn.Module`` or path to a
+            saved PyTorch / GeoAI checkpoint file.
+        output_path: Destination ``.onnx`` file path.
+        input_shape: Dummy input tensor shape ``(N, C, H, W)``. Defaults to
+            ``(1, 3, 256, 256)``.
+        task: Model task (for example ``"segmentation"``, ``"regression"``,
+            ``"classification"``, ``"object-detection"``, or
+            ``"super_resolution"``). Defaults to ``"segmentation"``.
+        architecture: Optional architecture name (for example ``"unet"``,
+            ``"deeplabv3plus"``, ``"esrgan"``) used when reconstructing from a
+            checkpoint path.
+        encoder_name: Optional encoder/backbone name (for example
+            ``"resnet34"``) used when reconstructing from a checkpoint path.
+        num_classes: Optional number of output classes/channels. Inferred from
+            the dry forward pass when omitted.
+        in_channels: Optional number of input channels. Overrides
+            ``input_shape[1]`` when explicitly provided.
+        normalization: Optional normalization dict containing keys such as
+            ``mean``, ``std``, ``scale``, ``method``, ``p_low``, or ``p_high``.
+            Auto-loaded from a sibling ``normalization.json`` if present next
+            to a checkpoint path and omitted here.
+        box_format: Optional bounding-box format for object detectors (for
+            example ``"cxcywh_norm"``, ``"xyxy_px"``, or ``"xyxy_norm"``).
+        opset_version: ONNX opset version. Defaults to 17.
+        dynamic_axes: If True, exports with dynamic ``batch``, ``height``, and
+            ``width`` axes. If False, exports static shapes. May also be an
+            explicit ``dict`` forwarded to ``torch.onnx.export``.
+        quantize: Optional post-export quantization mode: ``"fp16"`` (requires
+            ``onnxconverter-common``), ``"int8"`` (dynamic quantization via
+            ``onnxruntime.quantization``), or None.
+        verify_parity: If True and ``onnxruntime`` is installed, runs the dummy
+            input through both PyTorch and ONNX Runtime and reports the maximum
+            absolute difference. Defaults to True.
+        parity_atol: Absolute tolerance for ``parity_ok`` in the returned
+            report. Defaults to ``1e-3``.
+        **kwargs: Extra keyword arguments forwarded to checkpoint loading.
+
+    Returns:
+        Dictionary with keys:
+            - ``onnx_path``: Absolute path to the exported ``.onnx`` file.
+            - ``metadata_path``: Absolute path to the ``.onnx.json`` sidecar.
+            - ``max_abs_diff``: Maximum absolute difference vs. PyTorch output
+              (or None when ``verify_parity=False`` or ``onnxruntime`` is not
+              installed).
+            - ``parity_ok``: Boolean indicating ``max_abs_diff <= parity_atol``
+              (or None when parity was not checked).
+
+    Raises:
+        ImportError: If ``torch``, ``onnx``, or a requested quantization
+            dependency is missing.
+        FileNotFoundError: If ``model_or_checkpoint`` is a path that does not
+            exist.
+        ValueError: If ``input_shape``, ``quantize``, or checkpoint
+            reconstruction parameters are invalid.
+    """
+    import inspect
+
+    try:
+        import torch
+    except ImportError as exc:
+        raise ImportError("PyTorch is required to export models to ONNX.") from exc
+
+    try:
+        import onnx  # noqa: F811
+    except ImportError as exc:
+        raise ImportError(
+            "The 'onnx' package is required for ONNX export. "
+            "Install it with: pip install geoai-py[onnx]"
+        ) from exc
+
+    if len(input_shape) != 4:
+        raise ValueError(
+            f"input_shape must be a 4-tuple (N, C, H, W), got {input_shape}."
+        )
+
+    if quantize is not None and str(quantize).lower() not in ("fp16", "int8"):
+        raise ValueError(
+            f"Unsupported quantize mode: {quantize!r}. Use 'fp16', 'int8', or None."
+        )
+
+    model, inferred = _load_pytorch_model_for_onnx(
+        model_or_checkpoint=model_or_checkpoint,
+        task=task,
+        architecture=architecture,
+        encoder_name=encoder_name,
+        num_classes=num_classes,
+        in_channels=in_channels,
+        **kwargs,
+    )
+    model = model.to("cpu").eval()
+
+    resolved_in_channels = (
+        int(in_channels)
+        if in_channels is not None
+        else int(inferred.get("in_channels", input_shape[1]))
+    )
+    resolved_shape = (
+        int(input_shape[0]),
+        resolved_in_channels,
+        int(input_shape[2]),
+        int(input_shape[3]),
+    )
+    dummy_input = torch.randn(*resolved_shape, dtype=torch.float32)
+
+    with torch.no_grad():
+        dry_output = model(dummy_input)
+
+    if isinstance(dry_output, (tuple, list)):
+        pt_outputs = [t.detach().cpu().numpy() for t in dry_output]
+    elif isinstance(dry_output, dict):
+        pt_outputs = [v.detach().cpu().numpy() for v in dry_output.values()]
+    else:
+        pt_outputs = [dry_output.detach().cpu().numpy()]
+
+    resolved_num_classes = num_classes
+    if resolved_num_classes is None:
+        first_out = pt_outputs[0]
+        if first_out.ndim >= 2:
+            resolved_num_classes = int(first_out.shape[1])
+        else:
+            resolved_num_classes = int(inferred.get("num_classes", 1))
+
+    task_norm = str(task).lower()
+    input_names = ["pixel_values"]
+    if len(pt_outputs) == 1:
+        output_names = (
+            ["logits"]
+            if task_norm
+            in (
+                "segmentation",
+                "semantic-segmentation",
+                "classification",
+                "image-classification",
+            )
+            else ["output"]
+        )
+    elif task_norm == "object-detection" and len(pt_outputs) == 2:
+        output_names = ["logits", "pred_boxes"]
+    else:
+        output_names = [f"output_{i}" for i in range(len(pt_outputs))]
+
+    resolved_dynamic_axes: Optional[Dict[str, Dict[int, str]]]
+    if isinstance(dynamic_axes, dict):
+        resolved_dynamic_axes = dynamic_axes
+    elif dynamic_axes:
+        resolved_dynamic_axes = {
+            input_names[0]: {0: "batch", 2: "height", 3: "width"},
+        }
+        for name, arr in zip(output_names, pt_outputs):
+            if arr.ndim == 4:
+                resolved_dynamic_axes[name] = {0: "batch", 2: "height", 3: "width"}
+            else:
+                resolved_dynamic_axes[name] = {0: "batch"}
+    else:
+        resolved_dynamic_axes = None
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    export_kwargs: Dict[str, Any] = {
+        "input_names": input_names,
+        "output_names": output_names,
+        "dynamic_axes": resolved_dynamic_axes,
+        "opset_version": int(opset_version),
+        "do_constant_folding": True,
+    }
+    export_sig = inspect.signature(torch.onnx.export)
+    if "dynamo" in export_sig.parameters:
+        export_kwargs["dynamo"] = False
+
+    torch.onnx.export(model, dummy_input, output_path, **export_kwargs)
+
+    onnx_model = onnx.load(output_path)
+    onnx.checker.check_model(onnx_model)
+
+    if quantize is not None:
+        q_mode = str(quantize).lower()
+        if q_mode == "fp16":
+            try:
+                from onnxconverter_common import float16
+            except ImportError as exc:
+                raise ImportError(
+                    "FP16 quantization requires 'onnxconverter-common'. "
+                    "Install with: pip install onnxconverter-common"
+                ) from exc
+            fp16_model = float16.convert_float_to_float16(
+                onnx_model, keep_io_types=True
+            )
+            onnx.save(fp16_model, output_path)
+        elif q_mode == "int8":
+            try:
+                from onnxruntime.quantization import QuantType, quantize_dynamic
+            except ImportError as exc:
+                raise ImportError(
+                    "INT8 quantization requires 'onnxruntime'. "
+                    "Install with: pip install onnxruntime"
+                ) from exc
+            tmp_quant_path = f"{output_path}.int8.tmp.onnx"
+            try:
+                quantize_dynamic(
+                    model_input=output_path,
+                    model_output=tmp_quant_path,
+                    weight_type=QuantType.QUInt8,
+                )
+                os.replace(tmp_quant_path, output_path)
+            finally:
+                if os.path.exists(tmp_quant_path):
+                    try:
+                        os.remove(tmp_quant_path)
+                    except OSError:
+                        pass
+
+    resolved_norm = _normalize_export_metadata_norm(
+        normalization if normalization is not None else inferred.get("normalization")
+    )
+    resolved_box_format = box_format
+    if resolved_box_format is None and task_norm == "object-detection":
+        resolved_box_format = "cxcywh_norm"
+
+    meta: Dict[str, Any] = {
+        "task": task,
+        "input_shape": list(resolved_shape),
+        "input_height": int(resolved_shape[2]),
+        "input_width": int(resolved_shape[3]),
+        "input_channels": int(resolved_in_channels),
+        "in_channels": int(resolved_in_channels),
+        "num_classes": int(resolved_num_classes),
+        "opset_version": int(opset_version),
+        "output_names": output_names,
+        "normalization": resolved_norm,
+        "box_format": resolved_box_format,
+    }
+    if architecture or inferred.get("architecture"):
+        meta["architecture"] = architecture or inferred.get("architecture")
+    if encoder_name or inferred.get("encoder_name"):
+        meta["encoder_name"] = encoder_name or inferred.get("encoder_name")
+    if quantize is not None:
+        meta["quantize"] = str(quantize).lower()
+
+    # Mirror normalization keys for direct compatibility with ONNXGeoModel
+    if resolved_norm:
+        if "mean" in resolved_norm:
+            meta["image_mean"] = resolved_norm["mean"]
+        if "std" in resolved_norm:
+            meta["image_std"] = resolved_norm["std"]
+        if "scale" in resolved_norm:
+            meta["rescale_factor"] = resolved_norm["scale"]
+
+    meta_path = output_path + ".json"
+    with open(meta_path, "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=2)
+
+    max_abs_diff: Optional[float] = None
+    parity_ok: Optional[bool] = None
+    if verify_parity:
+        try:
+            import onnxruntime as ort
+
+            sess = ort.InferenceSession(output_path, providers=["CPUExecutionProvider"])
+            ort_in_name = sess.get_inputs()[0].name
+            ort_outputs = sess.run(None, {ort_in_name: dummy_input.numpy()})
+            diffs = [
+                float(np.max(np.abs(pt_arr - np.asarray(ort_arr))))
+                for pt_arr, ort_arr in zip(pt_outputs, ort_outputs)
+            ]
+            max_abs_diff = max(diffs) if diffs else 0.0
+            parity_ok = bool(max_abs_diff <= parity_atol)
+            if not parity_ok:
+                logger.warning(
+                    "ONNX numerical parity exceeded tolerance: max_abs_diff=%.6g > atol=%.6g",
+                    max_abs_diff,
+                    parity_atol,
+                )
+        except ImportError:
+            logger.info("onnxruntime not installed; skipping ONNX parity verification.")
+
+    logger.info("PyTorch model exported to ONNX: %s", output_path)
+    logger.info("Metadata sidecar saved to: %s", meta_path)
+
+    return {
+        "onnx_path": os.path.abspath(output_path),
+        "metadata_path": os.path.abspath(meta_path),
+        "max_abs_diff": max_abs_diff,
+        "parity_ok": parity_ok,
+    }
+
+
 # ---------------------------------------------------------------------------
 # ONNXGeoModel
 # ---------------------------------------------------------------------------
@@ -369,6 +915,7 @@ class ONNXGeoModel:
         tile_size: int = 1024,
         overlap: int = 128,
         metadata: Optional[Dict[str, Any]] = None,
+        nms_iou_threshold: float = 0.5,
     ) -> None:
         """Load an ONNX model for geospatial inference.
 
@@ -385,6 +932,8 @@ class ONNXGeoModel:
             overlap: Overlap between adjacent tiles (in pixels).
             metadata: Optional pre-loaded metadata dict.  When *None* the
                 constructor looks for ``<model_path>.json``.
+            nms_iou_threshold: IoU threshold for non-maximum suppression when
+                merging tiled object detections. Defaults to 0.5.
 
         Raises:
             FileNotFoundError: If *model_path* does not exist.
@@ -399,6 +948,7 @@ class ONNXGeoModel:
         self.model_path = os.path.abspath(model_path)
         self.tile_size = tile_size
         self.overlap = overlap
+        self.nms_iou_threshold = float(nms_iou_threshold)
 
         # Load sidecar metadata
         if metadata is not None:
@@ -614,7 +1164,12 @@ class ONNXGeoModel:
 
         # Normalize to float32 [0, 1] (or processor rescale_factor)
         meta = getattr(self, "metadata", None) or {}
-        rescale_factor = meta.get("rescale_factor")
+        norm_meta = (
+            meta.get("normalization")
+            if isinstance(meta.get("normalization"), dict)
+            else {}
+        )
+        rescale_factor = meta.get("rescale_factor", norm_meta.get("scale"))
         if rescale_factor is not None:
             img = img.astype(np.float32) * float(rescale_factor)
         else:
@@ -622,8 +1177,8 @@ class ONNXGeoModel:
 
         # Apply ImageNet / processor channel normalization when present in metadata
         do_normalize = meta.get("do_normalize", True)
-        image_mean = meta.get("image_mean")
-        image_std = meta.get("image_std")
+        image_mean = meta.get("image_mean", norm_meta.get("mean"))
+        image_std = meta.get("image_std", norm_meta.get("std"))
         if do_normalize and image_mean is not None and image_std is not None:
             mean_arr = np.asarray(image_mean, dtype=np.float32).reshape(1, 1, -1)
             std_arr = np.asarray(image_std, dtype=np.float32).reshape(1, 1, -1)
@@ -650,6 +1205,7 @@ class ONNXGeoModel:
         bands: Optional[List[int]] = None,
         threshold: float = 0.5,
         box_threshold: float = 0.3,
+        nms_iou_threshold: Optional[float] = None,
         min_object_area: int = 100,
         simplify_tolerance: float = 1.0,
         batch_size: int = 1,
@@ -716,6 +1272,7 @@ class ONNXGeoModel:
                 threshold=threshold,
                 return_probabilities=return_probabilities,
                 box_threshold=box_threshold,
+                nms_iou_threshold=nms_iou_threshold,
             )
         else:
             result = self._predict_single(
@@ -785,6 +1342,7 @@ class ONNXGeoModel:
         threshold: float = 0.5,
         return_probabilities: bool = False,
         box_threshold: float = 0.3,
+        nms_iou_threshold: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Run tiled inference for large images."""
         # Lazy import to avoid QGIS opencv conflicts
@@ -879,7 +1437,12 @@ class ONNXGeoModel:
                     ) * np.maximum(0.0, cat_boxes[rest, 3] - cat_boxes[rest, 1])
                     union = area_cur + area_rest - inter
                     iou = np.where(union > 0, inter / union, 0.0)
-                    order = rest[iou <= 0.5]
+                    effective_nms_iou = (
+                        float(nms_iou_threshold)
+                        if nms_iou_threshold is not None
+                        else float(getattr(self, "nms_iou_threshold", 0.5))
+                    )
+                    order = rest[iou <= effective_nms_iou]
             keep_arr = np.array(keep_indices, dtype=np.int64)
             return {
                 "boxes": cat_boxes[keep_arr],
@@ -1328,23 +1891,49 @@ class ONNXGeoModel:
                 if boxes.ndim == 1:
                     boxes = boxes[np.newaxis, :]
 
-                # Convert normalized (cx, cy, w, h) to pixel (x1, y1, x2, y2)
-                if boxes.size > 0 and float(np.max(np.abs(boxes))) <= 1.5:
-                    cx, cy, bw, bh = (
-                        boxes[:, 0] * ow,
-                        boxes[:, 1] * oh,
-                        boxes[:, 2] * ow,
-                        boxes[:, 3] * oh,
-                    )
-                    boxes = np.stack(
-                        [
-                            np.clip(cx - 0.5 * bw, 0.0, float(ow)),
-                            np.clip(cy - 0.5 * bh, 0.0, float(oh)),
-                            np.clip(cx + 0.5 * bw, 0.0, float(ow)),
-                            np.clip(cy + 0.5 * bh, 0.0, float(oh)),
-                        ],
-                        axis=-1,
-                    )
+                # Convert box coordinates according to explicit box_format metadata
+                # when present; otherwise fall back to normalized cxcywh heuristic.
+                raw_box_fmt = meta.get("box_format")
+                box_fmt = str(raw_box_fmt).lower() if raw_box_fmt is not None else None
+                if boxes.size > 0:
+                    if box_fmt == "xyxy_px":
+                        boxes = np.stack(
+                            [
+                                np.clip(boxes[:, 0], 0.0, float(ow)),
+                                np.clip(boxes[:, 1], 0.0, float(oh)),
+                                np.clip(boxes[:, 2], 0.0, float(ow)),
+                                np.clip(boxes[:, 3], 0.0, float(oh)),
+                            ],
+                            axis=-1,
+                        )
+                    elif box_fmt == "xyxy_norm":
+                        boxes = np.stack(
+                            [
+                                np.clip(boxes[:, 0] * ow, 0.0, float(ow)),
+                                np.clip(boxes[:, 1] * oh, 0.0, float(oh)),
+                                np.clip(boxes[:, 2] * ow, 0.0, float(ow)),
+                                np.clip(boxes[:, 3] * oh, 0.0, float(oh)),
+                            ],
+                            axis=-1,
+                        )
+                    elif box_fmt == "cxcywh_norm" or (
+                        box_fmt is None and float(np.max(np.abs(boxes))) <= 1.5
+                    ):
+                        cx, cy, bw, bh = (
+                            boxes[:, 0] * ow,
+                            boxes[:, 1] * oh,
+                            boxes[:, 2] * ow,
+                            boxes[:, 3] * oh,
+                        )
+                        boxes = np.stack(
+                            [
+                                np.clip(cx - 0.5 * bw, 0.0, float(ow)),
+                                np.clip(cy - 0.5 * bh, 0.0, float(oh)),
+                                np.clip(cx + 0.5 * bw, 0.0, float(ow)),
+                                np.clip(cy + 0.5 * bh, 0.0, float(oh)),
+                            ],
+                            axis=-1,
+                        )
 
                 keep = scores > box_threshold
                 result["boxes"] = boxes[keep]

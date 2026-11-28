@@ -79,6 +79,7 @@ class ImageDataset(Dataset):
         transform: Optional[Callable] = None,
         image_size: int = 64,
         in_channels: Optional[int] = None,
+        normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     ):
         """Initialize ImageDataset.
 
@@ -92,7 +93,11 @@ class ImageDataset(Dataset):
                 are inferred from the file (3 for standard images, all bands
                 for GeoTIFF). When specified, images are padded or truncated
                 to match.
+            normalization_stats: Optional multi-band normalization stats dict
+                or path to ``normalization.json``.
         """
+        from .utils.normalization import resolve_normalization_stats
+
         if len(image_paths) != len(labels):
             raise ValueError(
                 f"Number of images ({len(image_paths)}) must match "
@@ -104,6 +109,7 @@ class ImageDataset(Dataset):
         self.transform = transform
         self.image_size = image_size
         self.in_channels = in_channels
+        self.normalization_stats = resolve_normalization_stats(normalization_stats)
 
     def __len__(self) -> int:
         return len(self.image_paths)
@@ -183,14 +189,12 @@ class ImageDataset(Dataset):
                     channels.append(band_resized * (bmax - bmin) + bmin)
                 arr = np.stack(channels, axis=0)
 
-        # Normalize to [0, 1].
-        # Values in (0, 1] are assumed already normalized.
-        # Values > 1 and <= 255 are treated as uint8-range.
-        # Values > 255 are rescaled by the per-array maximum.
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-        arr_max = float(arr.max()) if arr.size > 0 else 0.0
-        if arr_max > 1.0:
-            arr = arr / 255.0 if arr_max <= 255.0 else arr / arr_max
+        if self.normalization_stats is None:
+            # Legacy [0, 1] scaling when explicit normalization stats are not provided.
+            arr_max = float(arr.max()) if arr.size > 0 else 0.0
+            if arr_max > 1.0:
+                arr = arr / 255.0 if arr_max <= 255.0 else arr / arr_max
 
         return arr
 
@@ -228,6 +232,10 @@ class ImageDataset(Dataset):
             arr = self._load_standard_image(path)
 
         arr = self._adjust_channels(arr)
+        if self.normalization_stats is not None:
+            from .utils.normalization import apply_normalization
+
+            arr = apply_normalization(arr, self.normalization_stats, channel_first=True)
 
         image = torch.from_numpy(arr)
         label = torch.tensor(self.labels[idx], dtype=torch.long)
@@ -361,6 +369,8 @@ def train_image_classifier(
     devices: str = "auto",
     patience: int = 10,
     extensions: Optional[List[str]] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Train an image classifier on an ImageFolder-style dataset.
@@ -446,13 +456,25 @@ def train_image_classifier(
 
     # Create datasets
     train_dataset = ImageDataset(
-        train_paths, train_labels, image_size=image_size, in_channels=in_channels
+        train_paths,
+        train_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=normalization_stats,
     )
     val_dataset = ImageDataset(
-        val_paths, val_labels, image_size=image_size, in_channels=in_channels
+        val_paths,
+        val_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=normalization_stats,
     )
     test_dataset = ImageDataset(
-        test_paths, test_labels, image_size=image_size, in_channels=in_channels
+        test_paths,
+        test_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=normalization_stats,
     )
 
     # Create data loaders
@@ -486,6 +508,20 @@ def train_image_classifier(
     os.makedirs(output_dir, exist_ok=True)
     model_dir = os.path.join(output_dir, "models")
     os.makedirs(model_dir, exist_ok=True)
+
+    if normalization_stats is not None and save_normalization:
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            resolve_normalization_stats,
+            save_normalization_stats,
+        )
+
+        resolved_norm = resolve_normalization_stats(normalization_stats)
+        if resolved_norm is not None:
+            save_normalization_stats(
+                resolved_norm,
+                os.path.join(model_dir, NORMALIZATION_STATS_FILENAME),
+            )
 
     # Callbacks
     checkpoint_callback = ModelCheckpoint(
@@ -559,6 +595,7 @@ def predict_images(
     batch_size: int = 32,
     num_workers: int = 4,
     device: Optional[str] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
 ) -> Dict[str, Any]:
     """Run inference on a list of images.
 
@@ -584,7 +621,11 @@ def predict_images(
 
     dummy_labels = [0] * len(image_paths)
     dataset = ImageDataset(
-        image_paths, dummy_labels, image_size=image_size, in_channels=in_channels
+        image_paths,
+        dummy_labels,
+        image_size=image_size,
+        in_channels=in_channels,
+        normalization_stats=normalization_stats,
     )
     loader = DataLoader(
         dataset,

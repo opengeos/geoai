@@ -592,6 +592,7 @@ class PixelRegressionDataset(Dataset):
         image_mean: Optional[List[float]] = None,
         image_std: Optional[List[float]] = None,
         target_nodata: Optional[float] = None,
+        normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     ):
         """
         Initialize PixelRegressionDataset.
@@ -612,10 +613,13 @@ class PixelRegressionDataset(Dataset):
         self.input_bands = input_bands
         self.target_band = target_band
         self.transform = transform
+        from .utils.normalization import resolve_normalization_stats
+
         self.normalize_input = normalize_input
         self.image_mean = image_mean
         self.image_std = image_std
         self.target_nodata = target_nodata
+        self.normalization_stats = resolve_normalization_stats(normalization_stats)
         self._mean_array = None
         self._std_array = None
 
@@ -663,23 +667,30 @@ class PixelRegressionDataset(Dataset):
         # Clean input NaN/NoData consistently with predict_raster before normalization
         image, _ = _clean_input_nodata(image, src_nodata)
 
-        # Normalize input using source dtype so 8-bit imagery is scaled by 255.0
-        # instead of 10000.0 while 16-bit surface reflectance stays scaled by 10000.0.
-        if self.normalize_input:
-            if src_dtype == "uint8":
-                image = np.clip(image, 0, 255) / 255.0
-            else:
-                data_max = np.abs(image).max() if image.size > 0 else 0.0
-                if data_max <= 1.5:
-                    image = np.clip(image, 0, 1)
-                else:
-                    image = np.clip(image, 0, 10000) / 10000.0
+        # Apply explicit unified multi-sensor normalization stats when provided;
+        # otherwise preserve existing dtype scaling + optional image_mean/std.
+        if self.normalization_stats is not None:
+            from .utils.normalization import apply_normalization
 
-        if self.image_mean is not None and self.image_std is not None:
-            mean, std = _prepare_normalization_stats(
-                self.image_mean, self.image_std, image.shape[0]
+            image = apply_normalization(
+                image, self.normalization_stats, channel_first=True
             )
-            image = (image - mean) / std
+        else:
+            if self.normalize_input:
+                if src_dtype == "uint8":
+                    image = np.clip(image, 0, 255) / 255.0
+                else:
+                    data_max = np.abs(image).max() if image.size > 0 else 0.0
+                    if data_max <= 1.5:
+                        image = np.clip(image, 0, 1)
+                    else:
+                        image = np.clip(image, 0, 10000) / 10000.0
+
+            if self.image_mean is not None and self.image_std is not None:
+                mean, std = _prepare_normalization_stats(
+                    self.image_mean, self.image_std, image.shape[0]
+                )
+                image = (image - mean) / std
 
         target = target.astype(np.float32)
 
@@ -916,6 +927,8 @@ def train_pixel_regressor(
     checkpoint_path: Optional[str] = None,
     input_bands: Optional[List[int]] = None,
     verbose: bool = True,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> PixelRegressionModel:
     """
@@ -963,6 +976,21 @@ def train_pixel_regressor(
     model_dir = os.path.join(output_dir, "models")
     os.makedirs(model_dir, exist_ok=True)
 
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            resolve_normalization_stats,
+            save_normalization_stats,
+        )
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+        if resolved_norm_stats is not None and save_normalization:
+            save_normalization_stats(
+                resolved_norm_stats,
+                os.path.join(model_dir, NORMALIZATION_STATS_FILENAME),
+            )
+
     # Create model
     model = PixelRegressionModel(
         encoder_name=encoder_name,
@@ -997,6 +1025,7 @@ def train_pixel_regressor(
         normalize_input=normalize_input,
         image_mean=image_mean,
         image_std=image_std,
+        normalization_stats=resolved_norm_stats,
     )
 
     train_loader = DataLoader(
@@ -1016,6 +1045,7 @@ def train_pixel_regressor(
             normalize_input=normalize_input,
             image_mean=image_mean,
             image_std=image_std,
+            normalization_stats=resolved_norm_stats,
         )
         val_loader = DataLoader(
             val_dataset,
@@ -1110,6 +1140,7 @@ def predict_raster(
     image_mean: Optional[List[float]] = None,
     image_std: Optional[List[float]] = None,
     use_model_preprocessing: bool = True,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
 ) -> str:
     """
     Run pixel-level inference on a raster.
@@ -1251,23 +1282,31 @@ def predict_raster(
                     padded[:, : tile.shape[1], : tile.shape[2]] = tile
                     tile = padded
 
-                # Normalize using selected band dtype consistently with PixelRegressionDataset
+                # Normalize using explicit normalization_stats when provided,
+                # otherwise fall back to source dtype + optional image_mean/std.
                 tile = np.nan_to_num(tile, nan=0.0)
-                src_dtype = str(raw_tile.dtype)
-                if src_dtype == "uint8":
-                    tile = np.clip(tile, 0, 255) / 255.0
-                else:
-                    data_max = np.abs(tile).max() if tile.size > 0 else 0.0
-                    if data_max <= 1.5:
-                        tile = np.clip(tile, 0, 1)
-                    else:
-                        tile = np.clip(tile, 0, 10000) / 10000.0
+                if normalization_stats is not None:
+                    from .utils.normalization import apply_normalization
 
-                if image_mean is not None and image_std is not None:
-                    mean, std = _prepare_normalization_stats(
-                        image_mean, image_std, tile.shape[0]
+                    tile = apply_normalization(
+                        tile, normalization_stats, channel_first=True
                     )
-                    tile = (tile - mean) / std
+                else:
+                    src_dtype = str(raw_tile.dtype)
+                    if src_dtype == "uint8":
+                        tile = np.clip(tile, 0, 255) / 255.0
+                    else:
+                        data_max = np.abs(tile).max() if tile.size > 0 else 0.0
+                        if data_max <= 1.5:
+                            tile = np.clip(tile, 0, 1)
+                        else:
+                            tile = np.clip(tile, 0, 10000) / 10000.0
+
+                    if image_mean is not None and image_std is not None:
+                        mean, std = _prepare_normalization_stats(
+                            image_mean, image_std, tile.shape[0]
+                        )
+                        tile = (tile - mean) / std
 
                 batch_images.append(tile)
 

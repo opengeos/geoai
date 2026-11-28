@@ -91,6 +91,7 @@ nav = [
     { "smooth_vector" = "examples/smooth_vector.md" },
     { "solar_panel_detection" = "examples/solar_panel_detection.md" },
     { "STAC_agents" = "examples/STAC_agents.md" },
+    { "streaming_tiled_inference" = "examples/streaming_tiled_inference.md" },
     { "super_resolution" = "examples/super_resolution.md" },
     { "tessera" = "examples/tessera.md" },
     { "text_prompt_segmentation" = "examples/text_prompt_segmentation.md" },

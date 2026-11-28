@@ -1217,6 +1217,48 @@ def collate_fn(
     return tuple(zip(*batch))
 
 
+def _make_amp_context(device: torch.device, use_amp: bool):
+    """Return a safe torch.amp.autocast context for CUDA, MPS, or CPU bfloat16."""
+    import contextlib
+
+    if not use_amp:
+        return contextlib.nullcontext()
+
+    dev_type = torch.device(device).type
+    if dev_type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+    if dev_type == "cpu":
+        return torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16)
+    if dev_type == "mps":
+        try:
+            return torch.amp.autocast(device_type="mps", dtype=torch.float16)
+        except (RuntimeError, ValueError, TypeError):
+            return contextlib.nullcontext()
+    return contextlib.nullcontext()
+
+
+def _make_grad_scaler(device: torch.device, use_amp: bool):
+    """Create a GradScaler for CUDA FP16 AMP, or None on CPU/MPS or when disabled."""
+    if not use_amp or torch.device(device).type != "cuda":
+        return None
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=True)
+    return torch.cuda.amp.GradScaler(enabled=True)
+
+
+def _validate_grad_accum_steps(grad_accum_steps: int) -> int:
+    """Validate that grad_accum_steps is a positive integer."""
+    if (
+        isinstance(grad_accum_steps, bool)
+        or not isinstance(grad_accum_steps, int)
+        or grad_accum_steps < 1
+    ):
+        raise ValueError(
+            f"grad_accum_steps must be a positive integer, got {grad_accum_steps!r}."
+        )
+    return grad_accum_steps
+
+
 def train_one_epoch(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -1225,6 +1267,9 @@ def train_one_epoch(
     epoch: int,
     print_freq: int = 10,
     verbose: bool = True,
+    use_amp: bool = False,
+    grad_accum_steps: int = 1,
+    scaler: Optional[Any] = None,
 ) -> float:
     """
     Train the model for one epoch.
@@ -1237,15 +1282,23 @@ def train_one_epoch(
         epoch (int): Current epoch number.
         print_freq (int): How often to print progress.
         verbose (bool): Whether to print detailed progress.
+        use_amp (bool): Enable automatic mixed precision autocast. Defaults to False.
+        grad_accum_steps (int): Number of micro-batches to accumulate before
+            stepping the optimizer. Defaults to 1.
+        scaler (GradScaler, optional): Optional GradScaler for CUDA FP16 AMP.
 
     Returns:
         float: Average loss for the epoch.
     """
+    grad_accum_steps = _validate_grad_accum_steps(grad_accum_steps)
     model.train()
-    total_loss = 0
+    total_loss = 0.0
     num_batches = 0
+    total_steps = len(data_loader)
 
     start_time = time.time()
+    optimizer.zero_grad(set_to_none=True)
+    accum_count = 0
 
     for i, (images, targets) in enumerate(data_loader):
         # Move images and targets to device
@@ -1253,19 +1306,36 @@ def train_one_epoch(
         targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
 
         # Forward pass
-        loss_dict = model(images, targets)
-        losses = sum(loss for loss in loss_dict.values())
+        with _make_amp_context(device, use_amp):
+            loss_dict = model(images, targets)
+            losses = sum(loss for loss in loss_dict.values())
 
         # Skip batches with NaN/Inf loss to prevent gradient corruption
         if not torch.isfinite(losses):
-            optimizer.zero_grad()
+            if grad_accum_steps == 1:
+                optimizer.zero_grad(set_to_none=True)
             continue
 
-        # Backward pass
-        optimizer.zero_grad()
-        losses.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
+        # Backward pass with gradient accumulation scaling
+        scaled_loss = losses / grad_accum_steps
+        if scaler is not None:
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+
+        accum_count += 1
+        is_last = (i + 1) == total_steps
+        if accum_count >= grad_accum_steps or is_last:
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            accum_count = 0
 
         # Track loss
         total_loss += losses.item()
@@ -1276,9 +1346,21 @@ def train_one_epoch(
             elapsed_time = time.time() - start_time
             if verbose:
                 logger.info(
-                    f"Epoch: {epoch + 1}, Batch: {i + 1}/{len(data_loader)}, Loss: {losses.item():.4f}, Time: {elapsed_time:.2f}s"
+                    f"Epoch: {epoch + 1}, Batch: {i + 1}/{total_steps}, Loss: {losses.item():.4f}, Time: {elapsed_time:.2f}s"
                 )
             start_time = time.time()
+
+    # Flush any remaining accumulated gradients if the last batch was skipped
+    if accum_count > 0:
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
 
     # Calculate average loss (only over non-skipped batches)
     avg_loss = total_loss / max(num_batches, 1)
@@ -1518,6 +1600,9 @@ def train_MaskRCNN_model(
     multiclass: bool = False,
     early_stopping_patience: Optional[int] = None,
     early_stopping_min_delta: float = 0.0,
+    use_amp: bool = False,
+    grad_accum_steps: int = 1,
+    resume_from: Optional[str] = None,
 ) -> torch.nn.Module:
     """Train and evaluate Mask R-CNN model for instance segmentation.
 
@@ -1829,6 +1914,21 @@ def train_MaskRCNN_model(
         params, lr=learning_rate, momentum=0.9, weight_decay=0.0005
     )
 
+    # Validate gradient accumulation and resume arguments
+    grad_accum_steps = _validate_grad_accum_steps(grad_accum_steps)
+    if resume_from is not None:
+        if pretrained_model_path is not None and os.path.abspath(
+            pretrained_model_path
+        ) != os.path.abspath(resume_from):
+            raise ValueError(
+                "Pass either resume_from or pretrained_model_path, not two different paths."
+            )
+        pretrained_model_path = resume_from
+        resume_training = True
+
+    # Set up AMP GradScaler (active on CUDA when use_amp=True)
+    scaler = _make_grad_scaler(device, use_amp)
+
     # Set up learning rate scheduler
     lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.8)
 
@@ -1872,6 +1972,12 @@ def train_MaskRCNN_model(
                     if "scheduler_state_dict" in checkpoint:
                         lr_scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
+                    if (
+                        scaler is not None
+                        and checkpoint.get("scaler_state_dict") is not None
+                    ):
+                        scaler.load_state_dict(checkpoint["scaler_state_dict"])
+
                     logger.info(f"Resuming training from epoch {start_epoch}")
                     logger.info(f"Previous best IoU: {best_iou:.4f}")
             else:
@@ -1888,7 +1994,16 @@ def train_MaskRCNN_model(
     for epoch in range(start_epoch, num_epochs):
         # Train one epoch
         train_loss = train_one_epoch(
-            model, optimizer, train_loader, device, epoch, print_freq, verbose
+            model,
+            optimizer,
+            train_loader,
+            device,
+            epoch,
+            print_freq,
+            verbose,
+            use_amp=use_amp,
+            grad_accum_steps=grad_accum_steps,
+            scaler=scaler,
         )
 
         # Update learning rate
@@ -1942,6 +2057,9 @@ def train_MaskRCNN_model(
                 "model_state_dict": model_to_save.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scheduler_state_dict": lr_scheduler.state_dict(),
+                "scaler_state_dict": (
+                    scaler.state_dict() if scaler is not None else None
+                ),
                 "best_iou": best_iou,
             },
             os.path.join(output_dir, "last_checkpoint.pth"),
@@ -4325,6 +4443,9 @@ def train_semantic_one_epoch(
     criterion: Any,
     print_freq: int = 10,
     verbose: bool = True,
+    use_amp: bool = False,
+    grad_accum_steps: int = 1,
+    scaler: Optional[Any] = None,
 ) -> float:
     """
     Train the semantic segmentation model for one epoch.
@@ -4338,31 +4459,53 @@ def train_semantic_one_epoch(
         criterion: Loss function.
         print_freq (int): How often to print progress.
         verbose (bool): Whether to print detailed progress.
+        use_amp (bool): Enable automatic mixed precision autocast. Defaults to False.
+        grad_accum_steps (int): Number of micro-batches to accumulate before
+            stepping the optimizer. Defaults to 1.
+        scaler (GradScaler, optional): Optional GradScaler for CUDA FP16 AMP.
 
     Returns:
         float: Average loss for the epoch.
     """
+    grad_accum_steps = _validate_grad_accum_steps(grad_accum_steps)
     model.train()
-    total_loss = 0
+    total_loss = 0.0
     num_batches = len(data_loader)
 
     start_time = time.time()
+    optimizer.zero_grad(set_to_none=True)
 
     for i, (images, targets) in enumerate(data_loader):
         # Move images and targets to device
         images = images.to(device)
         targets = targets.to(device)
 
+        # Compute exact accumulation window size for full and trailing micro-batches
+        window_start = (i // grad_accum_steps) * grad_accum_steps
+        accum_denom = min(grad_accum_steps, num_batches - window_start)
+
         # Forward pass
-        outputs = model(images)
-        loss = criterion(outputs, targets)
+        with _make_amp_context(device, use_amp):
+            outputs = model(images)
+            loss = criterion(outputs, targets)
 
         # Backward pass
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+        scaled_loss = loss / accum_denom
+        if scaler is not None:
+            scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
 
-        # Track loss
+        is_step = ((i + 1) % grad_accum_steps == 0) or ((i + 1) == num_batches)
+        if is_step:
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+        # Track unscaled loss
         total_loss += loss.item()
 
         # Print progress
@@ -4375,7 +4518,7 @@ def train_semantic_one_epoch(
             start_time = time.time()
 
     # Calculate average loss
-    avg_loss = total_loss / num_batches
+    avg_loss = total_loss / max(num_batches, 1)
     return avg_loss
 
 
@@ -4520,6 +4663,9 @@ def train_segmentation_model(
     channel_stds: Optional[Sequence[float]] = None,
     channel_mins: Optional[Sequence[float]] = None,
     channel_maxs: Optional[Sequence[float]] = None,
+    use_amp: bool = False,
+    grad_accum_steps: int = 1,
+    resume_from: Optional[str] = None,
     **kwargs: Any,
 ) -> Optional[Dict[str, Any]]:
     """
@@ -4661,6 +4807,18 @@ def train_segmentation_model(
             "Please install it with: pip install segmentation-models-pytorch"
         )
 
+    grad_accum_steps = _validate_grad_accum_steps(grad_accum_steps)
+
+    if resume_from is not None:
+        if checkpoint_path is not None and os.path.abspath(
+            checkpoint_path
+        ) != os.path.abspath(resume_from):
+            raise ValueError(
+                "Pass either resume_from or checkpoint_path, not two different paths."
+            )
+        checkpoint_path = resume_from
+        resume_training = True
+
     if monitor not in ("val_iou", "val_loss"):
         raise ValueError("monitor must be 'val_iou' or 'val_loss'.")
 
@@ -4677,7 +4835,7 @@ def train_segmentation_model(
             raise ValueError("num_epochs must be a positive integer in k-fold mode.")
         if train_indices is not None or val_indices is not None:
             raise ValueError("k_folds cannot be combined with explicit split indices.")
-        if resume_training:
+        if resume_training or resume_from is not None:
             raise ValueError(
                 "resume_training is not supported in k-fold mode; use only_fold to rerun a fold."
             )
@@ -5073,10 +5231,11 @@ def train_segmentation_model(
         weight_decay=weight_decay,
     )
 
-    # Set up learning rate scheduler
+    # Set up learning rate scheduler and optional AMP GradScaler
     lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=5
     )
+    scaler = _make_grad_scaler(device, use_amp)
 
     # Resume training state from checkpoint if requested
     if resume_training and checkpoint_path is not None:
@@ -5117,6 +5276,10 @@ def train_segmentation_model(
             # Load scheduler state if available
             if "scheduler_state_dict" in checkpoint:
                 lr_scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+
+            # Load AMP GradScaler state if available
+            if scaler is not None and checkpoint.get("scaler_state_dict") is not None:
+                scaler.load_state_dict(checkpoint["scaler_state_dict"])
 
             # Load training history if available
             if "train_losses" in checkpoint:
@@ -5163,6 +5326,9 @@ def train_segmentation_model(
             criterion,
             print_freq,
             verbose,
+            use_amp=use_amp,
+            grad_accum_steps=grad_accum_steps,
+            scaler=scaler,
         )
         train_losses.append(train_loss)
 
@@ -5237,31 +5403,36 @@ def train_segmentation_model(
                 logger.info("Best %s: %.4f (epoch %s)", monitor, best_score, best_epoch)
                 break
 
+        # Build resumable checkpoint payload
+        resume_payload = {
+            "epoch": epoch,
+            "model_state_dict": model_to_save.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": lr_scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
+            "best_iou": best_iou,
+            "best_val_loss": best_val_loss,
+            "monitor": monitor,
+            "val_iou_version": _VAL_IOU_VERSION,
+            "best_score": best_score,
+            "best_epoch": best_epoch,
+            "architecture": architecture,
+            "encoder_name": encoder_name,
+            "num_channels": num_channels,
+            "num_classes": num_classes,
+            "train_losses": train_losses,
+            "val_losses": val_losses,
+            "val_ious": val_ious,
+            "val_f1s": val_f1s,
+            "val_precisions": val_precisions,
+            "val_recalls": val_recalls,
+        }
+        torch.save(resume_payload, os.path.join(output_dir, "last_checkpoint.pth"))
+
         # Save checkpoint every 10 epochs (if not save_best_only)
         if not save_best_only and ((epoch + 1) % 10 == 0 or epoch == num_epochs - 1):
             torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state_dict": model_to_save.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": lr_scheduler.state_dict(),
-                    "best_iou": best_iou,
-                    "best_val_loss": best_val_loss,
-                    "monitor": monitor,
-                    "val_iou_version": _VAL_IOU_VERSION,
-                    "best_score": best_score,
-                    "best_epoch": best_epoch,
-                    "architecture": architecture,
-                    "encoder_name": encoder_name,
-                    "num_channels": num_channels,
-                    "num_classes": num_classes,
-                    "train_losses": train_losses,
-                    "val_losses": val_losses,
-                    "val_ious": val_ious,
-                    "val_f1s": val_f1s,
-                    "val_precisions": val_precisions,
-                    "val_recalls": val_recalls,
-                },
+                resume_payload,
                 os.path.join(output_dir, f"checkpoint_epoch_{epoch+1}.pth"),
             )
 

@@ -379,6 +379,7 @@ class SegmentationDataset(Dataset):
         mask_paths: List[str],
         transform: Optional[Callable] = None,
         num_channels: Optional[int] = None,
+        normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     ):
         """
         Initialize SegmentationDataset.
@@ -388,11 +389,17 @@ class SegmentationDataset(Dataset):
             mask_paths (List[str]): List of paths to mask files.
             transform (callable, optional): Transform to apply to images and masks.
             num_channels (int, optional): Number of channels to use. If None, uses all.
+            normalization_stats (dict or str, optional): Optional multi-band
+                normalization statistics dict or path to ``normalization.json``
+                produced by :func:`geoai.utils.compute_raster_normalization_stats`.
         """
+        from .utils.normalization import resolve_normalization_stats
+
         self.image_paths = image_paths
         self.mask_paths = mask_paths
         self.transform = transform
         self.num_channels = num_channels
+        self.normalization_stats = resolve_normalization_stats(normalization_stats)
 
         if len(image_paths) != len(mask_paths):
             raise ValueError("Number of images must match number of masks")
@@ -419,11 +426,18 @@ class SegmentationDataset(Dataset):
                     padded[: image.shape[0]] = image
                     image = padded
 
-            # Normalize to [0, 1]
-            if image.max() > 1.0:
-                image = image / 255.0
+            # Apply explicit multi-sensor normalization stats when provided,
+            # otherwise preserve legacy [0, 1] scaling.
+            if self.normalization_stats is not None:
+                from .utils.normalization import apply_normalization
 
-            image = image.astype(np.float32)
+                image = apply_normalization(
+                    image, self.normalization_stats, channel_first=True
+                )
+            else:
+                if image.max() > 1.0:
+                    image = image / 255.0
+                image = image.astype(np.float32)
 
         # Load mask
         with rasterio.open(self.mask_paths[idx]) as src:
@@ -469,6 +483,8 @@ def train_timm_segmentation(
     use_timm_model: bool = False,
     timm_model_name: Optional[str] = None,
     ignore_index: Optional[int] = -100,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> TimmSegmentationModel:
     """
@@ -522,6 +538,21 @@ def train_timm_segmentation(
     os.makedirs(output_dir, exist_ok=True)
     model_dir = os.path.join(output_dir, "models")
     os.makedirs(model_dir, exist_ok=True)
+
+    # Persist normalization sidecar if stats are provided
+    if normalization_stats is not None and save_normalization:
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            resolve_normalization_stats,
+            save_normalization_stats,
+        )
+
+        resolved_norm = resolve_normalization_stats(normalization_stats)
+        if resolved_norm is not None:
+            save_normalization_stats(
+                resolved_norm,
+                os.path.join(model_dir, NORMALIZATION_STATS_FILENAME),
+            )
 
     # Convert class weights to tensor if provided
     weight_tensor = None
@@ -671,6 +702,7 @@ def predict_segmentation(
     num_workers: int = 4,
     device: Optional[str] = None,
     return_probabilities: bool = False,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """
     Make predictions on images using a trained segmentation model.
@@ -692,7 +724,9 @@ def predict_segmentation(
 
     # Create dummy masks for dataset
     dummy_masks = image_paths  # Use image paths as placeholders
-    dataset = SegmentationDataset(image_paths, dummy_masks)
+    dataset = SegmentationDataset(
+        image_paths, dummy_masks, normalization_stats=normalization_stats
+    )
 
     loader = DataLoader(
         dataset,
@@ -764,6 +798,8 @@ def train_timm_segmentation_model(
     train_transforms: Optional[Callable] = None,
     val_transforms: Optional[Callable] = None,
     ignore_index: Optional[int] = -100,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> torch.nn.Module:
     """
@@ -899,6 +935,7 @@ def train_timm_segmentation_model(
         mask_paths=train_labels,
         num_channels=num_channels,
         transform=train_transforms,
+        normalization_stats=normalization_stats,
     )
 
     val_dataset = SegmentationDataset(
@@ -906,6 +943,7 @@ def train_timm_segmentation_model(
         mask_paths=val_labels,
         num_channels=num_channels,
         transform=val_transforms,
+        normalization_stats=normalization_stats,
     )
 
     if device is None:
@@ -944,6 +982,8 @@ def train_timm_segmentation_model(
         use_timm_model=use_timm_model,
         timm_model_name=timm_model_name,
         ignore_index=ignore_index,
+        normalization_stats=normalization_stats,
+        save_normalization=save_normalization,
         **kwargs,
     )
 

@@ -21,9 +21,12 @@ from __future__ import annotations
 import logging
 import os
 from enum import Enum
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +38,9 @@ __all__ = [
     "d4_forward",
     "d4_inverse",
     "d4_tta_forward",
+    "TiledRasterPredictor",
+    "stream_predict_geotiff",
+    "rank_uncertain_tiles",
 ]
 
 
@@ -916,3 +922,1186 @@ def predict_geotiff_superres(
         print(f"Output dimensions: {hr_width}x{hr_height}")
 
     return output_raster
+
+
+# ===========================================================================
+# Row-strip streaming out-of-core tiled inference engine
+# ===========================================================================
+
+
+def _amp_autocast_context(device: "torch.device", use_amp: bool):
+    """Return a safe torch.amp.autocast context for CUDA, MPS, or CPU bfloat16."""
+    import contextlib
+    import torch
+
+    if not use_amp:
+        return contextlib.nullcontext()
+
+    dev_type = torch.device(device).type
+    if dev_type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+    if dev_type == "cpu":
+        return torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16)
+    if dev_type == "mps":
+        try:
+            return torch.amp.autocast(device_type="mps", dtype=torch.float16)
+        except (RuntimeError, ValueError, TypeError):
+            return contextlib.nullcontext()
+    return contextlib.nullcontext()
+
+
+def _resolve_tta_views(tta: Union[bool, int]) -> int:
+    """Resolve ``tta`` parameter to number of dihedral views (1, 4, or 8)."""
+    if isinstance(tta, bool):
+        return 8 if tta else 1
+    if isinstance(tta, int) and tta in (0, 1, 4, 8):
+        return 1 if tta == 0 else tta
+    raise ValueError(f"tta must be False, True, 1, 4, or 8, got {tta!r}.")
+
+
+def _tta_forward_views(batch: "torch.Tensor", n_views: int) -> List["torch.Tensor"]:
+    """Generate 1, 4, or 8 dihedral TTA views of a (B, C, H, W) tensor."""
+    import torch
+
+    if n_views == 1:
+        return [batch]
+    if n_views == 4:
+        return [
+            batch,
+            torch.rot90(batch, k=1, dims=[-2, -1]),
+            torch.rot90(batch, k=2, dims=[-2, -1]),
+            torch.rot90(batch, k=3, dims=[-2, -1]),
+        ]
+    return d4_forward(batch)
+
+
+def _tta_inverse_views(
+    outputs: List["torch.Tensor"], n_views: int
+) -> List["torch.Tensor"]:
+    """Invert 1, 4, or 8 dihedral TTA views back to the original orientation."""
+    import torch
+
+    if n_views == 1:
+        return outputs
+    if n_views == 4:
+        return [
+            outputs[0],
+            torch.rot90(outputs[1], k=3, dims=[-2, -1]),
+            torch.rot90(outputs[2], k=2, dims=[-2, -1]),
+            torch.rot90(outputs[3], k=1, dims=[-2, -1]),
+        ]
+    return d4_inverse(outputs)
+
+
+def _numpy_softmax(logits: np.ndarray, axis: int = 0) -> np.ndarray:
+    """Numerically stable NumPy softmax along ``axis``."""
+    shifted = logits - np.max(logits, axis=axis, keepdims=True)
+    exp_vals = np.exp(shifted)
+    return exp_vals / np.sum(exp_vals, axis=axis, keepdims=True)
+
+
+def _numpy_sigmoid(logits: np.ndarray) -> np.ndarray:
+    """Numerically stable NumPy sigmoid."""
+    clipped = np.clip(logits, -88.0, 88.0)
+    return 1.0 / (1.0 + np.exp(-clipped))
+
+
+def _atomic_write_json(path: str, payload: Dict) -> None:
+    """Atomically write a JSON file via temp file and os.replace."""
+    import json
+
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_npz(path: str, **arrays: np.ndarray) -> None:
+    """Atomically write a NumPy ``.npz`` archive via temp file and os.replace."""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{abs_path}.tmp.{os.getpid()}.npz"
+    try:
+        np.savez(tmp_path, **arrays)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _compute_tile_ranges(
+    length: int, tile_size: int, stride: int
+) -> List[Tuple[int, int]]:
+    """Compute deduplicated ``(start, end)`` tile spans covering ``[0, length)``."""
+    ranges: List[Tuple[int, int]] = []
+    for pos in range(0, length, stride):
+        end = min(pos + tile_size, length)
+        start = max(0, end - tile_size)
+        pair = (start, end)
+        if not ranges or ranges[-1] != pair:
+            ranges.append(pair)
+    return ranges
+
+
+class TiledRasterPredictor:
+    """Out-of-core row-strip streaming tiled inference engine for GeoTIFFs.
+
+    Maintains a bounded rolling ring buffer of height ``tile_size`` rather than
+    allocating full-raster accumulators in RAM. As each row strip finishes and
+    rows are no longer overlapped by any subsequent strip, finalized rows are
+    written incrementally to tiled GeoTIFF blocks.
+
+    Supports smooth blending (linear, cosine/Hann, spline, or none), 4x/8x
+    dihedral test-time augmentation (averaged in probability space for
+    classification/segmentation), AMP autocast on CUDA/MPS/CPU, source nodata
+    masking and propagation, atomic strip-level checkpointing/resume, and
+    per-pixel uncertainty maps (Shannon entropy, binary entropy, or TTA
+    variance).
+
+    Args:
+        model: PyTorch model accepting ``(B, C, H, W)`` float tensors and
+            returning ``(B, num_classes, H, W)`` (or ``(B, H, W)``) tensors.
+        tile_size: Square tile size in pixels. Defaults to 256.
+        overlap: Overlap between adjacent tiles in pixels. Defaults to 64.
+        batch_size: Number of tiles per forward pass. Defaults to 4.
+        num_classes: Number of output channels/classes from ``model``.
+            Defaults to 1.
+        task: Task type controlling TTA probability averaging and uncertainty
+            computation. One of ``"auto"``, ``"multiclass"``, ``"binary"``,
+            ``"segmentation"``, or ``"regression"``. Defaults to ``"auto"``.
+        blend_mode: Blending strategy (``"none"``, ``"linear"``, ``"cosine"``,
+            or ``"spline"``). Defaults to ``"cosine"``.
+        blend_power: Exponent for spline blending. Defaults to 2.
+        tta: Test-time augmentation mode: ``False``/``1`` (disabled), ``4``
+            (4x rotations), or ``True``/``8`` (8x D4 dihedral). Defaults to
+            False.
+        use_amp: Enable ``torch.amp.autocast`` safely gated by device type
+            (float16 on CUDA/MPS, bfloat16 on CPU). Defaults to False.
+        from_logits: Whether model outputs are raw logits (True) or already
+            probabilities (False) when computing probabilities and entropy.
+            Defaults to True.
+        preprocess_fn: Optional callable ``(C, H, W) -> (C, H, W)`` applied to
+            each tile before inference.
+        postprocess_fn: Optional callable applied to each finalized row strip
+            of shape ``(num_classes, strip_h, width)`` before writing.
+        device: PyTorch device string or ``torch.device``. Auto-detected if
+            None.
+        compress: GeoTIFF compression codec. Defaults to ``"lzw"``.
+        block_size: Internal GeoTIFF tile block size (multiple of 16).
+            Defaults to 256.
+        verbose: Whether to display progress bars and log summary messages.
+            Defaults to True.
+    """
+
+    def __init__(
+        self,
+        model: "torch.nn.Module",
+        tile_size: int = 256,
+        overlap: int = 64,
+        batch_size: int = 4,
+        num_classes: int = 1,
+        task: str = "auto",
+        blend_mode: Union[str, BlendMode] = "cosine",
+        blend_power: int = 2,
+        tta: Union[bool, int] = False,
+        use_amp: bool = False,
+        from_logits: bool = True,
+        preprocess_fn: Optional[Callable[..., np.ndarray]] = None,
+        postprocess_fn: Optional[Callable[..., np.ndarray]] = None,
+        device: Optional[Union[str, "torch.device"]] = None,
+        compress: str = "lzw",
+        block_size: int = 256,
+        verbose: bool = True,
+    ) -> None:
+        if tile_size <= 0:
+            raise ValueError(f"tile_size must be > 0, got {tile_size}")
+        if overlap < 0 or overlap >= tile_size:
+            raise ValueError(
+                f"overlap must be >= 0 and < tile_size ({tile_size}), got {overlap}"
+            )
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        if num_classes <= 0:
+            raise ValueError(f"num_classes must be > 0, got {num_classes}")
+
+        task_norm = str(task).lower()
+        if task_norm not in (
+            "auto",
+            "multiclass",
+            "binary",
+            "segmentation",
+            "regression",
+        ):
+            raise ValueError(
+                f"Unsupported task: {task!r}. Use 'auto', 'multiclass', "
+                "'binary', 'segmentation', or 'regression'."
+            )
+
+        # Validate blend settings upfront
+        create_weight_mask(tile_size, overlap, mode=blend_mode, power=blend_power)
+        tta_views = _resolve_tta_views(tta)
+
+        self.model = model
+        self.tile_size = int(tile_size)
+        self.overlap = int(overlap)
+        self.stride = self.tile_size - self.overlap
+        self.batch_size = int(batch_size)
+        self.num_classes = int(num_classes)
+        self.task = task_norm
+        self.blend_mode = BlendMode(blend_mode)
+        self.blend_power = int(blend_power)
+        self.tta_views = tta_views
+        self.use_amp = bool(use_amp)
+        self.from_logits = bool(from_logits)
+        self.preprocess_fn = preprocess_fn
+        self.postprocess_fn = postprocess_fn
+        self.device = device
+        self.compress = compress
+        self.block_size = max(16, (int(block_size) // 16) * 16)
+        self.verbose = bool(verbose)
+
+    def _resolved_task(self) -> str:
+        """Resolve ``'auto'`` and ``'segmentation'`` to concrete task modes."""
+        if self.task == "auto":
+            return "multiclass" if self.num_classes > 1 else "regression"
+        if self.task == "segmentation":
+            return "multiclass" if self.num_classes > 1 else "binary"
+        return self.task
+
+    def _forward_batch(
+        self,
+        batch_tensor: "torch.Tensor",
+        device: "torch.device",
+        resolved_task: str,
+        need_tta_variance: bool,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Run a single batch with optional AMP and 4x/8x TTA.
+
+        Returns:
+            Tuple ``(preds_np, var_np)`` where ``preds_np`` has shape
+            ``(B, C, H, W)`` and ``var_np`` has shape ``(B, H, W)`` (or None).
+        """
+        import torch
+
+        use_prob_tta = (
+            self.tta_views > 1
+            and self.from_logits
+            and resolved_task in ("multiclass", "binary")
+        )
+
+        with torch.no_grad():
+            with _amp_autocast_context(device, self.use_amp):
+                if self.tta_views == 1:
+                    out = self.model(batch_tensor)
+                    if out.ndim == 3:
+                        out = out.unsqueeze(1)
+                    preds_np = out.detach().float().cpu().numpy()
+                    return preds_np, None
+
+                aug_views = _tta_forward_views(batch_tensor, self.tta_views)
+                raw_outputs = []
+                for view in aug_views:
+                    view_out = self.model(view)
+                    if view_out.ndim == 3:
+                        view_out = view_out.unsqueeze(1)
+                    view_out = view_out.float()
+                    if use_prob_tta:
+                        if resolved_task == "multiclass":
+                            view_out = torch.softmax(view_out, dim=1)
+                        elif resolved_task == "binary":
+                            view_out = torch.sigmoid(view_out)
+                    raw_outputs.append(view_out)
+
+                restored = _tta_inverse_views(raw_outputs, self.tta_views)
+                stacked = torch.stack(restored, dim=0)  # (K, B, C, H, W)
+                mean_pred = stacked.mean(dim=0)
+                var_np: Optional[np.ndarray] = None
+                if need_tta_variance:
+                    var_tensor = stacked.var(dim=0, unbiased=False)  # (B, C, H, W)
+                    var_np = var_tensor.mean(dim=1).detach().cpu().numpy()
+                preds_np = mean_pred.detach().cpu().numpy()
+                return preds_np, var_np
+
+    def _compute_strip_uncertainty(
+        self,
+        strip_pred: np.ndarray,
+        valid_mask_2d: np.ndarray,
+        resolved_task: str,
+        tta_prob_applied: bool,
+        unc_var_slice: Optional[np.ndarray],
+        weight_slice_2d: np.ndarray,
+        uncertainty_nodata: float,
+    ) -> np.ndarray:
+        """Compute per-pixel uncertainty map for one finalized row strip."""
+        if resolved_task == "multiclass":
+            if tta_prob_applied or not self.from_logits:
+                probs = np.clip(strip_pred, 0.0, 1.0)
+                prob_sum = np.sum(probs, axis=0, keepdims=True)
+                probs = np.where(
+                    prob_sum > 0,
+                    probs / np.where(prob_sum > 0, prob_sum, 1.0),
+                    1.0 / strip_pred.shape[0],
+                )
+            else:
+                probs = _numpy_softmax(strip_pred, axis=0)
+            p_safe = np.clip(probs, 1e-12, 1.0)
+            unc = -np.sum(p_safe * np.log(p_safe), axis=0)
+            unc = np.maximum(unc, 0.0)
+        elif resolved_task == "binary":
+            if tta_prob_applied or not self.from_logits:
+                p = np.clip(strip_pred[0], 1e-12, 1.0 - 1e-12)
+            else:
+                p = np.clip(_numpy_sigmoid(strip_pred[0]), 1e-12, 1.0 - 1e-12)
+            unc = -(p * np.log(p) + (1.0 - p) * np.log(1.0 - p))
+            unc = np.maximum(unc, 0.0)
+        else:
+            if unc_var_slice is not None:
+                unc = np.where(
+                    weight_slice_2d > 0,
+                    unc_var_slice / np.where(weight_slice_2d > 0, weight_slice_2d, 1.0),
+                    0.0,
+                )
+            else:
+                unc = np.zeros(valid_mask_2d.shape, dtype=np.float32)
+
+        return np.where(valid_mask_2d, unc, uncertainty_nodata).astype(np.float32)
+
+    def predict(
+        self,
+        input_raster: str,
+        output_raster: str,
+        input_bands: Optional[List[int]] = None,
+        output_dtype: str = "float32",
+        output_nodata: float = -9999.0,
+        uncertainty_path: Optional[str] = None,
+        uncertainty_nodata: float = -9999.0,
+        checkpoint_path: Optional[str] = None,
+        resume: bool = False,
+        nodata: Optional[float] = None,
+    ) -> str:
+        """Run memory-bounded row-strip streaming inference on ``input_raster``.
+
+        Args:
+            input_raster: Path to the input GeoTIFF file.
+            output_raster: Path to write the tiled output GeoTIFF.
+            input_bands: Optional 1-based band indices to read. Defaults to all
+                bands.
+            output_dtype: NumPy dtype string for ``output_raster``. Defaults to
+                ``"float32"``.
+            output_nodata: NoData value for ``output_raster``. Defaults to
+                ``-9999.0``.
+            uncertainty_path: Optional path to write a single-band float32
+                per-pixel uncertainty GeoTIFF (Shannon entropy for multi-class,
+                binary entropy for binary segmentation, or TTA variance for
+                regression).
+            uncertainty_nodata: NoData value for ``uncertainty_path``. Defaults
+                to ``-9999.0``.
+            checkpoint_path: Optional path to a JSON checkpoint file storing
+                completed row-strip indices atomically so interrupted runs can
+                resume cleanly.
+            resume: If True and ``checkpoint_path`` exists, resume from the
+                next uncompleted row strip. Defaults to False.
+            nodata: Optional explicit input nodata value overriding
+                ``src.nodata``.
+
+        Returns:
+            Path to the written ``output_raster``.
+        """
+        import json
+        import rasterio
+        import torch
+        from rasterio.windows import Window
+
+        from geoai.utils import get_device
+        from .progress import tqdm
+
+        if not os.path.exists(input_raster):
+            raise FileNotFoundError(f"Input raster not found: {input_raster}")
+
+        out_dt = np.dtype(output_dtype)
+        if np.issubdtype(out_dt, np.integer):
+            info = np.iinfo(out_dt)
+            if not (info.min <= output_nodata <= info.max):
+                raise ValueError(
+                    f"output_nodata={output_nodata} is outside the valid range "
+                    f"[{info.min}, {info.max}] for output_dtype='{output_dtype}'."
+                )
+
+        if self.device is None:
+            device = get_device()
+        else:
+            device = torch.device(self.device)
+
+        preprocess = (
+            self.preprocess_fn
+            if self.preprocess_fn is not None
+            else _default_preprocess
+        )
+        resolved_task = self._resolved_task()
+        tta_prob_applied = (
+            self.tta_views > 1
+            and self.from_logits
+            and resolved_task in ("multiclass", "binary")
+        )
+        need_tta_variance = (
+            uncertainty_path is not None
+            and resolved_task == "regression"
+            and self.tta_views > 1
+        )
+        if (
+            uncertainty_path is not None
+            and resolved_task == "regression"
+            and self.tta_views == 1
+        ):
+            logger.warning(
+                "Regression uncertainty requested with tta disabled; "
+                "enable tta=4 or tta=8 for non-zero TTA variance maps."
+            )
+
+        self.model.to(device)
+        self.model.eval()
+
+        weight_masks: Dict[Tuple[bool, bool, bool, bool], np.ndarray] = {}
+        carry_path = f"{checkpoint_path}.carry.npz" if checkpoint_path else None
+
+        with rasterio.open(input_raster) as src:
+            height = src.height
+            width = src.width
+            src_profile = src.profile.copy()
+            src_nodata = nodata if nodata is not None else src.nodata
+
+            if input_bands is None:
+                input_bands = list(range(1, src.count + 1))
+
+            row_ranges = _compute_tile_ranges(height, self.tile_size, self.stride)
+            col_ranges = _compute_tile_ranges(width, self.tile_size, self.stride)
+            num_strips = len(row_ranges)
+
+            # Ring buffer height is bounded strictly by tile_size (<= height)
+            buf_h = min(self.tile_size, height)
+            output_sum = np.zeros((self.num_classes, buf_h, width), dtype=np.float32)
+            weight_sum = np.zeros((1, buf_h, width), dtype=np.float32)
+            nodata_buf = np.zeros((buf_h, width), dtype=bool)
+            unc_var_sum = (
+                np.zeros((buf_h, width), dtype=np.float32)
+                if need_tta_variance
+                else None
+            )
+
+            # Resolve checkpoint resume state
+            completed_strips: List[int] = []
+            start_strip = 0
+            resuming_files = False
+
+            if resume and checkpoint_path and os.path.isfile(checkpoint_path):
+                with open(checkpoint_path, "r", encoding="utf-8") as fh:
+                    ckpt = json.load(fh)
+                if (
+                    ckpt.get("height") == height
+                    and ckpt.get("width") == width
+                    and ckpt.get("tile_size") == self.tile_size
+                    and ckpt.get("overlap") == self.overlap
+                    and ckpt.get("num_strips") == num_strips
+                    and os.path.isfile(output_raster)
+                    and (uncertainty_path is None or os.path.isfile(uncertainty_path))
+                ):
+                    completed_strips = sorted(
+                        set(int(s) for s in ckpt.get("completed_strips", []))
+                    )
+                    if completed_strips:
+                        # Contiguous prefix completed from 0
+                        next_idx = 0
+                        while next_idx in completed_strips:
+                            next_idx += 1
+                        start_strip = next_idx
+                        if start_strip >= num_strips:
+                            if self.verbose:
+                                logger.info(
+                                    "All %d strips already completed per checkpoint %s.",
+                                    num_strips,
+                                    checkpoint_path,
+                                )
+                            return output_raster
+                        resuming_files = True
+
+            out_dir = os.path.dirname(os.path.abspath(output_raster))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            if uncertainty_path:
+                unc_dir = os.path.dirname(os.path.abspath(uncertainty_path))
+                if unc_dir:
+                    os.makedirs(unc_dir, exist_ok=True)
+
+            dst = None
+            unc_dst = None
+            validated_shape = False
+
+            def _open_outputs(out_count: int) -> None:
+                nonlocal dst, unc_dst
+                if dst is not None:
+                    return
+                if resuming_files:
+                    dst = rasterio.open(output_raster, "r+")
+                    if uncertainty_path:
+                        unc_dst = rasterio.open(uncertainty_path, "r+")
+                    return
+
+                out_profile = src_profile.copy()
+                for key in ("photometric", "blockxsize", "blockysize", "interleave"):
+                    out_profile.pop(key, None)
+                out_profile.update(
+                    driver="GTiff",
+                    count=out_count,
+                    dtype=output_dtype,
+                    nodata=output_nodata,
+                    compress=self.compress,
+                    tiled=True,
+                    blockxsize=self.block_size,
+                    blockysize=self.block_size,
+                )
+                dst = rasterio.open(output_raster, "w", **out_profile)
+
+                if uncertainty_path:
+                    unc_profile = src_profile.copy()
+                    for key in (
+                        "photometric",
+                        "blockxsize",
+                        "blockysize",
+                        "interleave",
+                    ):
+                        unc_profile.pop(key, None)
+                    unc_profile.update(
+                        driver="GTiff",
+                        count=1,
+                        dtype="float32",
+                        nodata=uncertainty_nodata,
+                        compress=self.compress,
+                        tiled=True,
+                        blockxsize=self.block_size,
+                        blockysize=self.block_size,
+                    )
+                    unc_dst = rasterio.open(uncertainty_path, "w", **unc_profile)
+
+            def _run_strip_into_buffer(
+                strip_idx: int,
+                target_buf_row0: int,
+            ) -> None:
+                """Run all tiles in ``strip_idx`` and accumulate rows >= target_buf_row0."""
+                nonlocal validated_shape
+                r_start, r_end = row_ranges[strip_idx]
+                strip_tiles = [
+                    (r_start, c_start, r_end, c_end) for c_start, c_end in col_ranges
+                ]
+
+                for b_start in range(0, len(strip_tiles), self.batch_size):
+                    b_tiles = strip_tiles[b_start : b_start + self.batch_size]
+                    batch_images = []
+                    batch_meta: List[
+                        Tuple[int, int, int, int, int, int, np.ndarray]
+                    ] = []
+
+                    for row_start, col_start, row_end, col_end in b_tiles:
+                        actual_h = row_end - row_start
+                        actual_w = col_end - col_start
+                        win = Window(col_start, row_start, actual_w, actual_h)
+                        raw_tile = src.read(input_bands, window=win)
+
+                        if np.issubdtype(raw_tile.dtype, np.floating):
+                            tile_nd = ~np.isfinite(raw_tile).all(axis=0)
+                        else:
+                            tile_nd = np.zeros((actual_h, actual_w), dtype=bool)
+                        if src_nodata is not None:
+                            if not (
+                                isinstance(src_nodata, float) and np.isnan(src_nodata)
+                            ):
+                                tile_nd |= (raw_tile == src_nodata).any(axis=0)
+
+                        # Record nodata for pixels that fall inside current ring window
+                        clip_r0 = max(row_start, target_buf_row0)
+                        if clip_r0 < row_end:
+                            src_r_off = clip_r0 - row_start
+                            dst_r_off = clip_r0 - target_buf_row0
+                            h_write = row_end - clip_r0
+                            nodata_buf[
+                                dst_r_off : dst_r_off + h_write, col_start:col_end
+                            ] |= tile_nd[src_r_off : src_r_off + h_write, :]
+
+                        # Skip forward pass for tiles that are 100% nodata
+                        if bool(np.all(tile_nd)):
+                            continue
+
+                        tile_f32 = raw_tile.astype(np.float32, copy=True)
+                        if bool(np.any(tile_nd)):
+                            tile_f32[:, tile_nd] = 0.0
+                        tile_f32 = np.nan_to_num(
+                            tile_f32, nan=0.0, posinf=0.0, neginf=0.0
+                        )
+
+                        if actual_h != self.tile_size or actual_w != self.tile_size:
+                            padded = np.zeros(
+                                (len(input_bands), self.tile_size, self.tile_size),
+                                dtype=np.float32,
+                            )
+                            padded[:, :actual_h, :actual_w] = tile_f32
+                            tile_f32 = padded
+
+                        tile_proc = preprocess(tile_f32)
+                        batch_images.append(tile_proc)
+                        batch_meta.append(
+                            (
+                                row_start,
+                                col_start,
+                                row_end,
+                                col_end,
+                                actual_h,
+                                actual_w,
+                                tile_nd,
+                            )
+                        )
+
+                    if not batch_images:
+                        continue
+
+                    batch_tensor = torch.from_numpy(np.stack(batch_images)).to(device)
+                    preds_np, var_np = self._forward_batch(
+                        batch_tensor, device, resolved_task, need_tta_variance
+                    )
+
+                    if not validated_shape:
+                        if preds_np.shape[1] != self.num_classes:
+                            raise ValueError(
+                                f"Model output has {preds_np.shape[1]} channels but "
+                                f"num_classes={self.num_classes}. Set num_classes to "
+                                "match the model output."
+                            )
+                        validated_shape = True
+
+                    for i, (
+                        row_start,
+                        col_start,
+                        row_end,
+                        col_end,
+                        actual_h,
+                        actual_w,
+                        _tile_nd,
+                    ) in enumerate(batch_meta):
+                        sides = (
+                            row_start > 0,
+                            row_end < height,
+                            col_start > 0,
+                            col_end < width,
+                        )
+                        if sides not in weight_masks:
+                            weight_masks[sides] = _tile_weight_mask(
+                                self.tile_size,
+                                self.overlap,
+                                self.blend_mode,
+                                self.blend_power,
+                                *sides,
+                            )
+
+                        clip_r0 = max(row_start, target_buf_row0)
+                        if clip_r0 >= row_end:
+                            continue
+                        src_r_off = clip_r0 - row_start
+                        dst_r_off = clip_r0 - target_buf_row0
+                        h_write = row_end - clip_r0
+
+                        pred_crop = preds_np[
+                            i, :, src_r_off : src_r_off + h_write, :actual_w
+                        ]
+                        w_crop = weight_masks[sides][
+                            src_r_off : src_r_off + h_write, :actual_w
+                        ]
+
+                        output_sum[
+                            :, dst_r_off : dst_r_off + h_write, col_start:col_end
+                        ] += (pred_crop * w_crop[np.newaxis, :, :])
+                        weight_sum[
+                            :, dst_r_off : dst_r_off + h_write, col_start:col_end
+                        ] += w_crop[np.newaxis, :, :]
+                        if unc_var_sum is not None and var_np is not None:
+                            var_crop = var_np[
+                                i, src_r_off : src_r_off + h_write, :actual_w
+                            ]
+                            unc_var_sum[
+                                dst_r_off : dst_r_off + h_write, col_start:col_end
+                            ] += (var_crop * w_crop)
+
+            # Restore carry-over ring buffer on resume
+            buf_row0 = (
+                row_ranges[start_strip][0] if start_strip < num_strips else height
+            )
+            if resuming_files and start_strip > 0:
+                restored_carry = False
+                if carry_path and os.path.isfile(carry_path):
+                    with np.load(carry_path) as carry:
+                        if int(carry["buf_row0"]) == buf_row0:
+                            kh = int(carry["keep_h"])
+                            if kh > 0:
+                                output_sum[:, :kh, :] = carry["output_sum"]
+                                weight_sum[:, :kh, :] = carry["weight_sum"]
+                                nodata_buf[:kh, :] = carry["nodata_buf"]
+                                if (
+                                    unc_var_sum is not None
+                                    and "unc_var_sum" in carry.files
+                                ):
+                                    unc_var_sum[:kh, :] = carry["unc_var_sum"]
+                            restored_carry = True
+                if not restored_carry and self.overlap > 0:
+                    for prev_idx in range(start_strip):
+                        if row_ranges[prev_idx][1] > buf_row0:
+                            _run_strip_into_buffer(prev_idx, buf_row0)
+
+            try:
+                strip_iter = range(start_strip, num_strips)
+                if self.verbose:
+                    strip_iter = tqdm(
+                        strip_iter,
+                        desc="Streaming row strips",
+                        total=num_strips - start_strip,
+                    )
+
+                for strip_idx in strip_iter:
+                    row_start, row_end = row_ranges[strip_idx]
+                    _run_strip_into_buffer(strip_idx, buf_row0)
+
+                    next_row_start = (
+                        row_ranges[strip_idx + 1][0]
+                        if strip_idx + 1 < num_strips
+                        else height
+                    )
+                    flush_h = next_row_start - buf_row0
+
+                    if flush_h > 0:
+                        w_slice = weight_sum[:, :flush_h, :]
+                        nd_slice = nodata_buf[:flush_h, :]
+                        valid_3d = (w_slice > 0) & (~nd_slice[np.newaxis, :, :])
+                        strip_pred = np.where(
+                            valid_3d,
+                            output_sum[:, :flush_h, :]
+                            / np.where(w_slice > 0, w_slice, 1.0),
+                            output_nodata,
+                        ).astype(np.float32)
+
+                        strip_unc = None
+                        if uncertainty_path is not None:
+                            strip_unc = self._compute_strip_uncertainty(
+                                strip_pred=strip_pred,
+                                valid_mask_2d=valid_3d[0],
+                                resolved_task=resolved_task,
+                                tta_prob_applied=tta_prob_applied,
+                                unc_var_slice=(
+                                    unc_var_sum[:flush_h, :]
+                                    if unc_var_sum is not None
+                                    else None
+                                ),
+                                weight_slice_2d=w_slice[0],
+                                uncertainty_nodata=uncertainty_nodata,
+                            )
+
+                        strip_to_write = strip_pred
+                        if self.postprocess_fn is not None:
+                            strip_to_write = self.postprocess_fn(strip_pred)
+                            if strip_to_write.ndim == 2:
+                                strip_to_write = np.where(
+                                    valid_3d[0], strip_to_write, output_nodata
+                                )
+                            elif strip_to_write.ndim == 3:
+                                strip_to_write = np.where(
+                                    valid_3d, strip_to_write, output_nodata
+                                )
+
+                        out_count = (
+                            strip_to_write.shape[0] if strip_to_write.ndim == 3 else 1
+                        )
+                        _open_outputs(out_count)
+
+                        write_win = Window(0, buf_row0, width, flush_h)
+                        if strip_to_write.ndim == 3:
+                            dst.write(
+                                strip_to_write.astype(output_dtype, copy=False),
+                                window=write_win,
+                            )
+                        else:
+                            dst.write(
+                                strip_to_write.astype(output_dtype, copy=False),
+                                1,
+                                window=write_win,
+                            )
+
+                        if unc_dst is not None and strip_unc is not None:
+                            unc_dst.write(strip_unc, 1, window=write_win)
+
+                    # Shift remaining overlap rows to top of ring buffer
+                    keep_h = max(0, row_end - next_row_start)
+                    if keep_h > 0:
+                        output_sum[:, :keep_h, :] = output_sum[
+                            :, flush_h : flush_h + keep_h, :
+                        ]
+                        weight_sum[:, :keep_h, :] = weight_sum[
+                            :, flush_h : flush_h + keep_h, :
+                        ]
+                        nodata_buf[:keep_h, :] = nodata_buf[
+                            flush_h : flush_h + keep_h, :
+                        ]
+                        if unc_var_sum is not None:
+                            unc_var_sum[:keep_h, :] = unc_var_sum[
+                                flush_h : flush_h + keep_h, :
+                            ]
+                    output_sum[:, keep_h:, :] = 0.0
+                    weight_sum[:, keep_h:, :] = 0.0
+                    nodata_buf[keep_h:, :] = False
+                    if unc_var_sum is not None:
+                        unc_var_sum[keep_h:, :] = 0.0
+                    buf_row0 = next_row_start
+
+                    completed_strips.append(strip_idx)
+                    if checkpoint_path:
+                        # Close/reopen or flush GDAL handles before updating checkpoint
+                        if dst is not None:
+                            dst.close()
+                            dst = rasterio.open(output_raster, "r+")
+                        if unc_dst is not None and uncertainty_path:
+                            unc_dst.close()
+                            unc_dst = rasterio.open(uncertainty_path, "r+")
+                        if carry_path and keep_h > 0:
+                            carry_arrays = {
+                                "buf_row0": np.array(buf_row0, dtype=np.int64),
+                                "keep_h": np.array(keep_h, dtype=np.int64),
+                                "output_sum": output_sum[:, :keep_h, :],
+                                "weight_sum": weight_sum[:, :keep_h, :],
+                                "nodata_buf": nodata_buf[:keep_h, :],
+                            }
+                            if unc_var_sum is not None:
+                                carry_arrays["unc_var_sum"] = unc_var_sum[:keep_h, :]
+                            _atomic_write_npz(carry_path, **carry_arrays)
+                        _atomic_write_json(
+                            checkpoint_path,
+                            {
+                                "input_raster": os.path.abspath(input_raster),
+                                "output_raster": os.path.abspath(output_raster),
+                                "height": height,
+                                "width": width,
+                                "tile_size": self.tile_size,
+                                "overlap": self.overlap,
+                                "num_classes": self.num_classes,
+                                "num_strips": num_strips,
+                                "buf_row0": buf_row0,
+                                "completed_strips": sorted(set(completed_strips)),
+                            },
+                        )
+
+                if carry_path and os.path.isfile(carry_path):
+                    try:
+                        os.remove(carry_path)
+                    except OSError:
+                        pass
+            finally:
+                if dst is not None:
+                    dst.close()
+                if unc_dst is not None:
+                    unc_dst.close()
+
+        if self.verbose:
+            logger.info("Streaming inference output saved to: %s", output_raster)
+            if uncertainty_path:
+                logger.info("Uncertainty raster saved to: %s", uncertainty_path)
+
+        return output_raster
+
+
+def stream_predict_geotiff(
+    model: "torch.nn.Module",
+    input_raster: str,
+    output_raster: str,
+    tile_size: int = 256,
+    overlap: int = 64,
+    batch_size: int = 4,
+    input_bands: Optional[List[int]] = None,
+    num_classes: int = 1,
+    task: str = "auto",
+    output_dtype: str = "float32",
+    output_nodata: float = -9999.0,
+    blend_mode: Union[str, BlendMode] = "cosine",
+    blend_power: int = 2,
+    tta: Union[bool, int] = False,
+    use_amp: bool = False,
+    from_logits: bool = True,
+    preprocess_fn: Optional[Callable[..., np.ndarray]] = None,
+    postprocess_fn: Optional[Callable[..., np.ndarray]] = None,
+    uncertainty_path: Optional[str] = None,
+    uncertainty_nodata: float = -9999.0,
+    checkpoint_path: Optional[str] = None,
+    resume: bool = False,
+    nodata: Optional[float] = None,
+    device: Optional[Union[str, "torch.device"]] = None,
+    compress: str = "lzw",
+    block_size: int = 256,
+    verbose: bool = True,
+) -> str:
+    """Convenience wrapper around :class:`TiledRasterPredictor` for streaming inference.
+
+    Runs memory-bounded row-strip tiled inference on ``input_raster`` and writes
+    tiled GeoTIFF output incrementally to ``output_raster``.
+
+    Args:
+        model: PyTorch model accepting ``(B, C, H, W)`` float tensors.
+        input_raster: Path to the input GeoTIFF file.
+        output_raster: Path to save the output GeoTIFF.
+        tile_size: Square tile size in pixels. Defaults to 256.
+        overlap: Overlap between adjacent tiles in pixels. Defaults to 64.
+        batch_size: Number of tiles per forward pass. Defaults to 4.
+        input_bands: Optional 1-based band indices to read.
+        num_classes: Number of output channels/classes. Defaults to 1.
+        task: Task type (``"auto"``, ``"multiclass"``, ``"binary"``,
+            ``"segmentation"``, or ``"regression"``). Defaults to ``"auto"``.
+        output_dtype: Output GeoTIFF dtype string. Defaults to ``"float32"``.
+        output_nodata: Output NoData value. Defaults to ``-9999.0``.
+        blend_mode: Blending strategy (``"none"``, ``"linear"``, ``"cosine"``,
+            or ``"spline"``). Defaults to ``"cosine"``.
+        blend_power: Exponent for spline blending. Defaults to 2.
+        tta: Test-time augmentation (``False``, ``True``/``8``, or ``4``).
+        use_amp: Enable ``torch.amp.autocast`` safely gated by device type.
+        from_logits: Treat model outputs as logits when computing probabilities
+            and entropy. Defaults to True.
+        preprocess_fn: Optional per-tile preprocessing callable.
+        postprocess_fn: Optional per-strip postprocessing callable.
+        uncertainty_path: Optional path to save per-pixel uncertainty GeoTIFF.
+        uncertainty_nodata: NoData value for ``uncertainty_path``.
+        checkpoint_path: Optional JSON checkpoint file path for strip recovery.
+        resume: Resume from ``checkpoint_path`` if True.
+        nodata: Optional explicit input nodata value overriding ``src.nodata``.
+        device: PyTorch device string or ``torch.device``.
+        compress: Output GeoTIFF compression. Defaults to ``"lzw"``.
+        block_size: Internal GeoTIFF tile block size. Defaults to 256.
+        verbose: Print progress information. Defaults to True.
+
+    Returns:
+        Path to the saved ``output_raster``.
+    """
+    predictor = TiledRasterPredictor(
+        model=model,
+        tile_size=tile_size,
+        overlap=overlap,
+        batch_size=batch_size,
+        num_classes=num_classes,
+        task=task,
+        blend_mode=blend_mode,
+        blend_power=blend_power,
+        tta=tta,
+        use_amp=use_amp,
+        from_logits=from_logits,
+        preprocess_fn=preprocess_fn,
+        postprocess_fn=postprocess_fn,
+        device=device,
+        compress=compress,
+        block_size=block_size,
+        verbose=verbose,
+    )
+    return predictor.predict(
+        input_raster=input_raster,
+        output_raster=output_raster,
+        input_bands=input_bands,
+        output_dtype=output_dtype,
+        output_nodata=output_nodata,
+        uncertainty_path=uncertainty_path,
+        uncertainty_nodata=uncertainty_nodata,
+        checkpoint_path=checkpoint_path,
+        resume=resume,
+        nodata=nodata,
+    )
+
+
+def rank_uncertain_tiles(
+    uncertainty_path: str,
+    tile_size: int = 256,
+    stride: Optional[int] = None,
+    top_k: int = 20,
+    nodata: Optional[float] = None,
+    metric: str = "mean",
+    min_valid_fraction: float = 0.0,
+    output_path: Optional[str] = None,
+    as_geodataframe: bool = False,
+):
+    """Rank raster tiles by aggregated uncertainty for active learning.
+
+    Reads ``uncertainty_path`` via rasterio windows, aggregates valid pixel
+    uncertainty per tile using ``metric``, and returns the highest-uncertainty
+    tiles sorted in descending order.
+
+    Args:
+        uncertainty_path: Path to a single-band uncertainty GeoTIFF.
+        tile_size: Square tile size in pixels. Defaults to 256.
+        stride: Step between adjacent tiles in pixels. Defaults to
+            ``tile_size`` (non-overlapping).
+        top_k: Maximum number of top-ranked tiles to return. Set to None to
+            return all valid tiles. Defaults to 20.
+        nodata: Optional nodata value overriding ``src.nodata``.
+        metric: Aggregation statistic per tile. One of ``"mean"``, ``"max"``,
+            ``"median"``, ``"p90"``, ``"p95"``, or ``"sum"``. Defaults to
+            ``"mean"``.
+        min_valid_fraction: Minimum fraction of valid (non-nodata, finite)
+            pixels required to include a tile. Defaults to 0.0.
+        output_path: Optional path to export ranked tiles as a vector file
+            (for example GeoJSON or GeoPackage).
+        as_geodataframe: If True, return a ``geopandas.GeoDataFrame`` instead
+            of a list of dictionaries. Defaults to False.
+
+    Returns:
+        List of ranked tile dicts (each containing ``rank``, ``window``,
+        ``bounds``, ``score``, ``valid_fraction``, and ``crs``), or a
+        ``geopandas.GeoDataFrame`` when ``as_geodataframe=True``.
+
+    Raises:
+        FileNotFoundError: If ``uncertainty_path`` does not exist.
+        ValueError: If ``tile_size``, ``stride``, or ``metric`` is invalid.
+    """
+    import rasterio
+    from rasterio.windows import Window
+
+    if not os.path.exists(uncertainty_path):
+        raise FileNotFoundError(f"Uncertainty raster not found: {uncertainty_path}")
+    if tile_size <= 0:
+        raise ValueError(f"tile_size must be > 0, got {tile_size}")
+    if stride is None:
+        stride = tile_size
+    if stride <= 0:
+        raise ValueError(f"stride must be > 0, got {stride}")
+
+    metric_norm = str(metric).lower()
+    if metric_norm not in ("mean", "max", "median", "p90", "p95", "sum"):
+        raise ValueError(
+            f"Unsupported metric: {metric!r}. Use 'mean', 'max', 'median', "
+            "'p90', 'p95', or 'sum'."
+        )
+
+    records: List[Dict] = []
+
+    with rasterio.open(uncertainty_path) as src:
+        eff_nodata = nodata if nodata is not None else src.nodata
+        crs = src.crs
+        transform = src.transform
+        height = src.height
+        width = src.width
+
+        for row in range(0, height, stride):
+            win_h = min(tile_size, height - row)
+            for col in range(0, width, stride):
+                win_w = min(tile_size, width - col)
+                win = Window(col, row, win_w, win_h)
+                arr = src.read(1, window=win).astype(np.float64, copy=False)
+
+                valid = np.isfinite(arr)
+                if eff_nodata is not None:
+                    if not (isinstance(eff_nodata, float) and np.isnan(eff_nodata)):
+                        valid &= arr != eff_nodata
+
+                total_px = arr.size
+                valid_count = int(np.sum(valid))
+                if valid_count == 0:
+                    continue
+                valid_fraction = float(valid_count / total_px)
+                if valid_fraction < min_valid_fraction:
+                    continue
+
+                vals = arr[valid]
+                if metric_norm == "mean":
+                    score = float(np.mean(vals))
+                elif metric_norm == "max":
+                    score = float(np.max(vals))
+                elif metric_norm == "median":
+                    score = float(np.median(vals))
+                elif metric_norm == "p90":
+                    score = float(np.percentile(vals, 90.0))
+                elif metric_norm == "p95":
+                    score = float(np.percentile(vals, 95.0))
+                else:
+                    score = float(np.sum(vals))
+
+                bounds = tuple(
+                    float(v) for v in rasterio.windows.bounds(win, transform)
+                )
+                records.append(
+                    {
+                        "window": win,
+                        "bounds": bounds,
+                        "score": score,
+                        "valid_fraction": valid_fraction,
+                        "crs": crs,
+                    }
+                )
+
+    records.sort(key=lambda r: r["score"], reverse=True)
+    if top_k is not None:
+        records = records[: int(top_k)]
+
+    for rank_idx, rec in enumerate(records, start=1):
+        rec["rank"] = rank_idx
+
+    if output_path is not None or as_geodataframe:
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        gdf_rows = []
+        for rec in records:
+            w = rec["window"]
+            gdf_rows.append(
+                {
+                    "rank": rec["rank"],
+                    "score": rec["score"],
+                    "valid_fraction": rec["valid_fraction"],
+                    "col_off": int(w.col_off),
+                    "row_off": int(w.row_off),
+                    "width": int(w.width),
+                    "height": int(w.height),
+                    "geometry": box(*rec["bounds"]),
+                }
+            )
+        crs_val = records[0]["crs"] if records else None
+        if gdf_rows:
+            gdf = gpd.GeoDataFrame(gdf_rows, crs=crs_val)
+        else:
+            gdf = gpd.GeoDataFrame(
+                columns=[
+                    "rank",
+                    "score",
+                    "valid_fraction",
+                    "col_off",
+                    "row_off",
+                    "width",
+                    "height",
+                    "geometry",
+                ],
+                geometry="geometry",
+                crs=crs_val,
+            )
+
+        if output_path is not None:
+            out_dir = os.path.dirname(os.path.abspath(output_path))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            gdf.to_file(output_path)
+
+        if as_geodataframe:
+            return gdf
+
+    return records

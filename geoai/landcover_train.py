@@ -1031,6 +1031,8 @@ def train_segmentation_landcover(
     boundary_alpha: float = 1.0,
     background_class: int = 0,
     training_callback: Optional[callable] = None,
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs: Any,
 ) -> torch.nn.Module:
     """Train a semantic segmentation model with landcover-specific enhancements.
@@ -1262,6 +1264,8 @@ def train_segmentation_landcover(
             else False
         ),
         training_callback=training_callback,
+        normalization_stats=normalization_stats,
+        save_normalization=save_normalization,
         **kwargs,
     )
     return model
@@ -1352,6 +1356,8 @@ def _train_with_custom_iou(
     background_class: int,
     ignore_index: Union[int, bool],
     training_callback: Optional[callable],
+    normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    save_normalization: bool = True,
     **kwargs,
 ) -> torch.nn.Module:
     """
@@ -1389,6 +1395,21 @@ def _train_with_custom_iou(
 
     # Create output directory
     os.makedirs(output_dir, exist_ok=True)
+
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import (
+            NORMALIZATION_STATS_FILENAME,
+            resolve_normalization_stats,
+            save_normalization_stats,
+        )
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+        if resolved_norm_stats is not None and save_normalization:
+            save_normalization_stats(
+                resolved_norm_stats,
+                os.path.join(output_dir, NORMALIZATION_STATS_FILENAME),
+            )
 
     # Get image and label files
     image_extensions = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
@@ -1443,11 +1464,19 @@ def _train_with_custom_iou(
 
     # Simple dataset class for sparse labels training
     class SparseLabelsDataset(Dataset):
-        def __init__(self, image_files, label_files, num_channels, target_size=None):
+        def __init__(
+            self,
+            image_files,
+            label_files,
+            num_channels,
+            target_size=None,
+            norm_stats=None,
+        ):
             self.image_files = image_files
             self.label_files = label_files
             self.num_channels = num_channels
             self.target_size = target_size
+            self.norm_stats = norm_stats
 
         def __len__(self):
             return len(self.image_files)
@@ -1476,10 +1505,15 @@ def _train_with_custom_iou(
                 with Image.open(label_path) as lbl:
                     label = np.array(lbl)
 
-            # Normalize image to 0-1
-            image = image.astype(np.float32)
-            if image.max() > 1.0:
-                image = image / 255.0
+            # Apply explicit normalization stats or legacy 0-1 scaling
+            if self.norm_stats is not None:
+                from .utils.normalization import apply_normalization
+
+                image = apply_normalization(image, self.norm_stats, channel_first=True)
+            else:
+                image = image.astype(np.float32)
+                if image.max() > 1.0:
+                    image = image / 255.0
 
             # Resize tensors with F.interpolate so 1-band and >4-band rasters work
             image_tensor = torch.from_numpy(image)
@@ -1508,9 +1542,19 @@ def _train_with_custom_iou(
 
     # Create datasets
     train_dataset = SparseLabelsDataset(
-        train_imgs, train_labels, num_channels, target_size
+        train_imgs,
+        train_labels,
+        num_channels,
+        target_size,
+        norm_stats=resolved_norm_stats,
     )
-    val_dataset = SparseLabelsDataset(val_imgs, val_labels, num_channels, target_size)
+    val_dataset = SparseLabelsDataset(
+        val_imgs,
+        val_labels,
+        num_channels,
+        target_size,
+        norm_stats=resolved_norm_stats,
+    )
 
     # Create data loaders
     if num_workers is None:
