@@ -1,6 +1,9 @@
 # pipeline module
 
-The `geoai.pipeline` module provides a batch processing framework for chaining geospatial AI steps (file discovery, inference, post-processing, and vectorization) with thread-based parallelism, YAML/JSON configuration files, and resume-from-checkpoint support.
+The `geoai.pipeline` module provides a batch processing framework for chaining geospatial AI steps (STAC downloads, file discovery, cloud masking, temporal compositing, inference, post-processing, vectorization, regularization, smoothing, and mosaicking) with thread-based parallelism, YAML/JSON configuration files, pre-run validation, dry-run planning, and step-level checkpoint/resume support.
+
+!!! example "Related Examples"
+    - [STAC AOI and Pipeline Workflows](examples/stac_aoi_and_pipeline_workflows.md)
 
 ## Quickstart
 
@@ -11,6 +14,7 @@ from geoai.pipeline import (
     GlobStep,
     Pipeline,
     RasterToVectorStep,
+    RegularizeVectorStep,
     SemanticSegmentationStep,
 )
 
@@ -28,12 +32,21 @@ pipe = Pipeline(
             overlap=256,
         ),
         RasterToVectorStep(output_format=".geojson", simplify_tolerance=1.0),
+        RegularizeVectorStep(parallel_threshold=1.0, simplify_tolerance=0.5),
     ],
     max_workers=2,
     on_error="skip",
     checkpoint_dir="./checkpoints",
 )
 
+# Validate pipeline structure and step configuration before running
+report = pipe.validate()
+assert report["valid"], report["errors"]
+
+# Preview what will run vs. skip without loading models
+plan = pipe.run(input_dir="./data/images", output_dir="./data/results", dry_run=True)
+
+# Execute the pipeline
 result = pipe.run(input_dir="./data/images", output_dir="./data/results")
 print(result.summary)
 
@@ -132,35 +145,53 @@ steps:
 }
 ```
 
-Run or inspect config files from the command line:
+Inspect, validate, dry-run, or execute config files from the command line:
 
 ```bash
+geoai pipeline list-steps
+geoai pipeline validate semantic_segmentation.yaml
 geoai pipeline show semantic_segmentation.yaml
+geoai pipeline run semantic_segmentation.yaml -i ./data/images -o ./data/results --dry-run
 geoai pipeline run semantic_segmentation.yaml -i ./data/images -o ./data/results -c ./checkpoints -w 4
 ```
 
+## Validation and Dry Run
+
+Before starting a long batch job, validate configuration integrity and inspect the execution plan:
+
+- **`pipe.validate()`**: Validates pipeline structure, worker counts, step-specific constraints (`step.validate()`), key flow across steps, and checkpoint settings. Returns a dictionary with `valid`, `errors`, `warnings`, and ordered `steps`.
+- **`pipe.run(..., dry_run=True)`**: Validates the pipeline, expands input items, and inspects existing checkpoint state to report which items and steps would execute versus skip, without calling `step.setup()` or loading models.
+- **CLI parity**: Use `geoai pipeline list-steps`, `geoai pipeline validate CONFIG`, and `geoai pipeline run CONFIG --dry-run` (all supporting `--json`).
+
 ## Built-in Step Types
 
-All six domain steps below are pre-registered in the config step registry and can be used directly in YAML/JSON configs by their class name:
+All 12 built-in steps below are pre-registered in the config step registry and can be referenced in YAML/JSON configs by their class name:
 
 | Step Class | Config `type` | Purpose |
 | ---------- | ------------- | ------- |
 | `GlobStep` | `GlobStep` | Expand `input_dir` or `input_pattern` into per-file work items (default extensions: `.tif`, `.tiff`, `.jp2`, `.img`). |
-| `SemanticSegmentationStep` | `SemanticSegmentationStep` | Run sliding-window semantic segmentation using `geoai.train.semantic_segmentation`. |
-| `RasterToVectorStep` | `RasterToVectorStep` | Convert raster masks to vector polygons (`.geojson`, `.gpkg`, etc.) with optional geometry simplification. |
+| `STACDownloadStep` | `STACDownloadStep` | Search and download AOI-clipped STAC assets for each item via `geoai.download.stac_search` and `stac_download_aoi` (supports `endpoint`, `collection`, `assets`, `aoi`, `time_range`, `dst_crs`, `resolution`, `cog`). |
+| `CloudMaskStep` | `CloudMaskStep` | Run OmniCloudMask cloud and shadow detection on a raster via `geoai.tools.cloudmask` (configurable `red_band`, `green_band`, `nir_band`, `patch_size`, `inference_dtype`). |
+| `TemporalCompositeStep` | `TemporalCompositeStep` | Create a pixel-wise temporal composite (`median`, `mean`, `min`, `max`, etc.) from multiple aligned rasters with optional cloud masking. |
+| `SemanticSegmentationStep` | `SemanticSegmentationStep` | Load an SMP model once in `setup()` and run sliding-window semantic segmentation via `geoai.train.semantic_segmentation`. |
 | `ONNXInferenceStep` | `ONNXInferenceStep` | Load an ONNX model once in `setup()` and run tiled inference via `geoai.onnx.ONNXGeoModel`. |
 | `CanopyHeightStep` | `CanopyHeightStep` | Load a canopy height model once in `setup()` and predict vegetation height via `geoai.canopy.CanopyHeightEstimation`. |
 | `CleanMaskStep` | `CleanMaskStep` | Post-process segmentation masks with morphological cleaning via `geoai.tools.multiclean.clean_raster`. |
+| `RasterToVectorStep` | `RasterToVectorStep` | Convert raster masks to vector polygons (`.geojson`, `.gpkg`, etc.) with optional geometry simplification. |
+| `RegularizeVectorStep` | `RegularizeVectorStep` | Regularize building or polygon footprints (parallel/perpendicular/45-degree edge alignment and circle preservation) via `geoai.utils.regularize`. |
+| `SmoothVectorStep` | `SmoothVectorStep` | Smooth jagged polygon edges with Chaikin smoothing via `geoai.utils.smooth_vector`. |
+| `MosaicStep` | `MosaicStep` | Mosaic multiple GeoTIFF rasters into a single GeoTIFF or Cloud Optimized GeoTIFF (`cog=True`). |
 
 In Python code, you can also use `FunctionStep` for plain callables or subclass `PipelineStep` and decorate it with `@register_step` to make custom steps loadable from YAML/JSON configs.
 
-## Checkpointing and Resume
+## Checkpointing and Step-Level Resume
 
-Pass `checkpoint_dir` to `Pipeline` (or `-c` / `--checkpoint-dir` on the CLI) to enable resume support for long-running batch jobs:
+Pass `checkpoint_dir` to `Pipeline` (or `-c` / `--checkpoint-dir` on the CLI) to enable fine-grained resume support for long-running batch jobs:
 
-- Progress is persisted atomically to `<checkpoint_dir>/<name>_checkpoint.json` every 10 processed items and when the run finishes or aborts.
+- Progress is persisted atomically to `<checkpoint_dir>/<name>_checkpoint.json` as items and individual steps finish, as well as when the run completes or aborts.
 - Each item is keyed by `item["input_path"]` by default (customizable via `item_key_fn`).
-- On subsequent runs, items marked `completed` are skipped automatically and recorded in `result.skipped`.
+- **Step-level resume**: `CheckpointManager` records each completed step (`completed_steps`) and persists sanitized intermediate item state (`item_state`) after each step via `mark_step_completed()`. If a multi-step item fails or is interrupted partway through, re-running the pipeline restores the saved intermediate item state and skips already-completed steps for that item instead of restarting from step 1.
+- Items already marked `completed` are skipped automatically and recorded in `result.skipped`.
 - A hash of the pipeline name, step types, and public step attributes is stored in the checkpoint. If a registered step's public configuration changes, existing checkpoint progress is reset automatically so stale outputs are not reused. Note that private attributes (such as a `FunctionStep`'s underlying `_fn` callable) and the runtime `output_dir` are not included in `_config_hash()` or the default item key, so clear the checkpoint file or choose a new checkpoint directory/pipeline name whenever you modify callable behavior or change `output_dir`.
 
 ## Error Handling and Execution

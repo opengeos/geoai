@@ -130,11 +130,45 @@ def test_no_broken_youtube_playlist_links(rel_path: str) -> None:
 
 def test_docs_python_version_and_extras() -> None:
     """Installation and contributing docs specify Python 3.12+ and valid extras."""
+    pyproject = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    defined_extras = set(
+        pyproject.get("project", {}).get("optional-dependencies", {}).keys()
+    )
+    assert defined_extras
+
     install_text = (REPO_ROOT / "docs" / "installation.md").read_text(encoding="utf-8")
     assert "Python 3.12 or above" in install_text
     assert "Python 3.10" not in install_text
-    assert "geoai-py[all]" not in install_text
     assert 'pip install "geoai-py[extra]"' in install_text
+
+    # Every geoai-py[...] extra referenced in install code blocks must exist in pyproject.toml
+    code_blocks = "\n".join(re.findall(r"```.*?```", install_text, flags=re.S))
+    referenced_extras: set[str] = set()
+    for match in re.finditer(r"geoai-py\[([^\]]+)\]", code_blocks):
+        for extra in match.group(1).split(","):
+            name = extra.strip()
+            if name:
+                referenced_extras.add(name)
+    assert referenced_extras
+    unknown_extras = referenced_extras - defined_extras
+    assert (
+        not unknown_extras
+    ), f"Undocumented/invalid extras referenced: {unknown_extras}"
+
+    # Every extra defined in pyproject.toml must be documented in docs/installation.md
+    missing_from_docs = {
+        extra
+        for extra in defined_extras
+        if not re.search(
+            rf"^\|\s*`{re.escape(extra)}`\s*\|", install_text, flags=re.MULTILINE
+        )
+    }
+    assert not missing_from_docs, (
+        f"Extras in pyproject.toml missing from docs/installation.md table: "
+        f"{sorted(missing_from_docs)}"
+    )
 
     contributing_text = (REPO_ROOT / "docs" / "contributing.md").read_text(
         encoding="utf-8"

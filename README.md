@@ -63,19 +63,22 @@ If you find GeoAI useful in your research, please consider citing the following 
 ### 🛠️ Data Preparation & Processing
 
 -   Streamlined access to satellite and aerial imagery from providers like Sentinel, Landsat, NAIP, and other open datasets
--   Tools for downloading, mosaicking, and preprocessing remote sensing data
--   Automated generation of training datasets with image chips and corresponding labels
+-   Provider-agnostic STAC search and windowed AOI clipping (`stac_search`, `stac_download_aoi`) supporting Planetary Computer, Earth Search, NASA CMR, USGS Landsat, and custom STAC endpoints
+-   Tools for downloading, mosaicking, and preprocessing remote sensing data, plus cloud-native `write_cog()` and `write_vector()` writers
+-   Automated generation of training datasets with image chips and corresponding labels, spatial splitting (`spatial_train_val_test_split` with `buffer_distance > 0` for zero leakage across split boundaries, and `create_spatial_splits`), and pre-training dataset quality audits (`validate_training_dataset`)
+-   Unified multi-sensor normalization (`geoai.utils.normalization`) with sidecar statistics persistence
 -   Vector-to-raster and raster-to-vector conversion utilities optimized for AI workflows
 -   Data augmentation techniques specific to geospatial data
 -   Support for integrating Overture Maps data and other open datasets for training and validation
 
-### 🖼️ Image Segmentation
+### 🖼️ Image Segmentation & Inference
 
--   Integration with [PyTorch Segmentation Models](https://github.com/qubvel-org/segmentation_models.pytorch) for automatic feature extraction
+-   Integration with [PyTorch Segmentation Models](https://github.com/qubvel-org/segmentation_models.pytorch) for automatic feature extraction, with automatic mixed precision (`use_amp=True`), gradient accumulation (`grad_accum_steps`), and checkpoint resume (`resume_from`)
 -   Reproducible k-fold segmentation training with optional site/scene grouping, loss- or IoU-based checkpoint selection, pooled out-of-fold metrics, and probability-averaged ensemble inference
--   Specialized segmentation algorithms optimized for satellite and aerial imagery
--   Streamlined workflows for segmenting buildings, water bodies, wetlands, solar panels, etc.
--   Export capabilities to standard geospatial formats (GeoJSON, Shapefile, GeoPackage, GeoParquet)
+-   Out-of-core row-strip streaming tiled inference (`TiledRasterPredictor`, `stream_predict_geotiff`) with D4 test-time augmentation (TTA), NoData propagation, checkpoint/resume, pixel uncertainty maps, and active-learning tile ranking (`rank_uncertain_tiles`)
+-   Native PyTorch-to-ONNX export (`export_pytorch_to_onnx`) with parity verification, quantization, and normalization sidecar support
+-   Specialized segmentation algorithms optimized for satellite and aerial imagery (buildings, water bodies, wetlands, solar panels, etc.)
+-   Export capabilities to standard and cloud-native geospatial formats (COG, GeoJSON, Shapefile, GeoPackage, GeoParquet)
 
 ### 🔍 Image Classification
 
@@ -84,23 +87,25 @@ If you find GeoAI useful in your research, please consider citing the following 
 -   Multi-temporal classification support for change detection
 -   Accuracy assessment and validation tools
 
-### 🛰️ Remote Sensing Foundation Models
+### 🛰️ Remote Sensing Foundation Models & Embeddings
 
--   Curated catalog of 20 remote sensing foundation models via `geoai.list_foundation_models()`
+-   Curated catalog of remote sensing foundation models via `geoai.list_foundation_models()` and `geoai.get_foundation_model_info()`
 -   Filter by category (vision, vision-language, generative), modality (multispectral, SAR, hyperspectral, multimodal), or downstream task
--   Retrieve full metadata (paper, code, HuggingFace ID, license) with `geoai.get_foundation_model_info()`
--   Load TerraTorch-supported model backbones directly with `geoai.load_foundation_model()`
+-   Unified foundation model adapters (`GeoFoundationBackbone`, `load_foundation_model()`) across DINOv3, Prithvi, UniverSat, TerraTorch, and timm, plus `FoundationSegmenter` with LoRA fine-tuning
+-   Spatial and semantic vector similarity search (`GeoEmbeddingIndex`), embedding-based change detection (`embedding_change_detection`), and bi-temporal vision-language change comparison (`VLLMGeo.compare`, `vllm_compare`)
 -   Drawn from the [Awesome Remote Sensing Foundation Models](https://github.com/Jack-bo1220/Awesome-Remote-Sensing-Foundation-Models) list
 
 ### 🌍 Additional Capabilities
 
--   Change detection with AI-enhanced feature extraction
+-   Change detection with AI-enhanced feature extraction and multi-temporal embedding/VLM analysis
 -   Object detection in aerial and satellite imagery
 -   Georeferencing utilities for AI model outputs
--   [Command-line interface (`geoai`)](https://opengeoai.org/cli/) for file inspection, data downloads, and pipeline execution
--   [Batch processing pipelines (`geoai.pipeline`)](https://opengeoai.org/pipeline/) with YAML/JSON configs, parallel execution, and checkpoint/resume support
--   [AI Agents (`geoai.agents`)](https://opengeoai.org/agents/) for natural-language geospatial exploration, STAC queries, and sandboxed data operations
--   [MCP Server (`geoai-mcp-server`) and Agent CLI harness (`cli-anything-geoai`)](https://opengeoai.org/mcp_server/) for connecting GeoAI to LLM clients and coding agents
+-   [Command-line interface (`geoai`)](https://opengeoai.org/cli/) with diagnostics (`geoai doctor`), `raster`, `vector`, `segment`, `detect`, `classify`, `change`, `embeddings`, `models`, `download`, and `pipeline` subcommands
+-   [Batch processing pipelines (`geoai.pipeline`)](https://opengeoai.org/pipeline/) with YAML/JSON configs, `validate()`, `dry_run`, step-level checkpoint/resume, and 12 built-in geospatial steps
+-   [AI Agents (`geoai.agents`)](https://opengeoai.org/agents/) including `GeoAIWorkflowAgent` and sandboxed `PipelineTools` for natural-language geospatial workflows, STAC queries, and data operations
+-   [MCP Server (`geoai-mcp-server`) and Agent CLI harness (`cli-anything-geoai`)](https://opengeoai.org/mcp_server/) with bounded LRU model caching, GPU concurrency control, async background jobs, workspace resources, and Overture/pipeline tools
+-   [Native QGIS Processing Toolbox Provider](https://opengeoai.org/qgis_plugin/) with 7 algorithms and a unified cross-panel AI Processing Monitor with live worker VRAM telemetry and task cancellation
+-   Modular optional dependency extras (`[viz]`, `[download]`, `[caption]`, `[onnx]`, `[all]`, and specialized model stacks)
 
 ## 📦 Installation
 

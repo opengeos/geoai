@@ -610,6 +610,283 @@ class TestMCPProgressJobsResourcesAndNewTools:
                 assert bad_ckpt["success"] is False
                 assert "access denied" in bad_ckpt["message"].lower()
 
+                # Relative step path pointing through a symlink outside workspace must be rejected
+                outside_model = temp_input_dir.parent / "outside_model.pth"
+                outside_model.write_bytes(b"fake")
+                escape_link = temp_input_dir / "escape_model.pth"
+                try:
+                    escape_link.symlink_to(outside_model)
+                    escape_step_cfg = temp_input_dir / "escape_step.json"
+                    escape_step_cfg.write_text(
+                        json.dumps(
+                            {
+                                "name": "escape_step",
+                                "steps": [
+                                    {
+                                        "type": "SemanticSegmentationStep",
+                                        "model_path": "escape_model.pth",
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    bad_step = await run_pipeline_config(
+                        config_path="escape_step.json", dry_run=True
+                    )
+                    assert bad_step["success"] is False
+                    assert "access denied" in bad_step["message"].lower()
+                finally:
+                    escape_link.unlink(missing_ok=True)
+                    outside_model.unlink(missing_ok=True)
+
+                # Relative step path inside input_dir resolves canonically under input_dir
+                local_model = temp_input_dir / "local_model.pth"
+                local_model.write_bytes(b"fake")
+                valid_rel_cfg = temp_input_dir / "valid_rel_step.json"
+                valid_rel_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "valid_rel_step",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": "local_model.pth",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                good_rel = await run_pipeline_config(
+                    config_path="valid_rel_step.json", dry_run=True
+                )
+                assert good_rel["success"] is True
+                assert good_rel["pipeline_name"] == "valid_rel_step"
+
+                # Ensemble checkpoint list in model_path must remain a list of resolved paths
+                local_model_2 = temp_input_dir / "local_model_2.pth"
+                local_model_2.write_bytes(b"fake2")
+                ensemble_cfg = temp_input_dir / "ensemble_step.json"
+                ensemble_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "ensemble_step",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": [
+                                        "local_model.pth",
+                                        str(local_model_2),
+                                    ],
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                captured_pipes: list = []
+                import geoai.pipeline as real_pipeline_mod
+
+                orig_pipeline_cls = real_pipeline_mod.Pipeline
+
+                def _capture_pipeline(*args, **kwargs):
+                    p = orig_pipeline_cls(*args, **kwargs)
+                    captured_pipes.append(p)
+                    return p
+
+                with patch.object(real_pipeline_mod, "Pipeline", _capture_pipeline):
+                    ens_res = await run_pipeline_config(
+                        config_path="ensemble_step.json", dry_run=True
+                    )
+                assert ens_res["success"] is True
+                assert len(captured_pipes) == 1
+                seg_step = captured_pipes[0].steps[0]
+                assert isinstance(seg_step.model_path, list)
+                assert seg_step.model_path == [
+                    str(local_model.resolve()),
+                    str(local_model_2.resolve()),
+                ]
+
+                # Ensemble list with an escaping path must be rejected
+                bad_ens_cfg = temp_input_dir / "bad_ensemble.json"
+                bad_ens_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_ensemble",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": [
+                                        "local_model.pth",
+                                        "../escape.pth",
+                                    ],
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_ens = await run_pipeline_config(
+                    config_path="bad_ensemble.json", dry_run=True
+                )
+                assert bad_ens["success"] is False
+                assert "access denied" in bad_ens["message"].lower()
+
+                # Non-dict step entries must fail with a clear validation error
+                bad_step_type_cfg = temp_input_dir / "bad_step_type.json"
+                bad_step_type_cfg.write_text(
+                    json.dumps({"name": "bad_step_type", "steps": ["not_a_dict"]}),
+                    encoding="utf-8",
+                )
+                bad_step_type = await run_pipeline_config(
+                    config_path="bad_step_type.json", dry_run=True
+                )
+                assert bad_step_type["success"] is False
+                assert "mapping" in bad_step_type["message"].lower()
+
+                # Absolute output_filename in MosaicStep must be rejected
+                bad_mosaic_cfg = temp_input_dir / "bad_mosaic.json"
+                bad_mosaic_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_mosaic",
+                            "steps": [
+                                {
+                                    "type": "MosaicStep",
+                                    "output_filename": "/tmp/escaped_mosaic.tif",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_mosaic = await run_pipeline_config(
+                    config_path="bad_mosaic.json", dry_run=True
+                )
+                assert bad_mosaic["success"] is False
+                assert "access denied" in bad_mosaic["message"].lower()
+
+                # Remote HuggingFace model IDs and remote checkpoint filenames absent locally are preserved
+                remote_cfg = temp_input_dir / "remote_model_step.json"
+                remote_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "remote_model_step",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": "opengeos/building-segmentation",
+                                },
+                                {
+                                    "type": "CanopyHeightStep",
+                                    "checkpoint_path": "checkpoint.pth",
+                                },
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                captured_remote: list = []
+
+                def _capture_remote_pipeline(*args, **kwargs):
+                    p = orig_pipeline_cls(*args, **kwargs)
+                    captured_remote.append(p)
+                    return p
+
+                with patch.object(
+                    real_pipeline_mod, "Pipeline", _capture_remote_pipeline
+                ):
+                    rem_res = await run_pipeline_config(
+                        config_path="remote_model_step.json", dry_run=True
+                    )
+                assert rem_res["success"] is True
+                assert len(captured_remote) == 1
+                assert (
+                    captured_remote[0].steps[0].model_path
+                    == "opengeos/building-segmentation"
+                )
+                assert captured_remote[0].steps[1].checkpoint_path == "checkpoint.pth"
+
+                # STACDownloadStep escaping string aoi file path must be rejected
+                bad_aoi_cfg = temp_input_dir / "bad_aoi.json"
+                bad_aoi_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_aoi",
+                            "steps": [
+                                {
+                                    "type": "STACDownloadStep",
+                                    "collection": "sentinel-2-l2a",
+                                    "aoi": "/etc/hosts",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_aoi = await run_pipeline_config(
+                    config_path="bad_aoi.json", dry_run=True
+                )
+                assert bad_aoi["success"] is False
+                assert "access denied" in bad_aoi["message"].lower()
+
+                # Path separators or traversal in suffix must be rejected
+                bad_suffix_cfg = temp_input_dir / "bad_suffix.json"
+                bad_suffix_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_suffix",
+                            "steps": [
+                                {
+                                    "type": "CleanMaskStep",
+                                    "suffix": "/../../escaped",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_suffix = await run_pipeline_config(
+                    config_path="bad_suffix.json", dry_run=True
+                )
+                assert bad_suffix["success"] is False
+                assert "access denied" in bad_suffix["message"].lower()
+
+                # output_filename symlink escape inside output_subdir must be rejected
+                subdir = temp_output_dir / "jobs"
+                subdir.mkdir(exist_ok=True)
+                outside_dir = temp_output_dir.parent / "outside_dir"
+                outside_dir.mkdir(exist_ok=True)
+                escape_subdir_link = subdir / "link"
+                try:
+                    escape_subdir_link.symlink_to(outside_dir)
+                    subdir_mosaic_cfg = temp_input_dir / "subdir_mosaic.json"
+                    subdir_mosaic_cfg.write_text(
+                        json.dumps(
+                            {
+                                "name": "subdir_mosaic",
+                                "steps": [
+                                    {
+                                        "type": "MosaicStep",
+                                        "output_filename": "link/mosaic.tif",
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    bad_sub_mosaic = await run_pipeline_config(
+                        config_path="subdir_mosaic.json",
+                        output_subdir="jobs",
+                        dry_run=True,
+                    )
+                    assert bad_sub_mosaic["success"] is False
+                    assert "access denied" in bad_sub_mosaic["message"].lower()
+                finally:
+                    escape_subdir_link.unlink(missing_ok=True)
+                    outside_dir.rmdir()
+
                 # Submit pipeline dry-run as async background job
                 sub = await submit_job(
                     tool_name="run_pipeline_config",
