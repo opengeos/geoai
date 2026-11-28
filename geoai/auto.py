@@ -339,17 +339,18 @@ class AutoGeoImageProcessor:
             if percentile_clip:
                 out = np.zeros(img.shape, dtype=np.float32)
                 for i in range(img.shape[-1]):
-                    band = img[..., i].astype(np.float32, copy=False)
+                    band = img[..., i].astype(np.float64, copy=False)
                     valid = band[np.isfinite(band)]
                     if valid.size > 0:
                         p2, p98 = np.percentile(valid, [2, 98])
                         if p98 > p2:
-                            out[..., i] = np.clip(
-                                np.nan_to_num(band, nan=p2) - p2, 0, p98 - p2
-                            ) / (p98 - p2)
+                            out[..., i] = (
+                                np.clip(np.nan_to_num(band, nan=p2) - p2, 0.0, p98 - p2)
+                                / (p98 - p2)
+                            ).astype(np.float32)
                 img = (out * 255).astype(np.uint8)
             elif img.dtype != np.uint8:
-                img_f = np.nan_to_num(img.astype(np.float32), nan=0.0)
+                img_f = np.nan_to_num(img.astype(np.float64), nan=0.0)
                 lo = float(img_f.min())
                 hi = float(img_f.max())
                 if hi > lo:
@@ -410,14 +411,15 @@ class AutoGeoImageProcessor:
             if img_arr.dtype != np.uint8:
                 out = np.zeros(img_arr.shape, dtype=np.float32)
                 for i in range(img_arr.shape[-1]):
-                    band = img_arr[..., i].astype(np.float32, copy=False)
+                    band = img_arr[..., i].astype(np.float64, copy=False)
                     valid = band[np.isfinite(band)]
                     if valid.size > 0:
                         p2, p98 = np.percentile(valid, [2, 98])
                         if p98 > p2:
-                            out[..., i] = np.clip(
-                                np.nan_to_num(band, nan=p2) - p2, 0, p98 - p2
-                            ) / (p98 - p2)
+                            out[..., i] = (
+                                np.clip(np.nan_to_num(band, nan=p2) - p2, 0.0, p98 - p2)
+                                / (p98 - p2)
+                            ).astype(np.float32)
                 img_arr = (out * 255).astype(np.uint8)
 
             all_pil_images.append(Image.fromarray(img_arr))

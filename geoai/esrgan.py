@@ -1346,10 +1346,16 @@ class ESRGAN:
 
                 with torch.amp.autocast("cuda", enabled=use_cuda_amp):
                     gen_hr = gen(imgs_lr)
-                    # Pixel & perceptual losses
+                    # Pixel & perceptual losses (scale [-1, 1] tensors to [0, 1] for ImageNet VGG19)
                     loss_pixel = criterion_pixel(gen_hr, imgs_hr)
+                    if imgs_hr.min() < 0.0:
+                        vgg_gen = (gen_hr + 1.0) * 0.5
+                        vgg_hr = (imgs_hr + 1.0) * 0.5
+                    else:
+                        vgg_gen = gen_hr
+                        vgg_hr = imgs_hr
                     loss_vgg = criterion_perceptual(
-                        norm_to_vgg(gen_hr), norm_to_vgg(imgs_hr)
+                        norm_to_vgg(vgg_gen), norm_to_vgg(vgg_hr)
                     )
                     # Adversarial loss
                     if adv_active:

@@ -928,7 +928,10 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
         )
 
     def _extract_search_items_payload(
-        self, result: Any, start_msg_index: int = 0
+        self,
+        result: Any,
+        start_msg_index: int = 0,
+        prev_message_ids: Optional[set] = None,
     ) -> Optional[Dict[str, Any]]:
         """Return the parsed payload from the search_items tool, if available."""
         # Try to get tool_results from the result object
@@ -953,7 +956,12 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
 
         # Alternative: check messages appended during this turn for tool results
         messages = getattr(self, "messages", [])
-        turn_messages = messages[start_msg_index:] if start_msg_index > 0 else messages
+        if prev_message_ids is not None:
+            turn_messages = [m for m in messages if id(m) not in prev_message_ids]
+        else:
+            turn_messages = (
+                messages[start_msg_index:] if start_msg_index > 0 else messages
+            )
         for msg in reversed(turn_messages):  # Check recent messages first
             # Handle dict-style messages
             if isinstance(msg, dict):
@@ -996,11 +1004,11 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             The agent's response as a string (JSON format for search queries).
         """
         # Use strands' built-in __call__ method which now supports multiple calls
-        prev_msg_count = len(getattr(self, "messages", []))
+        prev_ids = {id(m) for m in getattr(self, "messages", [])}
         result = self(prompt)
 
         search_payload = self._extract_search_items_payload(
-            result, start_msg_index=prev_msg_count
+            result, prev_message_ids=prev_ids
         )
         if search_payload is not None:
             if "error" in search_payload:
@@ -1048,11 +1056,11 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             >>> print(item['assets'][0]['key'])    # or 'title'
         """
         # Use strands' built-in __call__ method which now supports multiple calls
-        prev_msg_count = len(getattr(self, "messages", []))
+        prev_ids = {id(m) for m in getattr(self, "messages", [])}
         result = self(prompt)
 
         search_payload = self._extract_search_items_payload(
-            result, start_msg_index=prev_msg_count
+            result, prev_message_ids=prev_ids
         )
         if search_payload is not None:
             if "error" in search_payload:

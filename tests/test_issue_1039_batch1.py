@@ -196,6 +196,7 @@ class TestESRGANFixes:
         assert out.shape == (2, 1)
 
     def test_to_tensor_save_false_returns_non_empty_tensors(self, tmp_path):
+        pytest.importorskip("osgeo.gdal")
         from geoai.esrgan import ESRGANDataPreprocess
 
         prep = ESRGANDataPreprocess.__new__(ESRGANDataPreprocess)
@@ -305,8 +306,14 @@ def _make_strands_stubs():
     bedrock_mod = types.ModuleType("strands.models.bedrock")
     bedrock_mod.BedrockModel = models_pkg.BedrockModel
 
+    botocore_mod = types.ModuleType("botocore")
+    botocore_cfg_mod = types.ModuleType("botocore.config")
+    botocore_cfg_mod.Config = type("Config", (), {"__init__": lambda self, **kw: None})
+
     return {
         "boto3": types.ModuleType("boto3"),
+        "botocore": botocore_mod,
+        "botocore.config": botocore_cfg_mod,
         "strands": strands_mod,
         "strands.models": models_pkg,
         "strands.models.ollama": ollama_mod,

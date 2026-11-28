@@ -1183,21 +1183,19 @@ def create_overview_image(
                 [overview_data[0], overview_data[0], overview_data[0]], axis=-1
             )
 
-        # Normalize for display
-        rgb = rgb.astype(np.float32)
-        for i in range(rgb.shape[-1]):
-            band = rgb[..., i]
+        # Normalize for display (preserve float64 precision during subtraction)
+        rgb_f = rgb.astype(np.float64)
+        rgb_out = np.zeros(rgb.shape, dtype=np.float32)
+        for i in range(rgb_f.shape[-1]):
+            band = rgb_f[..., i]
             valid = band[np.isfinite(band) & (band > 0)]
             if len(valid) > 0:
                 p2, p98 = np.percentile(valid, (2, 98))
                 if p98 > p2:
-                    rgb[..., i] = np.clip(
-                        (np.nan_to_num(band, nan=p2) - p2) / (p98 - p2), 0, 1
-                    )
-                else:
-                    rgb[..., i] = 0.0
-            else:
-                rgb[..., i] = 0.0
+                    rgb_out[..., i] = np.clip(
+                        (np.nan_to_num(band, nan=p2) - p2) / (p98 - p2), 0.0, 1.0
+                    ).astype(np.float32)
+        rgb = rgb_out
 
         # Apply gamma correction to brighten dark imagery
         rgb = np.clip(np.power(rgb, 0.7), 0, 1)

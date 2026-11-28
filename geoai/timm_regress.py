@@ -235,7 +235,7 @@ class _PooledRegressionMetric(_MetricBase):
         dtype = self.sum_sq_err.dtype
         preds_flat = preds.detach().reshape(-1).to(dtype)
         targets_flat = targets.detach().reshape(-1).to(dtype)
-        valid = torch.isfinite(targets_flat) & torch.isfinite(preds_flat)
+        valid = torch.isfinite(targets_flat)
         if not torch.all(valid):
             preds_flat = preds_flat[valid]
             targets_flat = targets_flat[valid]
@@ -427,8 +427,16 @@ class PixelRegressionModel(_LightningBase):
         if torch.all(valid):
             return self.loss_fn(preds, targets)
         if not torch.any(valid):
-            return preds.sum() * 0.0
-        return self.loss_fn(preds[valid], targets[valid])
+            # Graph-connected zero that stays 0.0 even if preds contain NaN/Inf
+            return preds.reshape(-1)[:0].sum()
+        if isinstance(
+            self.loss_fn,
+            (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss),
+        ):
+            return self.loss_fn(preds[valid], targets[valid])
+        # Preserve spatial shape for custom loss functions (e.g., SSIM/gradient)
+        safe_targets = torch.where(valid, targets, preds.detach())
+        return self.loss_fn(preds, safe_targets)
 
     def _compute_metrics(
         self, preds: torch.Tensor, targets: torch.Tensor
@@ -437,7 +445,7 @@ class PixelRegressionModel(_LightningBase):
         # Flatten for metrics computation and exclude NaN/Inf NoData targets
         preds_flat = preds.reshape(-1)
         targets_flat = targets.reshape(-1)
-        valid = torch.isfinite(targets_flat) & torch.isfinite(preds_flat)
+        valid = torch.isfinite(targets_flat)
         if not torch.all(valid):
             preds_flat = preds_flat[valid]
             targets_flat = targets_flat[valid]
@@ -603,7 +611,7 @@ class PixelRegressionDataset(Dataset):
             else:
                 image = src.read()
             src_nodata = src.nodata
-            src_dtype = src.dtypes[0] if src.dtypes else str(image.dtype)
+            src_dtype = str(image.dtype)
 
         # Load target
         with rasterio.open(self.target_paths[idx]) as src:
@@ -1216,9 +1224,9 @@ def predict_raster(
                     padded[:, : tile.shape[1], : tile.shape[2]] = tile
                     tile = padded
 
-                # Normalize using source dtype consistently with PixelRegressionDataset
+                # Normalize using selected band dtype consistently with PixelRegressionDataset
                 tile = np.nan_to_num(tile, nan=0.0)
-                src_dtype = src.dtypes[0] if src.dtypes else str(raw_tile.dtype)
+                src_dtype = str(raw_tile.dtype)
                 if src_dtype == "uint8":
                     tile = np.clip(tile, 0, 255) / 255.0
                 else:

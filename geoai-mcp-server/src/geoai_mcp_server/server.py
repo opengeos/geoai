@@ -406,7 +406,8 @@ async def segment_objects_with_prompts(
 ) -> dict[str, Any]:
     """Segment objects in satellite/aerial imagery using text prompts.
 
-    Uses foundation models (GroundedSAM, SAM, CLIPSeg) to find and segment
+    Uses text-prompted foundation models (GroundedSAM or CLIPSeg; use
+    ``auto_segment_image`` for promptless SAM/SAM2) to find and segment
     objects matching natural language descriptions. Ideal for extracting
     buildings, roads, vegetation, water bodies, and other features.
 
@@ -627,8 +628,25 @@ async def segment_objects_with_prompts(
                         if isinstance(written_raster, str)
                         else str(target_raster)
                     )
-                    raster_count = _count_raster_instances(Path(final_path))
-                    return [final_path], raster_count if raster_count is not None else 0
+                    count = 0
+                    try:
+                        import numpy as np
+                        import rasterio
+                        from scipy import ndimage
+
+                        with rasterio.open(final_path) as src:
+                            masked = src.read(1, masked=True)
+                            binary = np.asarray(
+                                (~np.ma.getmaskarray(masked)) & (masked.data > 0),
+                                dtype=np.uint8,
+                            )
+                            if binary.any():
+                                _, num_components = ndimage.label(binary)
+                                count = int(num_components)
+                    except Exception:
+                        raster_count = _count_raster_instances(Path(final_path))
+                        count = raster_count if raster_count is not None else 0
+                    return [final_path], count
 
             output_files, num_objects = await _run_blocking(_run_clipseg)
 
@@ -2712,6 +2730,7 @@ async def clean_segmentation_results(
 
             if operation in ("all", "fill_holes") and len(result_gdf) > 0:
                 from shapely.geometry import MultiPolygon, Polygon
+                from shapely.ops import unary_union
 
                 def _fill_polygon_holes(geom):
                     if geom is None or geom.is_empty:
@@ -2719,7 +2738,8 @@ async def clean_segmentation_results(
                     if isinstance(geom, Polygon):
                         return Polygon(geom.exterior)
                     if isinstance(geom, MultiPolygon):
-                        return MultiPolygon([Polygon(p.exterior) for p in geom.geoms])
+                        filled = [Polygon(p.exterior) for p in geom.geoms]
+                        return unary_union(filled)
                     return geom.buffer(0)
 
                 result_gdf["geometry"] = result_gdf.geometry.apply(_fill_polygon_holes)
@@ -3158,7 +3178,8 @@ def main():
     config_errors = config.validate()
     if config_errors:
         for err in config_errors:
-            logger.error("Configuration error: %s", err)
+            logger.critical("Configuration error: %s", err)
+            print(f"Configuration error: {err}", file=sys.stderr)
         raise SystemExit(1)
 
     logger.info("Starting GeoAI MCP Server...")
