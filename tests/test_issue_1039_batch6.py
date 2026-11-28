@@ -1949,7 +1949,7 @@ class TestReviewRegressions:
         rng = np.random.default_rng(5)
         tall_tif = _write_geotiff(
             tmp_path / "corrupt_carry.tif",
-            rng.integers(0, 255, size=(3, 64, 32), dtype=np.uint8),
+            rng.integers(0, 255, size=(3, 80, 32), dtype=np.uint8),
         )
         clean_c = str(tmp_path / "corrupt_clean.tif")
         res_c = str(tmp_path / "corrupt_res.tif")
@@ -1964,8 +1964,10 @@ class TestReviewRegressions:
             verbose=False,
         ).predict(tall_tif, clean_c)
 
-        # Write a corrupt carry NPZ missing buf_row0 after strip 0
-        class FailStrip1(nn.Module):
+        # Write a corrupt carry NPZ missing buf_row0 after strips 0 and 1 commit.
+        # Strip 0 [0,32) does not overlap strip 2 [48,80), so resume replays only
+        # strip 1 + runs strip 2 (2 calls) rather than restarting from strip 0 (3 calls).
+        class FailStrip2(nn.Module):
             def __init__(self, inner):
                 super().__init__()
                 self.inner = inner
@@ -1973,12 +1975,13 @@ class TestReviewRegressions:
 
             def forward(self, x):
                 self.calls += 1
-                if self.calls == 2:
+                if self.calls == 3:
                     raise RuntimeError("boom")
                 return self.inner(x)
 
+        fail_m = FailStrip2(m_lin)
         p_fail = TiledRasterPredictor(
-            model=FailStrip1(m_lin),
+            model=fail_m,
             tile_size=32,
             overlap=8,
             batch_size=1,
@@ -1989,7 +1992,9 @@ class TestReviewRegressions:
         with pytest.raises(RuntimeError, match="boom"):
             p_fail.predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
         np.savez(f"{ckpt_c}.carry.npz", wrong_key=np.array([1]))
+        calls_before_resume = fail_m.calls
         p_fail.predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
+        assert fail_m.calls - calls_before_resume == 2
         with rasterio.open(clean_c) as sc, rasterio.open(res_c) as sr:
             np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
 
@@ -2204,10 +2209,11 @@ class TestReviewRegressions:
         assert json.loads(ckpt_bad.read_text(encoding="utf-8"))["next_strip"] == 1
 
         # 3. Carry archive with keep_h=0 when pending overlap is 8 triggers replay
+        #    while skipping committed non-overlapping strip 0.
         rng = np.random.default_rng(19)
         ov_tif = _write_geotiff(
             tmp_path / "ov_kh0.tif",
-            rng.integers(0, 255, size=(3, 56, 32), dtype=np.uint8),
+            rng.integers(0, 255, size=(3, 80, 32), dtype=np.uint8),
         )
         ov_clean = str(tmp_path / "ov_clean.tif")
         ov_res = str(tmp_path / "ov_res.tif")
@@ -2222,7 +2228,7 @@ class TestReviewRegressions:
             verbose=False,
         ).predict(ov_tif, ov_clean)
 
-        class CrashStrip1(nn.Module):
+        class CrashStrip2(nn.Module):
             def __init__(self, inner):
                 super().__init__()
                 self.inner = inner
@@ -2230,12 +2236,13 @@ class TestReviewRegressions:
 
             def forward(self, x):
                 self.calls += 1
-                if self.calls == 2:
-                    raise RuntimeError("stop1")
+                if self.calls == 3:
+                    raise RuntimeError("stop2")
                 return self.inner(x)
 
+        ov_m = CrashStrip2(m_lin)
         p_ov = TiledRasterPredictor(
-            model=CrashStrip1(m_lin),
+            model=ov_m,
             tile_size=32,
             overlap=8,
             batch_size=1,
@@ -2243,17 +2250,19 @@ class TestReviewRegressions:
             device="cpu",
             verbose=False,
         )
-        with pytest.raises(RuntimeError, match="stop1"):
+        with pytest.raises(RuntimeError, match="stop2"):
             p_ov.predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
         np.savez(
             f"{ov_ckpt}.carry.npz",
-            buf_row0=np.array(24, dtype=np.int64),
+            buf_row0=np.array(48, dtype=np.int64),
             keep_h=np.array(0, dtype=np.int64),
             output_sum=np.zeros((2, 0, 32), dtype=np.float32),
             weight_sum=np.zeros((1, 0, 32), dtype=np.float32),
             nodata_buf=np.zeros((0, 32), dtype=bool),
         )
+        ov_calls_before = ov_m.calls
         p_ov.predict(ov_tif, ov_res, checkpoint_path=ov_ckpt, resume=True)
+        assert ov_m.calls - ov_calls_before == 2
         with rasterio.open(ov_clean) as sc, rasterio.open(ov_res) as sr:
             np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
 
@@ -2530,7 +2539,7 @@ class TestReviewRegressions:
             assert u[0, 0] == pytest.approx(-9999.0)
             assert u[8, 8] == pytest.approx(np.log(2.0), abs=1e-4)
 
-        # 2. Overlapping large finite float32 predictions do not overflow in float64 buffer
+        # 2. Overlapping large finite float32 predictions (including tta=4) do not overflow
         class _HugeFiniteModel(nn.Module):
             def forward(self, x):
                 return torch.full(
@@ -2549,6 +2558,7 @@ class TestReviewRegressions:
             overlap=8,
             num_classes=1,
             task="regression",
+            tta=4,
             blend_mode="none",
             device="cpu",
             verbose=False,
@@ -2558,7 +2568,7 @@ class TestReviewRegressions:
             assert np.all(np.isfinite(arr_h))
             np.testing.assert_allclose(arr_h, 2e38, rtol=1e-5)
 
-        # 3. Checkpoint invalidates when model weights or preprocess closure stats change
+        # 3. Checkpoint invalidates independently on weight change and preprocess closure change
         fp_tif = _write_geotiff(
             tmp_path / "fp_in.tif", np.ones((3, 48, 32), dtype=np.float32)
         )
@@ -2588,21 +2598,26 @@ class TestReviewRegressions:
             ckpt_a = json.load(fh)
         assert ckpt_a["model_fingerprint"]
         assert ckpt_a["preprocess_fingerprint"]
+        with rasterio.open(fp_out) as s1:
+            out_1 = s1.read()
 
-        # Changing weights must NOT no-op on completed checkpoint; it must recompute
-        calls_b = {"n": 0}
-
-        class _CountingWrap(nn.Module):
-            def __init__(self, inner):
-                super().__init__()
-                self.inner = inner
-
-            def forward(self, x):
-                calls_b["n"] += 1
-                return self.inner(x)
-
+        # Retry 1: same class and preprocess, only weights changed -> must recompute
         TiledRasterPredictor(
-            model=_CountingWrap(m_b),
+            model=m_b,
+            tile_size=32,
+            overlap=0,
+            num_classes=1,
+            preprocess_fn=_make_scale_fn(1.0),
+            device="cpu",
+            verbose=False,
+        ).predict(fp_tif, fp_out, checkpoint_path=fp_ckpt, resume=True)
+        with rasterio.open(fp_out) as s2:
+            out_2 = s2.read()
+        assert not np.allclose(out_2, out_1)
+
+        # Retry 2: same model weights, only preprocess closure factor changed -> must recompute
+        TiledRasterPredictor(
+            model=m_b,
             tile_size=32,
             overlap=0,
             num_classes=1,
@@ -2610,7 +2625,9 @@ class TestReviewRegressions:
             device="cpu",
             verbose=False,
         ).predict(fp_tif, fp_out, checkpoint_path=fp_ckpt, resume=True)
-        assert calls_b["n"] > 0
+        with rasterio.open(fp_out) as s3:
+            out_3 = s3.read()
+        assert not np.allclose(out_3, out_2)
 
         # 4. rank_uncertain_tiles matches float32 nodata (0.1) & preserves CRS on empty result
         nd_f32 = np.full((1, 16, 16), 0.1, dtype=np.float32)
@@ -2840,9 +2857,132 @@ class TestReviewRegressions:
 
         ckpt_atomic = tmp_path / "last_checkpoint.pth"
         torch.save({"epoch": 1}, ckpt_atomic)
+
+        def _partial_fail_save(_obj, path, *args, **kwargs):
+            Path(path).write_bytes(b"corrupt-partial")
+            raise OSError("disk full")
+
         with (
-            patch("torch.save", side_effect=OSError("disk full")),
+            patch("torch.save", side_effect=_partial_fail_save),
             pytest.raises(OSError, match="disk full"),
         ):
             _atomic_torch_save({"epoch": 2}, str(ckpt_atomic))
         assert torch.load(ckpt_atomic, weights_only=True)["epoch"] == 1
+
+        # 8. Round-5 regressions: sparse buffer fingerprint, lazy module without checkpoint,
+        #    zero-weight NaN exclusion, ESRGAN nb inference, auto-sidecar scale ignored,
+        #    and train_semantic_epoch with underestimated len(data_loader).
+        from geoai.inference import _fingerprint_model
+        from geoai.train import train_semantic_one_epoch
+
+        class _SparseBufModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                idx = torch.tensor([[0, 1], [1, 0]], dtype=torch.long)
+                vals = torch.tensor([1.0, 2.0], dtype=torch.float32)
+                self.register_buffer("sp", torch.sparse_coo_tensor(idx, vals, (2, 2)))
+
+            def forward(self, x):
+                return x[:, :1]
+
+        assert len(_fingerprint_model(_SparseBufModel())) == 64
+
+        lazy_m = nn.LazyConv2d(1, kernel_size=1)
+        out_lazy = str(tmp_path / "lazy_out.tif")
+        stream_predict_geotiff(
+            model=lazy_m,
+            input_raster=in_inf,
+            output_raster=out_lazy,
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            device="cpu",
+            verbose=False,
+        )
+        assert os.path.isfile(out_lazy)
+
+        # Zero-weight NaN at left tile edge (col 31) must not poison right tile prediction
+        class _LeftEdgeNaN(nn.Module):
+            def forward(self, x):
+                out = torch.ones((x.shape[0], 1, x.shape[2], x.shape[3]))
+                for b in range(x.shape[0]):
+                    if float(x[b, 0, 0, 0].item()) < 0.5:
+                        out[b, :, :, -1] = float("nan")
+                return out
+
+        zw_arr = np.zeros((3, 32, 48), dtype=np.float32)
+        zw_arr[:, :, 16:] = 1.0
+        zw_tif = _write_geotiff(tmp_path / "zw.tif", zw_arr)
+        zw_out = str(tmp_path / "zw_out.tif")
+        stream_predict_geotiff(
+            model=_LeftEdgeNaN(),
+            input_raster=zw_tif,
+            output_raster=zw_out,
+            tile_size=32,
+            overlap=8,
+            num_classes=1,
+            task="regression",
+            blend_mode="linear",
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(zw_out) as sz:
+            z_pred = sz.read(1)
+            assert np.all(np.isfinite(z_pred))
+            np.testing.assert_allclose(z_pred[:, 31], 1.0, atol=1e-5)
+
+        # train_semantic_epoch handles IterableDataset yielding more batches than len(loader)
+        class _OverYieldingLoader:
+            def __len__(self):
+                return 3
+
+            def __iter__(self):
+                for _ in range(4):
+                    yield torch.ones((1, 2, 4, 4)), torch.zeros(
+                        (1, 4, 4), dtype=torch.long
+                    )
+
+        m_sem = nn.Conv2d(2, 2, kernel_size=1)
+        opt_sem = torch.optim.SGD(m_sem.parameters(), lr=0.01)
+        avg_sem = train_semantic_one_epoch(
+            m_sem,
+            opt_sem,
+            _OverYieldingLoader(),
+            torch.device("cpu"),
+            epoch=0,
+            criterion=nn.CrossEntropyLoss(),
+            verbose=False,
+            grad_accum_steps=1,
+        )
+        assert np.isfinite(avg_sem)
+
+        # Auto-loaded training sidecar ignores informational scale while explicit export honors it
+        from geoai.esrgan import ESRGANGenerator
+
+        esr_ckpt = tmp_path / "esr_2blk.pth"
+        torch.save(ESRGANGenerator(in_nc=1, out_nc=1, nb=2).state_dict(), esr_ckpt)
+        (tmp_path / "normalization.json").write_text(
+            json.dumps(
+                {"method": "welford", "mean": [80.0], "std": [10.0], "scale": 0.01}
+            ),
+            encoding="utf-8",
+        )
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"esr"),
+            ),
+        ):
+            rep_esr = geoai_onnx.export_pytorch_to_onnx(
+                str(esr_ckpt),
+                str(tmp_path / "esr_2blk.onnx"),
+                input_shape=(1, 1, 8, 8),
+                task="super_resolution",
+                verify_parity=False,
+            )
+        esr_meta = json.loads(
+            Path(rep_esr["metadata_path"]).read_text(encoding="utf-8")
+        )
+        assert "rescale_factor" not in esr_meta
+        assert "scale" not in (esr_meta.get("normalization") or {})

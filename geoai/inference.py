@@ -1245,19 +1245,52 @@ def _fingerprint_model(model: Any) -> str:
             hasher.update(f"k:{key}:".encode("utf-8"))
             if hasattr(val, "detach") and hasattr(val, "cpu"):
                 import torch
+                from torch.nn.parameter import (
+                    UninitializedBuffer,
+                    UninitializedParameter,
+                )
 
-                t_cpu = val.detach().cpu().contiguous()
-                raw_bytes = (
-                    t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
-                    if t_cpu.numel() > 0
-                    else b""
-                )
-                hasher.update(
-                    f"{tuple(t_cpu.shape)}:{t_cpu.dtype}:{len(raw_bytes)}:".encode(
-                        "utf-8"
+                if isinstance(val, (UninitializedParameter, UninitializedBuffer)):
+                    raise ValueError(
+                        f"Cannot compute checkpoint fingerprint for uninitialized "
+                        f"lazy parameter/buffer '{key}'. Run a dummy forward pass "
+                        "to initialize lazy modules before checkpointed inference."
                     )
-                )
-                hasher.update(raw_bytes)
+
+                t_cpu = val.detach().cpu()
+                if getattr(t_cpu, "is_sparse", False):
+                    t_c = t_cpu.coalesce()
+                    idx_t = t_c.indices().contiguous()
+                    val_t = t_c.values().contiguous()
+                    idx_b = (
+                        idx_t.reshape(-1).view(torch.uint8).numpy().tobytes()
+                        if idx_t.numel() > 0
+                        else b""
+                    )
+                    val_b = (
+                        val_t.reshape(-1).view(torch.uint8).numpy().tobytes()
+                        if val_t.numel() > 0
+                        else b""
+                    )
+                    hasher.update(
+                        f"sparse:{t_c.layout}:{tuple(t_c.shape)}:{t_c.dtype}:"
+                        f"{len(idx_b)}:{len(val_b)}:".encode("utf-8")
+                    )
+                    hasher.update(idx_b)
+                    hasher.update(val_b)
+                else:
+                    t_cpu = t_cpu.contiguous()
+                    raw_bytes = (
+                        t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+                        if t_cpu.numel() > 0
+                        else b""
+                    )
+                    hasher.update(
+                        f"{tuple(t_cpu.shape)}:{t_cpu.dtype}:{len(raw_bytes)}:".encode(
+                            "utf-8"
+                        )
+                    )
+                    hasher.update(raw_bytes)
             else:
                 _stable_digest_update(hasher, val, set())
             hasher.update(b";")
@@ -1480,7 +1513,11 @@ class TiledRasterPredictor:
 
                 restored = _tta_inverse_views(raw_outputs, self.tta_views)
                 stacked = torch.stack(restored, dim=0)  # (K, B, C, H, W)
-                mean_pred = stacked.mean(dim=0)
+                # Avoid float32 intermediate-sum overflow on large finite predictions
+                if stacked.device.type == "mps":
+                    mean_pred = (stacked / float(self.tta_views)).sum(dim=0)
+                else:
+                    mean_pred = stacked.mean(dim=0, dtype=torch.float64).float()
                 var_np: Optional[np.ndarray] = None
                 if need_tta_variance:
                     var_tensor = stacked.var(dim=0, unbiased=False)  # (B, C, H, W)
@@ -1736,10 +1773,15 @@ class TiledRasterPredictor:
                 "nodata": _norm_nodata_meta(src_nodata),
                 "has_preprocess_fn": self.preprocess_fn is not None,
                 "has_postprocess_fn": self.postprocess_fn is not None,
-                "model_fingerprint": _fingerprint_model(self.model),
-                "preprocess_fingerprint": _fingerprint_callable(self.preprocess_fn),
-                "postprocess_fingerprint": _fingerprint_callable(self.postprocess_fn),
             }
+            if checkpoint_path is not None:
+                expected_job["model_fingerprint"] = _fingerprint_model(self.model)
+                expected_job["preprocess_fingerprint"] = _fingerprint_callable(
+                    self.preprocess_fn
+                )
+                expected_job["postprocess_fingerprint"] = _fingerprint_callable(
+                    self.postprocess_fn
+                )
 
             def _checkpoint_matches(ckpt_data: Dict[str, Any]) -> bool:
                 ckpt_in = ckpt_data.get("input_raster")
@@ -2104,19 +2146,28 @@ class TiledRasterPredictor:
                             src_r_off : src_r_off + h_write, :actual_w
                         ].astype(np.float64, copy=False)
 
+                        w_3d = w_crop[np.newaxis, :, :]
+                        weighted_pred = np.zeros_like(pred_crop, dtype=np.float64)
+                        np.multiply(
+                            pred_crop, w_3d, out=weighted_pred, where=w_3d > 0.0
+                        )
                         output_sum[
                             :, dst_r_off : dst_r_off + h_write, col_start:col_end
-                        ] += (pred_crop * w_crop[np.newaxis, :, :])
+                        ] += weighted_pred
                         weight_sum[
                             :, dst_r_off : dst_r_off + h_write, col_start:col_end
-                        ] += w_crop[np.newaxis, :, :]
+                        ] += w_3d
                         if unc_var_sum is not None and var_np is not None:
                             var_crop = var_np[
                                 i, src_r_off : src_r_off + h_write, :actual_w
                             ].astype(np.float64, copy=False)
+                            weighted_var = np.zeros_like(var_crop, dtype=np.float64)
+                            np.multiply(
+                                var_crop, w_crop, out=weighted_var, where=w_crop > 0.0
+                            )
                             unc_var_sum[
                                 dst_r_off : dst_r_off + h_write, col_start:col_end
-                            ] += (var_crop * w_crop)
+                            ] += weighted_var
 
             # Restore carry-over ring buffer on resume
             buf_row0 = (

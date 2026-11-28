@@ -385,6 +385,14 @@ def save_normalization_stats(
     Returns:
         Absolute path to the saved JSON file.
     """
+
+    def _json_default(obj: Any) -> Any:
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, np.generic):
+            return obj.item()
+        raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
     out_path = os.path.abspath(os.fspath(path))
     parent = os.path.dirname(out_path)
     if parent:
@@ -400,7 +408,7 @@ def save_normalization_stats(
             delete=False,
         ) as fh:
             tmp_path = fh.name
-            json.dump(stats, fh, indent=2)
+            json.dump(stats, fh, indent=2, default=_json_default)
         os.replace(tmp_path, out_path)
         tmp_path = None
     finally:

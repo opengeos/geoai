@@ -1461,8 +1461,6 @@ def timm_semantic_segmentation(
                                         ] == raw_img.dtype.type(b_nd)
                                     else:
                                         nd_mask[b_i] |= raw_img[b_i] == b_nd
-                        if src_c < num_channels:
-                            nd_mask[src_c:] = True
                         if bool(np.any(nd_mask)):
                             src_nodata_mask = nd_mask
 

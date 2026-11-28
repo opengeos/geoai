@@ -485,6 +485,19 @@ def _load_pytorch_model_for_onnx(
 
     wrap_regression_squeeze = False
 
+    use_timm_seg = bool(
+        kwargs.get(
+            "use_timm_model",
+            checkpoint.get("use_timm_model", hparams.get("use_timm_model", False)),
+        )
+    )
+    timm_seg_name = (
+        kwargs.get("timm_model_name")
+        or checkpoint.get("timm_model_name")
+        or hparams.get("timm_model_name")
+        or enc
+    )
+
     if (
         arch is not None
         and str(arch).lower() == "esrgan"
@@ -498,7 +511,18 @@ def _load_pytorch_model_for_onnx(
 
         esrgan_out_nc = kwargs.get("out_nc", kwargs.get("out_channels", resolved_in_ch))
         esrgan_nf = kwargs.get("nf", kwargs.get("num_features", 64))
-        esrgan_nb = kwargs.get("nb", kwargs.get("num_blocks", 16))
+        if "nb" in kwargs:
+            esrgan_nb = int(kwargs["nb"])
+        elif "num_blocks" in kwargs:
+            esrgan_nb = int(kwargs["num_blocks"])
+        else:
+            trunk_indices = {
+                int(parts[1])
+                for k in cleaned_state
+                for parts in (k.split("."),)
+                if len(parts) >= 2 and parts[0] == "rrdb_trunk" and parts[1].isdigit()
+            }
+            esrgan_nb = (max(trunk_indices) + 1) if trunk_indices else 16
         esrgan_gc = kwargs.get("gc", 32)
         model = ESRGANGenerator(
             in_nc=resolved_in_ch,
@@ -507,6 +531,21 @@ def _load_pytorch_model_for_onnx(
             nb=esrgan_nb,
             gc=esrgan_gc,
             scale=kwargs.get("scale", 4),
+        )
+    elif use_timm_seg and timm_seg_name is not None:
+        try:
+            import timm
+        except ImportError as exc:
+            raise ImportError(
+                "timm is required to reconstruct pure-timm segmentation checkpoint. "
+                "Install with: pip install timm"
+            ) from exc
+
+        model = timm.create_model(
+            timm_seg_name,
+            pretrained=False,
+            in_chans=resolved_in_ch,
+            num_classes=resolved_num_cls,
         )
     elif arch is not None:
         try:
@@ -970,11 +1009,21 @@ def export_pytorch_to_onnx(
                 )
                 os.replace(staged_quant, staged_onnx)
 
-        resolved_norm = _normalize_export_metadata_norm(
-            normalization
-            if normalization is not None
-            else inferred.get("normalization")
-        )
+        if normalization is not None:
+            raw_norm_source = normalization
+        else:
+            inferred_norm = inferred.get("normalization")
+            if isinstance(inferred_norm, dict):
+                # Training datasets apply_normalization on raw pixels without scaling;
+                # ignore any informational scale/rescale_factor in auto-loaded sidecars.
+                raw_norm_source = {
+                    k: v
+                    for k, v in inferred_norm.items()
+                    if k not in ("scale", "rescale_factor")
+                }
+            else:
+                raw_norm_source = inferred_norm
+        resolved_norm = _normalize_export_metadata_norm(raw_norm_source)
         resolved_box_format = box_format
 
         meta: Dict[str, Any] = {
@@ -1145,11 +1194,11 @@ def export_pytorch_to_onnx(
         ext_prefix = f"{onnx_basename}.ext_"
         ext_rename_map: Dict[str, str] = {}
         if extra_names:
+            # Always prepend ext_prefix so the mapping is strictly injective and
+            # strictly increases filename length; renaming longest names first
+            # avoids any collision even if an input already starts with ext_prefix.
             for name in extra_names:
-                new_name = (
-                    name if name.startswith(ext_prefix) else f"{ext_prefix}{name}"
-                )
-                ext_rename_map[name] = new_name
+                ext_rename_map[name] = f"{ext_prefix}{name}"
             proto = onnx.load(staged_onnx, load_external_data=False)
 
             def _rewrite_tensor_ext(tensor_proto: Any) -> bool:
@@ -1197,12 +1246,12 @@ def export_pytorch_to_onnx(
             rewritten = _rewrite_graph_ext(getattr(proto, "graph", None))
             if rewritten:
                 onnx.save(proto, staged_onnx)
-            for old_name, new_name in ext_rename_map.items():
-                if old_name != new_name:
-                    os.replace(
-                        os.path.join(staged_dir, old_name),
-                        os.path.join(staged_dir, new_name),
-                    )
+            for old_name in sorted(ext_rename_map, key=len, reverse=True):
+                new_name = ext_rename_map[old_name]
+                os.replace(
+                    os.path.join(staged_dir, old_name),
+                    os.path.join(staged_dir, new_name),
+                )
             if rewritten:
                 onnx.checker.check_model(staged_onnx)
             extra_names = [ext_rename_map[n] for n in extra_names]
@@ -1234,11 +1283,11 @@ def export_pytorch_to_onnx(
                 had_existing = os.path.lexists(dst_p)
                 if had_existing:
                     bak_p = os.path.join(backup_dir, f"bak_{idx_p}")
-                    os.replace(dst_p, bak_p)
                     backups_moved.append((dst_p, bak_p))
-                os.replace(src_p, dst_p)
-                if not had_existing:
+                    os.replace(dst_p, bak_p)
+                else:
                     newly_installed.append(dst_p)
+                os.replace(src_p, dst_p)
             committed = True
         except BaseException as pub_exc:
             rollback_errors: List[str] = []
@@ -1250,7 +1299,8 @@ def export_pytorch_to_onnx(
                     rollback_errors.append(f"remove {dst_p}: {rb_exc}")
             for dst_p, bak_p in reversed(backups_moved):
                 try:
-                    os.replace(bak_p, dst_p)
+                    if os.path.lexists(bak_p):
+                        os.replace(bak_p, dst_p)
                 except OSError as rb_exc:
                     rollback_errors.append(
                         f"restore {dst_p} from retained backup {bak_p}: {rb_exc}"
@@ -1275,7 +1325,7 @@ def export_pytorch_to_onnx(
         if staged_dir is not None and os.path.isdir(staged_dir):
             retain_backups = (
                 "backups_moved" in locals()
-                and bool(backups_moved)
+                and any(os.path.lexists(bak_p) for _, bak_p in backups_moved)
                 and not committed
                 and not rollback_complete
             )
@@ -1463,31 +1513,41 @@ class ONNXGeoModel:
                 data = src.read(window=window)
                 band_indices = list(range(1, data.shape[0] + 1))
 
-            nodatavals = getattr(src, "nodatavals", None)
-            src_nd_fallback = getattr(src, "nodata", None)
             nd_mask = (
                 ~np.isfinite(data)
                 if np.issubdtype(data.dtype, np.floating)
                 else np.zeros(data.shape, dtype=bool)
             )
-            for out_idx, b_1based in enumerate(band_indices):
-                b_nd = (
-                    nodatavals[b_1based - 1]
-                    if nodatavals is not None and 0 <= b_1based - 1 < len(nodatavals)
-                    else src_nd_fallback
-                )
-                if b_nd is None:
-                    b_nd = src_nd_fallback
-                if b_nd is not None:
-                    try:
-                        is_nan = bool(np.isnan(b_nd))
-                    except (TypeError, ValueError):
-                        is_nan = False
-                    if not is_nan:
-                        if np.issubdtype(data.dtype, np.floating):
-                            nd_mask[out_idx] |= data[out_idx] == data.dtype.type(b_nd)
-                        else:
-                            nd_mask[out_idx] |= data[out_idx] == b_nd
+            if hasattr(src, "read_masks"):
+                # Rasterio read_masks respects internal masks, .msk sidecars, alpha
+                # bands, and numeric nodata precedence natively.
+                valid_masks = src.read_masks(band_indices, window=window)
+                if valid_masks.shape == data.shape:
+                    nd_mask |= valid_masks == 0
+            else:
+                nodatavals = getattr(src, "nodatavals", None)
+                src_nd_fallback = getattr(src, "nodata", None)
+                for out_idx, b_1based in enumerate(band_indices):
+                    b_nd = (
+                        nodatavals[b_1based - 1]
+                        if nodatavals is not None
+                        and 0 <= b_1based - 1 < len(nodatavals)
+                        else src_nd_fallback
+                    )
+                    if b_nd is None:
+                        b_nd = src_nd_fallback
+                    if b_nd is not None:
+                        try:
+                            is_nan = bool(np.isnan(b_nd))
+                        except (TypeError, ValueError):
+                            is_nan = False
+                        if not is_nan:
+                            if np.issubdtype(data.dtype, np.floating):
+                                nd_mask[out_idx] |= data[out_idx] == data.dtype.type(
+                                    b_nd
+                                )
+                            else:
+                                nd_mask[out_idx] |= data[out_idx] == b_nd
 
             profile = src.profile.copy()
             if window:
@@ -1669,14 +1729,13 @@ class ONNXGeoModel:
                         (img.shape[0], img.shape[1], pad_c), dtype=img.dtype
                     )
                     img = np.concatenate([img, pad_zeros], axis=-1)
-                    if nd_hwc is None:
-                        nd_hwc = np.zeros(img.shape, dtype=bool)
-                        nd_hwc[..., -pad_c:] = True
-                    else:
+                    if nd_hwc is not None:
+                        # Keep genuine source NoData separate from raw-zero channel
+                        # padding so missing bands match training normalization behavior.
                         nd_hwc = np.concatenate(
                             [
                                 nd_hwc,
-                                np.ones(
+                                np.zeros(
                                     (img.shape[0], img.shape[1], pad_c), dtype=bool
                                 ),
                             ],

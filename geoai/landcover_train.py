@@ -1402,23 +1402,108 @@ def _train_with_custom_iou(
 
         resolved_norm_stats = resolve_normalization_stats(normalization_stats)
 
-    def _publish_normalization_sidecar(ckpt_path: str) -> None:
-        """Persist per-checkpoint contract and optional normalization.json when a checkpoint is written."""
-        from .utils.normalization import (
-            NORMALIZATION_STATS_FILENAME,
-            save_normalization_stats,
-        )
+    def _save_checkpoint_with_sidecar(payload: Any, ckpt_path: str) -> None:
+        """Validate, stage, and publish checkpoint and normalization sidecars together."""
+        import json
+        import tempfile
+        from .utils.normalization import NORMALIZATION_STATS_FILENAME
+
+        def _json_default(obj: Any) -> Any:
+            if isinstance(obj, np.ndarray):
+                return obj.tolist()
+            if isinstance(obj, np.generic):
+                return obj.item()
+            raise TypeError(
+                f"Object of type {type(obj).__name__} is not JSON serializable"
+            )
 
         abs_ckpt = os.path.abspath(ckpt_path)
-        save_normalization_stats(
+        per_ckpt_json = f"{abs_ckpt}.normalization.json"
+        shared_json = os.path.join(output_dir, NORMALIZATION_STATS_FILENAME)
+
+        # Serialize JSON payloads before touching any files on disk
+        contract_str = json.dumps(
             {"normalization_stats": resolved_norm_stats},
-            f"{abs_ckpt}.normalization.json",
+            indent=2,
+            default=_json_default,
         )
-        if resolved_norm_stats is not None and save_normalization:
-            save_normalization_stats(
-                resolved_norm_stats,
-                os.path.join(output_dir, NORMALIZATION_STATS_FILENAME),
+        shared_str = (
+            json.dumps(resolved_norm_stats, indent=2, default=_json_default)
+            if resolved_norm_stats is not None and save_normalization
+            else None
+        )
+
+        staged_pairs: List[Tuple[str, str]] = []
+        backup_pairs: List[Tuple[str, str]] = []
+        fresh_dsts: List[str] = []
+        bak_dir: Optional[str] = None
+        try:
+            fd_ckpt, tmp_ckpt = tempfile.mkstemp(
+                dir=output_dir, prefix=".ckpt.", suffix=".tmp"
             )
+            os.close(fd_ckpt)
+            staged_pairs.append((tmp_ckpt, abs_ckpt))
+            torch.save(payload, tmp_ckpt)
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=output_dir,
+                prefix=".norm.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_contract = fh.name
+                fh.write(contract_str)
+            staged_pairs.append((tmp_contract, per_ckpt_json))
+
+            if shared_str is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=output_dir,
+                    prefix=".norm_shared.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as fh:
+                    tmp_shared = fh.name
+                    fh.write(shared_str)
+                staged_pairs.append((tmp_shared, shared_json))
+
+            bak_dir = tempfile.mkdtemp(dir=output_dir, prefix=".ckpt_bak.")
+            for idx_p, (src_p, dst_p) in enumerate(staged_pairs):
+                if os.path.lexists(dst_p):
+                    bak_p = os.path.join(bak_dir, f"bak_{idx_p}")
+                    backup_pairs.append((dst_p, bak_p))
+                    os.replace(dst_p, bak_p)
+                else:
+                    fresh_dsts.append(dst_p)
+                os.replace(src_p, dst_p)
+        except BaseException:
+            for dst_p in reversed(fresh_dsts):
+                if os.path.lexists(dst_p):
+                    try:
+                        os.remove(dst_p)
+                    except OSError:
+                        pass
+            for dst_p, bak_p in reversed(backup_pairs):
+                if os.path.lexists(bak_p):
+                    try:
+                        os.replace(bak_p, dst_p)
+                    except OSError:
+                        pass
+            raise
+        finally:
+            for src_p, _ in staged_pairs:
+                if os.path.lexists(src_p):
+                    try:
+                        os.remove(src_p)
+                    except OSError:
+                        pass
+            if bak_dir is not None and os.path.isdir(bak_dir):
+                import shutil
+
+                shutil.rmtree(bak_dir, ignore_errors=True)
 
     # Get image and label files
     image_extensions = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
@@ -1965,15 +2050,14 @@ def _train_with_custom_iou(
             best_iou = val_iou
             logger.info("New best model! %s", iou_display)
             best_ckpt_path = os.path.join(output_dir, "best_model.pth")
-            torch.save(model.state_dict(), best_ckpt_path)
-            _publish_normalization_sidecar(best_ckpt_path)
+            _save_checkpoint_with_sidecar(model.state_dict(), best_ckpt_path)
 
         # Save checkpoint every 10 epochs if not save_best_only
         if not save_best_only and ((epoch + 1) % 10 == 0 or epoch == num_epochs - 1):
             epoch_ckpt_path = os.path.join(
                 output_dir, f"checkpoint_epoch_{epoch+1}.pth"
             )
-            torch.save(
+            _save_checkpoint_with_sidecar(
                 {
                     "epoch": epoch,
                     "model_state_dict": model.state_dict(),
@@ -1991,7 +2075,6 @@ def _train_with_custom_iou(
                 },
                 epoch_ckpt_path,
             )
-            _publish_normalization_sidecar(epoch_ckpt_path)
 
     # Mode-agnostic display labels
     mode_labels = {

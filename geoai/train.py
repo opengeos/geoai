@@ -1384,8 +1384,7 @@ def train_one_epoch(
             scaled_loss.backward()
 
         accum_count += 1
-        is_last = total_steps is not None and (i + 1) == total_steps
-        if accum_count >= grad_accum_steps or is_last:
+        if accum_count >= grad_accum_steps:
             _detection_optimizer_step(
                 model, optimizer, scaler, grad_accum_steps, accum_count
             )
@@ -4537,19 +4536,39 @@ def train_semantic_one_epoch(
     grad_accum_steps = _validate_grad_accum_steps(grad_accum_steps)
     model.train()
     total_loss = 0.0
-    num_batches = len(data_loader)
+    actual_batches = 0
+    try:
+        total_steps: Optional[int] = len(data_loader)
+    except TypeError:
+        total_steps = None
 
     start_time = time.time()
     optimizer.zero_grad(set_to_none=True)
+    accum_count = 0
+
+    def _step_semantic_accum(count: int) -> None:
+        if scaler is not None:
+            scaler.unscale_(optimizer)
+            if count < grad_accum_steps:
+                scale_fix = grad_accum_steps / float(count)
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(scale_fix)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            if count < grad_accum_steps:
+                scale_fix = grad_accum_steps / float(count)
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(scale_fix)
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
 
     for i, (images, targets) in enumerate(data_loader):
         # Move images and targets to device
         images = images.to(device)
         targets = targets.to(device)
-
-        # Compute exact accumulation window size for full and trailing micro-batches
-        window_start = (i // grad_accum_steps) * grad_accum_steps
-        accum_denom = min(grad_accum_steps, num_batches - window_start)
 
         # Forward pass
         with _make_amp_context(device, use_amp):
@@ -4557,20 +4576,17 @@ def train_semantic_one_epoch(
             loss = criterion(outputs, targets)
 
         # Backward pass
-        scaled_loss = loss / accum_denom
+        scaled_loss = loss / grad_accum_steps
         if scaler is not None:
             scaler.scale(scaled_loss).backward()
         else:
             scaled_loss.backward()
 
-        is_step = ((i + 1) % grad_accum_steps == 0) or ((i + 1) == num_batches)
-        if is_step:
-            if scaler is not None:
-                scaler.step(optimizer)
-                scaler.update()
-            else:
-                optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
+        accum_count += 1
+        actual_batches += 1
+        if accum_count >= grad_accum_steps:
+            _step_semantic_accum(accum_count)
+            accum_count = 0
 
         # Track unscaled loss
         total_loss += loss.item()
@@ -4579,13 +4595,20 @@ def train_semantic_one_epoch(
         if i % print_freq == 0:
             elapsed_time = time.time() - start_time
             if verbose:
+                batch_label = (
+                    f"{i + 1}/{total_steps}" if total_steps is not None else f"{i + 1}"
+                )
                 logger.info(
-                    f"Epoch: {epoch + 1}, Batch: {i + 1}/{num_batches}, Loss: {loss.item():.4f}, Time: {elapsed_time:.2f}s"
+                    f"Epoch: {epoch + 1}, Batch: {batch_label}, Loss: {loss.item():.4f}, Time: {elapsed_time:.2f}s"
                 )
             start_time = time.time()
 
+    # Flush any remaining partial accumulation window after iteration
+    if accum_count > 0:
+        _step_semantic_accum(accum_count)
+
     # Calculate average loss
-    avg_loss = total_loss / max(num_batches, 1)
+    avg_loss = total_loss / max(actual_batches, 1)
     return avg_loss
 
 
