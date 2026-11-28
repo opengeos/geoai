@@ -611,7 +611,8 @@ def test_qgis_processing_monitor_cleanup_stops_timer_and_removes_listener():
 
         dock.cleanup()
         dock._timer.stop.assert_called_once()
-        dock._monitor.remove_listener.assert_called_once_with(dock.refresh)
+        expected_listener = getattr(dock, "_on_monitor_changed", dock.refresh)
+        dock._monitor.remove_listener.assert_called_once_with(expected_listener)
 
 
 def test_qgis_python_and_uv_managers_fail_closed_when_asset_missing_from_known_sha256(
