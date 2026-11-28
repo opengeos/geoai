@@ -1488,9 +1488,36 @@ def _train_with_custom_iou(
         def __getitem__(self, idx):
             # Load image
             img_path = self.image_files[idx]
+            src_nodata_mask = None
             if img_path.lower().endswith((".tif", ".tiff")):
                 with rasterio.open(img_path) as src:
-                    image = src.read()[: self.num_channels]  # (C, H, W)
+                    raw_image = src.read()[: self.num_channels]  # (C, H, W)
+                    if self.norm_stats is not None:
+                        nodatavals = getattr(src, "nodatavals", None)
+                        src_nd_fallback = getattr(src, "nodata", None)
+                        mask = (
+                            ~np.isfinite(raw_image)
+                            if np.issubdtype(raw_image.dtype, np.floating)
+                            else np.zeros(raw_image.shape, dtype=bool)
+                        )
+                        for b_i in range(raw_image.shape[0]):
+                            b_nd = (
+                                nodatavals[b_i]
+                                if nodatavals is not None and b_i < len(nodatavals)
+                                else src_nd_fallback
+                            )
+                            if b_nd is None:
+                                b_nd = src_nd_fallback
+                            if b_nd is not None:
+                                try:
+                                    is_nan = bool(np.isnan(b_nd))
+                                except (TypeError, ValueError):
+                                    is_nan = False
+                                if not is_nan:
+                                    mask[b_i] |= raw_image[b_i] == b_nd
+                        if np.any(mask):
+                            src_nodata_mask = mask
+                    image = raw_image
             else:
                 with Image.open(img_path) as img:
                     image = np.array(img)
@@ -1514,6 +1541,9 @@ def _train_with_custom_iou(
                 from .utils.normalization import apply_normalization
 
                 image = apply_normalization(image, self.norm_stats, channel_first=True)
+                if src_nodata_mask is not None:
+                    image = image.copy()
+                    image[src_nodata_mask] = 0.0
             else:
                 image = image.astype(np.float32)
                 if image.max() > 1.0:

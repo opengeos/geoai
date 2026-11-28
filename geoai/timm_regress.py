@@ -46,8 +46,38 @@ except ImportError:
 _LightningBase = pl.LightningModule if LIGHTNING_AVAILABLE else nn.Module
 _TQDMBase = TQDMProgressBar if LIGHTNING_AVAILABLE else object
 _MetricBase = Metric if LIGHTNING_AVAILABLE else nn.Module
+_ModelCheckpointBase = ModelCheckpoint if LIGHTNING_AVAILABLE else object
 
 logger = logging.getLogger(__name__)
+
+
+class _NormalizationModelCheckpoint(_ModelCheckpointBase):
+    """Module-scope ModelCheckpoint subclass that publishes normalization.json."""
+
+    def __init__(
+        self,
+        *args: Any,
+        normalization_stats: Optional[Dict[str, Any]] = None,
+        save_normalization: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._normalization_stats = normalization_stats
+        self._save_normalization = bool(save_normalization)
+
+    def _save_checkpoint(self, trainer: Any, filepath: str) -> None:
+        super()._save_checkpoint(trainer, filepath)
+        if self._normalization_stats is not None and self._save_normalization:
+            from .utils.normalization import (
+                NORMALIZATION_STATS_FILENAME,
+                save_normalization_stats,
+            )
+
+            ckpt_dir = os.path.dirname(os.path.abspath(filepath))
+            save_normalization_stats(
+                self._normalization_stats,
+                os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
+            )
 
 
 class _CompactProgressBar(_TQDMBase):
@@ -1067,22 +1097,7 @@ def train_pixel_regressor(
     # so failed setup or training never clobbers an existing checkpoint's sidecar.
     callbacks = []
 
-    class _NormModelCheckpoint(ModelCheckpoint):
-        def _save_checkpoint(self, trainer, filepath):
-            super()._save_checkpoint(trainer, filepath)
-            if resolved_norm_stats is not None and save_normalization:
-                from .utils.normalization import (
-                    NORMALIZATION_STATS_FILENAME,
-                    save_normalization_stats,
-                )
-
-                ckpt_dir = os.path.dirname(os.path.abspath(filepath))
-                save_normalization_stats(
-                    resolved_norm_stats,
-                    os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
-                )
-
-    checkpoint_callback = _NormModelCheckpoint(
+    checkpoint_callback = _NormalizationModelCheckpoint(
         dirpath=model_dir,
         filename=f"{encoder_name}_{architecture}_{{epoch:02d}}_{{val_loss:.4f}}",
         monitor=monitor_metric,
@@ -1090,6 +1105,8 @@ def train_pixel_regressor(
         save_top_k=save_top_k,
         save_last=True,
         verbose=verbose,
+        normalization_stats=resolved_norm_stats,
+        save_normalization=save_normalization,
     )
     callbacks.append(checkpoint_callback)
 

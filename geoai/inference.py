@@ -1317,6 +1317,7 @@ class TiledRasterPredictor:
     ) -> np.ndarray:
         """Compute per-pixel uncertainty map for one finalized row strip."""
         if resolved_task == "multiclass":
+            finite_pred = np.all(np.isfinite(strip_pred), axis=0)
             if tta_prob_applied or not self.from_logits:
                 probs = np.clip(strip_pred.astype(np.float64), 0.0, 1.0)
                 prob_sum = np.sum(probs, axis=0, keepdims=True)
@@ -1327,10 +1328,13 @@ class TiledRasterPredictor:
                 )
             else:
                 probs = _numpy_softmax(strip_pred.astype(np.float64), axis=0)
+            finite_probs = finite_pred & np.all(np.isfinite(probs), axis=0)
             safe_p = np.where(probs > 0.0, probs, 1.0)
             unc = -np.sum(np.where(probs > 0.0, probs * np.log(safe_p), 0.0), axis=0)
             unc = np.maximum(unc, 0.0)
+            effective_valid = valid_mask_2d & finite_probs & np.isfinite(unc)
         elif resolved_task == "binary":
+            finite_pred = np.isfinite(strip_pred[0])
             if tta_prob_applied or not self.from_logits:
                 p = np.clip(strip_pred[0].astype(np.float64), 0.0, 1.0)
             else:
@@ -1340,6 +1344,9 @@ class TiledRasterPredictor:
             term_q = np.where(q > 0.0, q * np.log(np.where(q > 0.0, q, 1.0)), 0.0)
             unc = -(term_p + term_q)
             unc = np.maximum(unc, 0.0)
+            effective_valid = (
+                valid_mask_2d & finite_pred & np.isfinite(p) & np.isfinite(unc)
+            )
         else:
             if unc_var_slice is not None:
                 unc = np.where(
@@ -1349,8 +1356,9 @@ class TiledRasterPredictor:
                 )
             else:
                 unc = np.zeros(valid_mask_2d.shape, dtype=np.float32)
+            effective_valid = valid_mask_2d & np.isfinite(unc)
 
-        return np.where(valid_mask_2d, unc, uncertainty_nodata).astype(np.float32)
+        return np.where(effective_valid, unc, uncertainty_nodata).astype(np.float32)
 
     def predict(
         self,
@@ -1406,13 +1414,28 @@ class TiledRasterPredictor:
         if not os.path.exists(input_raster):
             raise FileNotFoundError(f"Input raster not found: {input_raster}")
 
-        if uncertainty_path is not None and os.path.realpath(
-            os.path.abspath(output_raster)
-        ) == os.path.realpath(os.path.abspath(uncertainty_path)):
-            raise ValueError(
-                "output_raster and uncertainty_path must resolve to distinct "
-                f"file paths, got {output_raster!r} and {uncertainty_path!r}."
-            )
+        carry_path = f"{checkpoint_path}.carry.npz" if checkpoint_path else None
+        path_roles: List[Tuple[str, str]] = [
+            ("input_raster", input_raster),
+            ("output_raster", output_raster),
+        ]
+        if uncertainty_path is not None:
+            path_roles.append(("uncertainty_path", uncertainty_path))
+        if checkpoint_path is not None:
+            path_roles.append(("checkpoint_path", checkpoint_path))
+            if carry_path is not None:
+                path_roles.append(("carry_path", carry_path))
+
+        seen_realpaths: Dict[str, Tuple[str, str]] = {}
+        for role_name, raw_path in path_roles:
+            real_p = os.path.realpath(os.path.abspath(raw_path))
+            if real_p in seen_realpaths:
+                prev_role, prev_path = seen_realpaths[real_p]
+                raise ValueError(
+                    f"{prev_role} and {role_name} must resolve to distinct "
+                    f"file paths, got {prev_path!r} and {raw_path!r}."
+                )
+            seen_realpaths[real_p] = (role_name, raw_path)
 
         out_dt = np.dtype(output_dtype)
         if np.issubdtype(out_dt, np.integer):
@@ -1765,22 +1788,47 @@ class TiledRasterPredictor:
                         if bool(np.all(tile_nd)):
                             continue
 
-                        tile_f32 = raw_tile.astype(np.float32, copy=True)
-                        if bool(np.any(tile_nd)):
-                            tile_f32[:, tile_nd] = 0.0
-                        tile_f32 = np.nan_to_num(
-                            tile_f32, nan=0.0, posinf=0.0, neginf=0.0
-                        )
-
-                        if actual_h != self.tile_size or actual_w != self.tile_size:
-                            padded = np.zeros(
-                                (len(input_bands), self.tile_size, self.tile_size),
-                                dtype=np.float32,
+                        if self.preprocess_fn is not None:
+                            # Preserve native input precision (e.g. uint32) and NoData
+                            # values through custom preprocessing, then apply the
+                            # zero fill in model-input space after preprocessing.
+                            tile_in = raw_tile
+                            if actual_h != self.tile_size or actual_w != self.tile_size:
+                                padded = np.zeros(
+                                    (len(input_bands), self.tile_size, self.tile_size),
+                                    dtype=raw_tile.dtype,
+                                )
+                                padded[:, :actual_h, :actual_w] = raw_tile
+                                tile_in = padded
+                            tile_proc = np.asarray(
+                                preprocess(tile_in), dtype=np.float32
+                            ).copy()
+                            pad_nd = np.ones(
+                                (self.tile_size, self.tile_size), dtype=bool
                             )
-                            padded[:, :actual_h, :actual_w] = tile_f32
-                            tile_f32 = padded
+                            pad_nd[:actual_h, :actual_w] = tile_nd
+                            if bool(np.any(pad_nd)):
+                                tile_proc[:, pad_nd] = 0.0
+                            tile_proc = np.nan_to_num(
+                                tile_proc, nan=0.0, posinf=0.0, neginf=0.0
+                            )
+                        else:
+                            tile_f32 = raw_tile.astype(np.float32, copy=True)
+                            if bool(np.any(tile_nd)):
+                                tile_f32[:, tile_nd] = 0.0
+                            tile_f32 = np.nan_to_num(
+                                tile_f32, nan=0.0, posinf=0.0, neginf=0.0
+                            )
 
-                        tile_proc = preprocess(tile_f32)
+                            if actual_h != self.tile_size or actual_w != self.tile_size:
+                                padded = np.zeros(
+                                    (len(input_bands), self.tile_size, self.tile_size),
+                                    dtype=np.float32,
+                                )
+                                padded[:, :actual_h, :actual_w] = tile_f32
+                                tile_f32 = padded
+
+                            tile_proc = preprocess(tile_f32)
                         batch_images.append(tile_proc)
                         batch_meta.append(
                             (
@@ -1870,19 +1918,61 @@ class TiledRasterPredictor:
             if resuming_files and start_strip > 0:
                 restored_carry = False
                 if carry_path and os.path.isfile(carry_path):
-                    with np.load(carry_path) as carry:
-                        if int(carry["buf_row0"]) == buf_row0:
-                            kh = int(carry["keep_h"])
-                            if kh > 0:
-                                output_sum[:, :kh, :] = carry["output_sum"]
-                                weight_sum[:, :kh, :] = carry["weight_sum"]
-                                nodata_buf[:kh, :] = carry["nodata_buf"]
-                                if (
-                                    unc_var_sum is not None
-                                    and "unc_var_sum" in carry.files
-                                ):
-                                    unc_var_sum[:kh, :] = carry["unc_var_sum"]
-                            restored_carry = True
+                    try:
+                        with np.load(carry_path) as carry:
+                            required_keys = {
+                                "buf_row0",
+                                "keep_h",
+                                "output_sum",
+                                "weight_sum",
+                                "nodata_buf",
+                            }
+                            if unc_var_sum is not None:
+                                required_keys.add("unc_var_sum")
+                            if not required_keys.issubset(set(carry.files)):
+                                raise KeyError(
+                                    f"Missing carry keys: {sorted(required_keys - set(carry.files))}"
+                                )
+                            if int(carry["buf_row0"]) == buf_row0:
+                                kh = int(carry["keep_h"])
+                                if not (0 <= kh <= buf_h):
+                                    raise ValueError(
+                                        f"Invalid carry keep_h={kh} for buf_h={buf_h}"
+                                    )
+                                if kh > 0:
+                                    c_out = carry["output_sum"]
+                                    c_w = carry["weight_sum"]
+                                    c_nd = carry["nodata_buf"]
+                                    if (
+                                        c_out.shape != (self.num_classes, kh, width)
+                                        or c_w.shape != (1, kh, width)
+                                        or c_nd.shape != (kh, width)
+                                    ):
+                                        raise ValueError("Carry array shape mismatch")
+                                    if unc_var_sum is not None and carry[
+                                        "unc_var_sum"
+                                    ].shape != (kh, width):
+                                        raise ValueError(
+                                            "Carry unc_var_sum shape mismatch"
+                                        )
+                                    output_sum[:, :kh, :] = c_out
+                                    weight_sum[:, :kh, :] = c_w
+                                    nodata_buf[:kh, :] = c_nd
+                                    if unc_var_sum is not None:
+                                        unc_var_sum[:kh, :] = carry["unc_var_sum"]
+                                restored_carry = True
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not restore carry archive %s (%s); replaying overlapping strips.",
+                            carry_path,
+                            exc,
+                        )
+                        output_sum.fill(0.0)
+                        weight_sum.fill(0.0)
+                        nodata_buf.fill(False)
+                        if unc_var_sum is not None:
+                            unc_var_sum.fill(0.0)
+                        restored_carry = False
                 if not restored_carry:
                     for prev_idx in range(start_strip):
                         if row_ranges[prev_idx][1] > buf_row0:

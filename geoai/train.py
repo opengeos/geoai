@@ -1299,6 +1299,7 @@ def train_one_epoch(
     start_time = time.time()
     optimizer.zero_grad(set_to_none=True)
     accum_count = 0
+    skipped_batches = 0
 
     for i, (images, targets) in enumerate(data_loader):
         # Move images and targets to device
@@ -1312,6 +1313,7 @@ def train_one_epoch(
 
         # Skip batches with NaN/Inf loss to prevent gradient corruption
         if not torch.isfinite(losses):
+            skipped_batches += 1
             if grad_accum_steps == 1:
                 optimizer.zero_grad(set_to_none=True)
             continue
@@ -1387,6 +1389,14 @@ def train_one_epoch(
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
         optimizer.zero_grad(set_to_none=True)
+
+    if skipped_batches > 0:
+        logger.warning(
+            "Epoch %d skipped %d/%d batches due to non-finite loss.",
+            epoch + 1,
+            skipped_batches,
+            total_steps,
+        )
 
     # Calculate average loss (only over non-skipped batches)
     avg_loss = total_loss / max(num_batches, 1)

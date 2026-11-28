@@ -213,6 +213,7 @@ def compute_raster_normalization_stats(
     ]
 
     strip_height = 512
+    observed_nodatas: List[Optional[float]] = []
 
     for raster_idx, rpath in enumerate(paths):
         with rasterio.open(rpath) as src:
@@ -225,6 +226,11 @@ def compute_raster_normalization_stats(
             band_nodatas = [
                 _band_nodata_value(src, b_idx, nodata) for b_idx in resolved_bands
             ]
+            for nd_val in band_nodatas:
+                if nd_val is None or _is_nan_scalar(nd_val):
+                    observed_nodatas.append(None)
+                else:
+                    observed_nodatas.append(float(nd_val))
             # Per-band bounded reservoir buffers prevent holding strip views in RAM
             # and eliminate periodic column-locking bias on wide rasters.
             reservoirs: List[Optional[np.ndarray]] = [None] * num_bands
@@ -315,6 +321,12 @@ def compute_raster_normalization_stats(
     }
     if nodata is not None and not _is_nan_scalar(nodata):
         stats["nodata"] = float(nodata)
+    elif observed_nodatas and all(v is not None for v in observed_nodatas):
+        unique_nd = set(observed_nodatas)
+        if len(unique_nd) == 1:
+            common_nd = next(iter(unique_nd))
+            assert common_nd is not None
+            stats["nodata"] = float(common_nd)
 
     if method_norm in ("welford", "both"):
         stds = [float(np.sqrt(max(m2s[i] / counts[i], 0.0))) for i in range(num_bands)]

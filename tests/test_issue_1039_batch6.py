@@ -1539,12 +1539,14 @@ class TestReviewRegressions:
             np.testing.assert_allclose(out_arr[2:, 2:], 0.0, atol=1e-5)
 
         # Failed rerun with invalid architecture must preserve existing sidecar
+        pytest.importorskip("lightning")
+        pytest.importorskip("segmentation_models_pytorch")
         out_dir = tmp_path / "reg_out"
         model_dir = out_dir / "models"
         model_dir.mkdir(parents=True)
         existing_sidecar = model_dir / "normalization.json"
         existing_sidecar.write_text('{"mean": [1.0], "std": [1.0]}', encoding="utf-8")
-        with pytest.raises(Exception):
+        with pytest.raises(ValueError, match="nonexistent_arch_xyz"):
             train_pixel_regressor(
                 train_image_paths=[in_tif],
                 train_target_paths=[tgt_tif],
@@ -1820,3 +1822,313 @@ class TestReviewRegressions:
         np.testing.assert_allclose(
             m_acc.w.detach().numpy(), m_ref.w.detach().numpy(), atol=1e-6
         )
+
+    def test_round2_integrity_precision_and_callback_pickling(self, tmp_path: Path):
+        import pickle
+
+        from geoai import onnx as geoai_onnx
+        from geoai.inference import TiledRasterPredictor, stream_predict_geotiff
+        from geoai.recognize import (
+            ImageDataset,
+            _NormalizationModelCheckpoint as RecCkpt,
+            predict_images_from_hub,
+            push_classifier_to_hub,
+        )
+        from geoai.timm_regress import _NormalizationModelCheckpoint as RegCkpt
+        from geoai.timm_segment import (
+            SegmentationDataset,
+            _NormalizationModelCheckpoint as SegCkpt,
+        )
+        from geoai.utils.normalization import (
+            apply_normalization,
+            compute_raster_normalization_stats,
+        )
+
+        # 1. Module-scope checkpoint callbacks are picklable for ddp_spawn
+        for cls in (RecCkpt, RegCkpt, SegCkpt):
+            cb = cls(
+                dirpath=str(tmp_path), normalization_stats={"mean": [0.0], "std": [1.0]}
+            )
+            restored = pickle.loads(pickle.dumps(cb))
+            assert restored._normalization_stats == {"mean": [0.0], "std": [1.0]}
+
+        # 2. Non-finite binary model prediction writes uncertainty_nodata, not 0.0
+        in_ok = _write_geotiff(
+            tmp_path / "nan_pred_in.tif", np.ones((1, 16, 16), dtype=np.float32)
+        )
+        unc_nan = str(tmp_path / "nan_pred_unc.tif")
+
+        class NanProbModel(nn.Module):
+            def forward(self, x):
+                out = torch.full(
+                    (x.shape[0], 1, x.shape[2], x.shape[3]),
+                    float("nan"),
+                    device=x.device,
+                )
+                out[:, :, :, 8:] = 1.0
+                return out
+
+        stream_predict_geotiff(
+            model=NanProbModel(),
+            input_raster=in_ok,
+            output_raster=str(tmp_path / "nan_pred_out.tif"),
+            uncertainty_path=unc_nan,
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="binary",
+            from_logits=False,
+            uncertainty_nodata=-9999.0,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(unc_nan) as src:
+            u = src.read(1)
+            np.testing.assert_allclose(u[:, :8], -9999.0)
+            np.testing.assert_allclose(u[:, 8:], 0.0, atol=1e-6)
+
+        # 3. Colliding checkpoint_path with input_raster or output_raster is rejected
+        with pytest.raises(ValueError, match="distinct"):
+            stream_predict_geotiff(
+                model=_LinearConvModel(1, 1),
+                input_raster=in_ok,
+                output_raster=str(tmp_path / "c_out.tif"),
+                checkpoint_path=in_ok,
+                tile_size=16,
+                overlap=0,
+                num_classes=1,
+                device="cpu",
+                verbose=False,
+            )
+
+        # 4. uint32 precision and NoData mask preserved through custom preprocess_fn
+        u32_arr = np.full((1, 16, 16), 1_000_000_000, dtype=np.uint32)
+        u32_arr[0, :, 8:] = 1_000_000_001
+        u32_arr[0, 0, 0] = 0  # nodata=0
+        u32_tif = _write_geotiff(tmp_path / "u32_prec.tif", u32_arr, nodata=0)
+        u32_stats = {
+            "method": "welford",
+            "mean": [1_000_000_000.5],
+            "std": [0.5],
+        }
+        seen_inputs = []
+
+        class CaptureModel(nn.Module):
+            def forward(self, x):
+                seen_inputs.append(x.detach().cpu().numpy().copy())
+                return x
+
+        stream_predict_geotiff(
+            model=CaptureModel(),
+            input_raster=u32_tif,
+            output_raster=str(tmp_path / "u32_prec_out.tif"),
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="regression",
+            preprocess_fn=lambda tile: apply_normalization(
+                tile, u32_stats, channel_first=True
+            ),
+            device="cpu",
+            verbose=False,
+        )
+        assert len(seen_inputs) == 1
+        inp = seen_inputs[0][0, 0]
+        assert inp[0, 0] == pytest.approx(0.0)
+        assert inp[2, 2] == pytest.approx(-1.0)
+        assert inp[2, 10] == pytest.approx(1.0)
+
+        # 5. Corrupt carry NPZ (missing buf_row0) falls back to overlap replay
+        rng = np.random.default_rng(5)
+        tall_tif = _write_geotiff(
+            tmp_path / "corrupt_carry.tif",
+            rng.integers(0, 255, size=(3, 64, 32), dtype=np.uint8),
+        )
+        clean_c = str(tmp_path / "corrupt_clean.tif")
+        res_c = str(tmp_path / "corrupt_res.tif")
+        ckpt_c = str(tmp_path / "corrupt.ckpt.json")
+        m_lin = _LinearConvModel(3, 2)
+        TiledRasterPredictor(
+            model=m_lin,
+            tile_size=32,
+            overlap=8,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        ).predict(tall_tif, clean_c)
+
+        # Write a corrupt carry NPZ missing buf_row0 after strip 0
+        class FailStrip1(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+                self.calls = 0
+
+            def forward(self, x):
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("boom")
+                return self.inner(x)
+
+        p_fail = TiledRasterPredictor(
+            model=FailStrip1(m_lin),
+            tile_size=32,
+            overlap=8,
+            batch_size=1,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            p_fail.predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
+        np.savez(f"{ckpt_c}.carry.npz", wrong_key=np.array([1]))
+        TiledRasterPredictor(
+            model=m_lin,
+            tile_size=32,
+            overlap=8,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        ).predict(tall_tif, res_c, checkpoint_path=ckpt_c, resume=True)
+        with rasterio.open(clean_c) as sc, rasterio.open(res_c) as sr:
+            np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
+
+        # 6. ONNX export leaves box_format unset when omitted & preserves graph on sidecar dir error
+        pub_onnx = tmp_path / "rb.onnx"
+        pub_onnx.write_bytes(b"old-graph")
+        bad_meta_dir = tmp_path / "rb.onnx.json"
+        bad_meta_dir.mkdir()
+        (bad_meta_dir / "keep.txt").write_text("non-empty", encoding="utf-8")
+        fake_onnx = MagicMock()
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"new-graph"),
+            ),
+        ):
+            with pytest.raises(IsADirectoryError):
+                geoai_onnx.export_pytorch_to_onnx(
+                    _LinearConvModel(3, 2),
+                    str(pub_onnx),
+                    input_shape=(1, 3, 16, 16),
+                    task="object-detection",
+                    verify_parity=False,
+                )
+        assert pub_onnx.read_bytes() == b"old-graph"
+
+        ok_det = tmp_path / "det_no_fmt.onnx"
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx}),
+            patch(
+                "torch.onnx.export",
+                side_effect=lambda m, d, p, **kw: Path(p).write_bytes(b"det"),
+            ),
+        ):
+            rep_det = geoai_onnx.export_pytorch_to_onnx(
+                _LinearConvModel(3, 2),
+                str(ok_det),
+                input_shape=(1, 3, 16, 16),
+                task="object-detection",
+                verify_parity=False,
+            )
+        assert (
+            json.loads(Path(rep_det["metadata_path"]).read_text(encoding="utf-8"))[
+                "box_format"
+            ]
+            is None
+        )
+
+        # 7. Hub replacement without stats clears stale normalization.json contract
+        hub_dir = tmp_path / "hub_replace"
+        hub_dir.mkdir()
+        (hub_dir / "normalization.json").write_text(
+            json.dumps({"method": "welford", "mean": [100.0] * 3, "std": [10.0] * 3}),
+            encoding="utf-8",
+        )
+        bare_ckpt = tmp_path / "bare_dir" / "model.ckpt"
+        bare_ckpt.parent.mkdir()
+        bare_ckpt.write_bytes(b"ckpt")
+
+        class _FakeApiDel:
+            def __init__(self, token=None):
+                pass
+
+            def upload_folder(
+                self, folder_path, repo_id, commit_message, token, delete_patterns=None
+            ):
+                import shutil
+
+                if delete_patterns:
+                    for pat in delete_patterns:
+                        stale = hub_dir / pat
+                        if stale.exists():
+                            stale.unlink()
+                for name in os.listdir(folder_path):
+                    shutil.copy2(os.path.join(folder_path, name), hub_dir / name)
+
+        fake_hub = MagicMock()
+        fake_hub.HfApi = _FakeApiDel
+        fake_hub.create_repo = MagicMock()
+        fake_hub.hf_hub_download = lambda repo_id, filename, token=None: str(
+            hub_dir / filename
+        )
+        tiny_m = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2))
+        fake_lit = MagicMock()
+        fake_lit.model = tiny_m
+        fake_timm = MagicMock()
+        fake_timm.create_model.return_value = tiny_m
+        captured = {}
+
+        with (
+            patch.dict(sys.modules, {"huggingface_hub": fake_hub, "timm": fake_timm}),
+            patch(
+                "geoai.timm_train.TimmClassifier.load_from_checkpoint",
+                return_value=fake_lit,
+            ),
+            patch(
+                "geoai.recognize.predict_images",
+                side_effect=lambda **kw: captured.update(kw)
+                or {
+                    "predictions": np.array([0]),
+                    "probabilities": np.array([[1.0, 0.0]]),
+                },
+            ),
+        ):
+            push_classifier_to_hub(
+                str(bare_ckpt), repo_id="u/r", model_name="resnet18", num_classes=2
+            )
+            assert not (hub_dir / "normalization.json").exists()
+            predict_images_from_hub([tall_tif], repo_id="u/r", image_size=16)
+            assert captured["normalization_stats"] is None
+
+        # 8. Source NoData preserved in stats & multi-sentinel datasets
+        nd_a = np.full((3, 16, 16), 10.0, dtype=np.float32)
+        nd_a[:, 0, 0] = -9999.0
+        p_a = _write_geotiff(tmp_path / "nd_a.tif", nd_a, nodata=-9999.0)
+        lbl_a = _write_geotiff(
+            tmp_path / "lbl_a.tif", np.ones((16, 16), dtype=np.uint8)
+        )
+        st_a = compute_raster_normalization_stats(p_a, method="welford")
+        assert st_a.get("nodata") == pytest.approx(-9999.0)
+
+        # Different sentinels across rasters: global nodata omitted, dataset still masks per raster
+        nd_b = np.full((3, 16, 16), 20.0, dtype=np.float32)
+        nd_b[:, 0, 0] = -32768.0
+        p_b = _write_geotiff(tmp_path / "nd_b.tif", nd_b, nodata=-32768.0)
+        st_ab = compute_raster_normalization_stats([p_a, p_b], method="welford")
+        assert "nodata" not in st_ab
+        seg_ds = SegmentationDataset(
+            [p_a, p_b], [lbl_a, lbl_a], normalization_stats=st_ab
+        )
+        x_a, _ = seg_ds[0]
+        x_b, _ = seg_ds[1]
+        np.testing.assert_allclose(x_a[:, 0, 0].numpy(), 0.0, atol=1e-6)
+        np.testing.assert_allclose(x_b[:, 0, 0].numpy(), 0.0, atol=1e-6)
+        cls_ds = ImageDataset(
+            [p_a, p_b], [0, 1], image_size=16, normalization_stats=st_ab
+        )
+        cx_a, _ = cls_ds[0]
+        cx_b, _ = cls_ds[1]
+        np.testing.assert_allclose(cx_a[:, 0, 0].numpy(), 0.0, atol=1e-6)
+        np.testing.assert_allclose(cx_b[:, 0, 0].numpy(), 0.0, atol=1e-6)

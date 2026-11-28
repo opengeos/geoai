@@ -817,30 +817,35 @@ def export_pytorch_to_onnx(
     if "dynamo" in export_sig.parameters:
         export_kwargs["dynamo"] = False
 
+    import shutil
     import tempfile
 
-    fd_onnx, staged_onnx = tempfile.mkstemp(
-        dir=out_dir or ".",
-        prefix=f".{os.path.basename(out_abs)}.",
-        suffix=".tmp.onnx",
-    )
-    os.close(fd_onnx)
-    fd_meta, staged_meta = tempfile.mkstemp(
-        dir=out_dir or ".",
-        prefix=f".{os.path.basename(meta_abs)}.",
-        suffix=".tmp.json",
-    )
-    os.close(fd_meta)
-    staged_quant: Optional[str] = None
+    if os.path.isdir(out_abs):
+        raise IsADirectoryError(f"ONNX output_path is a directory: {out_abs}")
+    if os.path.isdir(meta_abs):
+        raise IsADirectoryError(
+            f"ONNX metadata sidecar path is a directory: {meta_abs}"
+        )
 
+    staged_dir: Optional[str] = None
     max_abs_diff: Optional[float] = None
     parity_ok: Optional[bool] = None
 
     try:
+        staged_dir = tempfile.mkdtemp(
+            dir=out_dir or ".",
+            prefix=f".{os.path.basename(out_abs)}.stage.",
+        )
+        onnx_basename = os.path.basename(out_abs)
+        meta_basename = os.path.basename(meta_abs)
+        staged_onnx = os.path.join(staged_dir, onnx_basename)
+        staged_meta = os.path.join(staged_dir, meta_basename)
+
         torch.onnx.export(export_model, dummy_input, staged_onnx, **export_kwargs)
 
-        onnx_model = onnx.load(staged_onnx)
-        onnx.checker.check_model(onnx_model)
+        # Validate by path so large (>2 GiB) graphs with external weight files
+        # are checked without loading the full model into protobuf memory.
+        onnx.checker.check_model(staged_onnx)
 
         if quantize is not None:
             q_mode = str(quantize).lower()
@@ -852,6 +857,7 @@ def export_pytorch_to_onnx(
                         "FP16 quantization requires 'onnxconverter-common'. "
                         "Install with: pip install onnxconverter-common"
                     ) from exc
+                onnx_model = onnx.load(staged_onnx)
                 fp16_model = float16.convert_float_to_float16(
                     onnx_model, keep_io_types=True
                 )
@@ -864,19 +870,13 @@ def export_pytorch_to_onnx(
                         "INT8 quantization requires 'onnxruntime'. "
                         "Install with: pip install onnxruntime"
                     ) from exc
-                fd_q, staged_quant = tempfile.mkstemp(
-                    dir=out_dir or ".",
-                    prefix=f".{os.path.basename(out_abs)}.int8.",
-                    suffix=".tmp.onnx",
-                )
-                os.close(fd_q)
+                staged_quant = os.path.join(staged_dir, f".int8.{onnx_basename}")
                 quantize_dynamic(
                     model_input=staged_onnx,
                     model_output=staged_quant,
                     weight_type=QuantType.QUInt8,
                 )
                 os.replace(staged_quant, staged_onnx)
-                staged_quant = None
 
         resolved_norm = _normalize_export_metadata_norm(
             normalization
@@ -884,8 +884,6 @@ def export_pytorch_to_onnx(
             else inferred.get("normalization")
         )
         resolved_box_format = box_format
-        if resolved_box_format is None and task_norm == "object-detection":
-            resolved_box_format = "cxcywh_norm"
 
         meta: Dict[str, Any] = {
             "task": task,
@@ -985,19 +983,53 @@ def export_pytorch_to_onnx(
                     "onnxruntime not installed; skipping ONNX parity verification."
                 )
 
-        # Publish graph and sidecar together only after export, quantization,
-        # and validation succeed so failed runs never leave mismatched pairs.
-        os.replace(staged_onnx, out_abs)
-        staged_onnx = ""
-        os.replace(staged_meta, meta_abs)
-        staged_meta = ""
-    finally:
-        for tmp_p in (staged_quant, staged_onnx, staged_meta):
-            if tmp_p and os.path.exists(tmp_p):
+        # Collect any external weight files written next to staged_onnx so they
+        # are published and rolled back alongside the graph and sidecar.
+        extra_names = sorted(
+            name
+            for name in os.listdir(staged_dir)
+            if name not in (onnx_basename, meta_basename)
+            and not name.startswith(".int8.")
+        )
+        publish_pairs: List[Tuple[str, str]] = [
+            (os.path.join(staged_dir, name), os.path.join(out_dir or ".", name))
+            for name in extra_names
+        ]
+        publish_pairs.append((staged_onnx, out_abs))
+        publish_pairs.append((staged_meta, meta_abs))
+
+        for _, dst_p in publish_pairs:
+            if os.path.isdir(dst_p):
+                raise IsADirectoryError(
+                    f"ONNX publication target is a directory: {dst_p}"
+                )
+
+        # Backup existing targets and publish with rollback on failure so a
+        # failed sidecar replacement never leaves the previous graph lost.
+        backup_dir = os.path.join(staged_dir, ".backups")
+        os.makedirs(backup_dir, exist_ok=True)
+        published: List[Tuple[str, Optional[str]]] = []
+        try:
+            for idx_p, (src_p, dst_p) in enumerate(publish_pairs):
+                bak_p: Optional[str] = None
+                if os.path.lexists(dst_p):
+                    bak_p = os.path.join(backup_dir, f"bak_{idx_p}")
+                    os.replace(dst_p, bak_p)
+                os.replace(src_p, dst_p)
+                published.append((dst_p, bak_p))
+        except Exception:
+            for dst_p, bak_p in reversed(published):
                 try:
-                    os.remove(tmp_p)
+                    if bak_p is not None and os.path.lexists(bak_p):
+                        os.replace(bak_p, dst_p)
+                    elif os.path.lexists(dst_p):
+                        os.remove(dst_p)
                 except OSError:
                     pass
+            raise
+    finally:
+        if staged_dir is not None and os.path.isdir(staged_dir):
+            shutil.rmtree(staged_dir, ignore_errors=True)
 
     logger.info("PyTorch model exported to ONNX: %s", out_abs)
     logger.info("Metadata sidecar saved to: %s", meta_abs)

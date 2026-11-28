@@ -38,6 +38,36 @@ except ImportError:
 
 _MetricBase = Metric if LIGHTNING_AVAILABLE else nn.Module
 _LightningBase = pl.LightningModule if LIGHTNING_AVAILABLE else nn.Module
+_ModelCheckpointBase = ModelCheckpoint if LIGHTNING_AVAILABLE else object
+
+
+class _NormalizationModelCheckpoint(_ModelCheckpointBase):
+    """Module-scope ModelCheckpoint subclass that publishes normalization.json."""
+
+    def __init__(
+        self,
+        *args: Any,
+        normalization_stats: Optional[Dict[str, Any]] = None,
+        save_normalization: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._normalization_stats = normalization_stats
+        self._save_normalization = bool(save_normalization)
+
+    def _save_checkpoint(self, trainer: Any, filepath: str) -> None:
+        super()._save_checkpoint(trainer, filepath)
+        if self._normalization_stats is not None and self._save_normalization:
+            from .utils.normalization import (
+                NORMALIZATION_STATS_FILENAME,
+                save_normalization_stats,
+            )
+
+            ckpt_dir = os.path.dirname(os.path.abspath(filepath))
+            save_normalization_stats(
+                self._normalization_stats,
+                os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
+            )
 
 
 from geoai._torch_io import _clear_incompatible_nodata, _safe_torch_load
@@ -412,8 +442,42 @@ class SegmentationDataset(Dataset):
 
         # Load image
         with rasterio.open(self.image_paths[idx]) as src:
-            image = src.read()  # Shape: (C, H, W)
+            raw_image = src.read()  # Shape: (C, H, W)
+            src_nodata_mask: Optional[np.ndarray] = None
+            if self.normalization_stats is not None:
+                nodatavals = getattr(src, "nodatavals", None)
+                src_nd_fallback = getattr(src, "nodata", None)
+                n_check = (
+                    min(raw_image.shape[0], self.num_channels)
+                    if self.num_channels is not None
+                    else raw_image.shape[0]
+                )
+                mask = (
+                    ~np.isfinite(raw_image[:n_check])
+                    if np.issubdtype(raw_image.dtype, np.floating)
+                    else np.zeros(
+                        (n_check, raw_image.shape[1], raw_image.shape[2]), dtype=bool
+                    )
+                )
+                for b_i in range(n_check):
+                    b_nd = (
+                        nodatavals[b_i]
+                        if nodatavals is not None and b_i < len(nodatavals)
+                        else src_nd_fallback
+                    )
+                    if b_nd is None:
+                        b_nd = src_nd_fallback
+                    if b_nd is not None:
+                        try:
+                            is_nan = bool(np.isnan(b_nd))
+                        except (TypeError, ValueError):
+                            is_nan = False
+                        if not is_nan:
+                            mask[b_i] |= raw_image[b_i] == b_nd
+                if np.any(mask):
+                    src_nodata_mask = mask
 
+            image = raw_image
             # Handle channel selection
             if self.num_channels is not None and image.shape[0] != self.num_channels:
                 if image.shape[0] > self.num_channels:
@@ -421,10 +485,18 @@ class SegmentationDataset(Dataset):
                 else:
                     # Pad with zeros if needed
                     padded = np.zeros(
-                        (self.num_channels, image.shape[1], image.shape[2])
+                        (self.num_channels, image.shape[1], image.shape[2]),
+                        dtype=image.dtype,
                     )
                     padded[: image.shape[0]] = image
                     image = padded
+                    if src_nodata_mask is not None:
+                        padded_mask = np.zeros(
+                            (self.num_channels, image.shape[1], image.shape[2]),
+                            dtype=bool,
+                        )
+                        padded_mask[: src_nodata_mask.shape[0]] = src_nodata_mask
+                        src_nodata_mask = padded_mask
 
             # Apply explicit multi-sensor normalization stats when provided,
             # otherwise preserve legacy [0, 1] scaling.
@@ -434,6 +506,9 @@ class SegmentationDataset(Dataset):
                 image = apply_normalization(
                     image, self.normalization_stats, channel_first=True
                 )
+                if src_nodata_mask is not None:
+                    image = image.copy()
+                    image[src_nodata_mask] = 0.0
             else:
                 if image.max() > 1.0:
                     image = image / 255.0
@@ -643,22 +718,7 @@ def train_timm_segmentation(
     # actually written so failed setup never clobbers an existing sidecar.
     callbacks = []
 
-    class _NormModelCheckpoint(ModelCheckpoint):
-        def _save_checkpoint(self, trainer, filepath):
-            super()._save_checkpoint(trainer, filepath)
-            if resolved_norm is not None and save_normalization:
-                from .utils.normalization import (
-                    NORMALIZATION_STATS_FILENAME,
-                    save_normalization_stats,
-                )
-
-                ckpt_dir = os.path.dirname(os.path.abspath(filepath))
-                save_normalization_stats(
-                    resolved_norm,
-                    os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
-                )
-
-    checkpoint_callback = _NormModelCheckpoint(
+    checkpoint_callback = _NormalizationModelCheckpoint(
         dirpath=model_dir,
         filename=f"{encoder_name}_{architecture}_{{epoch:02d}}_{{val_loss:.4f}}",
         monitor=monitor_metric,
@@ -666,6 +726,8 @@ def train_timm_segmentation(
         save_top_k=save_top_k,
         save_last=True,
         verbose=True,
+        normalization_stats=resolved_norm,
+        save_normalization=save_normalization,
     )
     callbacks.append(checkpoint_callback)
 
