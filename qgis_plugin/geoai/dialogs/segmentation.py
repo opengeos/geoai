@@ -41,7 +41,11 @@ from qgis.gui import QgsMapLayerComboBox
 from qgis.core import QgsMapLayerProxyModel
 
 from .inference_range import InferenceRangeMixin
-from ..core.processing_monitor import get_processing_monitor
+from ..core.processing_monitor import (
+    TaskStatus,
+    get_processing_monitor,
+    task_context,
+)
 
 _LIVE_THREADS = set()
 
@@ -513,11 +517,13 @@ class SmoothVectorWorker(QThread):
 class _MonitorSignalBridge(QObject):
     """Deliver worker monitor callbacks on the dock widget's thread."""
 
-    def __init__(self, monitor, task_id, parent=None):
+    def __init__(self, monitor, task_id, parent=None, on_cancelled=None):
         """Initialize the bridge for queued monitor callbacks."""
         super().__init__(parent)
         self._monitor = monitor
         self._task_id = task_id
+        self._on_cancelled = on_cancelled
+        self._cancel_notified = False
 
     @pyqtSlot()
     def started(self):
@@ -548,6 +554,16 @@ class _MonitorSignalBridge(QObject):
     def exception(self, error):
         """Forward a worker exception to the monitor."""
         self._monitor.fail(self._task_id, error)
+
+    @pyqtSlot()
+    def thread_finished(self):
+        """Invoke the panel recovery hook once a cancelled worker thread stops."""
+        if self._on_cancelled is None or self._cancel_notified:
+            return
+        task = self._monitor.get(self._task_id)
+        if task is not None and task.status == TaskStatus.CANCELLED:
+            self._cancel_notified = True
+            self._on_cancelled()
 
 
 class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
@@ -582,7 +598,12 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
         self.connect_signals()
 
     def _monitor_worker(
-        self, worker, task_name, progress_signal=None, epoch_progress_signal=None
+        self,
+        worker,
+        task_name,
+        progress_signal=None,
+        epoch_progress_signal=None,
+        on_cancelled=None,
     ):
         """Connect an existing QThread worker to the AI Processing Monitor."""
         task_id = f"segmentation-{uuid.uuid4().hex}"
@@ -590,7 +611,16 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
         monitor.submit(task_id, task_name)
         if hasattr(worker, "cancel") and callable(getattr(worker, "cancel")):
             monitor.register_cancel_callback(task_id, worker.cancel)
-        bridge = _MonitorSignalBridge(monitor, task_id, self)
+        orig_run = getattr(worker, "run", None)
+        if callable(orig_run) and not getattr(worker, "_monitor_run_wrapped", False):
+
+            def _monitored_run(_orig=orig_run, _tid=task_id):
+                with task_context(_tid):
+                    return _orig()
+
+            worker.run = _monitored_run
+            worker._monitor_run_wrapped = True
+        bridge = _MonitorSignalBridge(monitor, task_id, self, on_cancelled=on_cancelled)
         worker.started.connect(bridge.started)
         if progress_signal is None:
             progress_signal = worker.progress
@@ -599,6 +629,8 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             epoch_progress_signal.connect(bridge.epoch_progress)
         worker.finished.connect(bridge.finished)
         worker.exception.connect(bridge.exception)
+        if on_cancelled is not None and isinstance(worker, QThread):
+            QThread.finished.__get__(worker, QThread).connect(bridge.thread_finished)
         worker._processing_monitor_bridge = bridge
         worker._processing_monitor_task_id = task_id
         return task_id
@@ -1569,8 +1601,22 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
         worker.progress.connect(
             lambda msg, w=worker: self.log(msg) if self.tile_worker is w else None
         )
-        self._monitor_worker(worker, "Semantic segmentation tile export")
+        self._monitor_worker(
+            worker,
+            "Semantic segmentation tile export",
+            on_cancelled=lambda w=worker: self._on_tile_export_cancelled(w),
+        )
         worker.start()
+
+    def _on_tile_export_cancelled(self, worker):
+        """Restore tile export controls after monitor cancellation stops."""
+        if self.tile_worker is not worker:
+            return
+        self.tile_worker = None
+        self.tile_progress.setRange(0, 100)
+        self.tile_progress.setValue(0)
+        self.export_tiles_btn.setEnabled(True)
+        self.log("Tile export cancelled.")
 
     def on_tile_export_finished(self, output_dir: str):
         """Update the UI after training tiles are exported."""
@@ -1768,8 +1814,20 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             "Semantic segmentation model training",
             progress_signal=worker.progress,
             epoch_progress_signal=worker.epoch_progress,
+            on_cancelled=lambda w=worker: self._on_training_cancelled(w),
         )
         worker.start()
+
+    def _on_training_cancelled(self, worker):
+        """Restore training controls after monitor cancellation stops."""
+        if self.train_worker is not worker:
+            return
+        self.train_worker = None
+        self.train_progress.setRange(0, 100)
+        self.train_progress.setValue(0)
+        self.train_progress.setFormat("Cancelled")
+        self.train_btn.setEnabled(True)
+        self.log("Training cancelled.")
 
     def on_epoch_progress(self, current_epoch: int, total_epochs: int, metrics: str):
         """Handle epoch progress updates."""
@@ -1912,8 +1970,22 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
         worker.progress.connect(
             lambda msg, w=worker: self.log(msg) if self.inference_worker is w else None
         )
-        self._monitor_worker(worker, "Semantic segmentation inference")
+        self._monitor_worker(
+            worker,
+            "Semantic segmentation inference",
+            on_cancelled=lambda w=worker: self._on_inference_cancelled(w),
+        )
         worker.start()
+
+    def _on_inference_cancelled(self, worker):
+        """Restore inference controls after monitor cancellation stops."""
+        if self.inference_worker is not worker:
+            return
+        self.inference_worker = None
+        self.inference_progress.setRange(0, 100)
+        self.inference_progress.setValue(0)
+        self.run_inference_btn.setEnabled(True)
+        self.log("Inference cancelled.")
 
     def on_inference_finished(self, output_path: str):
         """Update the UI after inference completes."""
@@ -2001,7 +2073,13 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             worker.progress.connect(
                 lambda msg, w=worker: self.log(msg) if self.smooth_worker is w else None
             )
-            self._monitor_worker(worker, "Smooth segmentation vectors")
+            self._monitor_worker(
+                worker,
+                "Smooth segmentation vectors",
+                on_cancelled=lambda w=worker: self._on_vectorize_cancelled(
+                    w, "smooth_worker"
+                ),
+            )
             worker.start()
         else:
             self.log("Regularizing vector (for buildings)...")
@@ -2029,8 +2107,24 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
                     self.log(msg) if self.vectorize_worker is w else None
                 )
             )
-            self._monitor_worker(worker, "Vectorize segmentation mask")
+            self._monitor_worker(
+                worker,
+                "Vectorize segmentation mask",
+                on_cancelled=lambda w=worker: self._on_vectorize_cancelled(
+                    w, "vectorize_worker"
+                ),
+            )
             worker.start()
+
+    def _on_vectorize_cancelled(self, worker, attr_name: str):
+        """Restore vectorization controls after monitor cancellation stops."""
+        if getattr(self, attr_name, None) is not worker:
+            return
+        setattr(self, attr_name, None)
+        self.inference_progress.setRange(0, 100)
+        self.inference_progress.setValue(0)
+        self.vectorize_btn.setEnabled(True)
+        self.log("Vectorization cancelled.")
 
     def on_vectorize_finished(self, output_path: str):
         """Update the UI after vectorization completes."""

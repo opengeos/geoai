@@ -5,6 +5,7 @@ This dock widget provides an interface for remote sensing image segmentation
 using the SamGeo library (SAM, SAM2, and SAM3 models).
 """
 
+import inspect
 import os
 import shutil
 import sys
@@ -1827,8 +1828,19 @@ class SamGeoDockWidget(QDockWidget):
             prefix="samgeo",
             monitor=self._processing_monitor,
             cancel_callback=getattr(worker, "abort", None),
+            on_cancelled=lambda w=worker: self._on_model_load_cancelled(w),
         )
         worker.start()
+
+    def _on_model_load_cancelled(self, worker):
+        """Restore model loading UI after monitor cancellation stops."""
+        if getattr(self, "model_load_worker", None) is not worker:
+            return
+        self.model_load_worker = None
+        self.model_status.setText("Model: Load cancelled")
+        self.model_status.setStyleSheet("color: gray;")
+        self.progress_bar.setVisible(False)
+        self.load_model_btn.setEnabled(True)
 
     def on_model_load_progress(self, message: str):
         """Handle model loading progress updates."""
@@ -1891,7 +1903,48 @@ class SamGeoDockWidget(QDockWidget):
         existing = getattr(self, "_operation_worker", None)
         return existing is not None and existing.isRunning()
 
-    def _run_with_progress(self, func, on_done, on_error=None):
+    def _sam_cancel_callback(self):
+        """Return the persistent SamGeo client's abort hook when available."""
+        sam = getattr(self, "sam", None)
+        if sam is not None and hasattr(sam, "abort") and callable(sam.abort):
+            return sam.abort
+        return None
+
+    def _dispatch_with_progress(
+        self,
+        func,
+        on_done,
+        on_error=None,
+        *,
+        cancel_callback=None,
+        on_cancelled=None,
+        task_name="Segment Anything operation",
+    ):
+        """Invoke ``_run_with_progress``, forwarding optional monitor kwargs if supported."""
+        runner = self._run_with_progress
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs = {}
+        if "cancel_callback" in params:
+            kwargs["cancel_callback"] = cancel_callback
+        if "on_cancelled" in params:
+            kwargs["on_cancelled"] = on_cancelled
+        if "task_name" in params:
+            kwargs["task_name"] = task_name
+        return runner(func, on_done, on_error, **kwargs)
+
+    def _run_with_progress(
+        self,
+        func,
+        on_done,
+        on_error=None,
+        *,
+        cancel_callback=None,
+        on_cancelled=None,
+        task_name="Segment Anything operation",
+    ):
         """Run *func* in a background thread while the progress bar spins.
 
         Rejects overlapping calls while an operation worker is still running,
@@ -1933,6 +1986,14 @@ class SamGeoDockWidget(QDockWidget):
             else:
                 self.show_error(msg)
 
+        def _on_cancelled():
+            if getattr(self, "_operation_worker", None) is not worker:
+                return
+            self._operation_worker = None
+            self.progress_bar.setVisible(False)
+            if on_cancelled:
+                on_cancelled()
+
         def _drop_thread(*_args):
             _LIVE_THREADS.discard(worker)
 
@@ -1948,14 +2009,11 @@ class SamGeoDockWidget(QDockWidget):
         monitor_qthread_worker(
             self,
             worker,
-            "Segment Anything operation",
+            task_name,
             prefix="samgeo",
             monitor=getattr(self, "_processing_monitor", None),
-            cancel_callback=(
-                self.sam.abort
-                if self.sam is not None and hasattr(self.sam, "abort")
-                else None
-            ),
+            cancel_callback=cancel_callback,
+            on_cancelled=_on_cancelled,
         )
         worker.start()
         return True
@@ -2065,7 +2123,16 @@ class SamGeoDockWidget(QDockWidget):
                 f"Failed to set image: {msg}{self._tiled_fallback_hint(image_path)}"
             )
 
-        if not self._run_with_progress(_work, _done, _error):
+        if (
+            self._dispatch_with_progress(
+                _work,
+                _done,
+                _error,
+                cancel_callback=self._sam_cancel_callback(),
+                task_name="Segment Anything set image",
+            )
+            is False
+        ):
             self._tiled_source = prev_tiled_source
 
     def set_image_from_file(self):
@@ -2133,7 +2200,16 @@ class SamGeoDockWidget(QDockWidget):
                 f"Failed to set image: {msg}{self._tiled_fallback_hint(file_path)}"
             )
 
-        if not self._run_with_progress(_work, _done, _error):
+        if (
+            self._dispatch_with_progress(
+                _work,
+                _done,
+                _error,
+                cancel_callback=self._sam_cancel_callback(),
+                task_name="Segment Anything set image",
+            )
+            is False
+        ):
             self._tiled_source = prev_tiled_source
 
     def segment_by_text(self):
@@ -2200,7 +2276,13 @@ class SamGeoDockWidget(QDockWidget):
             self.text_status_label.setStyleSheet("color: red;")
             self.show_error(f"Segmentation failed: {msg}")
 
-        self._run_with_progress(_work, _done, _error)
+        self._dispatch_with_progress(
+            _work,
+            _done,
+            _error,
+            cancel_callback=self._sam_cancel_callback(),
+            task_name="Segment Anything text segmentation",
+        )
 
     def _on_image_changed(self, bands):
         """Reset per-image state after a new image is set.
@@ -2410,7 +2492,13 @@ class SamGeoDockWidget(QDockWidget):
             self.text_status_label.setStyleSheet("color: red;")
             self.show_error(f"Tiled segmentation failed: {msg}")
 
-        self._run_with_progress(_work, _done, _error)
+        self._dispatch_with_progress(
+            _work,
+            _done,
+            _error,
+            cancel_callback=self._sam_cancel_callback(),
+            task_name="Segment Anything tiled text segmentation",
+        )
 
     def start_point_tool(self, foreground=True):
         """Start the point prompt tool."""
@@ -2628,7 +2716,13 @@ class SamGeoDockWidget(QDockWidget):
             self.point_status_label.setStyleSheet("color: red;")
             self.show_error(f"Segmentation failed: {msg}")
 
-        self._run_with_progress(_work, _done, _error)
+        self._dispatch_with_progress(
+            _work,
+            _done,
+            _error,
+            cancel_callback=self._sam_cancel_callback(),
+            task_name="Segment Anything point segmentation",
+        )
 
     def start_box_tool(self):
         """Start the box prompt tool."""
@@ -2740,7 +2834,13 @@ class SamGeoDockWidget(QDockWidget):
             self.box_status_label.setStyleSheet("color: red;")
             self.show_error(f"Segmentation failed: {msg}")
 
-        self._run_with_progress(_work, _done, _error)
+        self._dispatch_with_progress(
+            _work,
+            _done,
+            _error,
+            cancel_callback=self._sam_cancel_callback(),
+            task_name="Segment Anything box segmentation",
+        )
 
     def segment_by_points_batch(self):
         """Segment using batch point prompts from interactive points or vector file/layer."""
@@ -2876,7 +2976,13 @@ class SamGeoDockWidget(QDockWidget):
             self.batch_status_label.setStyleSheet("color: red;")
             self.show_error(f"Batch segmentation failed: {msg}")
 
-        self._run_with_progress(_work, _done, _error)
+        self._dispatch_with_progress(
+            _work,
+            _done,
+            _error,
+            cancel_callback=self._sam_cancel_callback(),
+            task_name="Segment Anything batch segmentation",
+        )
 
     def _auto_show_results(self):
         """Automatically save and show results based on Output tab settings.
@@ -2922,7 +3028,9 @@ class SamGeoDockWidget(QDockWidget):
             return output_path, os.path.splitext(os.path.basename(output_path))[0]
         return temp_output_path(ext), "samgeo_masks"
 
-    def _vectorize_mask_raster(self, mask_raster, output_path, settings):
+    def _vectorize_mask_raster(
+        self, mask_raster, output_path, settings, cancel_event=None
+    ):
         """Convert a mask raster to polygons in the managed venv subprocess.
 
         geoai.utils (which requires numpy>=2) must not be imported into the
@@ -2935,6 +3043,8 @@ class SamGeoDockWidget(QDockWidget):
             output_path: Path of the vector file to write.
             settings: Dict with ``vector_mode``, ``min_area``,
                 ``smooth_iterations`` and ``epsilon``.
+            cancel_event: Optional ``threading.Event`` for cooperative
+                cancellation of the vectorization subprocess.
         """
         from ..core.geoai_task_subprocess import run_geoai_task
 
@@ -2948,6 +3058,7 @@ class SamGeoDockWidget(QDockWidget):
 
         min_area = settings["min_area"]
         vector_mode = settings["vector_mode"]
+        run_kwargs = {"cancel_event": cancel_event} if cancel_event is not None else {}
         if vector_mode == 0:
             # Simple mode - just convert raster to vector
             run_geoai_task(
@@ -2958,6 +3069,7 @@ class SamGeoDockWidget(QDockWidget):
                     "min_area": min_area if min_area > 0 else 0,
                     "output_format": vec_format,
                 },
+                **run_kwargs,
             )
         elif vector_mode == 2:
             # Use smooth_vector for natural features
@@ -2969,6 +3081,7 @@ class SamGeoDockWidget(QDockWidget):
                     "smooth_iterations": settings["smooth_iterations"],
                     "min_area": min_area if min_area > 0 else 0,
                 },
+                **run_kwargs,
             )
         else:
             # Use orthogonalize for regularization (buildings)
@@ -2980,6 +3093,7 @@ class SamGeoDockWidget(QDockWidget):
                     "epsilon": settings["epsilon"],
                     "min_area": min_area if min_area > 0 else None,
                 },
+                **run_kwargs,
             )
 
     def _save_results(self, auto=False):
@@ -3034,6 +3148,23 @@ class SamGeoDockWidget(QDockWidget):
         source_name = os.path.basename(source_path) if source_path else None
         prompt_label = self._last_prompt
 
+        vector_cancel_event = threading.Event()
+        save_phase = {"vectorizing": False}
+
+        def _call_vectorize(mask_raster):
+            fn = self._vectorize_mask_raster
+            try:
+                if "cancel_event" in inspect.signature(fn).parameters:
+                    return fn(
+                        mask_raster,
+                        output_path,
+                        settings,
+                        cancel_event=vector_cancel_event,
+                    )
+            except (TypeError, ValueError):
+                pass
+            return fn(mask_raster, output_path, settings)
+
         def _work():
             scores = None
             if is_raster:
@@ -3044,19 +3175,39 @@ class SamGeoDockWidget(QDockWidget):
                 return ("raster", output_path, layer_name, None)
 
             if tiled:
-                self._vectorize_mask_raster(tiled["raster"], output_path, settings)
+                save_phase["vectorizing"] = True
+                _call_vectorize(tiled["raster"])
                 return ("vector", output_path, layer_name, None)
 
             temp_raster = temp_output_path(".tif")
             try:
                 self.sam.save_masks(output=temp_raster, unique=unique)
+                if vector_cancel_event.is_set():
+                    raise RuntimeError("Task cancelled")
                 if unique:
                     scores = getattr(self.sam, "mask_scores", None)
-                self._vectorize_mask_raster(temp_raster, output_path, settings)
+                save_phase["vectorizing"] = True
+                _call_vectorize(temp_raster)
             finally:
                 if os.path.exists(temp_raster):
                     os.remove(temp_raster)
             return ("vector", output_path, layer_name, scores)
+
+        if is_raster and tiled:
+            save_cancel_cb = None
+        elif not is_raster and tiled:
+            save_cancel_cb = vector_cancel_event.set
+        elif is_raster:
+            save_cancel_cb = self._sam_cancel_callback()
+        else:
+            sam_abort = self._sam_cancel_callback()
+
+            def _cancel_vector_save():
+                vector_cancel_event.set()
+                if not save_phase["vectorizing"] and sam_abort is not None:
+                    sam_abort()
+
+            save_cancel_cb = _cancel_vector_save
 
         def _done(result):
             self._end_save()
@@ -3103,6 +3254,9 @@ class SamGeoDockWidget(QDockWidget):
 
         def _error(msg):
             self._end_save()
+            if vector_cancel_event.is_set():
+                self.log_message("Mask save cancelled.")
+                return
             if auto:
                 self.log_message(f"Auto-show failed: {msg}", level=Qgis.Warning)
                 self.show_error(f"Auto-show failed: {msg}")
@@ -3113,7 +3267,18 @@ class SamGeoDockWidget(QDockWidget):
         self.save_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)
-        self._run_with_progress(_work, _done, _error)
+        if (
+            self._dispatch_with_progress(
+                _work,
+                _done,
+                _error,
+                cancel_callback=save_cancel_cb,
+                on_cancelled=self._end_save,
+                task_name="Segment Anything save masks",
+            )
+            is False
+        ):
+            self._end_save()
 
     def _end_save(self):
         """Re-enable saving and delete temp rasters released during the save."""
@@ -3251,9 +3416,11 @@ class SamGeoDockWidget(QDockWidget):
         load_worker = getattr(self, "model_load_worker", None)
         self.model_load_worker = None
         if load_worker is not None:
+            aborted_load = False
             if hasattr(load_worker, "abort"):
                 try:
                     load_worker.abort()
+                    aborted_load = True
                 except Exception:
                     pass
             for sig_name in ("finished", "error", "progress"):
@@ -3271,9 +3438,14 @@ class SamGeoDockWidget(QDockWidget):
                     load_worker,
                     was_running=was_running,
                     monitor=getattr(self, "_processing_monitor", None),
+                    force=aborted_load,
                 )
             except RuntimeError:
-                pass
+                cancel_monitored_worker(
+                    load_worker,
+                    monitor=getattr(self, "_processing_monitor", None),
+                    force=aborted_load,
+                )
 
         retained_op_worker = self._stop_worker_threads()
 
@@ -3317,10 +3489,12 @@ class SamGeoDockWidget(QDockWidget):
             The retained operation worker if its wait timed out, else None.
         """
         op_worker = getattr(self, "_operation_worker", None)
+        aborted_op = False
         if op_worker is not None and op_worker.isRunning():
             if self.sam is not None and hasattr(self.sam, "abort"):
                 try:
                     self.sam.abort()
+                    aborted_op = True
                 except Exception:
                     pass
             else:
@@ -3328,6 +3502,7 @@ class SamGeoDockWidget(QDockWidget):
                 if proc is not None:
                     try:
                         proc.kill()
+                        aborted_op = True
                     except Exception:
                         pass
 
@@ -3347,9 +3522,14 @@ class SamGeoDockWidget(QDockWidget):
                     worker,
                     was_running=was_running,
                     monitor=getattr(self, "_processing_monitor", None),
+                    force=(attr == "_operation_worker" and aborted_op),
                 )
             except RuntimeError:
-                pass  # Underlying C++ object already gone
+                cancel_monitored_worker(
+                    worker,
+                    monitor=getattr(self, "_processing_monitor", None),
+                    force=(attr == "_operation_worker" and aborted_op),
+                )  # Underlying C++ object already gone
         self._drop_queued_hf_task()
         return retained_op_worker
 

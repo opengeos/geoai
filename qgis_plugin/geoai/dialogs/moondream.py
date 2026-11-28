@@ -583,8 +583,21 @@ class MoondreamDockWidget(QDockWidget):
             prefix="moondream",
             monitor=self._processing_monitor,
             cancel_callback=getattr(worker, "abort", None),
+            on_cancelled=lambda w=worker: self._on_model_load_cancelled(w),
         )
         worker.start()
+
+    def _on_model_load_cancelled(self, worker):
+        """Restore model loading UI after monitor cancellation stops."""
+        if getattr(self, "model_load_worker", None) is not worker:
+            return
+        self.model_load_worker = None
+        self.model_status.setText("Model load cancelled")
+        self.model_status.setStyleSheet("color: gray;")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("Cancelled")
+        self.load_model_btn.setEnabled(True)
 
     def on_model_load_progress(self, message: str):
         """Handle model loading progress updates."""
@@ -716,9 +729,10 @@ class MoondreamDockWidget(QDockWidget):
         self.worker.finished.connect(self.on_analysis_finished)
         self.worker.error.connect(self.on_analysis_error)
         self.worker.progress.connect(self.on_analysis_progress)
+        analysis_worker = self.worker
         monitor_qthread_worker(
             self,
-            self.worker,
+            analysis_worker,
             f"Moondream {mode.lower()}",
             prefix="moondream",
             monitor=self._processing_monitor,
@@ -727,8 +741,19 @@ class MoondreamDockWidget(QDockWidget):
                 if self.moondream is not None and hasattr(self.moondream, "abort")
                 else None
             ),
+            on_cancelled=lambda w=analysis_worker: self._on_analysis_cancelled(w),
         )
-        self.worker.start()
+        analysis_worker.start()
+
+    def _on_analysis_cancelled(self, worker):
+        """Restore analysis controls after monitor cancellation stops."""
+        if getattr(self, "worker", None) is not worker:
+            return
+        self.worker = None
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("Cancelled")
+        self.run_btn.setEnabled(True)
 
     def on_analysis_progress(self, message: str):
         """Handle progress updates from worker."""
@@ -1040,14 +1065,18 @@ class MoondreamDockWidget(QDockWidget):
 
         # Abort subprocesses first (lock-free) so blocked workers unblock and
         # release _lock before wait() / close().
+        aborted_worker_ids = set()
         if self.moondream is not None and hasattr(self.moondream, "abort"):
             try:
                 self.moondream.abort()
+                if inference_worker is not None:
+                    aborted_worker_ids.add(id(inference_worker))
             except Exception:
                 pass
         if load_worker is not None and hasattr(load_worker, "abort"):
             try:
                 load_worker.abort()
+                aborted_worker_ids.add(id(load_worker))
             except Exception:
                 pass
 
@@ -1075,9 +1104,14 @@ class MoondreamDockWidget(QDockWidget):
                     worker,
                     was_running=was_running,
                     monitor=getattr(self, "_processing_monitor", None),
+                    force=id(worker) in aborted_worker_ids,
                 )
             except RuntimeError:
-                pass
+                cancel_monitored_worker(
+                    worker,
+                    monitor=getattr(self, "_processing_monitor", None),
+                    force=id(worker) in aborted_worker_ids,
+                )
 
         client = self.moondream
         self.moondream = None

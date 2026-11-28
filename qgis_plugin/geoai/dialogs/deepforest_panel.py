@@ -1617,8 +1617,19 @@ class DeepForestDockWidget(QDockWidget):
             prefix="deepforest",
             monitor=self._processing_monitor,
             cancel_callback=getattr(worker, "abort", None),
+            on_cancelled=lambda w=worker: self._on_model_load_cancelled(w),
         )
         worker.start()
+
+    def _on_model_load_cancelled(self, worker):
+        """Restore model loading UI after monitor cancellation stops."""
+        if getattr(self, "model_load_worker", None) is not worker:
+            return
+        self.model_load_worker = None
+        self.model_status.setText("Model: Load cancelled")
+        self.model_status.setStyleSheet("color: gray;")
+        self.progress_bar.setVisible(False)
+        self.load_model_btn.setEnabled(True)
 
     def on_model_load_progress(self, message: str):
         """Handle model loading progress updates."""
@@ -1912,9 +1923,10 @@ class DeepForestDockWidget(QDockWidget):
         self.predict_worker.finished.connect(self._on_prediction_finished)
         self.predict_worker.error.connect(self._on_prediction_error)
         self.predict_worker.progress.connect(self._on_prediction_progress)
+        predict_worker = self.predict_worker
         monitor_qthread_worker(
             self,
-            self.predict_worker,
+            predict_worker,
             f"DeepForest prediction ({mode})",
             prefix="deepforest",
             monitor=self._processing_monitor,
@@ -1923,8 +1935,19 @@ class DeepForestDockWidget(QDockWidget):
                 if self.deepforest is not None and hasattr(self.deepforest, "abort")
                 else None
             ),
+            on_cancelled=lambda w=predict_worker: self._on_prediction_cancelled(w),
         )
-        self.predict_worker.start()
+        predict_worker.start()
+
+    def _on_prediction_cancelled(self, worker):
+        """Restore prediction controls after monitor cancellation stops."""
+        if getattr(self, "predict_worker", None) is not worker:
+            return
+        self.predict_worker = None
+        self.progress_bar.setVisible(False)
+        self.predict_btn.setEnabled(True)
+        self.predict_status_label.setText("Prediction cancelled")
+        self.predict_status_label.setStyleSheet("color: gray;")
 
     def _on_prediction_progress(self, message: str):
         """Handle prediction progress updates."""
@@ -2523,14 +2546,18 @@ class DeepForestDockWidget(QDockWidget):
 
         # Abort subprocesses first (lock-free) so blocked worker threads unblock
         # and release _lock before wait() / close().
+        aborted_worker_ids = set()
         if self.deepforest is not None and hasattr(self.deepforest, "abort"):
             try:
                 self.deepforest.abort()
+                if predict_worker is not None:
+                    aborted_worker_ids.add(id(predict_worker))
             except Exception:
                 pass
         if load_worker is not None and hasattr(load_worker, "abort"):
             try:
                 load_worker.abort()
+                aborted_worker_ids.add(id(load_worker))
             except Exception:
                 pass
 
@@ -2558,9 +2585,14 @@ class DeepForestDockWidget(QDockWidget):
                     worker,
                     was_running=was_running,
                     monitor=getattr(self, "_processing_monitor", None),
+                    force=id(worker) in aborted_worker_ids,
                 )
             except RuntimeError:
-                pass
+                cancel_monitored_worker(
+                    worker,
+                    monitor=getattr(self, "_processing_monitor", None),
+                    force=id(worker) in aborted_worker_ids,
+                )
 
         if hasattr(self, "progress_bar"):
             self.progress_bar.setVisible(False)

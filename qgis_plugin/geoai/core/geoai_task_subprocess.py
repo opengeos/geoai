@@ -33,9 +33,11 @@ def _forward_worker_metrics(
         except Exception:
             pass  # nosec B110
     try:
-        from .processing_monitor import get_processing_monitor
+        from .processing_monitor import get_current_task_id, get_processing_monitor
 
-        get_processing_monitor().update_worker_metrics(task_id, metrics)
+        effective_task_id = task_id or get_current_task_id()
+        if effective_task_id:
+            get_processing_monitor().update_worker_metrics(effective_task_id, metrics)
     except Exception:
         pass  # nosec B110
 

@@ -1326,8 +1326,19 @@ class InstanceSegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             prefix="instance-segmentation",
             monitor=self._processing_monitor,
             cancel_callback=worker.cancel,
+            on_cancelled=lambda w=worker: self._on_tile_export_cancelled(w),
         )
         worker.start()
+
+    def _on_tile_export_cancelled(self, worker):
+        """Restore tile export controls after monitor cancellation stops."""
+        if self.tile_worker is not worker:
+            return
+        self.tile_worker = None
+        self.tile_progress.setRange(0, 100)
+        self.tile_progress.setValue(0)
+        self.export_tiles_btn.setEnabled(True)
+        self.log("Tile export cancelled.")
 
     def on_tile_export_finished(self, output_dir: str):
         """Handle tile export completion."""
@@ -1514,9 +1525,21 @@ class InstanceSegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             prefix="instance-segmentation",
             monitor=self._processing_monitor,
             cancel_callback=worker.cancel,
+            on_cancelled=lambda w=worker: self._on_training_cancelled(w),
             epoch_progress_signal=worker.epoch_progress,
         )
         worker.start()
+
+    def _on_training_cancelled(self, worker):
+        """Restore training controls after monitor cancellation stops."""
+        if self.train_worker is not worker:
+            return
+        self.train_worker = None
+        self.train_progress.setRange(0, 100)
+        self.train_progress.setValue(0)
+        self.train_progress.setFormat("Cancelled")
+        self.train_btn.setEnabled(True)
+        self.log("Training cancelled.")
 
     def on_epoch_progress(self, current_epoch: int, total_epochs: int, metrics: str):
         """Handle epoch progress updates."""
@@ -1648,8 +1671,19 @@ class InstanceSegmentationDockWidget(InferenceRangeMixin, QDockWidget):
             prefix="instance-segmentation",
             monitor=self._processing_monitor,
             cancel_callback=worker.cancel,
+            on_cancelled=lambda w=worker: self._on_inference_cancelled(w),
         )
         worker.start()
+
+    def _on_inference_cancelled(self, worker):
+        """Restore inference controls after monitor cancellation stops."""
+        if self.inference_worker is not worker:
+            return
+        self.inference_worker = None
+        self.inference_progress.setRange(0, 100)
+        self.inference_progress.setValue(0)
+        self.run_inference_btn.setEnabled(True)
+        self.log("Inference cancelled.")
 
     def on_inference_finished(self, output_path: str, num_instances=None):
         """Handle inference completion."""
@@ -1781,6 +1815,9 @@ class InstanceSegmentationDockWidget(InferenceRangeMixin, QDockWidget):
                 prefix="instance-segmentation",
                 monitor=self._processing_monitor,
                 cancel_callback=worker.cancel,
+                on_cancelled=lambda w=worker: self._on_vectorize_cancelled(
+                    w, "smooth_worker"
+                ),
             )
             worker.start()
         else:
@@ -1816,8 +1853,21 @@ class InstanceSegmentationDockWidget(InferenceRangeMixin, QDockWidget):
                 prefix="instance-segmentation",
                 monitor=self._processing_monitor,
                 cancel_callback=worker.cancel,
+                on_cancelled=lambda w=worker: self._on_vectorize_cancelled(
+                    w, "vectorize_worker"
+                ),
             )
             worker.start()
+
+    def _on_vectorize_cancelled(self, worker, attr_name: str):
+        """Restore vectorization controls after monitor cancellation stops."""
+        if getattr(self, attr_name, None) is not worker:
+            return
+        setattr(self, attr_name, None)
+        self.inference_progress.setRange(0, 100)
+        self.inference_progress.setValue(0)
+        self.vectorize_btn.setEnabled(True)
+        self.log("Vectorization cancelled.")
 
     def on_vectorize_finished(self, output_path: str):
         """Handle vectorization completion."""

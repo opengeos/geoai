@@ -234,9 +234,34 @@ def _parse_progress_percent(message: str) -> Optional[float]:
     return None
 
 
+def _split_layer_uri(source: str) -> Tuple[str, Optional[str]]:
+    """Split a QGIS layer URI into ``(file_path, layer_name)``."""
+    if not source:
+        return "", None
+    parts = source.split("|")
+    path = parts[0]
+    layer_name: Optional[str] = None
+    for part in parts[1:]:
+        if part.startswith("layername="):
+            value = part[len("layername=") :].strip()
+            if value:
+                layer_name = value
+            break
+    return path, layer_name
+
+
 def _strip_layer_uri(source: str) -> str:
     """Strip OGR/GDAL sublayer URI suffixes such as ``|layername=...``."""
-    return source.split("|", 1)[0] if source else ""
+    return _split_layer_uri(source)[0]
+
+
+def _validate_overlap(overlap: int, window_size: int, size_label: str) -> None:
+    """Ensure sliding-window overlap is strictly smaller than the tile size."""
+    if window_size <= 0 or overlap < 0 or overlap >= window_size:
+        raise QgsProcessingException(
+            f"OVERLAP ({overlap}) must satisfy 0 <= OVERLAP < {size_label} "
+            f"({window_size})."
+        )
 
 
 def _plugin_icon() -> QIcon:
@@ -299,15 +324,20 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
             return _strip_layer_uri(layer)
         return _strip_layer_uri(self.parameterAsString(parameters, param_name, context))
 
+    def _resolve_vector_source(
+        self, parameters: Dict[str, Any], param_name: str, context: Any
+    ) -> Tuple[str, Optional[str]]:
+        layer = self.parameterAsVectorLayer(parameters, param_name, context)
+        if layer is not None and hasattr(layer, "source"):
+            return _split_layer_uri(str(layer.source()))
+        if isinstance(layer, str):
+            return _split_layer_uri(layer)
+        return _split_layer_uri(self.parameterAsString(parameters, param_name, context))
+
     def _resolve_vector_path(
         self, parameters: Dict[str, Any], param_name: str, context: Any
     ) -> str:
-        layer = self.parameterAsVectorLayer(parameters, param_name, context)
-        if layer is not None and hasattr(layer, "source"):
-            return _strip_layer_uri(str(layer.source()))
-        if isinstance(layer, str):
-            return _strip_layer_uri(layer)
-        return _strip_layer_uri(self.parameterAsString(parameters, param_name, context))
+        return self._resolve_vector_source(parameters, param_name, context)[0]
 
     def _resolve_map_layer_path(
         self, parameters: Dict[str, Any], param_name: str, context: Any
@@ -360,6 +390,13 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
 
         monitor.submit(task_id, f"Processing: {self.displayName()}")
         monitor.register_cancel_callback(task_id, _request_cancel)
+        if (
+            not monitor.has_cancel_callback(task_id)
+            or cancel_event.is_set()
+            or (feedback is not None and feedback.isCanceled())
+        ):
+            monitor.cancel(task_id)
+            return {}
         monitor.start(task_id)
 
         def _poll_feedback_cancel() -> None:
@@ -415,10 +452,16 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
             monitor.cancel(task_id)
             return {}
 
+        try:
+            outputs = self._format_outputs(result, parameters, context)
+        except Exception as exc:
+            monitor.fail(task_id, exc)
+            raise QgsProcessingException(str(exc)) from exc
+
         if feedback is not None and hasattr(feedback, "setProgress"):
             feedback.setProgress(100)
         monitor.complete(task_id)
-        return self._format_outputs(result, parameters, context)
+        return outputs
 
 
 class GeoAISemanticSegmentationAlgorithm(_BaseGeoAIAlgorithm):
@@ -545,6 +588,9 @@ class GeoAISemanticSegmentationAlgorithm(_BaseGeoAIAlgorithm):
             if 0 <= arch_idx < len(self.ARCHITECTURES)
             else self.ARCHITECTURES[0]
         )
+        window_size = self.parameterAsInt(parameters, self.WINDOW_SIZE, context)
+        overlap = self.parameterAsInt(parameters, self.OVERLAP, context)
+        _validate_overlap(overlap, window_size, "WINDOW_SIZE")
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         params = {
             "input_path": self._resolve_raster_path(parameters, self.INPUT, context),
@@ -554,8 +600,8 @@ class GeoAISemanticSegmentationAlgorithm(_BaseGeoAIAlgorithm):
             "encoder_name": self.parameterAsString(parameters, self.ENCODER, context),
             "num_channels": self.parameterAsInt(parameters, self.NUM_CHANNELS, context),
             "num_classes": self.parameterAsInt(parameters, self.NUM_CLASSES, context),
-            "window_size": self.parameterAsInt(parameters, self.WINDOW_SIZE, context),
-            "overlap": self.parameterAsInt(parameters, self.OVERLAP, context),
+            "window_size": window_size,
+            "overlap": overlap,
             "batch_size": self.parameterAsInt(parameters, self.BATCH_SIZE, context),
         }
         return self._TASK_ACTION, params
@@ -670,6 +716,9 @@ class GeoAIObjectDetectionAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
+        window_size = self.parameterAsInt(parameters, self.WINDOW_SIZE, context)
+        overlap = self.parameterAsInt(parameters, self.OVERLAP, context)
+        _validate_overlap(overlap, window_size, "WINDOW_SIZE")
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         params = {
             "input_path": self._resolve_raster_path(parameters, self.INPUT, context),
@@ -677,8 +726,8 @@ class GeoAIObjectDetectionAlgorithm(_BaseGeoAIAlgorithm):
             "model_path": self.parameterAsFile(parameters, self.MODEL_PATH, context),
             "num_channels": self.parameterAsInt(parameters, self.NUM_CHANNELS, context),
             "num_classes": self.parameterAsInt(parameters, self.NUM_CLASSES, context),
-            "window_size": self.parameterAsInt(parameters, self.WINDOW_SIZE, context),
-            "overlap": self.parameterAsInt(parameters, self.OVERLAP, context),
+            "window_size": window_size,
+            "overlap": overlap,
             "confidence_threshold": self.parameterAsDouble(
                 parameters, self.CONFIDENCE_THRESHOLD, context
             ),
@@ -807,6 +856,9 @@ class GeoAIInstanceSegmentationAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
+        window_size = self.parameterAsInt(parameters, self.WINDOW_SIZE, context)
+        overlap = self.parameterAsInt(parameters, self.OVERLAP, context)
+        _validate_overlap(overlap, window_size, "WINDOW_SIZE")
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         params = {
             "input_path": self._resolve_raster_path(parameters, self.INPUT, context),
@@ -814,8 +866,8 @@ class GeoAIInstanceSegmentationAlgorithm(_BaseGeoAIAlgorithm):
             "model_path": self.parameterAsFile(parameters, self.MODEL_PATH, context),
             "num_channels": self.parameterAsInt(parameters, self.NUM_CHANNELS, context),
             "num_classes": self.parameterAsInt(parameters, self.NUM_CLASSES, context),
-            "window_size": self.parameterAsInt(parameters, self.WINDOW_SIZE, context),
-            "overlap": self.parameterAsInt(parameters, self.OVERLAP, context),
+            "window_size": window_size,
+            "overlap": overlap,
             "confidence_threshold": self.parameterAsDouble(
                 parameters, self.CONFIDENCE_THRESHOLD, context
             ),
@@ -905,13 +957,16 @@ class GeoAIImageClassificationAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
+        chip_size = self.parameterAsInt(parameters, self.CHIP_SIZE, context)
+        overlap = self.parameterAsInt(parameters, self.OVERLAP, context)
+        _validate_overlap(overlap, chip_size, "CHIP_SIZE")
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         params = {
             "image_path": self._resolve_raster_path(parameters, self.INPUT, context),
             "model_path": self.parameterAsFile(parameters, self.MODEL_PATH, context),
             "output_path": output_path,
-            "chip_size": self.parameterAsInt(parameters, self.CHIP_SIZE, context),
-            "overlap": self.parameterAsInt(parameters, self.OVERLAP, context),
+            "chip_size": chip_size,
+            "overlap": overlap,
             "batch_size": self.parameterAsInt(parameters, self.BATCH_SIZE, context),
         }
         return self._TASK_ACTION, params
@@ -1013,9 +1068,12 @@ class GeoAIVectorRegularizationAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
+        input_path, layer_name = self._resolve_vector_source(
+            parameters, self.INPUT, context
+        )
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
-        params = {
-            "input_path": self._resolve_vector_path(parameters, self.INPUT, context),
+        params: Dict[str, Any] = {
+            "input_path": input_path,
             "output_path": output_path,
             "parallel_threshold": self.parameterAsDouble(
                 parameters, self.PARALLEL_THRESHOLD, context
@@ -1034,6 +1092,8 @@ class GeoAIVectorRegularizationAlgorithm(_BaseGeoAIAlgorithm):
                 parameters, self.CIRCLE_THRESHOLD, context
             ),
         }
+        if layer_name:
+            params["layer"] = layer_name
         return self._TASK_ACTION, params
 
     def _format_outputs(

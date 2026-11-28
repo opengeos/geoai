@@ -25,6 +25,7 @@ from ..core.processing_monitor import (
     TaskStatus,
     format_elapsed,
     get_processing_monitor,
+    task_context,
 )
 
 
@@ -36,10 +37,13 @@ class MonitorSignalBridge(QObject):
         monitor: ProcessingMonitor,
         task_id: str,
         parent: Optional[QObject] = None,
+        on_cancelled: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
         self._monitor = monitor
         self._task_id = task_id
+        self._on_cancelled = on_cancelled
+        self._cancel_notified = False
 
     @pyqtSlot()
     def started(self) -> None:
@@ -70,6 +74,16 @@ class MonitorSignalBridge(QObject):
         """Forward a worker exception object to the monitor."""
         self._monitor.fail(self._task_id, error)
 
+    @pyqtSlot()
+    def thread_finished(self) -> None:
+        """Invoke the panel's cancellation-recovery hook once a cancelled thread stops."""
+        if self._on_cancelled is None or self._cancel_notified:
+            return
+        task = self._monitor.get(self._task_id)
+        if task is not None and task.status == TaskStatus.CANCELLED:
+            self._cancel_notified = True
+            self._on_cancelled()
+
 
 def monitor_qthread_worker(
     parent: QObject,
@@ -79,6 +93,7 @@ def monitor_qthread_worker(
     prefix: str = "task",
     monitor: Optional[ProcessingMonitor] = None,
     cancel_callback: Optional[Callable[[], None]] = None,
+    on_cancelled: Optional[Callable[[], None]] = None,
     progress_signal=None,
     epoch_progress_signal=None,
 ) -> str:
@@ -86,7 +101,8 @@ def monitor_qthread_worker(
 
     Connects ``started``, ``progress``, ``finished``, and ``exception`` or
     ``error`` signals via a queued ``MonitorSignalBridge`` owned by ``parent``,
-    and registers an optional cooperative cancellation callback.
+    binds ``task_id`` to the worker thread's context for VRAM telemetry
+    attribution, and registers optional cancellation and recovery hooks.
 
     Args:
         parent: Parent QObject (usually the panel dock widget).
@@ -97,6 +113,8 @@ def monitor_qthread_worker(
         cancel_callback: Optional callable invoked if the user clicks Cancel
             Task in the monitor dock. Defaults to ``worker.cancel`` or
             ``worker.abort`` when available.
+        on_cancelled: Optional GUI-thread callback invoked when a cancelled
+            worker thread exits so panels can restore disabled controls.
         progress_signal: Optional signal override for progress messages.
         epoch_progress_signal: Optional signal emitting ``(current, total, metrics)``.
 
@@ -115,7 +133,17 @@ def monitor_qthread_worker(
     if cancel_callback is not None:
         mon.register_cancel_callback(task_id, cancel_callback)
 
-    bridge = MonitorSignalBridge(mon, task_id, parent)
+    orig_run = getattr(worker, "run", None)
+    if callable(orig_run) and not getattr(worker, "_monitor_run_wrapped", False):
+
+        def _monitored_run(_orig=orig_run, _tid=task_id):
+            with task_context(_tid):
+                return _orig()
+
+        worker.run = _monitored_run
+        worker._monitor_run_wrapped = True
+
+    bridge = MonitorSignalBridge(mon, task_id, parent, on_cancelled=on_cancelled)
     started_sig = getattr(worker, "started", None)
     if started_sig is not None:
         started_sig.connect(bridge.started)
@@ -142,6 +170,9 @@ def monitor_qthread_worker(
     elif error_sig is not None:
         error_sig.connect(bridge.error)
 
+    if on_cancelled is not None and isinstance(worker, QThread):
+        QThread.finished.__get__(worker, QThread).connect(bridge.thread_finished)
+
     worker._processing_monitor_bridge = bridge
     worker._processing_monitor_task_id = task_id
     return task_id
@@ -151,12 +182,28 @@ def cancel_monitored_worker(
     worker,
     was_running: Optional[bool] = None,
     monitor: Optional[ProcessingMonitor] = None,
+    *,
+    force: bool = False,
 ) -> None:
-    """Mark a monitored worker's task cancelled if it stopped before finishing."""
+    """Mark a monitored worker's task cancelled if it stopped before finishing.
+
+    Args:
+        worker: Monitored worker instance (may be None).
+        was_running: Optional pre-captured running state before teardown.
+        monitor: Optional explicit ProcessingMonitor instance.
+        force: When True (e.g., after cleanup explicitly aborted the worker),
+            reconcile any still-active monitor entry even if the thread exited
+            before ``was_running`` was read. Terminal monitor entries are always
+            preserved.
+    """
     if worker is None:
         return
     task_id = getattr(worker, "_processing_monitor_task_id", None)
     if not task_id:
+        return
+    if force:
+        mon = monitor if monitor is not None else get_processing_monitor()
+        mon.cancel(task_id)
         return
     if was_running is None:
         is_running = getattr(worker, "isRunning", lambda: False)

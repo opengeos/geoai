@@ -587,8 +587,21 @@ class ChangeDetectionDockWidget(QDockWidget):
             prefix="change-detection",
             monitor=self._processing_monitor,
             cancel_callback=worker.cancel,
+            on_cancelled=lambda w=worker: self._on_detection_cancelled(w),
         )
         worker.start()
+
+    def _on_detection_cancelled(self, worker):
+        """Restore UI controls after a monitor-initiated cancellation stops."""
+        if self.worker is not worker:
+            return
+        self.worker = None
+        self.progress_bar.setVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.run_btn.setEnabled(True)
+        self.status_label.setText("Cancelled")
+        self.status_label.setStyleSheet("color: gray;")
+        self.log_message("Change detection cancelled.")
 
     def _on_detection_finished(self, raster_path, vector_path):
         """Handle successful change detection.

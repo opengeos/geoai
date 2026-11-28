@@ -8,12 +8,36 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
+
+_ACTIVE_TASK_CONTEXT = threading.local()
+
+
+def set_current_task_id(task_id: Optional[str]) -> None:
+    """Bind a monitor task ID to the current worker thread."""
+    _ACTIVE_TASK_CONTEXT.task_id = task_id
+
+
+def get_current_task_id() -> Optional[str]:
+    """Return the monitor task ID bound to the current thread, if any."""
+    return getattr(_ACTIVE_TASK_CONTEXT, "task_id", None)
+
+
+@contextmanager
+def task_context(task_id: Optional[str]) -> Iterator[None]:
+    """Context manager binding ``task_id`` to the current worker thread."""
+    previous = get_current_task_id()
+    set_current_task_id(task_id)
+    try:
+        yield
+    finally:
+        set_current_task_id(previous)
 
 
 class TaskStatus(str, Enum):
@@ -299,8 +323,10 @@ class ProcessingMonitor:
         """Update GPU VRAM and worker RAM telemetry from a worker metrics event.
 
         Args:
-            task_id: Target task ID, None to update the most recent active
-                RUNNING task, or a metrics dict when called with one argument.
+            task_id: Target task ID, None to use the thread-local bound task ID,
+                or a metrics dict when called with one argument (requires a
+                thread-local bound task ID). Unbound telemetry is ignored rather
+                than misattributed to an unrelated running task.
             metrics: Dictionary with optional ``device``, ``vram_allocated_mb``,
                 ``vram_reserved_mb``, ``vram_peak_mb``, ``vram_total_mb``, and
                 ``ram_mb`` keys.
@@ -311,19 +337,14 @@ class ProcessingMonitor:
         if not isinstance(metrics, dict):
             return
 
-        with self._lock:
-            task: Optional[ProcessingTask] = None
-            if task_id is not None:
-                task = self._tasks.get(str(task_id))
-            else:
-                running = [
-                    item
-                    for item in self._tasks.values()
-                    if item.status == TaskStatus.RUNNING
-                ]
-                if running:
-                    task = running[-1]
+        effective_task_id = (
+            str(task_id) if task_id is not None else get_current_task_id()
+        )
+        if not effective_task_id:
+            return
 
+        with self._lock:
+            task = self._tasks.get(effective_task_id)
             if task is None or task.status in (
                 TaskStatus.COMPLETED,
                 TaskStatus.FAILED,
@@ -339,7 +360,11 @@ class ProcessingMonitor:
             ram_mb = _coerce_float(metrics.get("ram_mb"))
 
             prev = task.gpu
-            if prev is not None and prev.peak_allocated_bytes is not None:
+            if (
+                prev is not None
+                and prev.source == "worker"
+                and prev.peak_allocated_bytes is not None
+            ):
                 peak_candidates = [prev.peak_allocated_bytes]
                 if peak is not None:
                     peak_candidates.append(peak)

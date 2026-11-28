@@ -14,12 +14,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from qgis.PyQt.QtCore import QObject, pyqtSignal
+from qgis.PyQt.QtCore import QObject, QThread, pyqtSignal
 from qgis.PyQt.QtWidgets import QApplication, QMainWindow
 
 from geoai.core import geoai_task_subprocess as gts
 from geoai.core import processing_monitor as pm_core
-from geoai.core.processing_monitor import ProcessingMonitor, TaskStatus
+from geoai.core.processing_monitor import (
+    GPUMetrics,
+    ProcessingMonitor,
+    TaskStatus,
+    get_current_task_id,
+    task_context,
+)
 from geoai.dialogs.processing_monitor import (
     ProcessingMonitorDockWidget,
     cancel_monitored_worker,
@@ -113,6 +119,7 @@ def test_provider_metadata_and_all_seven_algorithms():
     assert provider.name() == "GeoAI"
     assert "GeoAI" in provider.longName()
     assert provider.icon() is not None
+    assert provider.supportsNonFileBasedOutput() is False
 
     provider.loadAlgorithms()
     loaded = provider.algorithms()
@@ -338,6 +345,7 @@ def test_all_algorithms_dispatch_expected_worker_actions(
     assert output_key in out and out[output_key]
     if expected_action == "regularize_buildings":
         assert seen["params"]["input_path"] == "/tmp/bld.gpkg"
+        assert seen["params"]["layer"] == "bld"
     if expected_action == "export_geotiff_tiles":
         assert seen["params"]["metadata_format"] == "COCO"
 
@@ -698,9 +706,12 @@ def test_persistent_subprocess_client_forwards_metrics_lines(
 ):
     from geoai.core.subprocess_client import PersistentSubprocessClient
 
-    task_id = "persistent-metrics-1"
-    isolated_monitor.submit(task_id, "SamGeo inference")
-    isolated_monitor.start(task_id)
+    task_a = "persistent-metrics-a"
+    task_b = "persistent-metrics-b"
+    isolated_monitor.submit(task_a, "DeepForest inference")
+    isolated_monitor.start(task_a)
+    isolated_monitor.submit(task_b, "Moondream inference")
+    isolated_monitor.start(task_b)
 
     client = PersistentSubprocessClient(tmp_path / "dummy_worker.py")
     lines = iter(
@@ -727,14 +738,393 @@ def test_persistent_subprocess_client_forwards_metrics_lines(
     client.process = fake_proc
     monkeypatch.setattr(client, "_read_response_line", lambda _t: next(lines))
 
-    result = client._request_locked({"action": "predict"})
+    # Passing task_a explicitly attributes telemetry to task A, not task B.
+    result = client._request_locked({"action": "predict"}, task_id=task_a)
     assert result == {"status": "done"}
-    task = isolated_monitor.get(task_id)
-    assert task.gpu is not None
-    assert task.gpu.device_name == "NVIDIA RTX 3090"
-    assert task.gpu.allocated_bytes == 1024 * 1024 * 1024
-    assert task.gpu.ram_mb == 512.0
+    assert isolated_monitor.get(task_a).gpu.device_name == "NVIDIA RTX 3090"
+    assert isolated_monitor.get(task_a).gpu.allocated_bytes == 1024 * 1024 * 1024
+    assert isolated_monitor.get(task_a).gpu.ram_mb == 512.0
+    assert (
+        isolated_monitor.get(task_b).gpu is None
+        or isolated_monitor.get(task_b).gpu.source != "worker"
+    )
+
+    # Unbound telemetry (no task_id and no thread task_context) must not touch task B.
+    isolated_monitor.update_worker_metrics(
+        None, {"device": "NVIDIA A10", "vram_allocated_mb": 999.0}
+    )
+    assert (
+        isolated_monitor.get(task_b).gpu is None
+        or isolated_monitor.get(task_b).gpu.source != "worker"
+    )
+
+    # Binding task_b via task_context attributes metrics without explicit task_id.
+    lines_b = iter(
+        [
+            json.dumps(
+                {
+                    "type": "metrics",
+                    "device": "NVIDIA L40",
+                    "vram_allocated_mb": 2048.0,
+                }
+            ),
+            json.dumps({"type": "ok", "result": {"status": "done_b"}}),
+        ]
+    )
+    monkeypatch.setattr(client, "_read_response_line", lambda _t: next(lines_b))
+    with task_context(task_b):
+        result_b = client._request_locked({"action": "predict"})
+    assert result_b == {"status": "done_b"}
+    assert isolated_monitor.get(task_b).gpu.device_name == "NVIDIA L40"
+    assert isolated_monitor.get(task_a).gpu.device_name == "NVIDIA RTX 3090"
     client.process = None
+
+
+def test_worker_metrics_do_not_merge_local_gpu_peak(isolated_monitor):
+    task_id = "local-vs-worker-peak"
+    task = isolated_monitor.submit(task_id, "Peak isolation test")
+    isolated_monitor.start(task_id)
+    # Simulate a 2 GiB local QGIS GPU peak before any worker event arrives.
+    task.gpu = GPUMetrics(
+        available=True,
+        device_name="Local GPU",
+        allocated_bytes=512 * 1024 * 1024,
+        peak_allocated_bytes=2048 * 1024 * 1024,
+        source="local",
+    )
+
+    isolated_monitor.update_worker_metrics(
+        task_id,
+        {
+            "device": "NVIDIA L4",
+            "vram_allocated_mb": 768.0,
+            "vram_peak_mb": 1024.0,
+        },
+    )
+    assert isolated_monitor.get(task_id).gpu.source == "worker"
+    assert isolated_monitor.get(task_id).gpu.peak_allocated_bytes == 1024 * 1024 * 1024
+
+    # Subsequent worker events retain the maximum peak across worker events.
+    isolated_monitor.update_worker_metrics(
+        task_id,
+        {
+            "device": "NVIDIA L4",
+            "vram_allocated_mb": 512.0,
+            "vram_peak_mb": 640.0,
+        },
+    )
+    assert isolated_monitor.get(task_id).gpu.peak_allocated_bytes == 1024 * 1024 * 1024
+
+
+def test_algorithm_format_outputs_error_marks_monitor_failed(
+    monkeypatch, isolated_monitor
+):
+    monkeypatch.setattr(alg_mod, "run_geoai_task", lambda *_a, **_kw: {"ok": True})
+    alg = GeoAISemanticSegmentationAlgorithm()
+    alg.initAlgorithm()
+    monkeypatch.setattr(
+        alg,
+        "_format_outputs",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("missing output file")),
+    )
+
+    with pytest.raises(alg_mod.QgsProcessingException, match="missing output file"):
+        alg.processAlgorithm(
+            {
+                "INPUT": "/tmp/in.tif",
+                "MODEL_PATH": "/tmp/m.pth",
+                "OUTPUT": "/tmp/out.tif",
+            },
+            context=None,
+            feedback=_FakeFeedback(),
+        )
+
+    tasks = isolated_monitor.snapshot()
+    assert len(tasks) == 1
+    assert tasks[0].status == TaskStatus.FAILED
+
+
+def test_algorithm_does_not_launch_worker_if_cancelled_before_callback_registered(
+    monkeypatch, isolated_monitor
+):
+    launched = []
+    monkeypatch.setattr(
+        alg_mod, "run_geoai_task", lambda *a, **kw: launched.append((a, kw))
+    )
+
+    orig_submit = isolated_monitor.submit
+
+    def submit_and_cancel_immediately(task_id, name):
+        task = orig_submit(task_id, name)
+        isolated_monitor.cancel_task(task_id)
+        return task
+
+    monkeypatch.setattr(isolated_monitor, "submit", submit_and_cancel_immediately)
+
+    alg = GeoAIObjectDetectionAlgorithm()
+    alg.initAlgorithm()
+    out = alg.processAlgorithm(
+        {
+            "INPUT": "/tmp/in.tif",
+            "MODEL_PATH": "/tmp/m.pth",
+            "OUTPUT": "/tmp/out.tif",
+        },
+        context=None,
+        feedback=_FakeFeedback(),
+    )
+
+    assert out == {}
+    assert launched == []
+
+
+def test_image_classification_validates_overlap_against_chip_size(monkeypatch):
+    launched = []
+    monkeypatch.setattr(
+        alg_mod,
+        "run_geoai_task",
+        lambda action, params, **_kw: (
+            launched.append((action, params)),
+            {"output_path": params["output_path"]},
+        )[1],
+    )
+    alg = GeoAIImageClassificationAlgorithm()
+    alg.initAlgorithm()
+
+    with pytest.raises(alg_mod.QgsProcessingException, match="OVERLAP"):
+        alg.processAlgorithm(
+            {
+                "INPUT": "/tmp/in.tif",
+                "MODEL_PATH": "/tmp/cls.ckpt",
+                "CHIP_SIZE": 128,
+                "OVERLAP": 256,
+                "OUTPUT": "/tmp/cls.tif",
+            },
+            context=None,
+            feedback=_FakeFeedback(),
+        )
+    assert launched == []
+
+    out = alg.processAlgorithm(
+        {
+            "INPUT": "/tmp/in.tif",
+            "MODEL_PATH": "/tmp/cls.ckpt",
+            "CHIP_SIZE": 128,
+            "OVERLAP": 64,
+            "OUTPUT": "/tmp/cls.tif",
+        },
+        context=None,
+        feedback=_FakeFeedback(),
+    )
+    assert out == {"OUTPUT": "/tmp/cls.tif"}
+    assert len(launched) == 1
+
+
+def test_regularize_buildings_worker_reads_selected_gpkg_layer(monkeypatch):
+    calls = {}
+    fake_gdf = object()
+    fake_gpd = types.ModuleType("geopandas")
+    fake_gpd.read_file = lambda path, layer=None: (
+        calls.setdefault("read_file", (path, layer)),
+        fake_gdf,
+    )[1]
+    fake_utils_geom = types.ModuleType("geoai.utils.geometry")
+    fake_utils_geom.regularize = lambda **kw: calls.setdefault("regularize", kw)
+
+    monkeypatch.setitem(sys.modules, "geopandas", fake_gpd)
+    monkeypatch.setitem(sys.modules, "geoai.utils.geometry", fake_utils_geom)
+    monkeypatch.setattr(geoai_task_worker, "_emit", lambda _msg: None)
+
+    res = geoai_task_worker._task_regularize_buildings(
+        {
+            "input_path": "/tmp/features.gpkg",
+            "layer": "buildings",
+            "output_path": "/tmp/out.gpkg",
+            "parallel_threshold": 1.0,
+        }
+    )
+    assert res == {"output_path": "/tmp/out.gpkg"}
+    assert calls["read_file"] == ("/tmp/features.gpkg", "buildings")
+    assert calls["regularize"]["data"] is fake_gdf
+    assert "layer" not in calls["regularize"]
+
+
+def test_qthread_monitor_binds_task_context_and_runs_on_cancelled(isolated_monitor):
+    observed_context_ids = []
+    restored = []
+
+    class CancellableWorker(QThread):
+        finished = pyqtSignal(str)
+        error = pyqtSignal(str)
+        progress = pyqtSignal(str)
+
+        def __init__(self):
+            super().__init__()
+            self._cancel_event = threading.Event()
+            self.started_running = threading.Event()
+
+        def cancel(self):
+            self._cancel_event.set()
+
+        def run(self):
+            observed_context_ids.append(get_current_task_id())
+            self.started_running.set()
+            self._cancel_event.wait(timeout=2.0)
+            if not self._cancel_event.is_set():
+                self.finished.emit("done")
+
+    parent = QObject()
+    worker = CancellableWorker()
+    task_id = monitor_qthread_worker(
+        parent,
+        worker,
+        "Cancellable QThread task",
+        prefix="qthread-test",
+        monitor=isolated_monitor,
+        on_cancelled=lambda: restored.append(True),
+    )
+
+    worker.start()
+    assert worker.started_running.wait(timeout=2.0)
+    assert observed_context_ids == [task_id]
+
+    assert isolated_monitor.cancel_task(task_id) is True
+    assert worker.wait(2000)
+    for _ in range(50):
+        QApplication.processEvents()
+        if restored:
+            break
+
+    assert restored == [True]
+    assert isolated_monitor.get(task_id).status == TaskStatus.CANCELLED
+    worker.deleteLater()
+
+
+def test_cancel_monitored_worker_force_reconciles_aborted_exited_thread(
+    isolated_monitor,
+):
+    task_active = "aborted-active"
+    isolated_monitor.submit(task_active, "Aborted loader")
+    isolated_monitor.start(task_active)
+
+    class AlreadyExitedWorker:
+        _processing_monitor_task_id = task_active
+
+        @staticmethod
+        def isRunning():
+            return False
+
+        @staticmethod
+        def isFinished():
+            return True
+
+    cancel_monitored_worker(
+        AlreadyExitedWorker(),
+        was_running=False,
+        monitor=isolated_monitor,
+        force=True,
+    )
+    assert isolated_monitor.get(task_active).status == TaskStatus.CANCELLED
+
+    # Force must still preserve tasks that already reached COMPLETED.
+    task_done = "already-completed"
+    isolated_monitor.submit(task_done, "Completed loader")
+    isolated_monitor.start(task_done)
+    isolated_monitor.complete(task_done)
+
+    done_worker = SimpleNamespace(
+        _processing_monitor_task_id=task_done,
+        isRunning=lambda: False,
+        isFinished=lambda: True,
+    )
+    cancel_monitored_worker(
+        done_worker,
+        was_running=False,
+        monitor=isolated_monitor,
+        force=True,
+    )
+    assert isolated_monitor.get(task_done).status == TaskStatus.COMPLETED
+
+
+def test_samgeo_tiled_vector_save_cancels_vectorization_without_aborting_sam(
+    monkeypatch,
+):
+    from geoai.dialogs.samgeo import SamGeoDockWidget
+
+    sam_abort_calls = []
+    captured_cancel_cb = {}
+    captured_vector_cancel_event = {}
+
+    class DummyPanel:
+        _save_busy = False
+        _tiled_result = {
+            "raster": "/tmp/tiled.tif",
+            "unique": True,
+            "source": "/tmp/a.tif",
+        }
+        _last_prompt = "building"
+        _pending_deletes = []
+        sam = SimpleNamespace(abort=lambda: sam_abort_calls.append(1))
+        output_format_combo = SimpleNamespace(currentText=lambda: "GeoPackage (*.gpkg)")
+        unique_check = SimpleNamespace(isChecked=lambda: True)
+        add_to_map_check = SimpleNamespace(isChecked=lambda: False)
+        vector_mode_combo = SimpleNamespace(currentIndex=lambda: 0)
+        min_area_spin = SimpleNamespace(value=lambda: 10.0)
+        smooth_iterations_spin = SimpleNamespace(value=lambda: 3)
+        epsilon_spin = SimpleNamespace(value=lambda: 2.0)
+        save_btn = SimpleNamespace(setEnabled=lambda _v: None)
+        progress_bar = SimpleNamespace(
+            setVisible=lambda _v: None, setRange=lambda _a, _b: None
+        )
+        results_text = SimpleNamespace(append=lambda _t: None)
+
+        @staticmethod
+        def _source_image_path():
+            return "/tmp/a.tif"
+
+        @staticmethod
+        def _resolve_output_path(_ext, _src):
+            return "/tmp/out.gpkg", "out"
+
+        @staticmethod
+        def _vectorize_mask_raster(_raster, _out, _settings, cancel_event=None):
+            captured_vector_cancel_event["event"] = cancel_event
+
+        _dispatch_with_progress = SamGeoDockWidget._dispatch_with_progress
+
+        @staticmethod
+        def _run_with_progress(
+            work,
+            _done,
+            _error,
+            *,
+            cancel_callback=None,
+            on_cancelled=None,
+            task_name="",
+        ):
+            captured_cancel_cb["cb"] = cancel_callback
+            captured_cancel_cb["on_cancelled"] = on_cancelled
+            work()
+            return True
+
+        def _end_save(self):
+            self._save_busy = False
+
+        @staticmethod
+        def log_message(*_a, **_kw):
+            pass
+
+    panel = DummyPanel()
+    SamGeoDockWidget._save_results(panel, auto=False)
+
+    assert captured_cancel_cb["cb"] is not None
+    assert captured_vector_cancel_event["event"] is not None
+    assert not captured_vector_cancel_event["event"].is_set()
+
+    # Invoking the save cancel callback sets the vectorization cancel event
+    # without aborting the loaded SamGeo model client.
+    captured_cancel_cb["cb"]()
+    assert captured_vector_cancel_event["event"].is_set()
+    assert sam_abort_calls == []
 
 
 @pytest.mark.parametrize(

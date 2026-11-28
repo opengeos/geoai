@@ -175,13 +175,23 @@ def _task_regularize_buildings(params: Dict[str, Any]) -> Dict[str, Any]:
 
     input_path = params["input_path"]
     output_path = params["output_path"]
+    layer = params.get("layer")
     reg_kwargs = {
-        k: v for k, v in params.items() if k not in ("input_path", "output_path")
+        k: v
+        for k, v in params.items()
+        if k not in ("input_path", "output_path", "layer")
     }
     _progress("Regularizing building footprints...")
-    _run_with_progress(
-        lambda: regularize(data=input_path, output_path=output_path, **reg_kwargs)
-    )
+
+    def _run():
+        data: Any = input_path
+        if layer:
+            import geopandas as gpd
+
+            data = gpd.read_file(input_path, layer=layer)
+        return regularize(data=data, output_path=output_path, **reg_kwargs)
+
+    _run_with_progress(_run)
     return {"output_path": output_path}
 
 

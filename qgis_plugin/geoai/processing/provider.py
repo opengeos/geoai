@@ -63,6 +63,10 @@ class GeoAIProcessingProvider(_QgsProcessingProviderBase):
                 return QIcon(path)
         return QIcon()
 
+    def supportsNonFileBasedOutput(self) -> bool:
+        """GeoAI worker subprocesses write file-backed outputs on disk."""
+        return False
+
     def loadAlgorithms(self) -> None:
         """Register all GeoAI Processing algorithms with QGIS."""
         for alg_cls in ALL_ALGORITHMS:
