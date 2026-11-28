@@ -56,6 +56,7 @@ from .runtime import (
     AsyncJobManager,
     GPUConcurrencyGate,
     ModelCache,
+    register_job_worker,
     validate_auto_segment_input,
     validate_download_imagery_input,
     validate_prepare_training_data_input,
@@ -103,6 +104,7 @@ from .utils.error_handling import (
     OperationTimeoutError,
 )
 from .utils.file_management import (
+    _is_path_within_directory,
     validate_output_path,
     validate_output_subdir,
     get_safe_file_path,
@@ -180,20 +182,56 @@ def _get_cached_model(
     return model_cache.get_or_load(scoped_key, loader, metadata=metadata)
 
 
+_model_instance_locks_guard = threading.Lock()
+_model_instance_locks: dict[int, threading.Lock] = {}
+
+
+def _get_model_instance_lock(instance: Any) -> threading.Lock:
+    """Return a per-instance lock protecting stateful model objects (e.g., SamGeo)."""
+    key = id(instance)
+    with _model_instance_locks_guard:
+        lock = _model_instance_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _model_instance_locks[key] = lock
+        return lock
+
+
+def _reporter_accepts_message(reporter: Any) -> bool:
+    """Return True if ``reporter`` accepts a ``message`` keyword argument."""
+    try:
+        sig = inspect.signature(reporter)
+    except (TypeError, ValueError):
+        return True
+    if "message" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 async def _report_progress(
     ctx: Any,
     progress: float,
     total: float = 100.0,
     message: Optional[str] = None,
 ) -> None:
-    """Report MCP progress notification when a compatible context is supplied."""
+    """Report MCP progress notification when a compatible context is supplied.
+
+    Adapts to MCP SDK versions whose ``Context.report_progress`` only accepts
+    ``(progress, total)`` without ``message``.
+    """
     if ctx is None:
         return
     reporter = getattr(ctx, "report_progress", None)
     if reporter is None:
         return
     try:
-        res = reporter(progress=progress, total=total, message=message)
+        if message is not None and _reporter_accepts_message(reporter):
+            try:
+                res = reporter(progress=progress, total=total, message=message)
+            except TypeError:
+                res = reporter(progress=progress, total=total)
+        else:
+            res = reporter(progress=progress, total=total)
         if inspect.isawaitable(res):
             await res
     except Exception:
@@ -300,27 +338,52 @@ def _get_path_lock(path: Path) -> threading.Lock:
         return lock
 
 
-async def _run_blocking(fn, *args, **kwargs):
+async def _run_blocking(
+    fn, *args, _on_worker_exit: Optional[Callable[[], None]] = None, **kwargs
+):
     """Execute a synchronous GeoAI call in a worker thread.
 
     Routes worker-thread stdout writes to stderr via thread-local dispatch so
     concurrent requests cannot race on global ``sys.stdout`` or corrupt MCP
-    STDIO JSON-RPC framing, and enforces ``config.timeout``.
+    STDIO JSON-RPC framing, enforces ``config.timeout``, and invokes
+    ``_on_worker_exit`` only once the worker thread has actually finished.
     """
     cfg = _get_config()
     raw_timeout = getattr(cfg, "timeout", 300)
     timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 300.0
 
+    job_worker_done = register_job_worker()
+    exit_lock = threading.Lock()
+    worker_started = False
+    exit_called = False
+
+    def _run_exit_callbacks() -> None:
+        nonlocal exit_called
+        with exit_lock:
+            if exit_called:
+                return
+            exit_called = True
+        if job_worker_done is not None:
+            job_worker_done()
+        if _on_worker_exit is not None:
+            _on_worker_exit()
+
     def _wrapped():
-        with _stdout_router_installed():
-            prev = getattr(_thread_stdout_state, "redirect_to_stderr", False)
-            _thread_stdout_state.redirect_to_stderr = True
-            try:
-                return fn(*args, **kwargs)
-            except TimeoutError as worker_exc:
-                raise _WorkerTimeoutError(worker_exc) from worker_exc
-            finally:
-                _thread_stdout_state.redirect_to_stderr = prev
+        nonlocal worker_started
+        with exit_lock:
+            worker_started = True
+        try:
+            with _stdout_router_installed():
+                prev = getattr(_thread_stdout_state, "redirect_to_stderr", False)
+                _thread_stdout_state.redirect_to_stderr = True
+                try:
+                    return fn(*args, **kwargs)
+                except TimeoutError as worker_exc:
+                    raise _WorkerTimeoutError(worker_exc) from worker_exc
+                finally:
+                    _thread_stdout_state.redirect_to_stderr = prev
+        finally:
+            _run_exit_callbacks()
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(_wrapped), timeout=timeout)
@@ -332,14 +395,30 @@ async def _run_blocking(fn, *args, **kwargs):
             timeout_seconds=int(timeout),
             operation=getattr(fn, "__name__", str(fn)),
         ) from exc
+    except BaseException:
+        with exit_lock:
+            started = worker_started
+        if not started:
+            _run_exit_callbacks()
+        raise
 
 
 async def _run_gpu_blocking(fn, *args, **kwargs):
-    """Execute a GPU-bound blocking call guarded by ``gpu_gate``."""
+    """Execute a GPU-bound blocking call guarded by ``gpu_gate``.
+
+    The acquired GPU permit stays held until the worker thread exits, even if
+    the request await times out or is cancelled, so a second worker cannot
+    overlap with a still-running GPU thread.
+    """
     cfg = _get_config()
     _sync_runtime_limits(cfg)
-    async with gpu_gate:
-        return await _run_blocking(fn, *args, **kwargs)
+    permit = await gpu_gate.acquire()
+    try:
+        return await _run_blocking(fn, *args, _on_worker_exit=permit.release, **kwargs)
+    except BaseException:
+        # _run_blocking releases permit in the worker's finally (or immediately
+        # if the worker never started); do not double-release while running.
+        raise
 
 
 def _vector_driver_for_format(out_format: OutputFormat) -> Optional[str]:
@@ -488,7 +567,7 @@ async def segment_objects_with_prompts(
     confidence_threshold: float = 0.3,
     tile_size: int = 1024,
     output_filename: Optional[str] = None,
-    ctx: Optional[Context] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Segment objects in satellite/aerial imagery using text prompts.
 
@@ -802,7 +881,7 @@ async def auto_segment_image(
     max_object_size: Optional[int] = None,
     clean_results: bool = True,
     output_filename: Optional[str] = None,
-    ctx: Optional[Context] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Automatically segment all objects in an image without prompts.
 
@@ -875,18 +954,19 @@ async def auto_segment_image(
                     ),
                     metadata={"model": "facebook/sam-vit-huge", "automatic": True},
                 )
-                segmenter.generate(
-                    source=str(full_input_path),
-                    output=str(raster_output_path),
-                    min_size=min_object_size,
-                    max_size=max_object_size,
-                )
-                seg_masks = getattr(segmenter, "masks", None)
-                mask_count = (
-                    len(seg_masks)
-                    if seg_masks is not None and hasattr(seg_masks, "__len__")
-                    else 0
-                )
+                with _get_model_instance_lock(segmenter):
+                    segmenter.generate(
+                        source=str(full_input_path),
+                        output=str(raster_output_path),
+                        min_size=min_object_size,
+                        max_size=max_object_size,
+                    )
+                    seg_masks = getattr(segmenter, "masks", None)
+                    mask_count = (
+                        len(seg_masks)
+                        if seg_masks is not None and hasattr(seg_masks, "__len__")
+                        else 0
+                    )
 
                 active_raster = raster_output_path
                 if clean_results:
@@ -3360,7 +3440,7 @@ async def download_overture_data(
     overture_type: str = "building",
     output_format: str = "geojson",
     output_filename: Optional[str] = None,
-    ctx: Optional[Context] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Download vector features from Overture Maps into the output workspace.
 
@@ -3528,7 +3608,7 @@ async def run_pipeline_config(
     output_subdir: Optional[str] = None,
     max_workers: Optional[int] = None,
     dry_run: bool = True,
-    ctx: Optional[Context] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Validate and optionally execute a YAML/JSON GeoAI pipeline config in the workspace.
 
@@ -3587,13 +3667,98 @@ async def run_pipeline_config(
         if output_subdir:
             resolved_output_dir = validate_output_subdir(output_subdir, cfg)
 
+        # Parse the config before load_pipeline so checkpoint_dir and path-like
+        # step parameters are confined strictly to the workspace.
+        raw_text = full_config_path.read_text(encoding="utf-8")
+        if full_config_path.suffix.lower() == ".json":
+            raw_cfg = json.loads(raw_text)
+        else:
+            import yaml
+
+            raw_cfg = yaml.safe_load(raw_text)
+        if not isinstance(raw_cfg, dict):
+            raise InputValidationError(
+                message="Pipeline config must be a JSON/YAML mapping object",
+                parameter_name="config_path",
+                received_value=config_path,
+                expected="A mapping object",
+            )
+
+        overrides: dict[str, Any] = {"quiet": True}
+        if max_workers is not None:
+            overrides["max_workers"] = max_workers
+
+        input_root = cfg.input_dir.resolve()
+        output_root = cfg.output_dir.resolve()
+        raw_ckpt = raw_cfg.get("checkpoint_dir")
+        if raw_ckpt is not None:
+            ckpt_str = str(raw_ckpt)
+            if "\x00" in ckpt_str or ".." in Path(ckpt_str).parts:
+                raise FileAccessError(
+                    message=f"Access denied: checkpoint_dir '{ckpt_str}' contains traversal or NUL byte",
+                    file_path=ckpt_str,
+                    operation="write",
+                )
+            ckpt_path = Path(ckpt_str)
+            if not ckpt_path.is_absolute():
+                confined_ckpt = validate_output_subdir(ckpt_str, cfg)
+            else:
+                resolved_ckpt = ckpt_path.resolve()
+                if (
+                    not _is_path_within_directory(resolved_ckpt, output_root)
+                    or resolved_ckpt == output_root
+                ):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: checkpoint_dir '{ckpt_str}' must reside "
+                            "strictly inside the output workspace directory"
+                        ),
+                        file_path=ckpt_str,
+                        operation="write",
+                    )
+                confined_ckpt = resolved_ckpt
+            overrides["checkpoint_dir"] = str(confined_ckpt)
+
+        for idx, step_cfg in enumerate(raw_cfg.get("steps") or []):
+            if not isinstance(step_cfg, dict):
+                continue
+            for key in (
+                "model_path",
+                "input_path",
+                "output_path",
+                "input_dir",
+                "output_dir",
+            ):
+                val = step_cfg.get(key)
+                if val is None:
+                    continue
+                val_str = str(val)
+                if "\x00" in val_str or ".." in Path(val_str).parts:
+                    raise FileAccessError(
+                        message=f"Access denied: step {idx} parameter '{key}' contains traversal",
+                        file_path=val_str,
+                        operation="access",
+                    )
+                candidate = Path(val_str)
+                if candidate.is_absolute():
+                    resolved_val = candidate.resolve()
+                    if not (
+                        _is_path_within_directory(resolved_val, input_root)
+                        or _is_path_within_directory(resolved_val, output_root)
+                    ):
+                        raise FileAccessError(
+                            message=(
+                                f"Access denied: step {idx} parameter '{key}' resolves "
+                                "outside workspace directories"
+                            ),
+                            file_path=val_str,
+                            operation="access",
+                        )
+
         await _report_progress(
             ctx, 15, 100, f"Loading pipeline config '{full_config_path.name}'"
         )
         pipeline_module = _get_geoai_module("pipeline")
-        overrides: dict[str, Any] = {"quiet": True}
-        if max_workers is not None:
-            overrides["max_workers"] = max_workers
 
         pipe = await _run_blocking(
             pipeline_module.load_pipeline, str(full_config_path), **overrides
@@ -3624,11 +3789,42 @@ async def run_pipeline_config(
 
         resolved_output_dir.mkdir(parents=True, exist_ok=True)
         await _report_progress(ctx, 35, 100, f"Executing pipeline '{pipe.name}'")
-        result = await _run_gpu_blocking(
-            pipe.run,
-            input_dir=str(resolved_input_dir),
-            output_dir=str(resolved_output_dir),
-        )
+
+        glob_cls = getattr(pipeline_module, "GlobStep", None)
+        if glob_cls is not None:
+            glob_steps = [s for s in pipe.steps if isinstance(s, glob_cls)]
+            glob_step = glob_steps[0] if glob_steps else glob_cls()
+            raw_items = glob_step.expand(
+                {
+                    "input_dir": str(resolved_input_dir),
+                    "output_dir": str(resolved_output_dir),
+                }
+            )
+            validated_items: list[dict[str, Any]] = []
+            for item in raw_items:
+                item_path = Path(item["input_path"]).resolve()
+                if not _is_path_within_directory(item_path, input_root):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: input file '{item['input_path']}' resolves "
+                            "outside the allowed input directory"
+                        ),
+                        file_path=str(item["input_path"]),
+                        operation="read",
+                    )
+                item["input_path"] = str(item_path)
+                validated_items.append(item)
+            result = await _run_gpu_blocking(
+                pipe.run,
+                items=validated_items,
+                output_dir=str(resolved_output_dir),
+            )
+        else:
+            result = await _run_gpu_blocking(
+                pipe.run,
+                input_dir=str(resolved_input_dir),
+                output_dir=str(resolved_output_dir),
+            )
         summary = result.summary
         await _report_progress(
             ctx,
@@ -3685,7 +3881,7 @@ def _get_async_dispatch_table() -> dict[str, Callable[..., Any]]:
 async def submit_job(
     tool_name: str,
     params: Optional[dict[str, Any]] = None,
-    ctx: Optional[Context] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Submit a long-running GeoAI MCP tool as an asynchronous background job.
 
@@ -3744,7 +3940,6 @@ async def submit_job(
                         else float(progress)
                     )
                     progress_cb(pct, message)
-                    await _report_progress(ctx, progress, total or 100.0, message)
 
             invoke_kwargs = dict(call_params)
             if accepts_ctx:
@@ -3804,13 +3999,16 @@ async def get_job_status(job_id: str) -> dict[str, Any]:
 
 @mcp.tool()
 async def cancel_job(job_id: str) -> dict[str, Any]:
-    """Cancel a queued or running background job.
+    """Cancel a queued job or request cancellation for a running background job.
+
+    Queued jobs transition immediately to ``cancelled``. Running jobs
+    transition to ``cancelling`` until active work exits, then ``cancelled``.
 
     Args:
         job_id: Job identifier returned by ``submit_job``.
 
     Returns:
-        Dictionary reporting whether the job was cancelled.
+        Dictionary reporting cancellation state and whether termination is confirmed.
     """
     outcome = job_manager.cancel_job(job_id)
     return {
@@ -3819,6 +4017,7 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
         "output_files": [],
         "job_id": outcome["job_id"],
         "status": outcome["status"],
+        "cancellation_confirmed": outcome.get("cancellation_confirmed", False),
         "job": outcome["job"],
     }
 
@@ -3831,13 +4030,20 @@ async def list_jobs(
     """List background jobs tracked by the server.
 
     Args:
-        status: Optional filter ("queued", "running", "completed", "failed", "cancelled").
+        status: Optional filter ("queued", "running", "cancelling", "completed", "failed", "cancelled").
         limit: Maximum number of jobs to return (1-200).
 
     Returns:
         Dictionary with matching jobs ordered from newest to oldest.
     """
-    valid_statuses = {"queued", "running", "completed", "failed", "cancelled"}
+    valid_statuses = {
+        "queued",
+        "running",
+        "cancelling",
+        "completed",
+        "failed",
+        "cancelled",
+    }
     if status is not None and status not in valid_statuses:
         return _format_error_result(
             InputValidationError(
@@ -3881,11 +4087,15 @@ def workspace_files_resource() -> str:
         resolved_base = base_dir.resolve()
         entries: list[dict[str, Any]] = []
         for fp in files:
-            stat = fp.stat()
+            try:
+                rel_path = str(fp.resolve().relative_to(resolved_base))
+                stat = fp.stat()
+            except (FileNotFoundError, ValueError):
+                continue
             entries.append(
                 {
                     "name": fp.name,
-                    "path": str(fp.resolve().relative_to(resolved_base)),
+                    "path": rel_path,
                     "size_mb": round(stat.st_size / (1024 * 1024), 4),
                     "modified": stat.st_mtime,
                 }

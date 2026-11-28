@@ -1,16 +1,17 @@
 """Runtime infrastructure for the GeoAI MCP Server.
 
 Provides modular, thread-safe runtime primitives:
-- ``ModelCache``: bounded LRU cache with explicit memory/CUDA cleanup on eviction.
-- ``GPUConcurrencyGate``: event-loop-safe asyncio semaphore capping concurrent GPU jobs.
-- ``AsyncJobManager``: in-memory background job registry with progress and cancellation.
+- ``ModelCache``: bounded LRU cache with per-key load deduplication and memory cleanup.
+- ``GPUConcurrencyGate``: event-loop-safe admission gate with live resizing and worker-scoped permits.
+- ``AsyncJobManager``: in-memory background job registry with progress, worker tracking, and cancellation.
 - Pydantic input validation helpers wiring ``geoai_mcp_server.schemas`` cleanly.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
+import contextvars
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gc
@@ -66,7 +67,7 @@ def _release_model_memory() -> None:
 
 
 # =============================================================================
-# Bounded Thread-Safe LRU Model Cache
+# Bounded Thread-Safe LRU Model Cache with Per-Key Load Deduplication
 # =============================================================================
 
 
@@ -84,8 +85,10 @@ class _CacheEntry:
 class ModelCache:
     """Thread-safe bounded LRU cache for loaded ML models.
 
-    Honors ``GEOAI_MODEL_CACHE_SIZE`` (default 3) and releases evicted model
-    references with ``gc.collect()`` and CUDA cache clearing.
+    Honors ``GEOAI_MODEL_CACHE_SIZE`` (default 3), deduplicates concurrent
+    cold loads for the same cache key while allowing distinct keys to load
+    in parallel, and releases evicted model references with ``gc.collect()``
+    and CUDA cache clearing.
     """
 
     def __init__(self, max_size: int = 3) -> None:
@@ -94,6 +97,7 @@ class ModelCache:
         self._max_size = int(max_size)
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, _CacheEntry] = OrderedDict()
+        self._key_locks: dict[str, tuple[threading.Lock, int]] = {}
         self._hits = 0
         self._misses = 0
         self._evictions = 0
@@ -103,6 +107,25 @@ class ModelCache:
         """Maximum number of cached models."""
         with self._lock:
             return self._max_size
+
+    def _acquire_key_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            lock_obj, refcount = self._key_locks.get(key, (None, 0))
+            if lock_obj is None:
+                lock_obj = threading.Lock()
+            self._key_locks[key] = (lock_obj, refcount + 1)
+            return lock_obj
+
+    def _release_key_lock_ref(self, key: str) -> None:
+        with self._lock:
+            entry = self._key_locks.get(key)
+            if entry is None:
+                return
+            lock_obj, refcount = entry
+            if refcount <= 1:
+                self._key_locks.pop(key, None)
+            else:
+                self._key_locks[key] = (lock_obj, refcount - 1)
 
     def set_max_size(self, max_size: int) -> list[str]:
         """Update cache capacity and evict least-recently-used models if needed."""
@@ -172,13 +195,39 @@ class ModelCache:
         loader: Callable[[], Any],
         metadata: Optional[dict[str, Any]] = None,
     ) -> Any:
-        """Return cached model for ``key`` or load, cache, and return it."""
-        cached = self.get(key)
-        if cached is not None:
-            return cached
-        model = loader()
-        self.put(key, model, metadata=metadata)
-        return model
+        """Return cached model for ``key`` or load once per key, cache, and return it.
+
+        Concurrent cold calls for the same key wait for the single in-flight
+        load and reuse its result; distinct keys load concurrently. If a load
+        raises, the per-key lock is released so subsequent calls can retry.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                entry.hits += 1
+                entry.last_used_at = _utc_now_iso()
+                self._hits += 1
+                return entry.model
+
+        key_lock = self._acquire_key_lock(key)
+        try:
+            with key_lock:
+                with self._lock:
+                    entry = self._entries.get(key)
+                    if entry is not None:
+                        self._entries.move_to_end(key)
+                        entry.hits += 1
+                        entry.last_used_at = _utc_now_iso()
+                        self._hits += 1
+                        return entry.model
+                    self._misses += 1
+
+                model = loader()
+                self.put(key, model, metadata=metadata)
+                return model
+        finally:
+            self._release_key_lock_ref(key)
 
     def evict(self, key: str) -> bool:
         """Explicitly remove a single model from the cache."""
@@ -241,16 +290,48 @@ class ModelCache:
 
 
 # =============================================================================
-# GPU Concurrency Gate
+# GPU Concurrency Gate (Persistent Per-Loop State & Worker-Scoped Permits)
 # =============================================================================
+
+
+class _LoopGateState:
+    """Per-event-loop admission state kept stable across live limit changes."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.active = 0
+        self.waiters: deque[asyncio.Future[None]] = deque()
+
+
+class GPUPermit:
+    """Idempotent, thread-safe handle representing one acquired GPU slot."""
+
+    def __init__(
+        self,
+        gate: "GPUConcurrencyGate",
+        state: _LoopGateState,
+    ) -> None:
+        self._gate = gate
+        self._state = state
+        self._lock = threading.Lock()
+        self._released = False
+
+    def release(self) -> None:
+        """Release the acquired GPU slot (safe to call from any thread, at most once)."""
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._gate._release_state(self._state)
 
 
 class GPUConcurrencyGate:
     """Async concurrency gate limiting simultaneous GPU-bound operations.
 
-    Maintains an ``asyncio.Semaphore`` per running event loop so tests using
-    repeated ``asyncio.run(...)`` calls remain isolated while concurrent tasks
-    within a server loop strictly honor ``GEOAI_MAX_CONCURRENT_GPU``.
+    Maintains one persistent admission state per running event loop so resizing
+    ``max_concurrent`` never orphans queued waiters or allows active count to
+    exceed the configured limit. Returned :class:`GPUPermit` handles can be
+    released safely from worker threads after timeouts or cancellations.
     """
 
     def __init__(self, max_concurrent: int = 1) -> None:
@@ -258,16 +339,20 @@ class GPUConcurrencyGate:
             raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
         self._max_concurrent = int(max_concurrent)
         self._lock = threading.Lock()
-        self._loop_semaphores: weakref.WeakKeyDictionary[
-            asyncio.AbstractEventLoop, asyncio.Semaphore
+        self._loop_states: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, _LoopGateState
         ] = weakref.WeakKeyDictionary()
         self._active = 0
         self._waiting = 0
+        self._context_permits: contextvars.ContextVar[tuple[GPUPermit, ...]] = (
+            contextvars.ContextVar("geoai_gpu_permits", default=())
+        )
 
     @property
     def max_concurrent(self) -> int:
         """Maximum concurrent GPU operations allowed."""
-        return self._max_concurrent
+        with self._lock:
+            return self._max_concurrent
 
     @property
     def active_count(self) -> int:
@@ -281,50 +366,136 @@ class GPUConcurrencyGate:
         with self._lock:
             return self._waiting
 
+    def _get_state(self, loop: asyncio.AbstractEventLoop) -> _LoopGateState:
+        with self._lock:
+            state = self._loop_states.get(loop)
+            if state is None:
+                state = _LoopGateState(loop)
+                self._loop_states[loop] = state
+            return state
+
+    def _drain_waiters_on_loop(self, state: _LoopGateState) -> None:
+        """Admit queued waiters on ``state.loop`` while below ``max_concurrent``."""
+        while state.waiters:
+            with self._lock:
+                limit = self._max_concurrent
+                if state.active >= limit:
+                    return
+            fut = state.waiters.popleft()
+            if fut.done():
+                continue
+            with self._lock:
+                if state.active >= self._max_concurrent:
+                    state.waiters.appendleft(fut)
+                    return
+                state.active += 1
+                self._active += 1
+            fut.set_result(None)
+
+    def _release_on_loop(self, state: _LoopGateState) -> None:
+        with self._lock:
+            state.active = max(0, state.active - 1)
+            self._active = max(0, self._active - 1)
+        self._drain_waiters_on_loop(state)
+
+    def _release_state(self, state: _LoopGateState) -> None:
+        loop = state.loop
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is loop:
+            self._release_on_loop(state)
+            return
+
+        if loop.is_closed():
+            with self._lock:
+                state.active = max(0, state.active - 1)
+                self._active = max(0, self._active - 1)
+            return
+
+        try:
+            loop.call_soon_threadsafe(self._release_on_loop, state)
+        except RuntimeError:
+            with self._lock:
+                state.active = max(0, state.active - 1)
+                self._active = max(0, self._active - 1)
+
     def set_max_concurrent(self, max_concurrent: int) -> None:
-        """Update concurrency limit (applied to newly created loop semaphores)."""
+        """Update concurrency limit in place without stranding queued waiters."""
         if max_concurrent < 1:
             raise ValueError(f"max_concurrent must be >= 1, got {max_concurrent}")
         with self._lock:
-            if int(max_concurrent) != self._max_concurrent:
-                self._max_concurrent = int(max_concurrent)
-                self._loop_semaphores.clear()
+            self._max_concurrent = int(max_concurrent)
+            states = list(self._loop_states.values())
 
-    def _get_semaphore(self) -> asyncio.Semaphore:
+        for state in states:
+            if not state.loop.is_closed():
+                try:
+                    state.loop.call_soon_threadsafe(self._drain_waiters_on_loop, state)
+                except RuntimeError:
+                    pass
+
+    async def acquire(self) -> GPUPermit:
+        """Acquire a GPU execution slot and return a releasable :class:`GPUPermit`."""
         loop = asyncio.get_running_loop()
-        with self._lock:
-            sem = self._loop_semaphores.get(loop)
-            if sem is None:
-                sem = asyncio.Semaphore(self._max_concurrent)
-                self._loop_semaphores[loop] = sem
-            return sem
+        state = self._get_state(loop)
 
-    async def acquire(self) -> None:
-        """Acquire a GPU execution slot."""
-        sem = self._get_semaphore()
+        # Clean leading cancelled waiters
+        while state.waiters and state.waiters[0].done():
+            state.waiters.popleft()
+
+        with self._lock:
+            can_enter = state.active < self._max_concurrent and not state.waiters
+            if can_enter:
+                state.active += 1
+                self._active += 1
+        if can_enter:
+            return GPUPermit(self, state)
+
+        fut: asyncio.Future[None] = loop.create_future()
+        state.waiters.append(fut)
         with self._lock:
             self._waiting += 1
         try:
-            await sem.acquire()
+            await fut
+            return GPUPermit(self, state)
+        except BaseException:
+            if fut.done() and not fut.cancelled():
+                # Permit was granted just before cancellation; return it cleanly.
+                self._release_on_loop(state)
+            else:
+                try:
+                    state.waiters.remove(fut)
+                except ValueError:
+                    pass
+            raise
         finally:
             with self._lock:
                 self._waiting = max(0, self._waiting - 1)
-        with self._lock:
-            self._active += 1
 
-    def release(self) -> None:
-        """Release a previously acquired GPU execution slot."""
-        sem = self._get_semaphore()
-        with self._lock:
-            self._active = max(0, self._active - 1)
-        sem.release()
+    def release(self, permit: Optional[GPUPermit] = None) -> None:
+        """Release a previously acquired :class:`GPUPermit`."""
+        if permit is not None:
+            permit.release()
+            return
+        loop = asyncio.get_running_loop()
+        state = self._get_state(loop)
+        self._release_on_loop(state)
 
-    async def __aenter__(self) -> "GPUConcurrencyGate":
-        await self.acquire()
-        return self
+    async def __aenter__(self) -> GPUPermit:
+        permit = await self.acquire()
+        stack = self._context_permits.get()
+        self._context_permits.set(stack + (permit,))
+        return permit
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.release()
+        stack = self._context_permits.get()
+        if stack:
+            permit = stack[-1]
+            self._context_permits.set(stack[:-1])
+            permit.release()
 
     def status(self) -> dict[str, Any]:
         """Return JSON-serializable gate status."""
@@ -342,10 +513,65 @@ class GPUConcurrencyGate:
 
 JOB_QUEUED = "queued"
 JOB_RUNNING = "running"
+JOB_CANCELLING = "cancelling"
 JOB_COMPLETED = "completed"
 JOB_FAILED = "failed"
 JOB_CANCELLED = "cancelled"
 _TERMINAL_STATUSES = frozenset({JOB_COMPLETED, JOB_FAILED, JOB_CANCELLED})
+
+_current_job_tracker: contextvars.ContextVar[Optional["_JobWorkerTracker"]] = (
+    contextvars.ContextVar("geoai_current_job_tracker", default=None)
+)
+
+
+class _JobWorkerTracker:
+    """Tracks in-flight worker threads belonging to a single async job."""
+
+    def __init__(self, on_all_workers_exited: Callable[[], None]) -> None:
+        self._lock = threading.Lock()
+        self._active_workers = 0
+        self._awaiting_drain = False
+        self._on_all_workers_exited = on_all_workers_exited
+
+    def worker_started(self) -> Callable[[], None]:
+        """Increment active worker count and return an idempotent finish callback."""
+        with self._lock:
+            self._active_workers += 1
+        finished = False
+        finish_lock = threading.Lock()
+
+        def _done() -> None:
+            nonlocal finished
+            with finish_lock:
+                if finished:
+                    return
+                finished = True
+            should_notify = False
+            with self._lock:
+                self._active_workers = max(0, self._active_workers - 1)
+                if self._awaiting_drain and self._active_workers == 0:
+                    self._awaiting_drain = False
+                    should_notify = True
+            if should_notify:
+                self._on_all_workers_exited()
+
+        return _done
+
+    def has_active_workers_or_arm_drain(self) -> bool:
+        """Return True and arm drain callback if worker threads are still running."""
+        with self._lock:
+            if self._active_workers > 0:
+                self._awaiting_drain = True
+                return True
+            return False
+
+
+def register_job_worker() -> Optional[Callable[[], None]]:
+    """Register an in-flight worker thread with the active MCP background job, if any."""
+    tracker = _current_job_tracker.get()
+    if tracker is None:
+        return None
+    return tracker.worker_started()
 
 
 @dataclass
@@ -391,15 +617,16 @@ class AsyncJobManager:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
 
     def _trim_history_locked(self) -> None:
-        """Evict oldest finished jobs when history exceeds ``max_history``."""
-        if len(self._jobs) <= self._max_history:
+        """Retain all active jobs and at most ``max_history`` finished records."""
+        finished_ids = [
+            jid for jid, rec in self._jobs.items() if rec.status in _TERMINAL_STATUSES
+        ]
+        excess = len(finished_ids) - self._max_history
+        if excess <= 0:
             return
-        for jid in list(self._jobs.keys()):
-            if len(self._jobs) <= self._max_history:
-                break
-            if self._jobs[jid].status in _TERMINAL_STATUSES:
-                self._jobs.pop(jid, None)
-                self._tasks.pop(jid, None)
+        for jid in finished_ids[:excess]:
+            self._jobs.pop(jid, None)
+            self._tasks.pop(jid, None)
 
     def submit_job(
         self,
@@ -448,9 +675,22 @@ class AsyncJobManager:
         except (TypeError, ValueError):
             accepts_progress = False
 
+        def _finalize_cancelled() -> None:
+            with self._lock:
+                if record.status in (JOB_CANCELLING, JOB_QUEUED, JOB_RUNNING):
+                    record.status = JOB_CANCELLED
+                    record.completed_at = _utc_now_iso()
+                    record.message = f"Cancelled {tool_name}"
+                    self._trim_history_locked()
+
+        tracker = _JobWorkerTracker(on_all_workers_exited=_finalize_cancelled)
+
         def _update_progress(progress: float, message: Optional[str] = None) -> None:
             with self._lock:
-                if record.status in _TERMINAL_STATUSES:
+                if (
+                    record.status in _TERMINAL_STATUSES
+                    or record.status == JOB_CANCELLING
+                ):
                     return
                 clamped = max(0.0, min(100.0, float(progress)))
                 record.progress = clamped
@@ -459,12 +699,14 @@ class AsyncJobManager:
 
         async def _runner() -> None:
             with self._lock:
-                if record.status == JOB_CANCELLED:
+                if record.status in (JOB_CANCELLED, JOB_CANCELLING):
+                    _finalize_cancelled()
                     return
                 record.status = JOB_RUNNING
                 record.started_at = _utc_now_iso()
                 record.message = f"Running {tool_name}"
 
+            token = _current_job_tracker.set(tracker)
             try:
                 coro = (
                     coro_factory(_update_progress)
@@ -473,29 +715,45 @@ class AsyncJobManager:
                 )
                 res = await coro
                 with self._lock:
-                    if record.status == JOB_CANCELLED:
+                    if record.status in (JOB_CANCELLED, JOB_CANCELLING):
+                        if not tracker.has_active_workers_or_arm_drain():
+                            _finalize_cancelled()
                         return
-                    record.status = JOB_COMPLETED
-                    record.progress = 100.0
                     record.completed_at = _utc_now_iso()
                     record.result = res
-                    if isinstance(res, dict) and isinstance(res.get("message"), str):
-                        record.message = res["message"]
+                    if isinstance(res, dict) and res.get("success") is False:
+                        record.status = JOB_FAILED
+                        err_msg = str(res.get("message") or f"Failed {tool_name}")
+                        record.error = err_msg
+                        record.message = err_msg
                     else:
-                        record.message = f"Completed {tool_name}"
+                        record.status = JOB_COMPLETED
+                        record.progress = 100.0
+                        if isinstance(res, dict) and isinstance(
+                            res.get("message"), str
+                        ):
+                            record.message = res["message"]
+                        else:
+                            record.message = f"Completed {tool_name}"
+                    self._trim_history_locked()
             except asyncio.CancelledError:
-                with self._lock:
-                    record.status = JOB_CANCELLED
-                    record.completed_at = _utc_now_iso()
-                    record.message = f"Cancelled {tool_name}"
+                if not tracker.has_active_workers_or_arm_drain():
+                    _finalize_cancelled()
                 raise
             except Exception as exc:
                 logger.exception("Background job %s (%s) failed", job_id, tool_name)
                 with self._lock:
+                    if record.status in (JOB_CANCELLED, JOB_CANCELLING):
+                        if not tracker.has_active_workers_or_arm_drain():
+                            _finalize_cancelled()
+                        return
                     record.status = JOB_FAILED
                     record.completed_at = _utc_now_iso()
                     record.error = str(exc)
                     record.message = f"Failed {tool_name}: {exc}"
+                    self._trim_history_locked()
+            finally:
+                _current_job_tracker.reset(token)
 
         with self._lock:
             self._jobs[job_id] = record
@@ -526,7 +784,7 @@ class AsyncJobManager:
             return [j.to_dict() for j in items[:capped]]
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
-        """Cancel a queued or running job by ID."""
+        """Cancel a queued job immediately or request cancellation for a running job."""
         with self._lock:
             record = self._jobs.get(job_id)
             if record is None:
@@ -534,6 +792,7 @@ class AsyncJobManager:
                     "success": False,
                     "job_id": job_id,
                     "status": None,
+                    "cancellation_confirmed": False,
                     "message": f"Job not found: {job_id}",
                     "job": None,
                 }
@@ -543,14 +802,36 @@ class AsyncJobManager:
                     "success": False,
                     "job_id": job_id,
                     "status": record.status,
+                    "cancellation_confirmed": record.status == JOB_CANCELLED,
                     "message": f"Job {job_id} is already in terminal state '{record.status}'",
                     "job": record.to_dict(),
                 }
 
-            record.status = JOB_CANCELLED
-            record.completed_at = _utc_now_iso()
-            record.message = f"Cancelled {record.tool_name}"
             task = self._tasks.get(job_id)
+            if record.status == JOB_QUEUED:
+                record.status = JOB_CANCELLED
+                record.completed_at = _utc_now_iso()
+                record.message = f"Cancelled {record.tool_name}"
+                if task is not None and not task.done():
+                    task.cancel()
+                self._trim_history_locked()
+                return {
+                    "success": True,
+                    "job_id": job_id,
+                    "status": record.status,
+                    "cancellation_confirmed": True,
+                    "message": f"Cancelled queued job {job_id}",
+                    "job": record.to_dict(),
+                }
+
+            # Running or already cancelling: request cancellation without claiming
+            # worker completion until the coroutine and any worker thread stop.
+            record.status = JOB_CANCELLING
+            record.message = (
+                f"Cancellation requested for running job {job_id}; "
+                "in-flight worker threads cannot be interrupted mid-call and "
+                "status will become 'cancelled' once execution exits"
+            )
             if task is not None and not task.done():
                 task.cancel()
 
@@ -558,7 +839,8 @@ class AsyncJobManager:
                 "success": True,
                 "job_id": job_id,
                 "status": record.status,
-                "message": f"Cancelled job {job_id}",
+                "cancellation_confirmed": False,
+                "message": record.message,
                 "job": record.to_dict(),
             }
 
@@ -853,13 +1135,16 @@ def validate_clean_results_input(
 __all__ = [
     "AsyncJobManager",
     "GPUConcurrencyGate",
+    "GPUPermit",
     "JOB_CANCELLED",
+    "JOB_CANCELLING",
     "JOB_COMPLETED",
     "JOB_FAILED",
     "JOB_QUEUED",
     "JOB_RUNNING",
     "JobRecord",
     "ModelCache",
+    "register_job_worker",
     "validate_auto_segment_input",
     "validate_canopy_height_input",
     "validate_change_detection_input",

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +17,7 @@ from geoai_mcp_server.runtime import (
     AsyncJobManager,
     GPUConcurrencyGate,
     JOB_CANCELLED,
+    JOB_CANCELLING,
     JOB_COMPLETED,
     JOB_FAILED,
     ModelCache,
@@ -72,6 +75,43 @@ class TestModelCache:
         assert cleared == 1
         assert len(cache) == 0
 
+    def test_concurrent_same_key_loads_deduplicated_and_failure_retriable(self):
+        cache = ModelCache(max_size=4)
+        load_calls = {"k1": 0, "flaky": 0}
+        barrier = threading.Barrier(2)
+
+        def _slow_loader():
+            load_calls["k1"] += 1
+            time.sleep(0.05)
+            return {"obj": "shared"}
+
+        results: list[dict] = []
+
+        def _worker():
+            barrier.wait()
+            results.append(cache.get_or_load("k1", _slow_loader))
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+        assert load_calls["k1"] == 1
+        assert len(results) == 2 and results[0] is results[1]
+
+        def _flaky_loader():
+            load_calls["flaky"] += 1
+            if load_calls["flaky"] == 1:
+                raise RuntimeError("transient load error")
+            return "recovered"
+
+        with pytest.raises(RuntimeError, match="transient"):
+            cache.get_or_load("flaky", _flaky_loader)
+        assert cache.get_or_load("flaky", _flaky_loader) == "recovered"
+        assert load_calls["flaky"] == 2
+
 
 class TestGPUConcurrencyGate:
     """Tests for GPUConcurrencyGate semaphore enforcement."""
@@ -107,6 +147,116 @@ class TestGPUConcurrencyGate:
 
         asyncio.run(_run())
         assert max_seen["peak"] == 2
+
+    def test_resize_preserves_waiters_and_enforces_lowered_limit(self):
+        gate = GPUConcurrencyGate(max_concurrent=1)
+
+        async def _run():
+            entered = asyncio.Event()
+            release_first = asyncio.Event()
+            waiter_entered = asyncio.Event()
+
+            async def _first():
+                async with gate:
+                    entered.set()
+                    await release_first.wait()
+
+            async def _second():
+                async with gate:
+                    waiter_entered.set()
+
+            t1 = asyncio.create_task(_first())
+            await entered.wait()
+            t2 = asyncio.create_task(_second())
+            await asyncio.sleep(0.02)
+            assert not waiter_entered.is_set()
+
+            # Raising limit while t2 is waiting must wake t2 immediately without stranding it
+            gate.set_max_concurrent(2)
+            await asyncio.wait_for(waiter_entered.wait(), timeout=1.0)
+
+            # Lowering limit back to 1 while t1 still holds slot must block t3 until t1 finishes
+            gate.set_max_concurrent(1)
+            t3_entered = asyncio.Event()
+
+            async def _third():
+                async with gate:
+                    t3_entered.set()
+
+            t3 = asyncio.create_task(_third())
+            await asyncio.sleep(0.02)
+            assert not t3_entered.is_set()
+            release_first.set()
+            await asyncio.gather(t1, t2, t3)
+            assert t3_entered.is_set()
+            assert gate.active_count == 0
+
+        asyncio.run(_run())
+
+    def test_gpu_permit_held_until_worker_exits_after_timeout(
+        self, temp_input_dir, temp_output_dir
+    ):
+        from geoai_mcp_server.server import _run_gpu_blocking, gpu_gate
+        from geoai_mcp_server.utils.error_handling import OperationTimeoutError
+
+        worker_done = threading.Event()
+        allow_exit = threading.Event()
+        overlap_detected = {"val": False}
+        active_workers = {"n": 0}
+        lock = threading.Lock()
+
+        def _slow_worker():
+            with lock:
+                active_workers["n"] += 1
+                if active_workers["n"] > 1:
+                    overlap_detected["val"] = True
+            try:
+                allow_exit.wait(timeout=2.0)
+                return "done"
+            finally:
+                with lock:
+                    active_workers["n"] -= 1
+                worker_done.set()
+
+        def _second_worker():
+            with lock:
+                active_workers["n"] += 1
+                if active_workers["n"] > 1:
+                    overlap_detected["val"] = True
+            try:
+                return "second"
+            finally:
+                with lock:
+                    active_workers["n"] -= 1
+
+        cfg = GeoAIConfig(
+            input_dir=temp_input_dir,
+            output_dir=temp_output_dir,
+            timeout=1,
+            max_concurrent_gpu=1,
+            device="cpu",
+        )
+        cfg.timeout = 0.05  # short timeout for fast unit test
+
+        async def _run():
+            with patch("geoai_mcp_server.server.config", cfg):
+                with pytest.raises(OperationTimeoutError):
+                    await _run_gpu_blocking(_slow_worker)
+
+                # Permit must still be held while _slow_worker is still running
+                assert gpu_gate.active_count == 1
+                t2 = asyncio.create_task(_run_gpu_blocking(_second_worker))
+                await asyncio.sleep(0.03)
+                assert not t2.done()
+
+                allow_exit.set()
+                worker_done.wait(timeout=2.0)
+                res2 = await asyncio.wait_for(t2, timeout=2.0)
+                assert res2 == "second"
+                assert gpu_gate.active_count == 0
+
+        asyncio.run(_run())
+        assert overlap_detected["val"] is False
 
 
 class TestAsyncJobManager:
@@ -164,8 +314,56 @@ class TestAsyncJobManager:
             await asyncio.sleep(0.01)
             cancel_res = mgr.cancel_job(slow_job["job_id"])
             assert cancel_res["success"] is True
-            assert cancel_res["status"] == JOB_CANCELLED
+            assert cancel_res["status"] == JOB_CANCELLING
+            assert cancel_res["cancellation_confirmed"] is False
+            await asyncio.sleep(0.02)
             assert mgr.get_job_status(slow_job["job_id"])["status"] == JOB_CANCELLED
+
+        asyncio.run(_run())
+
+    def test_failed_tool_result_cleanup_error_and_history_trim(self):
+        mgr = AsyncJobManager(max_history=2)
+
+        async def _run():
+            async def _soft_fail():
+                return {
+                    "success": False,
+                    "message": "Image not found",
+                    "output_files": [],
+                }
+
+            j_soft = mgr.submit_job("auto_segment_image", {}, _soft_fail)
+            for _ in range(50):
+                st = mgr.get_job_status(j_soft["job_id"])
+                if st["status"] == JOB_FAILED:
+                    break
+                await asyncio.sleep(0.01)
+            st = mgr.get_job_status(j_soft["job_id"])
+            assert st["status"] == JOB_FAILED
+            assert st["error"] == "Image not found"
+            assert st["result"]["success"] is False
+
+            # Cleanup error during cancellation must not overwrite cancelled state
+            async def _cancel_raises_in_finally():
+                try:
+                    await asyncio.sleep(5)
+                finally:
+                    raise RuntimeError("cleanup boom")
+
+            j_cleanup = mgr.submit_job("cleanup_tool", {}, _cancel_raises_in_finally)
+            await asyncio.sleep(0.01)
+            mgr.cancel_job(j_cleanup["job_id"])
+            await asyncio.sleep(0.02)
+            assert mgr.get_job_status(j_cleanup["job_id"])["status"] == JOB_CANCELLED
+
+            # History trims on terminal transitions to retain at most max_history=2 finished jobs
+            async def _ok():
+                return {"success": True, "message": "ok"}
+
+            for idx in range(4):
+                mgr.submit_job(f"ok_{idx}", {}, _ok)
+            await asyncio.sleep(0.05)
+            assert len(mgr.list_jobs(limit=50)) <= 2
 
         asyncio.run(_run())
 
@@ -250,6 +448,34 @@ class TestMCPProgressJobsResourcesAndNewTools:
             )
         assert res["success"] is True
         assert ctx.report_progress.await_count >= 2
+
+        # Also verify SDK 1.6.0-style reporter accepting only (progress, total) without message
+        calls_no_msg: list[tuple] = []
+
+        class _LegacyCtx:
+            async def report_progress(self, progress: float, total: float = 100.0):
+                calls_no_msg.append((progress, total))
+
+        from geoai_mcp_server.server import _report_progress
+
+        asyncio.run(_report_progress(_LegacyCtx(), 50, 100, "halfway"))
+        assert calls_no_msg == [(50, 100)]
+
+    def test_config_rejects_zero_gpu_or_cache_limits(
+        self, temp_input_dir, temp_output_dir
+    ):
+        with pytest.raises(ValueError, match="max_concurrent_gpu"):
+            GeoAIConfig(
+                input_dir=temp_input_dir,
+                output_dir=temp_output_dir,
+                max_concurrent_gpu=0,
+            )
+        with pytest.raises(ValueError, match="model_cache_size"):
+            GeoAIConfig(
+                input_dir=temp_input_dir,
+                output_dir=temp_output_dir,
+                model_cache_size=0,
+            )
 
     def test_download_overture_data_and_validation(
         self, temp_input_dir, temp_output_dir
@@ -349,11 +575,40 @@ class TestMCPProgressJobsResourcesAndNewTools:
                 assert dry_res["dry_run"] is True
                 assert dry_res["pipeline_name"] == "mcp_test_pipe"
 
-                # Reject path traversal on config_path
-                bad_res = await run_pipeline_config(
-                    config_path="../outside.json", dry_run=True
+                # Create a real valid config OUTSIDE temp_input_dir so traversal rejection is proved
+                outside_cfg = temp_input_dir.parent / "outside.json"
+                outside_cfg.write_text(
+                    pipe_cfg.read_text(encoding="utf-8"), encoding="utf-8"
                 )
-                assert bad_res["success"] is False
+                try:
+                    bad_res = await run_pipeline_config(
+                        config_path="../outside.json", dry_run=True
+                    )
+                    assert bad_res["success"] is False
+                    assert (
+                        ".." in bad_res["message"]
+                        or "outside" in bad_res["message"].lower()
+                    )
+                finally:
+                    outside_cfg.unlink(missing_ok=True)
+
+                # Config with checkpoint_dir escaping output_dir must be rejected
+                escape_ckpt_cfg = temp_input_dir / "escape_ckpt.json"
+                escape_ckpt_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "escape_ckpt",
+                            "checkpoint_dir": "../escaped_checkpoints",
+                            "steps": [{"type": "GlobStep", "extensions": [".tif"]}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_ckpt = await run_pipeline_config(
+                    config_path="escape_ckpt.json", dry_run=True
+                )
+                assert bad_ckpt["success"] is False
+                assert "access denied" in bad_ckpt["message"].lower()
 
                 # Submit pipeline dry-run as async background job
                 sub = await submit_job(

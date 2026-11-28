@@ -57,6 +57,25 @@ class GeoAIConfig:
         self.input_dir = self.input_dir.resolve()
         self.output_dir = self.output_dir.resolve()
 
+        # Validate critical concurrency and cache limits eagerly so embedded
+        # MCP hosts and direct get_config() callers reject invalid settings.
+        if (
+            not isinstance(self.model_cache_size, int)
+            or isinstance(self.model_cache_size, bool)
+            or self.model_cache_size < 1
+        ):
+            raise ValueError(
+                f"model_cache_size must be at least 1, got {self.model_cache_size!r}"
+            )
+        if (
+            not isinstance(self.max_concurrent_gpu, int)
+            or isinstance(self.max_concurrent_gpu, bool)
+            or self.max_concurrent_gpu < 1
+        ):
+            raise ValueError(
+                f"max_concurrent_gpu must be at least 1, got {self.max_concurrent_gpu!r}"
+            )
+
     def validate(self) -> list[str]:
         """Validate configuration and return list of errors.
 

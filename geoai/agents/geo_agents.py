@@ -76,7 +76,13 @@ except ImportError:
 
 from .catalog_tools import CatalogTools
 from .data_tools import DataTools
-from .map_tools import MapSession, MapTools
+
+try:
+    from .map_tools import MapSession, MapTools
+except ImportError:
+    MapSession = None  # type: ignore[misc, assignment]
+    MapTools = None  # type: ignore[misc, assignment]
+
 from .pipeline_tools import PipelineTools
 from .stac_tools import STACTools
 
@@ -1748,6 +1754,11 @@ class GeoAIWorkflowAgent(Agent):
         self.session: Optional[MapSession] = None
         self.map_tools: Optional[MapTools] = None
         if include_map_tools:
+            if MapSession is None or MapTools is None:
+                raise ImportError(
+                    "leafmap is required when include_map_tools=True. "
+                    "Install leafmap or pass include_map_tools=False for headless mode."
+                )
             self.session = MapSession(map_instance)
             self.map_tools = MapTools(self.session)
 

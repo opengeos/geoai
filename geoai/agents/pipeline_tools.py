@@ -15,18 +15,26 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from strands import tool
+    from strands import tool as _strands_tool
 except ImportError:
+    _strands_tool = None
 
-    def tool(*args: Any, **kwargs: Any) -> Any:
-        """Fallback no-op decorator when strands-agents is not installed."""
-        if len(args) == 1 and callable(args[0]) and not kwargs:
-            return args[0]
 
-        def _decorator(fn: Any) -> Any:
+def _tool(description: str) -> Any:
+    """Apply ``strands.tool`` when compatible, degrading gracefully under stubs."""
+
+    def _decorator(fn: Any) -> Any:
+        if _strands_tool is None:
             return fn
+        try:
+            wrapped = _strands_tool(description=description)
+            if callable(wrapped):
+                return wrapped(fn)
+        except TypeError:
+            return fn
+        return fn
 
-        return _decorator
+    return _decorator
 
 
 logger = logging.getLogger(__name__)
@@ -189,6 +197,12 @@ class PipelineTools:
         if on_error not in ("skip", "fail"):
             errors.append(f"Invalid on_error {on_error!r}: expected 'skip' or 'fail'.")
 
+        executor_type = config.get("executor_type", "thread")
+        if executor_type != "thread":
+            errors.append(
+                f"Unsupported executor_type {executor_type!r}: only 'thread' is supported."
+            )
+
         checkpoint_dir = config.get("checkpoint_dir")
         if checkpoint_dir is not None:
             try:
@@ -243,7 +257,7 @@ class PipelineTools:
 
         return len(errors) == 0, errors, normalized_steps
 
-    @tool(
+    @_tool(
         description="List all available GeoAI pipeline step types and their parameters"
     )
     def list_available_steps(self) -> str:
@@ -285,7 +299,7 @@ class PipelineTools:
             )
         return json.dumps({"count": len(steps), "steps": steps}, indent=2, default=str)
 
-    @tool(
+    @_tool(
         description="Validate a GeoAI pipeline JSON/YAML configuration string or workspace file path"
     )
     def validate_pipeline(self, config_json_or_path: str) -> str:
@@ -311,7 +325,7 @@ class PipelineTools:
         }
         return json.dumps(payload, indent=2, default=str)
 
-    @tool(
+    @_tool(
         description="Build a validated GeoAI pipeline configuration and optionally save it inside the workspace"
     )
     def build_pipeline_config(
@@ -350,10 +364,14 @@ class PipelineTools:
         saved_path: Optional[str] = None
         if output_path is not None:
             resolved_out = self._resolve_and_validate_path(output_path)
+            ext = os.path.splitext(resolved_out)[1].lower()
+            if ext not in (".json", ".yaml", ".yml"):
+                raise ValueError(
+                    f"Unsupported config format '{ext}'. Use .json, .yaml, or .yml."
+                )
             parent = os.path.dirname(resolved_out)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            ext = os.path.splitext(resolved_out)[1].lower()
             with open(resolved_out, "w", encoding="utf-8") as fh:
                 if ext in (".yaml", ".yml"):
                     try:
@@ -373,7 +391,7 @@ class PipelineTools:
             default=str,
         )
 
-    @tool(
+    @_tool(
         description="Validate and run (or dry-run) a GeoAI pipeline within the sandboxed workspace"
     )
     def run_pipeline(
@@ -445,13 +463,20 @@ class PipelineTools:
         cfg_copy["quiet"] = True
         pipe = Pipeline(steps=steps, **cfg_copy)
 
+        validated_items: Optional[List[Dict[str, Any]]] = None
+        if resolved_input_dir is not None:
+            glob_steps = [s for s in pipe.steps if isinstance(s, GlobStep)]
+            glob_step = glob_steps[0] if glob_steps else GlobStep()
+            base_item: Dict[str, Any] = {"input_dir": resolved_input_dir}
+            if resolved_output_dir is not None:
+                base_item["output_dir"] = resolved_output_dir
+            validated_items = []
+            for item in glob_step.expand(base_item):
+                # Validate each resolved target so symlinks cannot escape allowed roots.
+                item["input_path"] = self._resolve_and_validate_path(item["input_path"])
+                validated_items.append(item)
+
         if dry_run:
-            matched_files: Optional[List[str]] = None
-            if resolved_input_dir is not None:
-                glob_steps = [s for s in pipe.steps if isinstance(s, GlobStep)]
-                glob_step = glob_steps[0] if glob_steps else GlobStep()
-                expanded = glob_step.expand({"input_dir": resolved_input_dir})
-                matched_files = [item.get("input_path", "") for item in expanded]
             return json.dumps(
                 {
                     "success": True,
@@ -466,7 +491,7 @@ class PipelineTools:
                         for s in pipe.steps
                     ],
                     "matched_count": (
-                        len(matched_files) if matched_files is not None else None
+                        len(validated_items) if validated_items is not None else None
                     ),
                 },
                 indent=2,
@@ -483,7 +508,7 @@ class PipelineTools:
             )
 
         result = pipe.run(
-            input_dir=resolved_input_dir,
+            items=validated_items or [],
             output_dir=resolved_output_dir,
         )
         return json.dumps(

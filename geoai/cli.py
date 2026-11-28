@@ -148,6 +148,7 @@ def collect_doctor_report():
 
     compute = {
         "device": "cpu",
+        "device_error": None,
         "torch_available": False,
         "torch_version": None,
         "cuda_available": False,
@@ -173,13 +174,15 @@ def collect_doctor_report():
             from geoai.utils.device import get_device
 
             compute["device"] = str(get_device())
-        except Exception:
+        except Exception as exc:
+            compute["device_error"] = str(exc)
+            compute["device"] = None
             if cuda_avail:
-                compute["device"] = "cuda"
+                compute["fallback_device"] = "cuda"
             elif mps_avail:
-                compute["device"] = "mps"
+                compute["fallback_device"] = "mps"
             else:
-                compute["device"] = "cpu"
+                compute["fallback_device"] = "cpu"
     except ImportError:
         pass
 
@@ -338,7 +341,10 @@ def doctor(as_json):
     )
     click.echo(f"GeoAI:    {report['geoai']['version']}")
     compute = report["compute"]
-    click.echo(f"Device:   {compute['device']}")
+    if compute.get("device_error"):
+        click.echo(f"Device:   INVALID ({compute['device_error']})")
+    else:
+        click.echo(f"Device:   {compute['device']}")
     click.echo(
         f"PyTorch:  {compute['torch_version'] or 'not installed'} "
         f"(CUDA: {compute['cuda_available']}, MPS: {compute['mps_available']})"
@@ -1055,11 +1061,6 @@ def segment_semantic(
     default="facebook/sam-vit-huge",
     help="SAM model identifier.",
 )
-@click.option(
-    "--no-automatic",
-    is_flag=True,
-    help="Disable automatic mask generation mode.",
-)
 @click.option("--no-foreground", is_flag=True, help="Include background masks.")
 @click.option("--no-unique", is_flag=True, help="Do not assign unique instance IDs.")
 @click.option("--min-size", type=int, default=0, help="Minimum mask size in pixels.")
@@ -1070,7 +1071,6 @@ def segment_sam(
     input_path,
     output,
     model,
-    no_automatic,
     no_foreground,
     no_unique,
     min_size,
@@ -1078,11 +1078,11 @@ def segment_sam(
     device,
     as_json,
 ):
-    """Run Segment Anything Model (SamGeo) on a raster."""
+    """Run automatic Segment Anything Model (SamGeo) segmentation on a raster."""
     from geoai.sam import SamGeo
 
     try:
-        sam = SamGeo(model=model, automatic=not no_automatic, device=device)
+        sam = SamGeo(model=model, automatic=True, device=device)
         sam.generate(
             source=input_path,
             output=output,
@@ -1525,9 +1525,16 @@ def raster_mosaic(input_dir, output, as_json):
     from geoai.utils import mosaic_geotiffs
 
     try:
-        mosaic_geotiffs(input_dir=input_dir, output_file=output)
+        mosaic_result = mosaic_geotiffs(input_dir=input_dir, output_file=output)
     except Exception as exc:
         click.echo(f"Error mosaicking rasters: {exc}", err=True)
+        sys.exit(1)
+
+    if mosaic_result is False:
+        click.echo(
+            f"Error mosaicking rasters: no valid GeoTIFFs found in '{input_dir}'.",
+            err=True,
+        )
         sys.exit(1)
 
     payload = {

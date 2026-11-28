@@ -543,6 +543,14 @@ class TestCLIStatelessCommandGroups(unittest.TestCase):
                 self.assertEqual(r3.exit_code, 0, r3.output)
                 mock_mosaic.assert_called_once()
 
+                # mosaic_geotiffs returning False must fail the CLI command
+                mock_mosaic.return_value = False
+                r3_fail = self.runner.invoke(
+                    main, ["raster", "mosaic", td, "-o", out_tif]
+                )
+                self.assertNotEqual(r3_fail.exit_code, 0)
+                mock_mosaic.return_value = None
+
                 r4 = self.runner.invoke(
                     main,
                     ["raster", "to-vector", str(raster_file), "-o", out_vec, "--json"],
@@ -682,6 +690,35 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             os.symlink(outside, symlink_path)
             with self.assertRaises(ValueError):
                 tools.run_pipeline(inline_ok, input_dir="link_outside", dry_run=True)
+
+            # Unsupported executor_type must fail validation
+            bad_exec = json.dumps(
+                {
+                    "name": "bad_exec",
+                    "executor_type": "process",
+                    "steps": [{"type": "GlobStep"}],
+                }
+            )
+            exec_val = json.loads(tools.validate_pipeline(bad_exec))
+            self.assertFalse(exec_val["valid"])
+            self.assertTrue(any("executor_type" in e for e in exec_val["errors"]))
+
+            # Unsupported config extension must be rejected by build_pipeline_config
+            with self.assertRaises(ValueError):
+                tools.build_pipeline_config(
+                    steps=[{"type": "GlobStep"}],
+                    name="bad_ext",
+                    output_path="configs/demo.txt",
+                )
+
+            # Symlinked input file inside input_dir pointing outside workspace must be rejected
+            in_dir = Path(ws) / "inputs_sym"
+            in_dir.mkdir()
+            outside_tif = Path(outside) / "secret.tif"
+            outside_tif.write_bytes(b"tif")
+            os.symlink(outside_tif, in_dir / "linked.tif")
+            with self.assertRaises(ValueError):
+                tools.run_pipeline(inline_ok, input_dir="inputs_sym", dry_run=True)
 
 
 class TestGeoAIWorkflowAgent(unittest.TestCase):
