@@ -128,6 +128,14 @@ def _infer_preprocessing_params(
         return None
 
 
+def _is_nan_scalar(val: Any) -> bool:
+    """Return True if ``val`` is a NaN scalar (including NumPy float scalars)."""
+    try:
+        return bool(np.isnan(val))
+    except (TypeError, ValueError):
+        return False
+
+
 def _clean_input_nodata(
     raw_tile: np.ndarray, nodata: Any = None
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -145,7 +153,7 @@ def _clean_input_nodata(
         Tuple of ``(cleaned_float32_tile, nodata_mask_hw)``.
     """
     nodata_mask = np.any(np.isnan(raw_tile), axis=0)
-    if nodata is not None and not (isinstance(nodata, float) and np.isnan(nodata)):
+    if nodata is not None and not _is_nan_scalar(nodata):
         nodata_mask |= np.any(raw_tile == nodata, axis=0)
     tile = raw_tile.astype(np.float32, copy=True)
     if np.any(nodata_mask):
@@ -664,18 +672,27 @@ class PixelRegressionDataset(Dataset):
         if nodata_mask is not None:
             target = np.where(nodata_mask, np.nan, target)
 
-        # Clean input NaN/NoData consistently with predict_raster before normalization
-        image, _ = _clean_input_nodata(image, src_nodata)
-
         # Apply explicit unified multi-sensor normalization stats when provided;
         # otherwise preserve existing dtype scaling + optional image_mean/std.
         if self.normalization_stats is not None:
             from .utils.normalization import apply_normalization
 
+            if np.issubdtype(image.dtype, np.floating):
+                invalid_mask = np.any(~np.isfinite(image), axis=0)
+            else:
+                invalid_mask = np.zeros(image.shape[1:], dtype=bool)
+            if src_nodata is not None and not _is_nan_scalar(src_nodata):
+                invalid_mask |= np.any(image == src_nodata, axis=0)
+
             image = apply_normalization(
                 image, self.normalization_stats, channel_first=True
             )
+            if np.any(invalid_mask):
+                image[:, invalid_mask] = 0.0
         else:
+            # Clean input NaN/NoData consistently with predict_raster before legacy scaling
+            image, _ = _clean_input_nodata(image, src_nodata)
+
             if self.normalize_input:
                 if src_dtype == "uint8":
                     image = np.clip(image, 0, 255) / 255.0
@@ -972,26 +989,13 @@ def train_pixel_regressor(
             "PyTorch Lightning is required. Install with: pip install lightning"
         )
 
-    os.makedirs(output_dir, exist_ok=True)
-    model_dir = os.path.join(output_dir, "models")
-    os.makedirs(model_dir, exist_ok=True)
-
     resolved_norm_stats = None
     if normalization_stats is not None:
-        from .utils.normalization import (
-            NORMALIZATION_STATS_FILENAME,
-            resolve_normalization_stats,
-            save_normalization_stats,
-        )
+        from .utils.normalization import resolve_normalization_stats
 
         resolved_norm_stats = resolve_normalization_stats(normalization_stats)
-        if resolved_norm_stats is not None and save_normalization:
-            save_normalization_stats(
-                resolved_norm_stats,
-                os.path.join(model_dir, NORMALIZATION_STATS_FILENAME),
-            )
 
-    # Create model
+    # Create model before touching output directories or metadata
     model = PixelRegressionModel(
         encoder_name=encoder_name,
         architecture=architecture,
@@ -1002,6 +1006,10 @@ def train_pixel_regressor(
         freeze_encoder=freeze_encoder,
         loss_type=loss_type,
     )
+
+    os.makedirs(output_dir, exist_ok=True)
+    model_dir = os.path.join(output_dir, "models")
+    os.makedirs(model_dir, exist_ok=True)
 
     preprocessing = _infer_preprocessing_params(encoder_name, encoder_weights)
     image_mean = None
@@ -1055,10 +1063,26 @@ def train_pixel_regressor(
             pin_memory=True,
         )
 
-    # Callbacks
+    # Callbacks: publish normalization.json only when a checkpoint is actually written
+    # so failed setup or training never clobbers an existing checkpoint's sidecar.
     callbacks = []
 
-    checkpoint_callback = ModelCheckpoint(
+    class _NormModelCheckpoint(ModelCheckpoint):
+        def _save_checkpoint(self, trainer, filepath):
+            super()._save_checkpoint(trainer, filepath)
+            if resolved_norm_stats is not None and save_normalization:
+                from .utils.normalization import (
+                    NORMALIZATION_STATS_FILENAME,
+                    save_normalization_stats,
+                )
+
+                ckpt_dir = os.path.dirname(os.path.abspath(filepath))
+                save_normalization_stats(
+                    resolved_norm_stats,
+                    os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
+                )
+
+    checkpoint_callback = _NormModelCheckpoint(
         dirpath=model_dir,
         filename=f"{encoder_name}_{architecture}_{{epoch:02d}}_{{val_loss:.4f}}",
         monitor=monitor_metric,
@@ -1177,6 +1201,14 @@ def predict_raster(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    # Resolve normalization_stats once before processing tiles so file-path
+    # inputs are read a single time and every tile uses the same snapshot.
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
     model.eval()
     model = model.to(device)
 
@@ -1271,27 +1303,44 @@ def predict_raster(
                     col_start, row_start, col_end - col_start, row_end - row_start
                 )
                 raw_tile = src.read(input_bands, window=window)
-                tile, tile_nodata = _clean_input_nodata(raw_tile, src_nodata)
-                nodata_mask[row_start:row_end, col_start:col_end] |= tile_nodata
-
-                # Handle non-square tiles at edges
-                if tile.shape[1] != tile_size or tile.shape[2] != tile_size:
-                    padded = np.zeros(
-                        (len(input_bands), tile_size, tile_size), dtype=np.float32
-                    )
-                    padded[:, : tile.shape[1], : tile.shape[2]] = tile
-                    tile = padded
-
-                # Normalize using explicit normalization_stats when provided,
-                # otherwise fall back to source dtype + optional image_mean/std.
-                tile = np.nan_to_num(tile, nan=0.0)
-                if normalization_stats is not None:
+                if resolved_norm_stats is not None:
                     from .utils.normalization import apply_normalization
 
+                    if np.issubdtype(raw_tile.dtype, np.floating):
+                        tile_nodata = np.any(~np.isfinite(raw_tile), axis=0)
+                    else:
+                        tile_nodata = np.zeros(raw_tile.shape[1:], dtype=bool)
+                    if src_nodata is not None and not _is_nan_scalar(src_nodata):
+                        tile_nodata |= np.any(raw_tile == src_nodata, axis=0)
+                    nodata_mask[row_start:row_end, col_start:col_end] |= tile_nodata
+
                     tile = apply_normalization(
-                        tile, normalization_stats, channel_first=True
+                        raw_tile, resolved_norm_stats, channel_first=True
                     )
+                    if np.any(tile_nodata):
+                        tile[:, tile_nodata] = 0.0
+
+                    # Pad edge tiles with 0.0 after normalization
+                    if tile.shape[1] != tile_size or tile.shape[2] != tile_size:
+                        padded = np.zeros(
+                            (len(input_bands), tile_size, tile_size), dtype=np.float32
+                        )
+                        padded[:, : tile.shape[1], : tile.shape[2]] = tile
+                        tile = padded
                 else:
+                    tile, tile_nodata = _clean_input_nodata(raw_tile, src_nodata)
+                    nodata_mask[row_start:row_end, col_start:col_end] |= tile_nodata
+
+                    # Handle non-square tiles at edges
+                    if tile.shape[1] != tile_size or tile.shape[2] != tile_size:
+                        padded = np.zeros(
+                            (len(input_bands), tile_size, tile_size), dtype=np.float32
+                        )
+                        padded[:, : tile.shape[1], : tile.shape[2]] = tile
+                        tile = padded
+
+                    # Fall back to source dtype scaling + optional image_mean/std.
+                    tile = np.nan_to_num(tile, nan=0.0)
                     src_dtype = str(raw_tile.dtype)
                     if src_dtype == "uint8":
                         tile = np.clip(tile, 0, 255) / 255.0

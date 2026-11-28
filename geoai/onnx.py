@@ -753,7 +753,11 @@ def export_pytorch_to_onnx(
     else:
         resolved_dynamic_axes = None
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    out_abs = os.path.abspath(output_path)
+    meta_abs = out_abs + ".json"
+    out_dir = os.path.dirname(out_abs)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
 
     export_kwargs: Dict[str, Any] = {
         "input_names": input_names,
@@ -766,118 +770,154 @@ def export_pytorch_to_onnx(
     if "dynamo" in export_sig.parameters:
         export_kwargs["dynamo"] = False
 
-    torch.onnx.export(model, dummy_input, output_path, **export_kwargs)
+    import tempfile
 
-    onnx_model = onnx.load(output_path)
-    onnx.checker.check_model(onnx_model)
-
-    if quantize is not None:
-        q_mode = str(quantize).lower()
-        if q_mode == "fp16":
-            try:
-                from onnxconverter_common import float16
-            except ImportError as exc:
-                raise ImportError(
-                    "FP16 quantization requires 'onnxconverter-common'. "
-                    "Install with: pip install onnxconverter-common"
-                ) from exc
-            fp16_model = float16.convert_float_to_float16(
-                onnx_model, keep_io_types=True
-            )
-            onnx.save(fp16_model, output_path)
-        elif q_mode == "int8":
-            try:
-                from onnxruntime.quantization import QuantType, quantize_dynamic
-            except ImportError as exc:
-                raise ImportError(
-                    "INT8 quantization requires 'onnxruntime'. "
-                    "Install with: pip install onnxruntime"
-                ) from exc
-            tmp_quant_path = f"{output_path}.int8.tmp.onnx"
-            try:
-                quantize_dynamic(
-                    model_input=output_path,
-                    model_output=tmp_quant_path,
-                    weight_type=QuantType.QUInt8,
-                )
-                os.replace(tmp_quant_path, output_path)
-            finally:
-                if os.path.exists(tmp_quant_path):
-                    try:
-                        os.remove(tmp_quant_path)
-                    except OSError:
-                        pass
-
-    resolved_norm = _normalize_export_metadata_norm(
-        normalization if normalization is not None else inferred.get("normalization")
+    fd_onnx, staged_onnx = tempfile.mkstemp(
+        dir=out_dir or ".",
+        prefix=f".{os.path.basename(out_abs)}.",
+        suffix=".tmp.onnx",
     )
-    resolved_box_format = box_format
-    if resolved_box_format is None and task_norm == "object-detection":
-        resolved_box_format = "cxcywh_norm"
-
-    meta: Dict[str, Any] = {
-        "task": task,
-        "input_shape": list(resolved_shape),
-        "input_height": int(resolved_shape[2]),
-        "input_width": int(resolved_shape[3]),
-        "input_channels": int(resolved_in_channels),
-        "in_channels": int(resolved_in_channels),
-        "num_classes": int(resolved_num_classes),
-        "opset_version": int(opset_version),
-        "output_names": output_names,
-        "normalization": resolved_norm,
-        "box_format": resolved_box_format,
-    }
-    if architecture or inferred.get("architecture"):
-        meta["architecture"] = architecture or inferred.get("architecture")
-    if encoder_name or inferred.get("encoder_name"):
-        meta["encoder_name"] = encoder_name or inferred.get("encoder_name")
-    if quantize is not None:
-        meta["quantize"] = str(quantize).lower()
-
-    # Mirror normalization keys for direct compatibility with ONNXGeoModel
-    if resolved_norm:
-        if "mean" in resolved_norm:
-            meta["image_mean"] = resolved_norm["mean"]
-        if "std" in resolved_norm:
-            meta["image_std"] = resolved_norm["std"]
-        if "scale" in resolved_norm:
-            meta["rescale_factor"] = resolved_norm["scale"]
-
-    meta_path = output_path + ".json"
-    with open(meta_path, "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, indent=2)
+    os.close(fd_onnx)
+    fd_meta, staged_meta = tempfile.mkstemp(
+        dir=out_dir or ".",
+        prefix=f".{os.path.basename(meta_abs)}.",
+        suffix=".tmp.json",
+    )
+    os.close(fd_meta)
+    staged_quant: Optional[str] = None
 
     max_abs_diff: Optional[float] = None
     parity_ok: Optional[bool] = None
-    if verify_parity:
-        try:
-            import onnxruntime as ort
 
-            sess = ort.InferenceSession(output_path, providers=["CPUExecutionProvider"])
-            ort_in_name = sess.get_inputs()[0].name
-            ort_outputs = sess.run(None, {ort_in_name: dummy_input.numpy()})
-            diffs = [
-                float(np.max(np.abs(pt_arr - np.asarray(ort_arr))))
-                for pt_arr, ort_arr in zip(pt_outputs, ort_outputs)
-            ]
-            max_abs_diff = max(diffs) if diffs else 0.0
-            parity_ok = bool(max_abs_diff <= parity_atol)
-            if not parity_ok:
-                logger.warning(
-                    "ONNX numerical parity exceeded tolerance: max_abs_diff=%.6g > atol=%.6g",
-                    max_abs_diff,
-                    parity_atol,
+    try:
+        torch.onnx.export(model, dummy_input, staged_onnx, **export_kwargs)
+
+        onnx_model = onnx.load(staged_onnx)
+        onnx.checker.check_model(onnx_model)
+
+        if quantize is not None:
+            q_mode = str(quantize).lower()
+            if q_mode == "fp16":
+                try:
+                    from onnxconverter_common import float16
+                except ImportError as exc:
+                    raise ImportError(
+                        "FP16 quantization requires 'onnxconverter-common'. "
+                        "Install with: pip install onnxconverter-common"
+                    ) from exc
+                fp16_model = float16.convert_float_to_float16(
+                    onnx_model, keep_io_types=True
                 )
-        except ImportError:
-            logger.info("onnxruntime not installed; skipping ONNX parity verification.")
+                onnx.save(fp16_model, staged_onnx)
+            elif q_mode == "int8":
+                try:
+                    from onnxruntime.quantization import QuantType, quantize_dynamic
+                except ImportError as exc:
+                    raise ImportError(
+                        "INT8 quantization requires 'onnxruntime'. "
+                        "Install with: pip install onnxruntime"
+                    ) from exc
+                fd_q, staged_quant = tempfile.mkstemp(
+                    dir=out_dir or ".",
+                    prefix=f".{os.path.basename(out_abs)}.int8.",
+                    suffix=".tmp.onnx",
+                )
+                os.close(fd_q)
+                quantize_dynamic(
+                    model_input=staged_onnx,
+                    model_output=staged_quant,
+                    weight_type=QuantType.QUInt8,
+                )
+                os.replace(staged_quant, staged_onnx)
+                staged_quant = None
 
-    logger.info("PyTorch model exported to ONNX: %s", output_path)
-    logger.info("Metadata sidecar saved to: %s", meta_path)
+        resolved_norm = _normalize_export_metadata_norm(
+            normalization
+            if normalization is not None
+            else inferred.get("normalization")
+        )
+        resolved_box_format = box_format
+        if resolved_box_format is None and task_norm == "object-detection":
+            resolved_box_format = "cxcywh_norm"
+
+        meta: Dict[str, Any] = {
+            "task": task,
+            "input_shape": list(resolved_shape),
+            "input_height": int(resolved_shape[2]),
+            "input_width": int(resolved_shape[3]),
+            "input_channels": int(resolved_in_channels),
+            "in_channels": int(resolved_in_channels),
+            "num_classes": int(resolved_num_classes),
+            "opset_version": int(opset_version),
+            "output_names": output_names,
+            "normalization": resolved_norm,
+            "box_format": resolved_box_format,
+        }
+        if architecture or inferred.get("architecture"):
+            meta["architecture"] = architecture or inferred.get("architecture")
+        if encoder_name or inferred.get("encoder_name"):
+            meta["encoder_name"] = encoder_name or inferred.get("encoder_name")
+        if quantize is not None:
+            meta["quantize"] = str(quantize).lower()
+
+        # Mirror normalization keys for direct compatibility with ONNXGeoModel
+        if resolved_norm:
+            if "mean" in resolved_norm:
+                meta["image_mean"] = resolved_norm["mean"]
+            if "std" in resolved_norm:
+                meta["image_std"] = resolved_norm["std"]
+            if "scale" in resolved_norm:
+                meta["rescale_factor"] = resolved_norm["scale"]
+
+        with open(staged_meta, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, indent=2)
+
+        if verify_parity:
+            try:
+                import onnxruntime as ort
+
+                sess = ort.InferenceSession(
+                    staged_onnx, providers=["CPUExecutionProvider"]
+                )
+                ort_in_name = sess.get_inputs()[0].name
+                ort_outputs = sess.run(None, {ort_in_name: dummy_input.numpy()})
+                diffs = [
+                    float(np.max(np.abs(pt_arr - np.asarray(ort_arr))))
+                    for pt_arr, ort_arr in zip(pt_outputs, ort_outputs)
+                ]
+                max_abs_diff = max(diffs) if diffs else 0.0
+                parity_ok = bool(max_abs_diff <= parity_atol)
+                if not parity_ok:
+                    logger.warning(
+                        "ONNX numerical parity exceeded tolerance: max_abs_diff=%.6g > atol=%.6g",
+                        max_abs_diff,
+                        parity_atol,
+                    )
+            except ImportError:
+                logger.info(
+                    "onnxruntime not installed; skipping ONNX parity verification."
+                )
+
+        # Publish graph and sidecar together only after export, quantization,
+        # and validation succeed so failed runs never leave mismatched pairs.
+        os.replace(staged_onnx, out_abs)
+        staged_onnx = ""
+        os.replace(staged_meta, meta_abs)
+        staged_meta = ""
+    finally:
+        for tmp_p in (staged_quant, staged_onnx, staged_meta):
+            if tmp_p and os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+
+    logger.info("PyTorch model exported to ONNX: %s", out_abs)
+    logger.info("Metadata sidecar saved to: %s", meta_abs)
 
     return {
-        "onnx_path": os.path.abspath(output_path),
-        "metadata_path": os.path.abspath(meta_path),
+        "onnx_path": out_abs,
+        "metadata_path": meta_abs,
         "max_abs_diff": max_abs_diff,
         "parity_ok": parity_ok,
     }

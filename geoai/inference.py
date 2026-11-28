@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import os
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -1006,45 +1006,102 @@ def _numpy_sigmoid(logits: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-clipped))
 
 
+def _is_nan_scalar(val: Any) -> bool:
+    """Return True if ``val`` is a NaN scalar (including NumPy float scalars)."""
+    try:
+        return bool(np.isnan(val))
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_bigtiff_option(
+    bigtiff: Union[str, bool],
+    width: int,
+    height: int,
+    count: int,
+    dtype: str,
+    block_size: int,
+) -> str:
+    """Resolve GDAL ``BIGTIFF`` creation option for a tiled GeoTIFF output.
+
+    For ``"auto"``, estimates the padded uncompressed byte footprint and
+    selects ``"YES"`` when it approaches or exceeds the 4 GiB classic TIFF
+    limit, while retaining classic TIFF (``"NO"``) for small outputs.
+    """
+    if isinstance(bigtiff, bool):
+        return "YES" if bigtiff else "NO"
+    policy = str(bigtiff).strip().lower()
+    if policy in ("yes", "no", "if_needed", "if_safer"):
+        return policy.upper()
+    if policy == "auto":
+        itemsize = int(np.dtype(dtype).itemsize)
+        padded_w = ((int(width) + block_size - 1) // block_size) * block_size
+        padded_h = ((int(height) + block_size - 1) // block_size) * block_size
+        est_bytes = padded_w * padded_h * int(count) * itemsize
+        # Classic TIFF tops out at 4 GiB; leave headroom for IFDs and compression overhead.
+        classic_limit_bytes = int(3.5 * (1024**3))
+        return "YES" if est_bytes >= classic_limit_bytes else "NO"
+    raise ValueError(
+        f"Unsupported bigtiff policy: {bigtiff!r}. "
+        "Use 'auto', 'yes', 'no', 'if_needed', 'if_safer', or a boolean."
+    )
+
+
 def _atomic_write_json(path: str, payload: Dict) -> None:
-    """Atomically write a JSON file via temp file and os.replace."""
+    """Atomically write a JSON file via unique temp file and os.replace."""
     import json
+    import tempfile
 
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
+    tmp_path: Optional[str] = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or ".",
+            prefix=f".{os.path.basename(abs_path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
             json.dump(payload, fh, indent=2)
         os.replace(tmp_path, abs_path)
-    except Exception:
-        if os.path.exists(tmp_path):
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        raise
 
 
 def _atomic_write_npz(path: str, **arrays: np.ndarray) -> None:
-    """Atomically write a NumPy ``.npz`` archive via temp file and os.replace."""
+    """Atomically write a NumPy ``.npz`` archive via unique temp file and os.replace."""
+    import tempfile
+
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{abs_path}.tmp.{os.getpid()}.npz"
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent or ".",
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp.npz",
+    )
+    os.close(fd)
     try:
         np.savez(tmp_path, **arrays)
         os.replace(tmp_path, abs_path)
-    except Exception:
-        if os.path.exists(tmp_path):
+        tmp_path = ""
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        raise
 
 
 def _compute_tile_ranges(
@@ -1107,6 +1164,11 @@ class TiledRasterPredictor:
         compress: GeoTIFF compression codec. Defaults to ``"lzw"``.
         block_size: Internal GeoTIFF tile block size (multiple of 16).
             Defaults to 256.
+        bigtiff: BigTIFF creation policy for prediction and uncertainty
+            GeoTIFFs. One of ``"auto"`` (default; selects ``"YES"`` when the
+            uncompressed output approaches 4 GiB and ``"NO"`` for smaller
+            outputs), ``"yes"``, ``"no"``, ``"if_needed"``, ``"if_safer"``, or
+            a boolean.
         verbose: Whether to display progress bars and log summary messages.
             Defaults to True.
     """
@@ -1129,6 +1191,7 @@ class TiledRasterPredictor:
         device: Optional[Union[str, "torch.device"]] = None,
         compress: str = "lzw",
         block_size: int = 256,
+        bigtiff: Union[str, bool] = "auto",
         verbose: bool = True,
     ) -> None:
         if tile_size <= 0:
@@ -1155,9 +1218,10 @@ class TiledRasterPredictor:
                 "'binary', 'segmentation', or 'regression'."
             )
 
-        # Validate blend settings upfront
+        # Validate blend and bigtiff settings upfront
         create_weight_mask(tile_size, overlap, mode=blend_mode, power=blend_power)
         tta_views = _resolve_tta_views(tta)
+        _resolve_bigtiff_option(bigtiff, 16, 16, 1, "float32", 16)
 
         self.model = model
         self.tile_size = int(tile_size)
@@ -1176,6 +1240,7 @@ class TiledRasterPredictor:
         self.device = device
         self.compress = compress
         self.block_size = max(16, (int(block_size) // 16) * 16)
+        self.bigtiff = bigtiff
         self.verbose = bool(verbose)
 
     def _resolved_task(self) -> str:
@@ -1253,7 +1318,7 @@ class TiledRasterPredictor:
         """Compute per-pixel uncertainty map for one finalized row strip."""
         if resolved_task == "multiclass":
             if tta_prob_applied or not self.from_logits:
-                probs = np.clip(strip_pred, 0.0, 1.0)
+                probs = np.clip(strip_pred.astype(np.float64), 0.0, 1.0)
                 prob_sum = np.sum(probs, axis=0, keepdims=True)
                 probs = np.where(
                     prob_sum > 0,
@@ -1261,16 +1326,19 @@ class TiledRasterPredictor:
                     1.0 / strip_pred.shape[0],
                 )
             else:
-                probs = _numpy_softmax(strip_pred, axis=0)
-            p_safe = np.clip(probs, 1e-12, 1.0)
-            unc = -np.sum(p_safe * np.log(p_safe), axis=0)
+                probs = _numpy_softmax(strip_pred.astype(np.float64), axis=0)
+            safe_p = np.where(probs > 0.0, probs, 1.0)
+            unc = -np.sum(np.where(probs > 0.0, probs * np.log(safe_p), 0.0), axis=0)
             unc = np.maximum(unc, 0.0)
         elif resolved_task == "binary":
             if tta_prob_applied or not self.from_logits:
-                p = np.clip(strip_pred[0], 1e-12, 1.0 - 1e-12)
+                p = np.clip(strip_pred[0].astype(np.float64), 0.0, 1.0)
             else:
-                p = np.clip(_numpy_sigmoid(strip_pred[0]), 1e-12, 1.0 - 1e-12)
-            unc = -(p * np.log(p) + (1.0 - p) * np.log(1.0 - p))
+                p = np.clip(_numpy_sigmoid(strip_pred[0].astype(np.float64)), 0.0, 1.0)
+            q = 1.0 - p
+            term_p = np.where(p > 0.0, p * np.log(np.where(p > 0.0, p, 1.0)), 0.0)
+            term_q = np.where(q > 0.0, q * np.log(np.where(q > 0.0, q, 1.0)), 0.0)
+            unc = -(term_p + term_q)
             unc = np.maximum(unc, 0.0)
         else:
             if unc_var_slice is not None:
@@ -1336,10 +1404,20 @@ class TiledRasterPredictor:
         if not os.path.exists(input_raster):
             raise FileNotFoundError(f"Input raster not found: {input_raster}")
 
+        if uncertainty_path is not None and os.path.realpath(
+            os.path.abspath(output_raster)
+        ) == os.path.realpath(os.path.abspath(uncertainty_path)):
+            raise ValueError(
+                "output_raster and uncertainty_path must resolve to distinct "
+                f"file paths, got {output_raster!r} and {uncertainty_path!r}."
+            )
+
         out_dt = np.dtype(output_dtype)
         if np.issubdtype(out_dt, np.integer):
             info = np.iinfo(out_dt)
-            if not (info.min <= output_nodata <= info.max):
+            if _is_nan_scalar(output_nodata) or not (
+                info.min <= output_nodata <= info.max
+            ):
                 raise ValueError(
                     f"output_nodata={output_nodata} is outside the valid range "
                     f"[{info.min}, {info.max}] for output_dtype='{output_dtype}'."
@@ -1406,8 +1484,99 @@ class TiledRasterPredictor:
                 else None
             )
 
+            # Build canonical job metadata so resume validates identity and settings
+            def _norm_nodata_meta(val: Any) -> Any:
+                if val is None:
+                    return None
+                if _is_nan_scalar(val):
+                    return "nan"
+                return float(val)
+
+            in_real = os.path.realpath(os.path.abspath(input_raster))
+            out_real = os.path.realpath(os.path.abspath(output_raster))
+            unc_real = (
+                os.path.realpath(os.path.abspath(uncertainty_path))
+                if uncertainty_path is not None
+                else None
+            )
+            in_stat = os.stat(in_real)
+            expected_job: Dict[str, Any] = {
+                "input_raster": in_real,
+                "input_size": int(in_stat.st_size),
+                "input_mtime_ns": int(in_stat.st_mtime_ns),
+                "output_raster": out_real,
+                "uncertainty_path": unc_real,
+                "height": height,
+                "width": width,
+                "input_bands": [int(b) for b in input_bands],
+                "tile_size": self.tile_size,
+                "overlap": self.overlap,
+                "num_classes": self.num_classes,
+                "num_strips": num_strips,
+                "task": resolved_task,
+                "blend_mode": self.blend_mode.value,
+                "blend_power": self.blend_power,
+                "tta_views": self.tta_views,
+                "use_amp": self.use_amp,
+                "from_logits": self.from_logits,
+                "output_dtype": str(out_dt),
+                "output_nodata": _norm_nodata_meta(output_nodata),
+                "uncertainty_nodata": _norm_nodata_meta(uncertainty_nodata),
+                "nodata": _norm_nodata_meta(src_nodata),
+                "has_preprocess_fn": self.preprocess_fn is not None,
+                "has_postprocess_fn": self.postprocess_fn is not None,
+            }
+
+            def _checkpoint_matches(ckpt_data: Dict[str, Any]) -> bool:
+                ckpt_in = ckpt_data.get("input_raster")
+                ckpt_out = ckpt_data.get("output_raster")
+                if not isinstance(ckpt_in, str) or not isinstance(ckpt_out, str):
+                    return False
+                if os.path.realpath(os.path.abspath(ckpt_in)) != in_real:
+                    return False
+                if os.path.realpath(os.path.abspath(ckpt_out)) != out_real:
+                    return False
+                ckpt_unc = ckpt_data.get("uncertainty_path")
+                if ckpt_unc is not None:
+                    if (
+                        not isinstance(ckpt_unc, str)
+                        or os.path.realpath(os.path.abspath(ckpt_unc)) != unc_real
+                    ):
+                        return False
+                elif unc_real is not None:
+                    return False
+
+                is_v2 = "next_strip" in ckpt_data
+                required_keys = (
+                    list(expected_job.keys())
+                    if is_v2
+                    else [
+                        "height",
+                        "width",
+                        "tile_size",
+                        "overlap",
+                        "num_classes",
+                        "num_strips",
+                    ]
+                )
+                for key in required_keys:
+                    if key in ("input_raster", "output_raster", "uncertainty_path"):
+                        continue
+                    if ckpt_data.get(key) != expected_job[key]:
+                        return False
+                if not is_v2:
+                    for key, expected_val in expected_job.items():
+                        if key in (
+                            "input_raster",
+                            "output_raster",
+                            "uncertainty_path",
+                        ):
+                            continue
+                        if key in ckpt_data and ckpt_data[key] != expected_val:
+                            return False
+                return True
+
             # Resolve checkpoint resume state
-            completed_strips: List[int] = []
             start_strip = 0
             resuming_files = False
 
@@ -1415,22 +1584,23 @@ class TiledRasterPredictor:
                 with open(checkpoint_path, "r", encoding="utf-8") as fh:
                     ckpt = json.load(fh)
                 if (
-                    ckpt.get("height") == height
-                    and ckpt.get("width") == width
-                    and ckpt.get("tile_size") == self.tile_size
-                    and ckpt.get("overlap") == self.overlap
-                    and ckpt.get("num_strips") == num_strips
+                    isinstance(ckpt, dict)
+                    and _checkpoint_matches(ckpt)
                     and os.path.isfile(output_raster)
                     and (uncertainty_path is None or os.path.isfile(uncertainty_path))
                 ):
-                    completed_strips = sorted(
-                        set(int(s) for s in ckpt.get("completed_strips", []))
-                    )
-                    if completed_strips:
-                        # Contiguous prefix completed from 0
+                    if "next_strip" in ckpt:
+                        next_idx = max(0, int(ckpt["next_strip"]))
+                    else:
+                        # Legacy list-format checkpoint: find contiguous prefix in one O(N) pass
+                        completed_set = {
+                            int(s) for s in ckpt.get("completed_strips", [])
+                        }
                         next_idx = 0
-                        while next_idx in completed_strips:
+                        while next_idx in completed_set:
                             next_idx += 1
+
+                    if next_idx > 0:
                         start_strip = next_idx
                         if start_strip >= num_strips:
                             if self.verbose:
@@ -1441,6 +1611,12 @@ class TiledRasterPredictor:
                                 )
                             return output_raster
                         resuming_files = True
+                else:
+                    logger.warning(
+                        "Checkpoint %s does not match the requested inference job; "
+                        "starting a fresh run.",
+                        checkpoint_path,
+                    )
 
             out_dir = os.path.dirname(os.path.abspath(output_raster))
             if out_dir:
@@ -1454,6 +1630,14 @@ class TiledRasterPredictor:
             unc_dst = None
             validated_shape = False
 
+            def _invalidate_checkpoint_files() -> None:
+                for ck_file in (checkpoint_path, carry_path):
+                    if ck_file and os.path.isfile(ck_file):
+                        try:
+                            os.remove(ck_file)
+                        except OSError:
+                            pass
+
             def _open_outputs(out_count: int) -> None:
                 nonlocal dst, unc_dst
                 if dst is not None:
@@ -1464,9 +1648,28 @@ class TiledRasterPredictor:
                         unc_dst = rasterio.open(uncertainty_path, "r+")
                     return
 
+                # Invalidate any previous checkpoint/carry artifacts before replacing
+                # outputs so a crash during a fresh run cannot resurrect stale state.
+                _invalidate_checkpoint_files()
+
                 out_profile = src_profile.copy()
-                for key in ("photometric", "blockxsize", "blockysize", "interleave"):
+                for key in (
+                    "photometric",
+                    "blockxsize",
+                    "blockysize",
+                    "interleave",
+                    "bigtiff",
+                    "BIGTIFF",
+                ):
                     out_profile.pop(key, None)
+                out_bigtiff = _resolve_bigtiff_option(
+                    self.bigtiff,
+                    width,
+                    height,
+                    out_count,
+                    output_dtype,
+                    self.block_size,
+                )
                 out_profile.update(
                     driver="GTiff",
                     count=out_count,
@@ -1476,6 +1679,7 @@ class TiledRasterPredictor:
                     tiled=True,
                     blockxsize=self.block_size,
                     blockysize=self.block_size,
+                    BIGTIFF=out_bigtiff,
                 )
                 dst = rasterio.open(output_raster, "w", **out_profile)
 
@@ -1486,8 +1690,18 @@ class TiledRasterPredictor:
                         "blockxsize",
                         "blockysize",
                         "interleave",
+                        "bigtiff",
+                        "BIGTIFF",
                     ):
                         unc_profile.pop(key, None)
+                    unc_bigtiff = _resolve_bigtiff_option(
+                        self.bigtiff,
+                        width,
+                        height,
+                        1,
+                        "float32",
+                        self.block_size,
+                    )
                     unc_profile.update(
                         driver="GTiff",
                         count=1,
@@ -1497,6 +1711,7 @@ class TiledRasterPredictor:
                         tiled=True,
                         blockxsize=self.block_size,
                         blockysize=self.block_size,
+                        BIGTIFF=unc_bigtiff,
                     )
                     unc_dst = rasterio.open(uncertainty_path, "w", **unc_profile)
 
@@ -1528,11 +1743,8 @@ class TiledRasterPredictor:
                             tile_nd = ~np.isfinite(raw_tile).all(axis=0)
                         else:
                             tile_nd = np.zeros((actual_h, actual_w), dtype=bool)
-                        if src_nodata is not None:
-                            if not (
-                                isinstance(src_nodata, float) and np.isnan(src_nodata)
-                            ):
-                                tile_nd |= (raw_tile == src_nodata).any(axis=0)
+                        if src_nodata is not None and not _is_nan_scalar(src_nodata):
+                            tile_nd |= (raw_tile == src_nodata).any(axis=0)
 
                         # Record nodata for pixels that fall inside current ring window
                         clip_r0 = max(row_start, target_buf_row0)
@@ -1666,7 +1878,7 @@ class TiledRasterPredictor:
                                 ):
                                     unc_var_sum[:kh, :] = carry["unc_var_sum"]
                             restored_carry = True
-                if not restored_carry and self.overlap > 0:
+                if not restored_carry:
                     for prev_idx in range(start_strip):
                         if row_ranges[prev_idx][1] > buf_row0:
                             _run_strip_into_buffer(prev_idx, buf_row0)
@@ -1699,7 +1911,7 @@ class TiledRasterPredictor:
                             valid_3d,
                             output_sum[:, :flush_h, :]
                             / np.where(w_slice > 0, w_slice, 1.0),
-                            output_nodata,
+                            0.0,
                         ).astype(np.float32)
 
                         strip_unc = None
@@ -1721,32 +1933,32 @@ class TiledRasterPredictor:
                         strip_to_write = strip_pred
                         if self.postprocess_fn is not None:
                             strip_to_write = self.postprocess_fn(strip_pred)
-                            if strip_to_write.ndim == 2:
-                                strip_to_write = np.where(
-                                    valid_3d[0], strip_to_write, output_nodata
-                                )
-                            elif strip_to_write.ndim == 3:
-                                strip_to_write = np.where(
-                                    valid_3d, strip_to_write, output_nodata
-                                )
 
-                        out_count = (
-                            strip_to_write.shape[0] if strip_to_write.ndim == 3 else 1
+                        # Convert to destination dtype first, then write NoData directly
+                        # in the destination dtype so large integer sentinels never round
+                        # through float32.
+                        strip_out = strip_to_write.astype(out_dt, copy=True)
+                        nodata_typed = (
+                            out_dt.type(int(output_nodata))
+                            if np.issubdtype(out_dt, np.integer)
+                            else out_dt.type(output_nodata)
                         )
+                        if strip_out.ndim == 2:
+                            strip_out[~valid_3d[0]] = nodata_typed
+                        elif strip_out.ndim == 3:
+                            if strip_out.shape[0] == valid_3d.shape[0]:
+                                strip_out[~valid_3d] = nodata_typed
+                            else:
+                                strip_out[:, ~valid_3d[0]] = nodata_typed
+
+                        out_count = strip_out.shape[0] if strip_out.ndim == 3 else 1
                         _open_outputs(out_count)
 
                         write_win = Window(0, buf_row0, width, flush_h)
-                        if strip_to_write.ndim == 3:
-                            dst.write(
-                                strip_to_write.astype(output_dtype, copy=False),
-                                window=write_win,
-                            )
+                        if strip_out.ndim == 3:
+                            dst.write(strip_out, window=write_win)
                         else:
-                            dst.write(
-                                strip_to_write.astype(output_dtype, copy=False),
-                                1,
-                                window=write_win,
-                            )
+                            dst.write(strip_out, 1, window=write_win)
 
                         if unc_dst is not None and strip_unc is not None:
                             unc_dst.write(strip_unc, 1, window=write_win)
@@ -1774,7 +1986,6 @@ class TiledRasterPredictor:
                         unc_var_sum[keep_h:, :] = 0.0
                     buf_row0 = next_row_start
 
-                    completed_strips.append(strip_idx)
                     if checkpoint_path:
                         # Close/reopen or flush GDAL handles before updating checkpoint
                         if dst is not None:
@@ -1794,21 +2005,10 @@ class TiledRasterPredictor:
                             if unc_var_sum is not None:
                                 carry_arrays["unc_var_sum"] = unc_var_sum[:keep_h, :]
                             _atomic_write_npz(carry_path, **carry_arrays)
-                        _atomic_write_json(
-                            checkpoint_path,
-                            {
-                                "input_raster": os.path.abspath(input_raster),
-                                "output_raster": os.path.abspath(output_raster),
-                                "height": height,
-                                "width": width,
-                                "tile_size": self.tile_size,
-                                "overlap": self.overlap,
-                                "num_classes": self.num_classes,
-                                "num_strips": num_strips,
-                                "buf_row0": buf_row0,
-                                "completed_strips": sorted(set(completed_strips)),
-                            },
-                        )
+                        ckpt_payload = dict(expected_job)
+                        ckpt_payload["buf_row0"] = buf_row0
+                        ckpt_payload["next_strip"] = strip_idx + 1
+                        _atomic_write_json(checkpoint_path, ckpt_payload)
 
                 if carry_path and os.path.isfile(carry_path):
                     try:
@@ -1856,6 +2056,7 @@ def stream_predict_geotiff(
     device: Optional[Union[str, "torch.device"]] = None,
     compress: str = "lzw",
     block_size: int = 256,
+    bigtiff: Union[str, bool] = "auto",
     verbose: bool = True,
 ) -> str:
     """Convenience wrapper around :class:`TiledRasterPredictor` for streaming inference.
@@ -1893,6 +2094,8 @@ def stream_predict_geotiff(
         device: PyTorch device string or ``torch.device``.
         compress: Output GeoTIFF compression. Defaults to ``"lzw"``.
         block_size: Internal GeoTIFF tile block size. Defaults to 256.
+        bigtiff: BigTIFF creation policy (``"auto"``, ``"yes"``, ``"no"``,
+            ``"if_needed"``, ``"if_safer"``, or boolean). Defaults to ``"auto"``.
         verbose: Print progress information. Defaults to True.
 
     Returns:
@@ -1915,6 +2118,7 @@ def stream_predict_geotiff(
         device=device,
         compress=compress,
         block_size=block_size,
+        bigtiff=bigtiff,
         verbose=verbose,
     )
     return predictor.predict(
@@ -2011,9 +2215,8 @@ def rank_uncertain_tiles(
                 arr = src.read(1, window=win).astype(np.float64, copy=False)
 
                 valid = np.isfinite(arr)
-                if eff_nodata is not None:
-                    if not (isinstance(eff_nodata, float) and np.isnan(eff_nodata)):
-                        valid &= arr != eff_nodata
+                if eff_nodata is not None and not _is_nan_scalar(eff_nodata):
+                    valid &= arr != eff_nodata
 
                 total_px = arr.size
                 valid_count = int(np.sum(valid))
@@ -2037,9 +2240,17 @@ def rank_uncertain_tiles(
                 else:
                     score = float(np.sum(vals))
 
-                bounds = tuple(
-                    float(v) for v in rasterio.windows.bounds(win, transform)
-                )
+                # Transform all four window corners so rotated/sheared affines
+                # produce accurate bounds and footprint polygons.
+                corners = [
+                    transform * (col, row),
+                    transform * (col + win_w, row),
+                    transform * (col + win_w, row + win_h),
+                    transform * (col, row + win_h),
+                ]
+                xs = [float(pt[0]) for pt in corners]
+                ys = [float(pt[1]) for pt in corners]
+                bounds = (min(xs), min(ys), max(xs), max(ys))
                 records.append(
                     {
                         "window": win,
@@ -2059,11 +2270,19 @@ def rank_uncertain_tiles(
 
     if output_path is not None or as_geodataframe:
         import geopandas as gpd
-        from shapely.geometry import box
+        from shapely.geometry import Polygon
 
         gdf_rows = []
         for rec in records:
             w = rec["window"]
+            c0, r0 = w.col_off, w.row_off
+            c1, r1 = c0 + w.width, r0 + w.height
+            poly_corners = [
+                transform * (c0, r0),
+                transform * (c1, r0),
+                transform * (c1, r1),
+                transform * (c0, r1),
+            ]
             gdf_rows.append(
                 {
                     "rank": rec["rank"],
@@ -2073,7 +2292,7 @@ def rank_uncertain_tiles(
                     "row_off": int(w.row_off),
                     "width": int(w.width),
                     "height": int(w.height),
-                    "geometry": box(*rec["bounds"]),
+                    "geometry": Polygon(poly_corners),
                 }
             )
         crs_val = records[0]["crs"] if records else None

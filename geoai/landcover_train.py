@@ -1398,14 +1398,18 @@ def _train_with_custom_iou(
 
     resolved_norm_stats = None
     if normalization_stats is not None:
-        from .utils.normalization import (
-            NORMALIZATION_STATS_FILENAME,
-            resolve_normalization_stats,
-            save_normalization_stats,
-        )
+        from .utils.normalization import resolve_normalization_stats
 
         resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
+    def _publish_normalization_sidecar() -> None:
+        """Persist normalization.json only when a checkpoint is actually written."""
         if resolved_norm_stats is not None and save_normalization:
+            from .utils.normalization import (
+                NORMALIZATION_STATS_FILENAME,
+                save_normalization_stats,
+            )
+
             save_normalization_stats(
                 resolved_norm_stats,
                 os.path.join(output_dir, NORMALIZATION_STATS_FILENAME),
@@ -1904,6 +1908,7 @@ def _train_with_custom_iou(
             best_iou = val_iou
             logger.info("New best model! %s", iou_display)
             torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
+            _publish_normalization_sidecar()
 
         # Save checkpoint every 10 epochs if not save_best_only
         if not save_best_only and ((epoch + 1) % 10 == 0 or epoch == num_epochs - 1):
@@ -1925,6 +1930,7 @@ def _train_with_custom_iou(
                 },
                 os.path.join(output_dir, f"checkpoint_epoch_{epoch+1}.pth"),
             )
+            _publish_normalization_sidecar()
 
     # Mode-agnostic display labels
     mode_labels = {

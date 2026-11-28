@@ -524,6 +524,18 @@ def train_timm_segmentation(
         ignore_index (int, optional): Mask value to ignore in the default loss
             and the IoU metrics (e.g. 255 for nodata). None disables it.
             Defaults to -100.
+        normalization_stats (dict or str, optional): Normalization statistics
+            dict or path to ``normalization.json`` describing the preprocessing
+            applied by ``train_dataset`` (and ``val_dataset``). For
+            :class:`SegmentationDataset` instances, this is validated against
+            the dataset's ``normalization_stats`` (or derived from it when
+            omitted) so the published sidecar always matches training inputs.
+            For custom ``Dataset`` subclasses that do not expose a
+            ``normalization_stats`` attribute, passing ``normalization_stats``
+            attests that the dataset applies the same preprocessing.
+        save_normalization (bool): If True and resolved normalization stats are
+            available, write ``normalization.json`` alongside saved checkpoints.
+            Defaults to True.
         **kwargs: Additional arguments for PyTorch Lightning Trainer.
 
     Returns:
@@ -534,32 +546,59 @@ def train_timm_segmentation(
             "PyTorch Lightning is required. Install it with: pip install lightning"
         )
 
-    # Create output directory
-    os.makedirs(output_dir, exist_ok=True)
-    model_dir = os.path.join(output_dir, "models")
-    os.makedirs(model_dir, exist_ok=True)
-
-    # Persist normalization sidecar if stats are provided
-    if normalization_stats is not None and save_normalization:
-        from .utils.normalization import (
-            NORMALIZATION_STATS_FILENAME,
-            resolve_normalization_stats,
-            save_normalization_stats,
-        )
+    # Resolve and validate normalization stats against dataset preprocessing
+    # before creating models or writing any files.
+    resolved_norm = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
 
         resolved_norm = resolve_normalization_stats(normalization_stats)
+
+    if isinstance(train_dataset, SegmentationDataset):
+        ds_norm = train_dataset.normalization_stats
         if resolved_norm is not None:
-            save_normalization_stats(
-                resolved_norm,
-                os.path.join(model_dir, NORMALIZATION_STATS_FILENAME),
+            if ds_norm is None:
+                raise ValueError(
+                    "normalization_stats was passed to train_timm_segmentation, "
+                    "but train_dataset (SegmentationDataset) was constructed "
+                    "without normalization_stats. Pass normalization_stats when "
+                    "creating train_dataset so training inputs match the saved "
+                    "metadata."
+                )
+            if ds_norm != resolved_norm:
+                raise ValueError(
+                    "normalization_stats passed to train_timm_segmentation does "
+                    "not match train_dataset.normalization_stats."
+                )
+        elif ds_norm is not None:
+            resolved_norm = ds_norm
+
+        if val_dataset is not None and isinstance(val_dataset, SegmentationDataset):
+            if val_dataset.normalization_stats != ds_norm:
+                raise ValueError(
+                    "train_dataset and val_dataset have mismatched "
+                    "normalization_stats."
+                )
+    else:
+        ds_norm = getattr(train_dataset, "normalization_stats", None)
+        if (
+            resolved_norm is not None
+            and ds_norm is not None
+            and ds_norm != resolved_norm
+        ):
+            raise ValueError(
+                "normalization_stats passed to train_timm_segmentation does "
+                "not match train_dataset.normalization_stats."
             )
+        if resolved_norm is None and isinstance(ds_norm, dict):
+            resolved_norm = ds_norm
 
     # Convert class weights to tensor if provided
     weight_tensor = None
     if class_weights is not None:
         weight_tensor = torch.tensor(class_weights, dtype=torch.float32)
 
-    # Create model
+    # Create model before creating or modifying output directory artifacts
     model = TimmSegmentationModel(
         encoder_name=encoder_name,
         architecture=architecture,
@@ -575,6 +614,11 @@ def train_timm_segmentation(
         timm_model_name=timm_model_name,
         ignore_index=ignore_index,
     )
+
+    # Create output directory
+    os.makedirs(output_dir, exist_ok=True)
+    model_dir = os.path.join(output_dir, "models")
+    os.makedirs(model_dir, exist_ok=True)
 
     # Create data loaders
     train_loader = DataLoader(
@@ -595,11 +639,26 @@ def train_timm_segmentation(
             pin_memory=True,
         )
 
-    # Set up callbacks
+    # Set up callbacks: publish normalization.json only when a checkpoint is
+    # actually written so failed setup never clobbers an existing sidecar.
     callbacks = []
 
-    # Model checkpoint
-    checkpoint_callback = ModelCheckpoint(
+    class _NormModelCheckpoint(ModelCheckpoint):
+        def _save_checkpoint(self, trainer, filepath):
+            super()._save_checkpoint(trainer, filepath)
+            if resolved_norm is not None and save_normalization:
+                from .utils.normalization import (
+                    NORMALIZATION_STATS_FILENAME,
+                    save_normalization_stats,
+                )
+
+                ckpt_dir = os.path.dirname(os.path.abspath(filepath))
+                save_normalization_stats(
+                    resolved_norm,
+                    os.path.join(ckpt_dir, NORMALIZATION_STATS_FILENAME),
+                )
+
+    checkpoint_callback = _NormModelCheckpoint(
         dirpath=model_dir,
         filename=f"{encoder_name}_{architecture}_{{epoch:02d}}_{{val_loss:.4f}}",
         monitor=monitor_metric,
@@ -703,6 +762,7 @@ def predict_segmentation(
     device: Optional[str] = None,
     return_probabilities: bool = False,
     normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
+    num_channels: Optional[int] = None,
 ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """
     Make predictions on images using a trained segmentation model.
@@ -714,6 +774,12 @@ def predict_segmentation(
         num_workers: Number of data loading workers.
         device: Device to use ('cuda', 'cpu', etc.). Auto-detected if None.
         return_probabilities: If True, return both predictions and probabilities.
+        normalization_stats: Optional normalization stats dict or path to
+            ``normalization.json``.
+        num_channels: Optional number of input channels to select (matching
+            training). When ``None``, reuses ``model.hparams.in_channels`` if
+            ``model`` is a :class:`TimmSegmentationModel`; otherwise reads all
+            bands.
 
     Returns:
         predictions: Array of predicted segmentation masks.
@@ -722,10 +788,25 @@ def predict_segmentation(
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
+    effective_num_channels = num_channels
+    if effective_num_channels is None and isinstance(model, TimmSegmentationModel):
+        hparams = getattr(model, "hparams", None)
+        if hparams is not None and "in_channels" in hparams:
+            effective_num_channels = int(hparams["in_channels"])
+
     # Create dummy masks for dataset
     dummy_masks = image_paths  # Use image paths as placeholders
     dataset = SegmentationDataset(
-        image_paths, dummy_masks, normalization_stats=normalization_stats
+        image_paths,
+        dummy_masks,
+        num_channels=effective_num_channels,
+        normalization_stats=resolved_norm_stats,
     )
 
     loader = DataLoader(
@@ -929,13 +1010,21 @@ def train_timm_segmentation_model(
         logger.info(f"Training samples: {len(train_images)}")
         logger.info(f"Validation samples: {len(val_images)}")
 
+    # Resolve normalization stats once so train, val, and the sidecar share
+    # the exact same snapshot even if a path is updated on disk.
+    resolved_norm_stats = None
+    if normalization_stats is not None:
+        from .utils.normalization import resolve_normalization_stats
+
+        resolved_norm_stats = resolve_normalization_stats(normalization_stats)
+
     # Create datasets
     train_dataset = SegmentationDataset(
         image_paths=train_images,
         mask_paths=train_labels,
         num_channels=num_channels,
         transform=train_transforms,
-        normalization_stats=normalization_stats,
+        normalization_stats=resolved_norm_stats,
     )
 
     val_dataset = SegmentationDataset(
@@ -943,7 +1032,7 @@ def train_timm_segmentation_model(
         mask_paths=val_labels,
         num_channels=num_channels,
         transform=val_transforms,
-        normalization_stats=normalization_stats,
+        normalization_stats=resolved_norm_stats,
     )
 
     if device is None:
@@ -982,7 +1071,7 @@ def train_timm_segmentation_model(
         use_timm_model=use_timm_model,
         timm_model_name=timm_model_name,
         ignore_index=ignore_index,
-        normalization_stats=normalization_stats,
+        normalization_stats=resolved_norm_stats,
         save_normalization=save_normalization,
         **kwargs,
     )

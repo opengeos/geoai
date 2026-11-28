@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -73,6 +74,14 @@ def _band_nodata_value(
     return getattr(src, "nodata", None)
 
 
+def _is_nan_scalar(val: Any) -> bool:
+    """Return True if ``val`` is a NaN scalar (including NumPy float scalars)."""
+    try:
+        return bool(np.isnan(val))
+    except (TypeError, ValueError):
+        return False
+
+
 def _valid_band_values(band_arr: np.ndarray, nodata_val: Optional[float]) -> np.ndarray:
     """Flatten a 2D band array and filter out non-finite and nodata values."""
     flat = band_arr.reshape(-1)
@@ -81,9 +90,8 @@ def _valid_band_values(band_arr: np.ndarray, nodata_val: Optional[float]) -> np.
     else:
         mask = np.ones(flat.shape, dtype=bool)
 
-    if nodata_val is not None:
-        if not (isinstance(nodata_val, float) and np.isnan(nodata_val)):
-            mask &= flat != nodata_val
+    if nodata_val is not None and not _is_nan_scalar(nodata_val):
+        mask &= flat != nodata_val
 
     return flat[mask].astype(np.float64, copy=False)
 
@@ -204,7 +212,7 @@ def compute_raster_normalization_stats(
 
     strip_height = 512
 
-    for rpath in paths:
+    for raster_idx, rpath in enumerate(paths):
         with rasterio.open(rpath) as src:
             if max(resolved_bands) > src.count:
                 raise ValueError(
@@ -215,11 +223,15 @@ def compute_raster_normalization_stats(
             band_nodatas = [
                 _band_nodata_value(src, b_idx, nodata) for b_idx in resolved_bands
             ]
-            total_pixels = src.height * src.width
-            sample_step = max(
-                1, int(np.ceil(total_pixels / float(max_samples_per_raster)))
+            # Per-band bounded reservoir buffers prevent holding strip views in RAM
+            # and eliminate periodic column-locking bias on wide rasters.
+            reservoirs: List[Optional[np.ndarray]] = [None] * num_bands
+            seen_in_raster = [0] * num_bands
+            band_rngs = (
+                [np.random.default_rng((0, raster_idx, i)) for i in range(num_bands)]
+                if need_percentiles
+                else []
             )
-            raster_samples: List[List[np.ndarray]] = [[] for _ in range(num_bands)]
 
             for row_off in range(0, src.height, strip_height):
                 win_h = min(strip_height, src.height - row_off)
@@ -242,31 +254,45 @@ def compute_raster_normalization_stats(
                         maxs[i] = v_max
 
                     if need_percentiles:
-                        if sample_step > 1:
-                            sampled = vals[::sample_step]
+                        k = max_samples_per_raster
+                        if reservoirs[i] is None:
+                            reservoirs[i] = np.empty(k, dtype=np.float64)
+                        res_buf = reservoirs[i]
+                        assert res_buf is not None
+                        seen = seen_in_raster[i]
+                        n_vals = int(vals.size)
+
+                        if seen < k:
+                            take = min(n_vals, k - seen)
+                            res_buf[seen : seen + take] = vals[:take]
+                            seen += take
+                            rem = vals[take:]
                         else:
-                            sampled = vals
-                        if sampled.size > 0:
-                            raster_samples[i].append(sampled)
+                            rem = vals
+
+                        if rem.size > 0:
+                            # Exact vectorized Algorithm R reservoir sampling
+                            chunk_size = 262144
+                            rng = band_rngs[i]
+                            for c_off in range(0, int(rem.size), chunk_size):
+                                chunk = rem[c_off : c_off + chunk_size]
+                                c_len = int(chunk.size)
+                                high = np.arange(
+                                    seen + 1, seen + c_len + 1, dtype=np.int64
+                                )
+                                slots = rng.integers(0, high)
+                                accept = slots < k
+                                if np.any(accept):
+                                    res_buf[slots[accept]] = chunk[accept]
+                                seen += c_len
+
+                        seen_in_raster[i] = seen
 
             if need_percentiles:
                 for i in range(num_bands):
-                    if not raster_samples[i]:
-                        continue
-                    combined = (
-                        raster_samples[i][0]
-                        if len(raster_samples[i]) == 1
-                        else np.concatenate(raster_samples[i])
-                    )
-                    if combined.size > max_samples_per_raster:
-                        idx = np.linspace(
-                            0,
-                            combined.size - 1,
-                            num=max_samples_per_raster,
-                            dtype=np.int64,
-                        )
-                        combined = combined[idx]
-                    percentile_samples[i].append(combined)
+                    n_kept = min(seen_in_raster[i], max_samples_per_raster)
+                    if n_kept > 0 and reservoirs[i] is not None:
+                        percentile_samples[i].append(reservoirs[i][:n_kept].copy())
 
     for i in range(num_bands):
         if counts[i] == 0:
@@ -283,7 +309,7 @@ def compute_raster_normalization_stats(
         "min": mins,
         "max": maxs,
     }
-    if nodata is not None and not (isinstance(nodata, float) and np.isnan(nodata)):
+    if nodata is not None and not _is_nan_scalar(nodata):
         stats["nodata"] = float(nodata)
 
     if method_norm in ("welford", "both"):
@@ -327,18 +353,26 @@ def save_normalization_stats(
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{out_path}.tmp.{os.getpid()}"
+    tmp_path: Optional[str] = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or ".",
+            prefix=f".{os.path.basename(out_path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
             json.dump(stats, fh, indent=2)
         os.replace(tmp_path, out_path)
-    except Exception:
-        if os.path.exists(tmp_path):
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        raise
     return out_path
 
 
@@ -440,49 +474,71 @@ def apply_normalization(
 
     method = str(resolved.get("method", resolved.get("mode", ""))).lower()
 
+    has_minmax_keys = ("mins" in resolved and "maxs" in resolved) or (
+        "min" in resolved and "max" in resolved
+    )
     use_percentile = method == "percentile" or (
         method == "" and "p_low" in resolved and "p_high" in resolved
     )
     use_minmax = method == "minmax" or (
         method == ""
-        and "mins" in resolved
-        and "maxs" in resolved
+        and has_minmax_keys
         and "mean" not in resolved
         and "means" not in resolved
     )
 
     if use_percentile:
-        low_vec = np.asarray(resolved["p_low"], dtype=np.float32)
-        high_vec = np.asarray(resolved["p_high"], dtype=np.float32)
+        low_vec = np.asarray(resolved["p_low"], dtype=np.float64)
+        high_vec = np.asarray(resolved["p_high"], dtype=np.float64)
         mode_kind = "range"
     elif use_minmax:
-        low_vec = np.asarray(
-            resolved.get("mins", resolved.get("min")), dtype=np.float32
-        )
-        high_vec = np.asarray(
-            resolved.get("maxs", resolved.get("max")), dtype=np.float32
-        )
+        low_raw = resolved["mins"] if "mins" in resolved else resolved.get("min")
+        high_raw = resolved["maxs"] if "maxs" in resolved else resolved.get("max")
+        if low_raw is None or high_raw is None:
+            raise ValueError(
+                "Min-max normalization stats must provide 'min'/'max' or 'mins'/'maxs'."
+            )
+        low_vec = np.asarray(low_raw, dtype=np.float64)
+        high_vec = np.asarray(high_raw, dtype=np.float64)
         mode_kind = "range"
     else:
         mean_raw = resolved.get("mean", resolved.get("means"))
         std_raw = resolved.get("std", resolved.get("stds"))
         if mean_raw is None or std_raw is None:
             if "p_low" in resolved and "p_high" in resolved:
-                low_vec = np.asarray(resolved["p_low"], dtype=np.float32)
-                high_vec = np.asarray(resolved["p_high"], dtype=np.float32)
+                low_vec = np.asarray(resolved["p_low"], dtype=np.float64)
+                high_vec = np.asarray(resolved["p_high"], dtype=np.float64)
                 mode_kind = "range"
             else:
                 raise ValueError(
-                    "Normalization stats must provide mean/std or p_low/p_high."
+                    "Normalization stats must provide mean/std, p_low/p_high, "
+                    "or min/max."
                 )
         else:
-            low_vec = np.asarray(mean_raw, dtype=np.float32)
-            high_vec = np.asarray(std_raw, dtype=np.float32)
+            low_vec = np.asarray(mean_raw, dtype=np.float64)
+            high_vec = np.asarray(std_raw, dtype=np.float64)
             mode_kind = "zscore"
 
     num_channels = int(low_vec.shape[0])
-    arr = np.asarray(array, dtype=np.float32)
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    raw_arr = np.asarray(array)
+
+    # Track non-finite and configured nodata pixels before normalization so they
+    # receive a consistent 0.0 fill afterwards instead of a band-dependent value.
+    if np.issubdtype(raw_arr.dtype, np.floating):
+        invalid_mask = ~np.isfinite(raw_arr)
+    else:
+        invalid_mask = np.zeros(raw_arr.shape, dtype=bool)
+
+    stats_nodata = resolved.get("nodata")
+    if stats_nodata is not None and not _is_nan_scalar(stats_nodata):
+        invalid_mask |= raw_arr == stats_nodata
+
+    has_invalid = bool(np.any(invalid_mask))
+    # Work in float64 to preserve precision for high-dynamic-range integer bands
+    # (for example uint32 values around 1e9) before downcasting to float32.
+    arr = raw_arr.astype(np.float64, copy=has_invalid)
+    if has_invalid:
+        arr[invalid_mask] = 0.0
 
     if arr.ndim == 2:
         if num_channels != 1:
@@ -537,5 +593,8 @@ def apply_normalization(
             out = np.clip(out, float(clip[0]), float(clip[1]))
         elif clip is True:
             out = np.clip(out, 0.0, 1.0)
+
+    if has_invalid:
+        out = np.where(invalid_mask, 0.0, out)
 
     return out.astype(np.float32, copy=False)

@@ -140,18 +140,117 @@ class TestStreamingTiledInference:
         from geoai.inference import stream_predict_geotiff
 
         rng = np.random.default_rng(7)
-        img = rng.integers(10, 240, size=(3, 48, 48), dtype=np.uint8)
+        img = rng.integers(10, 240, size=(3, 32, 32), dtype=np.uint8)
         in_tif = _write_geotiff(tmp_path / "in.tif", img)
         out_4x = str(tmp_path / "out_4x.tif")
         out_8x = str(tmp_path / "out_8x.tif")
+        out_amp = str(tmp_path / "out_amp.tif")
 
-        model = _LinearConvModel(in_channels=3, out_channels=3)
+        class _OrientedClassifier(nn.Module):
+            """Orientation-sensitive 3-class model with call counting."""
+
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv2d(3, 3, kernel_size=3, padding=1)
+                self.calls = 0
+                with torch.no_grad():
+                    w = torch.zeros_like(self.conv.weight)
+                    w[0, :, 0, 0] = 1.5
+                    w[0, :, 2, 1] = -0.8
+                    w[1, :, 0, 2] = 1.2
+                    w[1, :, 2, 0] = -1.1
+                    w[2, :, 1, 0] = 0.9
+                    w[2, :, 2, 2] = -0.7
+                    self.conv.weight.copy_(w)
+                    self.conv.bias.copy_(torch.tensor([0.1, -0.2, 0.3]))
+
+            def forward(self, x):
+                self.calls += 1
+                return self.conv(x)
+
+        # Build independent reference for 4x rotations and 8x D4 dihedral views
+        def _ref_tta(model_ref: nn.Module, raw_u8: np.ndarray, n_views: int):
+            x = torch.from_numpy((raw_u8.astype(np.float32) / 255.0)[np.newaxis, ...])
+            views = [
+                x,
+                torch.rot90(x, k=1, dims=[-2, -1]),
+                torch.rot90(x, k=2, dims=[-2, -1]),
+                torch.rot90(x, k=3, dims=[-2, -1]),
+            ]
+            if n_views == 8:
+                xf = torch.flip(x, dims=[-1])
+                views.extend(
+                    [
+                        xf,
+                        torch.rot90(xf, k=1, dims=[-2, -1]),
+                        torch.rot90(xf, k=2, dims=[-2, -1]),
+                        torch.rot90(xf, k=3, dims=[-2, -1]),
+                    ]
+                )
+            probs_restored = []
+            with torch.no_grad():
+                for idx_v, v in enumerate(views):
+                    p = torch.softmax(model_ref(v), dim=1)
+                    if idx_v < 4:
+                        inv = torch.rot90(p, k=(4 - idx_v) % 4, dims=[-2, -1])
+                    else:
+                        rot_k = idx_v - 4
+                        inv = torch.flip(
+                            torch.rot90(p, k=(4 - rot_k) % 4, dims=[-2, -1]),
+                            dims=[-1],
+                        )
+                    probs_restored.append(inv)
+            return torch.stack(probs_restored, dim=0).mean(dim=0)[0].numpy()
+
+        model_4x = _OrientedClassifier()
         stream_predict_geotiff(
-            model=model,
+            model=model_4x,
             input_raster=in_tif,
             output_raster=out_4x,
             tile_size=32,
-            overlap=8,
+            overlap=0,
+            num_classes=3,
+            task="multiclass",
+            tta=4,
+            use_amp=False,
+            device="cpu",
+            verbose=False,
+        )
+        assert model_4x.calls == 4
+        ref_4x = _ref_tta(_OrientedClassifier(), img, 4)
+
+        model_8x = _OrientedClassifier()
+        stream_predict_geotiff(
+            model=model_8x,
+            input_raster=in_tif,
+            output_raster=out_8x,
+            tile_size=32,
+            overlap=0,
+            num_classes=3,
+            task="multiclass",
+            tta=True,
+            use_amp=False,
+            device="cpu",
+            verbose=False,
+        )
+        assert model_8x.calls == 8
+        ref_8x = _ref_tta(_OrientedClassifier(), img, 8)
+
+        # Verify 4x and 8x outputs match independent restored-and-averaged references
+        with rasterio.open(out_4x) as src4, rasterio.open(out_8x) as src8:
+            p4 = src4.read()
+            p8 = src8.read()
+            np.testing.assert_allclose(p4, ref_4x, atol=1e-5)
+            np.testing.assert_allclose(p8, ref_8x, atol=1e-5)
+            assert not np.allclose(p4, p8, atol=1e-4)
+
+        # Verify CPU AMP autocast path runs cleanly and preserves valid probabilities
+        stream_predict_geotiff(
+            model=_OrientedClassifier(),
+            input_raster=in_tif,
+            output_raster=out_amp,
+            tile_size=32,
+            overlap=0,
             num_classes=3,
             task="multiclass",
             tta=4,
@@ -159,26 +258,11 @@ class TestStreamingTiledInference:
             device="cpu",
             verbose=False,
         )
-        stream_predict_geotiff(
-            model=model,
-            input_raster=in_tif,
-            output_raster=out_8x,
-            tile_size=32,
-            overlap=8,
-            num_classes=3,
-            task="multiclass",
-            tta=True,
-            use_amp=True,
-            device="cpu",
-            verbose=False,
-        )
-
-        for path in (out_4x, out_8x):
-            with rasterio.open(path) as src:
-                probs = src.read()
-                assert probs.shape == (3, 48, 48)
-                assert np.all(probs >= 0.0) and np.all(probs <= 1.0)
-                np.testing.assert_allclose(probs.sum(axis=0), 1.0, atol=1e-4)
+        with rasterio.open(out_amp) as src_amp:
+            probs_amp = src_amp.read()
+            assert probs_amp.shape == (3, 32, 32)
+            assert np.all(probs_amp >= 0.0) and np.all(probs_amp <= 1.0)
+            np.testing.assert_allclose(probs_amp.sum(axis=0), 1.0, atol=1e-3)
 
     def test_nodata_masking_and_propagation(self, tmp_path: Path):
         from geoai.inference import stream_predict_geotiff
@@ -290,7 +374,8 @@ class TestStreamingTiledInference:
         assert os.path.isfile(ckpt_json)
         with open(ckpt_json, "r", encoding="utf-8") as fh:
             ckpt = json.load(fh)
-        assert ckpt["completed_strips"] == [0]
+        assert ckpt["next_strip"] == 1
+        assert "completed_strips" not in ckpt
 
         # Resume and verify strip 0 is not recomputed and final pixels match bit-for-bit
         batches_before_resume = flaky.batches_seen
@@ -506,7 +591,16 @@ class TestPyTorchToOnnxAndModel:
             task="segmentation",
             verify_parity=True,
         )
-        assert report["parity_ok"] is True
+        try:
+            import onnxruntime  # noqa: F401
+
+            has_ort = True
+        except ImportError:
+            has_ort = False
+        if has_ort:
+            assert report["parity_ok"] is True
+        else:
+            assert report["parity_ok"] is None
         with open(report["metadata_path"], "r", encoding="utf-8") as fh:
             meta = json.load(fh)
         assert meta["architecture"] == "unet"
@@ -919,7 +1013,7 @@ class TestUnifiedNormalization:
         cls_img, _ = cls_ds[0]
         np.testing.assert_allclose(cls_img.numpy(), 0.0, atol=1e-5)
 
-        # 4. train_segmentation_landcover saves normalization.json sidecar
+        # 4. train_segmentation_landcover saves normalization.json sidecar with checkpoint
         lc_out = tmp_path / "lc_out"
         with (
             patch(
@@ -940,8 +1034,10 @@ class TestUnifiedNormalization:
                 num_channels=3,
                 num_classes=2,
                 batch_size=2,
-                num_epochs=0,
+                num_epochs=1,
                 num_workers=0,
+                save_best_only=False,
+                plot_curves=False,
                 verbose=False,
                 normalization_stats=stats,
                 save_normalization=True,
@@ -950,3 +1046,597 @@ class TestUnifiedNormalization:
         saved_norm = lc_out / "normalization.json"
         assert saved_norm.is_file()
         assert json.loads(saved_norm.read_text(encoding="utf-8")) == stats
+
+
+# ===========================================================================
+# 5. Review Regression Tests (Data Integrity, Precision, and Edge Cases)
+# ===========================================================================
+
+
+class TestReviewRegressions:
+    """Regression tests covering review findings across Batch 6 modules."""
+
+    def test_normalization_nan_nodata_precision_minmax_and_unbiased_percentiles(
+        self, tmp_path: Path
+    ):
+        from geoai.utils.normalization import (
+            apply_normalization,
+            compute_raster_normalization_stats,
+        )
+
+        # 1. NaN, Inf, and stats["nodata"] masked before scaling, filled with 0.0 after
+        arr = np.array([[[10.0, np.nan, np.inf, -9999.0]]], dtype=np.float32)
+        stats_nd = {
+            "method": "welford",
+            "mean": [10.0],
+            "std": [2.0],
+            "nodata": -9999.0,
+        }
+        normed = apply_normalization(arr, stats_nd, channel_first=True)
+        np.testing.assert_allclose(normed, [[[0.0, 0.0, 0.0, 0.0]]], atol=1e-6)
+
+        arr2 = np.array([[[14.0, np.nan, -np.inf, -9999.0]]], dtype=np.float32)
+        normed2 = apply_normalization(arr2, stats_nd, channel_first=True)
+        np.testing.assert_allclose(normed2, [[[2.0, 0.0, 0.0, 0.0]]], atol=1e-6)
+
+        # 2. Implicit min/max key forms ({"min": ..., "max": ...})
+        mm_out = apply_normalization(
+            np.array([[20.0]], dtype=np.float32), {"min": [10.0], "max": [30.0]}
+        )
+        np.testing.assert_allclose(mm_out, [[0.5]], atol=1e-6)
+
+        # 3. High-dynamic-range uint32 precision preserved until after scaling
+        u32 = np.array([[1_000_000_000, 1_000_000_001]], dtype=np.uint32)
+        u32_out = apply_normalization(
+            u32, {"method": "welford", "mean": [1_000_000_000.5], "std": [0.5]}
+        )
+        np.testing.assert_allclose(u32_out, [[-1.0, 1.0]], atol=1e-5)
+
+        # 4. np.float32 NaN nodata does not crash or poison stats
+        nan_img = np.full((1, 8, 8), 5.0, dtype=np.float32)
+        nan_img[0, 0, 0] = np.nan
+        nan_tif = _write_geotiff(
+            tmp_path / "nan_nd.tif", nan_img, nodata=np.float32(np.nan)
+        )
+        s_nan = compute_raster_normalization_stats(
+            nan_tif, method="welford", nodata=np.float32(np.nan)
+        )
+        assert s_nan["count"] == [63]
+        assert "nodata" not in s_nan
+
+        # 5. Unbiased percentile sampling on 1000x1000 raster where column 0 is 0
+        #    and all other columns are 100 (stride=1000 would lock onto column 0)
+        wide = np.full((1, 1000, 1000), 100.0, dtype=np.float32)
+        wide[0, :, 0] = 0.0
+        wide_tif = _write_geotiff(tmp_path / "wide.tif", wide)
+        s_pct = compute_raster_normalization_stats(
+            wide_tif,
+            method="percentile",
+            percentiles=(2.0, 98.0),
+            max_samples_per_raster=1000,
+        )
+        assert s_pct["p_low"][0] == pytest.approx(100.0)
+        assert s_pct["p_high"][0] == pytest.approx(100.0)
+
+    def test_streaming_binary_entropy_at_prob_one_and_zero(self, tmp_path: Path):
+        from geoai.inference import rank_uncertain_tiles, stream_predict_geotiff
+
+        img = np.ones((1, 16, 16), dtype=np.float32)
+        in_tif = _write_geotiff(tmp_path / "b.tif", img)
+        out_tif = str(tmp_path / "b_out.tif")
+        unc_tif = str(tmp_path / "b_unc.tif")
+
+        class ConstantProbOne(nn.Module):
+            def forward(self, x):
+                out = torch.ones(
+                    (x.shape[0], 1, x.shape[2], x.shape[3]), device=x.device
+                )
+                out[:, :, :, 8:] = 0.0
+                return out
+
+        stream_predict_geotiff(
+            model=ConstantProbOne(),
+            input_raster=in_tif,
+            output_raster=out_tif,
+            uncertainty_path=unc_tif,
+            tile_size=16,
+            overlap=0,
+            num_classes=1,
+            task="binary",
+            from_logits=False,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(unc_tif) as src:
+            ent = src.read(1)
+            assert np.all(np.isfinite(ent))
+            np.testing.assert_allclose(ent, 0.0, atol=1e-6)
+        ranked = rank_uncertain_tiles(unc_tif, tile_size=16, top_k=1)
+        assert len(ranked) == 1
+        assert ranked[0]["score"] == pytest.approx(0.0)
+
+    def test_streaming_checkpoint_validation_invalidation_alias_and_uint32_nodata(
+        self, tmp_path: Path
+    ):
+        from geoai.inference import (
+            TiledRasterPredictor,
+            _resolve_bigtiff_option,
+            rank_uncertain_tiles,
+            stream_predict_geotiff,
+        )
+
+        # BigTIFF auto selection
+        assert _resolve_bigtiff_option("auto", 256, 256, 3, "float32", 256) == "NO"
+        assert _resolve_bigtiff_option("auto", 40000, 40000, 1, "float32", 256) == "YES"
+        assert _resolve_bigtiff_option("yes", 16, 16, 1, "uint8", 16) == "YES"
+
+        # Aliased output and uncertainty paths rejected
+        a_tif = _write_geotiff(
+            tmp_path / "a.tif", np.full((3, 32, 32), 10.0, dtype=np.float32)
+        )
+        b_tif = _write_geotiff(
+            tmp_path / "b.tif", np.full((3, 32, 32), 200.0, dtype=np.float32)
+        )
+        shared_out = str(tmp_path / "shared.tif")
+        with pytest.raises(ValueError, match="distinct"):
+            stream_predict_geotiff(
+                model=_LinearConvModel(3, 2),
+                input_raster=a_tif,
+                output_raster=shared_out,
+                uncertainty_path=shared_out,
+                tile_size=32,
+                overlap=0,
+                num_classes=2,
+                device="cpu",
+                verbose=False,
+            )
+
+        # Completed checkpoint for raster A must NOT be reused for raster B
+        ckpt_json = str(tmp_path / "job.json")
+        out_tif = str(tmp_path / "pred.tif")
+        model = _LinearConvModel(3, 2)
+        stream_predict_geotiff(
+            model=model,
+            input_raster=a_tif,
+            output_raster=out_tif,
+            checkpoint_path=ckpt_json,
+            resume=True,
+            tile_size=32,
+            overlap=0,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(out_tif) as sa:
+            pred_a = sa.read()
+
+        stream_predict_geotiff(
+            model=model,
+            input_raster=b_tif,
+            output_raster=out_tif,
+            checkpoint_path=ckpt_json,
+            resume=True,
+            tile_size=32,
+            overlap=0,
+            num_classes=2,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(out_tif) as sb:
+            pred_b = sb.read()
+        assert not np.allclose(pred_a, pred_b)
+
+        # uint32 output_nodata = 16_777_217 must be written exact (not rounded via float32)
+        nd_in = np.full((1, 32, 32), 5.0, dtype=np.float32)
+        nd_in[:, :8, :8] = -9999.0
+        nd_tif = _write_geotiff(tmp_path / "u32_in.tif", nd_in, nodata=-9999.0)
+        u32_out = str(tmp_path / "u32_out.tif")
+
+        class OnesModel(nn.Module):
+            def forward(self, x):
+                return torch.ones(
+                    (x.shape[0], 1, x.shape[2], x.shape[3]), device=x.device
+                )
+
+        sentinel = 16_777_217
+        stream_predict_geotiff(
+            model=OnesModel(),
+            input_raster=nd_tif,
+            output_raster=u32_out,
+            tile_size=32,
+            overlap=0,
+            num_classes=1,
+            output_dtype="uint32",
+            output_nodata=sentinel,
+            device="cpu",
+            verbose=False,
+        )
+        with rasterio.open(u32_out) as su:
+            arr_u32 = su.read(1)
+            assert arr_u32.dtype == np.uint32
+            assert np.all(arr_u32[:8, :8] == sentinel)
+            assert np.all(arr_u32[8:, 8:] == 1)
+
+        # Edge-clamped overlap=0 replay when carry file is missing matches clean run
+        rng = np.random.default_rng(77)
+        tall = rng.integers(0, 255, size=(3, 72, 32), dtype=np.uint8)
+        tall_tif = _write_geotiff(tmp_path / "tall.tif", tall)
+        clean_tall = str(tmp_path / "tall_clean.tif")
+        resumed_tall = str(tmp_path / "tall_resumed.tif")
+        tall_ckpt = str(tmp_path / "tall.ckpt.json")
+        orient_model = _AsymmetricRegressionModel(in_channels=3)
+        TiledRasterPredictor(
+            model=orient_model,
+            tile_size=32,
+            overlap=0,
+            batch_size=1,
+            num_classes=1,
+            task="regression",
+            device="cpu",
+            verbose=False,
+        ).predict(tall_tif, clean_tall)
+
+        # Simulate crash right after strip 1 (strips: [0,32), [32,64), [40,72))
+        class CrashOnStrip2(nn.Module):
+            def __init__(self, inner):
+                super().__init__()
+                self.inner = inner
+                self.calls = 0
+                self.crashed = False
+
+            def forward(self, x):
+                self.calls += 1
+                if not self.crashed and self.calls == 3:
+                    self.crashed = True
+                    raise RuntimeError("stop at strip 2")
+                return self.inner(x)
+
+        flaky_tall = CrashOnStrip2(orient_model)
+        pred_tall = TiledRasterPredictor(
+            model=flaky_tall,
+            tile_size=32,
+            overlap=0,
+            batch_size=1,
+            num_classes=1,
+            task="regression",
+            device="cpu",
+            verbose=False,
+        )
+        with pytest.raises(RuntimeError, match="stop at strip 2"):
+            pred_tall.predict(
+                tall_tif, resumed_tall, checkpoint_path=tall_ckpt, resume=True
+            )
+        # Delete carry file to force overlap replay on strip 1 even though overlap == 0
+        carry_file = Path(f"{tall_ckpt}.carry.npz")
+        if carry_file.is_file():
+            carry_file.unlink()
+        pred_tall.predict(
+            tall_tif, resumed_tall, checkpoint_path=tall_ckpt, resume=True
+        )
+        with rasterio.open(clean_tall) as sc, rasterio.open(resumed_tall) as sr:
+            np.testing.assert_allclose(sr.read(), sc.read(), atol=1e-6)
+
+        # Sheared affine transform in rank_uncertain_tiles uses all 4 corners
+        from affine import Affine
+
+        sheared_tif = str(tmp_path / "sheared.tif")
+        sheared_transform = Affine(1.0, 1.0, 0.0, 0.0, -1.0, 0.0)
+        with rasterio.open(
+            sheared_tif,
+            "w",
+            driver="GTiff",
+            height=32,
+            width=32,
+            count=1,
+            dtype="float32",
+            crs="EPSG:32617",
+            transform=sheared_transform,
+        ) as dst:
+            dst.write(np.full((1, 32, 32), 0.5, dtype=np.float32))
+        ranked_sh = rank_uncertain_tiles(sheared_tif, tile_size=32, top_k=1)
+        assert ranked_sh[0]["bounds"] == (0.0, -32.0, 64.0, 0.0)
+        gdf_sh = rank_uncertain_tiles(
+            sheared_tif, tile_size=32, top_k=1, as_geodataframe=True
+        )
+        assert gdf_sh.geometry.iloc[0].area == pytest.approx(32.0 * 32.0)
+
+    def test_onnx_export_preserves_existing_pair_on_failure(self, tmp_path: Path):
+        from geoai import onnx as geoai_onnx
+
+        onnx_path = tmp_path / "published.onnx"
+        meta_path = tmp_path / "published.onnx.json"
+        onnx_path.write_bytes(b"original-3ch-onnx")
+        meta_path.write_text('{"in_channels": 3}', encoding="utf-8")
+
+        fake_onnx = MagicMock()
+
+        def _fake_export(m, dummy, out_p, **kw):
+            Path(out_p).write_bytes(b"new-4ch-onnx")
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"onnx": fake_onnx, "onnxconverter_common": None},
+            ),
+            patch("torch.onnx.export", side_effect=_fake_export),
+        ):
+            with pytest.raises(ImportError, match="onnxconverter-common"):
+                geoai_onnx.export_pytorch_to_onnx(
+                    _LinearConvModel(in_channels=4, out_channels=2),
+                    str(onnx_path),
+                    input_shape=(1, 4, 16, 16),
+                    quantize="fp16",
+                    verify_parity=False,
+                )
+
+        assert onnx_path.read_bytes() == b"original-3ch-onnx"
+        assert json.loads(meta_path.read_text(encoding="utf-8")) == {"in_channels": 3}
+
+    def test_recognize_png_geotiff_scale_parity_and_hub_norm_roundtrip(
+        self, tmp_path: Path
+    ):
+        from PIL import Image
+        from geoai.recognize import (
+            ImageDataset,
+            predict_images_from_hub,
+            push_classifier_to_hub,
+        )
+
+        rgb = np.full((16, 16, 3), 100, dtype=np.uint8)
+        png_path = str(tmp_path / "sample.png")
+        Image.fromarray(rgb).save(png_path)
+        tif_path = _write_geotiff(tmp_path / "sample.tif", np.transpose(rgb, (2, 0, 1)))
+
+        stats = {
+            "method": "welford",
+            "mean": [100.0, 100.0, 100.0],
+            "std": [10.0, 10.0, 10.0],
+        }
+        ds = ImageDataset(
+            [png_path, tif_path],
+            [0, 0],
+            image_size=16,
+            in_channels=3,
+            normalization_stats=stats,
+        )
+        png_tensor, _ = ds[0]
+        tif_tensor, _ = ds[1]
+        np.testing.assert_allclose(png_tensor.numpy(), 0.0, atol=1e-5)
+        np.testing.assert_allclose(tif_tensor.numpy(), 0.0, atol=1e-5)
+
+        # Hub publish & restore preserves normalization_stats
+        ckpt_dir = tmp_path / "cls_ckpt"
+        ckpt_dir.mkdir()
+        ckpt_file = ckpt_dir / "best.ckpt"
+        ckpt_file.write_bytes(b"placeholder")
+        (ckpt_dir / "normalization.json").write_text(
+            json.dumps(stats), encoding="utf-8"
+        )
+
+        uploaded_dir = tmp_path / "hub_store"
+        uploaded_dir.mkdir()
+
+        class _FakeHfApi:
+            def __init__(self, token=None):
+                pass
+
+            def upload_folder(self, folder_path, repo_id, commit_message, token):
+                import shutil
+
+                for name in os.listdir(folder_path):
+                    shutil.copy2(
+                        os.path.join(folder_path, name),
+                        os.path.join(uploaded_dir, name),
+                    )
+
+        fake_hub = MagicMock()
+        fake_hub.HfApi = _FakeHfApi
+        fake_hub.create_repo = MagicMock()
+        fake_hub.hf_hub_download = lambda repo_id, filename, token=None: str(
+            uploaded_dir / filename
+        )
+
+        tiny_model = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2)
+        )
+        fake_lightning_cls = MagicMock()
+        fake_lightning_cls.model = tiny_model
+
+        captured_norm = {}
+
+        def _fake_predict_images(**kw):
+            captured_norm["stats"] = kw.get("normalization_stats")
+            return {
+                "predictions": np.array([0]),
+                "probabilities": np.array([[0.9, 0.1]]),
+            }
+
+        fake_timm = MagicMock()
+        fake_timm.create_model.return_value = tiny_model
+
+        with (
+            patch.dict(sys.modules, {"huggingface_hub": fake_hub, "timm": fake_timm}),
+            patch(
+                "geoai.timm_train.TimmClassifier.load_from_checkpoint",
+                return_value=fake_lightning_cls,
+            ),
+            patch("geoai.recognize.predict_images", side_effect=_fake_predict_images),
+        ):
+            push_classifier_to_hub(
+                str(ckpt_file),
+                repo_id="user/demo-cls",
+                model_name="resnet18",
+                num_classes=2,
+                in_channels=3,
+                class_names=["a", "b"],
+            )
+            assert (uploaded_dir / "normalization.json").is_file()
+            cfg = json.loads((uploaded_dir / "config.json").read_text(encoding="utf-8"))
+            assert cfg["normalization_stats"] == stats
+
+            predict_images_from_hub([tif_path], repo_id="user/demo-cls", image_size=16)
+            assert captured_norm["stats"] == stats
+
+    def test_timm_regress_inf_handling_and_failed_sidecar_preservation(
+        self, tmp_path: Path
+    ):
+        from geoai.timm_regress import (
+            PixelRegressionDataset,
+            predict_raster,
+            train_pixel_regressor,
+        )
+
+        img = np.full((3, 16, 16), 10.0, dtype=np.float32)
+        img[:, 0, 0] = np.inf
+        img[:, 0, 1] = -np.inf
+        tgt = np.ones((16, 16), dtype=np.float32)
+        in_tif = _write_geotiff(tmp_path / "inf.tif", img)
+        tgt_tif = _write_geotiff(tmp_path / "tgt.tif", tgt)
+
+        stats = {
+            "method": "welford",
+            "mean": [10.0, 10.0, 10.0],
+            "std": [0.5, 0.5, 0.5],
+        }
+        ds = PixelRegressionDataset([in_tif], [tgt_tif], normalization_stats=stats)
+        x_t, _ = ds[0]
+        assert torch.all(torch.isfinite(x_t))
+        np.testing.assert_allclose(x_t.numpy(), 0.0, atol=1e-5)
+
+        # predict_raster with path-based stats resolves once and keeps inf finite/nodata
+        stats_file = tmp_path / "reg_norm.json"
+        stats_file.write_text(json.dumps(stats), encoding="utf-8")
+        out_reg = str(tmp_path / "reg_pred.tif")
+
+        class SumChannelModel(nn.Module):
+            def forward(self, x):
+                return x.sum(dim=1)
+
+        with patch(
+            "geoai.utils.normalization.load_normalization_stats",
+            wraps=__import__(
+                "geoai.utils.normalization", fromlist=["load_normalization_stats"]
+            ).load_normalization_stats,
+        ) as spy_load:
+            predict_raster(
+                model=SumChannelModel(),
+                input_raster=in_tif,
+                output_raster=out_reg,
+                tile_size=8,
+                overlap=0,
+                batch_size=2,
+                device="cpu",
+                use_model_preprocessing=False,
+                normalization_stats=str(stats_file),
+            )
+            assert spy_load.call_count == 1
+
+        with rasterio.open(out_reg) as src:
+            out_arr = src.read(1)
+            assert out_arr[0, 0] == pytest.approx(-9999.0)
+            assert out_arr[0, 1] == pytest.approx(-9999.0)
+            assert np.all(np.isfinite(out_arr[2:, 2:]))
+            np.testing.assert_allclose(out_arr[2:, 2:], 0.0, atol=1e-5)
+
+        # Failed rerun with invalid architecture must preserve existing sidecar
+        out_dir = tmp_path / "reg_out"
+        model_dir = out_dir / "models"
+        model_dir.mkdir(parents=True)
+        existing_sidecar = model_dir / "normalization.json"
+        existing_sidecar.write_text('{"mean": [1.0], "std": [1.0]}', encoding="utf-8")
+        with pytest.raises(Exception):
+            train_pixel_regressor(
+                train_image_paths=[in_tif],
+                train_target_paths=[tgt_tif],
+                architecture="nonexistent_arch_xyz",
+                encoder_weights=None,
+                output_dir=str(out_dir),
+                normalization_stats=stats,
+            )
+        assert json.loads(existing_sidecar.read_text(encoding="utf-8")) == {
+            "mean": [1.0],
+            "std": [1.0],
+        }
+
+    def test_timm_segment_dataset_validation_channel_selection_and_landcover_sidecar(
+        self, tmp_path: Path
+    ):
+        from geoai.landcover_train import train_segmentation_landcover
+        from geoai.timm_segment import (
+            SegmentationDataset,
+            predict_segmentation,
+            train_timm_segmentation,
+        )
+
+        # 4-band raster with 3-band stats selected via num_channels=3
+        img4 = np.stack(
+            [
+                np.full((16, 16), 100.0, dtype=np.float32),
+                np.full((16, 16), 200.0, dtype=np.float32),
+                np.full((16, 16), 300.0, dtype=np.float32),
+                np.full((16, 16), 999.0, dtype=np.float32),
+            ],
+            axis=0,
+        )
+        lbl = np.ones((16, 16), dtype=np.uint8)
+        p4 = _write_geotiff(tmp_path / "img4.tif", img4)
+        pl = _write_geotiff(tmp_path / "lbl.tif", lbl)
+        stats3 = {
+            "method": "welford",
+            "mean": [100.0, 200.0, 300.0],
+            "std": [10.0, 20.0, 30.0],
+        }
+
+        preds = predict_segmentation(
+            model=_LinearConvModel(in_channels=3, out_channels=2),
+            image_paths=[p4],
+            batch_size=1,
+            num_workers=0,
+            device="cpu",
+            normalization_stats=stats3,
+            num_channels=3,
+        )
+        assert preds.shape == (1, 16, 16)
+
+        # train_timm_segmentation rejects stats that plain SegmentationDataset did not use
+        plain_ds = SegmentationDataset([p4], [pl], num_channels=3)
+        seg_out = tmp_path / "seg_out"
+        seg_models = seg_out / "models"
+        seg_models.mkdir(parents=True)
+        old_sidecar = seg_models / "normalization.json"
+        old_sidecar.write_text('{"mean": [0.0], "std": [1.0]}', encoding="utf-8")
+
+        with pytest.raises(ValueError, match="without normalization_stats"):
+            train_timm_segmentation(
+                train_dataset=plain_ds,
+                output_dir=str(seg_out),
+                normalization_stats=stats3,
+            )
+        assert json.loads(old_sidecar.read_text(encoding="utf-8")) == {
+            "mean": [0.0],
+            "std": [1.0],
+        }
+
+        # Failed landcover rerun with empty directories preserves existing sidecar
+        empty_imgs = tmp_path / "empty_imgs"
+        empty_lbls = tmp_path / "empty_lbls"
+        empty_imgs.mkdir()
+        empty_lbls.mkdir()
+        lc_existing = tmp_path / "lc_existing"
+        lc_existing.mkdir()
+        lc_sidecar = lc_existing / "normalization.json"
+        lc_sidecar.write_text('{"mean": [5.0], "std": [2.0]}', encoding="utf-8")
+        with pytest.raises(FileNotFoundError):
+            train_segmentation_landcover(
+                images_dir=str(empty_imgs),
+                labels_dir=str(empty_lbls),
+                output_dir=str(lc_existing),
+                normalization_stats=stats3,
+                num_epochs=1,
+                num_workers=0,
+                verbose=False,
+            )
+        assert json.loads(lc_sidecar.read_text(encoding="utf-8")) == {
+            "mean": [5.0],
+            "std": [2.0],
+        }
