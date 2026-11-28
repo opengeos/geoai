@@ -6,11 +6,129 @@ import json
 import os
 import sys
 import threading
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 # Duplicate the original stdout fd so heartbeats reach the parent process even
 # while redirect_stdout temporarily redirects sys.stdout to sys.stderr.
 _HEARTBEAT_STREAM: Optional[Any] = None
+
+
+def collect_worker_metrics() -> Dict[str, Any]:
+    """Collect best-effort worker-side GPU VRAM and process RAM metrics.
+
+    Designed to run inside worker subprocesses without requiring ``torch``,
+    CUDA, or ``psutil`` to be installed. Never raises an exception.
+
+    Returns:
+        Dictionary with ``device``, ``vram_allocated_mb``,
+        ``vram_reserved_mb``, ``vram_peak_mb``, ``vram_total_mb``, and
+        ``ram_mb`` keys.
+    """
+    device = "CPU"
+    vram_allocated_mb: Optional[float] = None
+    vram_reserved_mb: Optional[float] = None
+    vram_peak_mb: Optional[float] = None
+    vram_total_mb: Optional[float] = None
+    ram_mb: Optional[float] = None
+
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        try:
+            cuda = getattr(torch, "cuda", None)
+            if cuda is not None and cuda.is_available():
+                is_init = getattr(cuda, "is_initialized", None)
+                if is_init is None or is_init():
+                    idx = cuda.current_device()
+                    device = str(cuda.get_device_name(idx))
+                    mb = 1024.0 * 1024.0
+                    vram_allocated_mb = round(float(cuda.memory_allocated(idx)) / mb, 2)
+                    vram_reserved_mb = round(float(cuda.memory_reserved(idx)) / mb, 2)
+                    max_alloc = getattr(cuda, "max_memory_allocated", None)
+                    if callable(max_alloc):
+                        vram_peak_mb = round(float(max_alloc(idx)) / mb, 2)
+                    get_props = getattr(cuda, "get_device_properties", None)
+                    if callable(get_props):
+                        try:
+                            props = get_props(idx)
+                            total_mem = getattr(props, "total_memory", None)
+                            if total_mem is not None:
+                                vram_total_mb = round(float(total_mem) / mb, 2)
+                        except Exception:
+                            vram_total_mb = None
+            else:
+                backends = getattr(torch, "backends", None)
+                mps_backend = getattr(backends, "mps", None) if backends else None
+                if mps_backend is not None and mps_backend.is_available():
+                    device = "Apple MPS"
+                    mps = getattr(torch, "mps", None)
+                    mb = 1024.0 * 1024.0
+                    if mps is not None:
+                        cur_alloc = getattr(mps, "current_allocated_memory", None)
+                        if callable(cur_alloc):
+                            try:
+                                vram_allocated_mb = round(float(cur_alloc()) / mb, 2)
+                            except Exception:
+                                vram_allocated_mb = None
+                        drv_alloc = getattr(mps, "driver_allocated_memory", None)
+                        if callable(drv_alloc):
+                            try:
+                                vram_reserved_mb = round(float(drv_alloc()) / mb, 2)
+                            except Exception:
+                                vram_reserved_mb = None
+        except Exception:
+            device = "CPU"
+
+    try:
+        import psutil
+
+        rss = psutil.Process(os.getpid()).memory_info().rss
+        ram_mb = round(float(rss) / (1024.0 * 1024.0), 2)
+    except Exception:
+        try:
+            import resource
+
+            max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if sys.platform == "darwin":
+                ram_mb = round(float(max_rss) / (1024.0 * 1024.0), 2)
+            else:
+                ram_mb = round(float(max_rss) / 1024.0, 2)
+        except Exception:
+            ram_mb = None
+
+    return {
+        "device": device,
+        "vram_allocated_mb": vram_allocated_mb,
+        "vram_reserved_mb": vram_reserved_mb,
+        "vram_peak_mb": vram_peak_mb,
+        "vram_total_mb": vram_total_mb,
+        "ram_mb": ram_mb,
+    }
+
+
+def emit_metrics_event(
+    stream: Optional[Any] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Emit a JSON-line ``metrics`` telemetry event to the worker stream.
+
+    Args:
+        stream: Optional explicit writable stream. Falls back to the active
+            heartbeat stream or ``sys.stdout``.
+        metrics: Optional pre-collected metrics dictionary.
+
+    Returns:
+        The JSON-serializable event dictionary that was emitted.
+    """
+    payload: Dict[str, Any] = {"type": "metrics"}
+    payload.update(metrics if metrics is not None else collect_worker_metrics())
+    target = stream if stream is not None else (_HEARTBEAT_STREAM or sys.stdout)
+    if target is not None:
+        try:
+            target.write(json.dumps(payload) + "\n")
+            target.flush()
+        except Exception:
+            pass  # nosec B110
+    return payload
 
 
 def init_heartbeat_stream(stream: Optional[Any] = None) -> Any:
@@ -45,9 +163,15 @@ class HeartbeatThread:
     reach the parent process even while ``redirect_stdout`` is active.
     """
 
-    def __init__(self, interval: float = 30.0, stream: Optional[Any] = None):
+    def __init__(
+        self,
+        interval: float = 30.0,
+        stream: Optional[Any] = None,
+        emit_metrics: bool = True,
+    ):
         self._interval = interval
         self._stream = stream
+        self._emit_metrics = emit_metrics
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -59,6 +183,8 @@ class HeartbeatThread:
             try:
                 target.write(json.dumps({"type": "heartbeat"}) + "\n")
                 target.flush()
+                if self._emit_metrics:
+                    emit_metrics_event(stream=target)
             except Exception:
                 break
 

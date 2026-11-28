@@ -51,7 +51,7 @@ about=This plugin provides AI-powered geospatial analysis tools:
 tracker=https://github.com/opengeos/geoai/issues
 repository=https://github.com/opengeos/geoai
 
-hasProcessingProvider=no
+hasProcessingProvider=yes
 
 tags=ai, deep learning, segmentation, object detection, moondream, vision language model, machine learning, remote sensing, geospatial, instance segmentation, water segmentation, change detection, deepforest, samgeo, mask rcnn
 

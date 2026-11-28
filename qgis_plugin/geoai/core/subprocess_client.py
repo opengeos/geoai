@@ -297,6 +297,15 @@ class PersistentSubprocessClient:
                 if response.get("type") == "heartbeat":
                     line = _next_line()
                     continue
+                if response.get("type") == "metrics":
+                    try:
+                        from .processing_monitor import get_processing_monitor
+
+                        get_processing_monitor().update_worker_metrics(None, response)
+                    except Exception:
+                        pass  # nosec B110
+                    line = _next_line()
+                    continue
                 break
         except TimeoutError:
             self.close()

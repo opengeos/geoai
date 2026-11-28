@@ -1,10 +1,11 @@
-"""Dock widget for observing GeoAI processing tasks."""
+"""Dock widget and shared helpers for observing GeoAI processing tasks."""
 
 from __future__ import annotations
 
-from typing import Optional
+import uuid
+from typing import Callable, Optional
 
-from qgis.PyQt.QtCore import QTimer, Qt
+from qgis.PyQt.QtCore import QObject, QThread, QTimer, Qt, pyqtSignal, pyqtSlot
 from qgis.PyQt.QtWidgets import (
     QDockWidget,
     QHBoxLayout,
@@ -19,6 +20,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from ..core.processing_monitor import (
+    ProcessingMonitor,
     ProcessingTask,
     TaskStatus,
     format_elapsed,
@@ -26,8 +28,149 @@ from ..core.processing_monitor import (
 )
 
 
+class MonitorSignalBridge(QObject):
+    """Deliver worker lifecycle signals onto the dock's GUI thread."""
+
+    def __init__(
+        self,
+        monitor: ProcessingMonitor,
+        task_id: str,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._monitor = monitor
+        self._task_id = task_id
+
+    @pyqtSlot()
+    def started(self) -> None:
+        """Forward worker start to the processing monitor."""
+        self._monitor.start(self._task_id)
+
+    @pyqtSlot(str)
+    def progress(self, message: str) -> None:
+        """Forward worker progress text to the processing monitor."""
+        self._monitor.progress(self._task_id, str(message))
+
+    @pyqtSlot(int, int, str)
+    def epoch_progress(self, current: int, total: int, _metrics: str) -> None:
+        """Forward epoch progress as a bounded percentage."""
+        percent = round(current * 100 / total) if total else None
+        self._monitor.progress(self._task_id, f"Epoch {current}/{total}", percent)
+
+    def finished(self, *_args) -> None:
+        """Forward successful worker completion to the monitor."""
+        self._monitor.complete(self._task_id)
+
+    def error(self, message) -> None:
+        """Forward a worker error string to the monitor."""
+        self._monitor.fail(self._task_id, str(message))
+
+    @pyqtSlot(object)
+    def exception(self, error) -> None:
+        """Forward a worker exception object to the monitor."""
+        self._monitor.fail(self._task_id, error)
+
+
+def monitor_qthread_worker(
+    parent: QObject,
+    worker,
+    task_name: str,
+    *,
+    prefix: str = "task",
+    monitor: Optional[ProcessingMonitor] = None,
+    cancel_callback: Optional[Callable[[], None]] = None,
+    progress_signal=None,
+    epoch_progress_signal=None,
+) -> str:
+    """Register a QThread worker in the shared ProcessingMonitor.
+
+    Connects ``started``, ``progress``, ``finished``, and ``exception`` or
+    ``error`` signals via a queued ``MonitorSignalBridge`` owned by ``parent``,
+    and registers an optional cooperative cancellation callback.
+
+    Args:
+        parent: Parent QObject (usually the panel dock widget).
+        worker: Worker object (typically a QThread subclass).
+        task_name: Human-readable task label shown in the monitor.
+        prefix: Short prefix used to construct the unique task ID.
+        monitor: Optional explicit ProcessingMonitor instance.
+        cancel_callback: Optional callable invoked if the user clicks Cancel
+            Task in the monitor dock. Defaults to ``worker.cancel`` or
+            ``worker.abort`` when available.
+        progress_signal: Optional signal override for progress messages.
+        epoch_progress_signal: Optional signal emitting ``(current, total, metrics)``.
+
+    Returns:
+        The registered task ID.
+    """
+    mon = monitor if monitor is not None else get_processing_monitor()
+    task_id = f"{prefix}-{uuid.uuid4().hex}"
+    mon.submit(task_id, task_name)
+
+    if cancel_callback is None:
+        if hasattr(worker, "cancel") and callable(getattr(worker, "cancel")):
+            cancel_callback = worker.cancel
+        elif hasattr(worker, "abort") and callable(getattr(worker, "abort")):
+            cancel_callback = worker.abort
+    if cancel_callback is not None:
+        mon.register_cancel_callback(task_id, cancel_callback)
+
+    bridge = MonitorSignalBridge(mon, task_id, parent)
+    started_sig = getattr(worker, "started", None)
+    if started_sig is not None:
+        started_sig.connect(bridge.started)
+
+    prog_sig = (
+        progress_signal
+        if progress_signal is not None
+        else getattr(worker, "progress", None)
+    )
+    if prog_sig is not None:
+        prog_sig.connect(bridge.progress)
+
+    if epoch_progress_signal is not None:
+        epoch_progress_signal.connect(bridge.epoch_progress)
+
+    finished_sig = getattr(worker, "finished", None)
+    if finished_sig is not None:
+        finished_sig.connect(bridge.finished)
+
+    exception_sig = getattr(worker, "exception", None)
+    error_sig = getattr(worker, "error", None)
+    if exception_sig is not None:
+        exception_sig.connect(bridge.exception)
+    elif error_sig is not None:
+        error_sig.connect(bridge.error)
+
+    worker._processing_monitor_bridge = bridge
+    worker._processing_monitor_task_id = task_id
+    return task_id
+
+
+def cancel_monitored_worker(
+    worker,
+    was_running: Optional[bool] = None,
+    monitor: Optional[ProcessingMonitor] = None,
+) -> None:
+    """Mark a monitored worker's task cancelled if it stopped before finishing."""
+    if worker is None:
+        return
+    task_id = getattr(worker, "_processing_monitor_task_id", None)
+    if not task_id:
+        return
+    if was_running is None:
+        is_running = getattr(worker, "isRunning", lambda: False)
+        was_running = is_running()
+    is_finished = getattr(worker, "isFinished", lambda: False)
+    if was_running or not is_finished():
+        mon = monitor if monitor is not None else get_processing_monitor()
+        mon.cancel(task_id)
+
+
 class ProcessingMonitorDockWidget(QDockWidget):
     """Display lifecycle, timing, progress, errors and optional GPU metrics."""
+
+    _refresh_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__("AI Processing Monitor", parent)
@@ -40,10 +183,19 @@ class ProcessingMonitorDockWidget(QDockWidget):
         self._items = {}
         self._build_ui()
 
+        self._refresh_requested.connect(self.refresh)
+
         self._timer = QTimer(self)
         self._timer.setInterval(500)
         self._timer.timeout.connect(self.refresh)
         self.refresh()
+
+    def _on_monitor_changed(self) -> None:
+        """Thread-safe listener that routes monitor updates onto the GUI thread."""
+        if QThread.currentThread() == self.thread():
+            self.refresh()
+        else:
+            self._refresh_requested.emit()
 
     def _build_ui(self):
         widget = QWidget()
@@ -72,11 +224,26 @@ class ProcessingMonitorDockWidget(QDockWidget):
         layout.addWidget(self.details_text)
 
         buttons = QHBoxLayout()
-        clear_button = QPushButton("Clear finished")
-        clear_button.clicked.connect(self._monitor.clear_finished)
-        buttons.addWidget(clear_button)
+        self.cancel_button = QPushButton("Cancel Task")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self._on_cancel_clicked)
+        buttons.addWidget(self.cancel_button)
+
+        self.clear_button = QPushButton("Clear finished")
+        self.clear_button.clicked.connect(self._monitor.clear_finished)
+        buttons.addWidget(self.clear_button)
         layout.addLayout(buttons)
         self.setWidget(widget)
+
+    def _on_cancel_clicked(self) -> None:
+        """Cancel the selected cancellable task (or active task)."""
+        if self._selected_task_id and self._monitor.is_cancellable(
+            self._selected_task_id
+        ):
+            self._monitor.cancel_task(self._selected_task_id)
+        else:
+            self._monitor.cancel_active_task()
+        self.refresh()
 
     def refresh(self):
         tasks = self._monitor.snapshot()
@@ -124,10 +291,12 @@ class ProcessingMonitorDockWidget(QDockWidget):
             self.elapsed_label.setText("Elapsed: 00:00:00")
             self.time_label.setText("Start: -\nEnd: -")
             self.gpu_label.setText("GPU: unavailable")
+            self.cancel_button.setEnabled(False)
             self.details_text.clear()
             return
 
         self.status_label.setText(f"Status: {task.status.value}")
+        self.cancel_button.setEnabled(self._monitor.is_cancellable(task.task_id))
         if task.progress is None:
             if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
                 self.progress_bar.setVisible(True)
@@ -144,15 +313,26 @@ class ProcessingMonitorDockWidget(QDockWidget):
             f"End: {self._format_timestamp(task.ended_timestamp)}"
         )
         if task.gpu and task.gpu.available:
+            alloc_str = self._format_bytes(task.gpu.allocated_bytes)
+            if task.gpu.total_bytes is not None:
+                alloc_str = f"{alloc_str} / {self._format_bytes(task.gpu.total_bytes)}"
+            peak_line = (
+                f"Peak allocated: {self._format_bytes(task.gpu.peak_allocated_bytes)}"
+            )
+            if task.gpu.ram_mb is not None:
+                peak_line = f"{peak_line} | Worker RAM: {task.gpu.ram_mb:.1f} MB"
             self.gpu_label.setText(
                 f"GPU: {task.gpu.device_name}\n"
-                f"Allocated: {self._format_bytes(task.gpu.allocated_bytes)} | "
+                f"Allocated: {alloc_str} | "
                 f"Reserved: {self._format_bytes(task.gpu.reserved_bytes)}\n"
-                f"Peak allocated: {self._format_bytes(task.gpu.peak_allocated_bytes)}"
+                f"{peak_line}"
             )
         else:
             reason = task.gpu.unavailable_reason if task.gpu else "not measured"
-            self.gpu_label.setText(f"GPU: unavailable ({reason})")
+            gpu_text = f"GPU: unavailable ({reason})"
+            if task.gpu and task.gpu.ram_mb is not None:
+                gpu_text = f"{gpu_text}\nWorker RAM: {task.gpu.ram_mb:.1f} MB"
+            self.gpu_label.setText(gpu_text)
         details = task.progress_message
         if task.error_summary:
             details = f"{details}\n\nError: {task.error_summary}".strip()
@@ -176,7 +356,7 @@ class ProcessingMonitorDockWidget(QDockWidget):
     def cleanup(self):
         """Stop the refresh timer and detach from the processing monitor."""
         self._timer.stop()
-        self._monitor.remove_listener(self.refresh)
+        self._monitor.remove_listener(self._on_monitor_changed)
 
     def closeEvent(self, event):
         self.cleanup()
@@ -184,7 +364,7 @@ class ProcessingMonitorDockWidget(QDockWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._monitor.add_listener(self.refresh)
+        self._monitor.add_listener(self._on_monitor_changed)
         self.refresh()
         self._timer.start()
 

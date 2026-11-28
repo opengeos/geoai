@@ -83,6 +83,7 @@ nav = [
     { "parking_spot_sam3" = "examples/parking_spot_sam3.md" },
     { "planetary_computer" = "examples/planetary_computer.md" },
     { "prithvi" = "examples/prithvi.md" },
+    { "qgis_processing_provider" = "examples/qgis_processing_provider.md" },
     { "regularization" = "examples/regularization.md" },
     { "rfdetr_detection" = "examples/rfdetr_detection.md" },
     { "rfdetr_segmentation" = "examples/rfdetr_segmentation.md" },

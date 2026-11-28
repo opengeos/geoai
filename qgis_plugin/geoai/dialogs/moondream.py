@@ -40,6 +40,9 @@ from qgis.core import (
 from qgis.gui import QgsMapLayerComboBox
 from qgis.core import QgsMapLayerProxyModel
 
+from ..core.processing_monitor import get_processing_monitor
+from .processing_monitor import cancel_monitored_worker, monitor_qthread_worker
+
 _LIVE_THREADS = set()
 
 
@@ -240,6 +243,7 @@ class MoondreamDockWidget(QDockWidget):
         self.last_result = None
         self.worker = None
         self.model_load_worker = None
+        self._processing_monitor = get_processing_monitor()
 
         self.setAllowedAreas(
             Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea
@@ -572,6 +576,14 @@ class MoondreamDockWidget(QDockWidget):
         worker.finished.connect(_on_loaded)
         worker.error.connect(_on_error)
         worker.progress.connect(_on_progress)
+        monitor_qthread_worker(
+            self,
+            worker,
+            f"Moondream load model ({model_name})",
+            prefix="moondream",
+            monitor=self._processing_monitor,
+            cancel_callback=getattr(worker, "abort", None),
+        )
         worker.start()
 
     def on_model_load_progress(self, message: str):
@@ -704,6 +716,18 @@ class MoondreamDockWidget(QDockWidget):
         self.worker.finished.connect(self.on_analysis_finished)
         self.worker.error.connect(self.on_analysis_error)
         self.worker.progress.connect(self.on_analysis_progress)
+        monitor_qthread_worker(
+            self,
+            self.worker,
+            f"Moondream {mode.lower()}",
+            prefix="moondream",
+            monitor=self._processing_monitor,
+            cancel_callback=(
+                self.moondream.abort
+                if self.moondream is not None and hasattr(self.moondream, "abort")
+                else None
+            ),
+        )
         self.worker.start()
 
     def on_analysis_progress(self, message: str):
@@ -1042,10 +1066,16 @@ class MoondreamDockWidget(QDockWidget):
                     except (TypeError, RuntimeError):
                         pass
             try:
-                if worker.isRunning() and not worker.wait(5000):
+                was_running = worker.isRunning()
+                if was_running and not worker.wait(5000):
                     _keep_thread_alive(worker)
                     if attr_name == "worker":
                         retained_inference_worker = worker
+                cancel_monitored_worker(
+                    worker,
+                    was_running=was_running,
+                    monitor=getattr(self, "_processing_monitor", None),
+                )
             except RuntimeError:
                 pass
 

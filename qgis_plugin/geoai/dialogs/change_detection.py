@@ -40,6 +40,9 @@ from qgis.core import (
     Qgis,
 )
 
+from ..core.processing_monitor import get_processing_monitor
+from .processing_monitor import cancel_monitored_worker, monitor_qthread_worker
+
 # AnyChange resizes both images to this size before inference.
 ANYCHANGE_TARGET_SIZE = 1024
 
@@ -137,6 +140,7 @@ class ChangeDetectionDockWidget(QDockWidget):
         )
 
         self.worker = None
+        self._processing_monitor = get_processing_monitor()
 
         self._setup_ui()
 
@@ -576,6 +580,14 @@ class ChangeDetectionDockWidget(QDockWidget):
                 self._on_detection_progress(msg) if self.worker is w else None
             )
         )
+        monitor_qthread_worker(
+            self,
+            worker,
+            "Change detection (AnyChange)",
+            prefix="change-detection",
+            monitor=self._processing_monitor,
+            cancel_callback=worker.cancel,
+        )
         worker.start()
 
     def _on_detection_finished(self, raster_path, vector_path):
@@ -708,7 +720,8 @@ class ChangeDetectionDockWidget(QDockWidget):
                         sig.disconnect()
                     except (TypeError, RuntimeError):
                         pass
-            if worker.isRunning():
+            was_running = worker.isRunning()
+            if was_running:
                 worker.cancel()
                 if not worker.wait(5000):
                     _keep_thread_alive(worker)
@@ -724,6 +737,11 @@ class ChangeDetectionDockWidget(QDockWidget):
                     _connect_native_finished(worker, _drop_retained)
                     if not worker.isRunning():
                         retained.discard(worker)
+            cancel_monitored_worker(
+                worker,
+                was_running=was_running,
+                monitor=getattr(self, "_processing_monitor", None),
+            )
 
         if hasattr(self, "progress_bar"):
             self.progress_bar.setVisible(False)

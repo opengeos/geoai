@@ -588,6 +588,8 @@ class SegmentationDockWidget(InferenceRangeMixin, QDockWidget):
         task_id = f"segmentation-{uuid.uuid4().hex}"
         monitor = self._processing_monitor
         monitor.submit(task_id, task_name)
+        if hasattr(worker, "cancel") and callable(getattr(worker, "cancel")):
+            monitor.register_cancel_callback(task_id, worker.cancel)
         bridge = _MonitorSignalBridge(monitor, task_id, self)
         worker.started.connect(bridge.started)
         if progress_signal is None:

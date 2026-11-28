@@ -9,15 +9,29 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import traceback
 from contextlib import contextmanager, redirect_stdout
 from typing import Any, Callable, Dict
 
+try:
+    from .worker_common import collect_worker_metrics as _collect_worker_metrics
+except ImportError:
+    from worker_common import collect_worker_metrics as _collect_worker_metrics
+
 _PROTO_STDOUT = sys.stdout
+_EMIT_LOCK = threading.Lock()
 
 
 def _emit(message: Dict[str, Any]) -> None:
-    print(json.dumps(message), file=_PROTO_STDOUT, flush=True)
+    with _EMIT_LOCK:
+        print(json.dumps(message), file=_PROTO_STDOUT, flush=True)
+
+
+def _emit_metrics() -> None:
+    payload: Dict[str, Any] = {"type": "metrics"}
+    payload.update(_collect_worker_metrics())
+    _emit(payload)
 
 
 def _progress(message: str) -> None:
@@ -139,6 +153,36 @@ def _task_semantic_segmentation(params: Dict[str, Any]) -> Dict[str, Any]:
     _progress("Running inference...")
     _run_with_progress(lambda: geoai.semantic_segmentation(**params))
     return {"output_path": params["output_path"]}
+
+
+def _task_object_detection(params: Dict[str, Any]) -> Dict[str, Any]:
+    geoai = _geoai()
+    _progress("Running object detection inference...")
+    _run_with_progress(lambda: geoai.object_detection(**params))
+    return {"output_path": params["output_path"]}
+
+
+def _task_image_classification(params: Dict[str, Any]) -> Dict[str, Any]:
+    from geoai.classify import classify_image
+
+    _progress("Running image classification...")
+    result_path = _run_with_progress(lambda: classify_image(**params))
+    return {"output_path": result_path or params.get("output_path", "")}
+
+
+def _task_regularize_buildings(params: Dict[str, Any]) -> Dict[str, Any]:
+    from geoai.utils.geometry import regularize
+
+    input_path = params["input_path"]
+    output_path = params["output_path"]
+    reg_kwargs = {
+        k: v for k, v in params.items() if k not in ("input_path", "output_path")
+    }
+    _progress("Regularizing building footprints...")
+    _run_with_progress(
+        lambda: regularize(data=input_path, output_path=output_path, **reg_kwargs)
+    )
+    return {"output_path": output_path}
 
 
 def _count_positive_labels(data) -> int:
@@ -511,7 +555,10 @@ _TASKS = {
     "train_instance_segmentation_model": _task_train_instance_segmentation_model,
     "export_geotiff_tiles": _task_export_geotiff_tiles,
     "semantic_segmentation": _task_semantic_segmentation,
+    "object_detection": _task_object_detection,
     "instance_segmentation": _task_instance_segmentation,
+    "image_classification": _task_image_classification,
+    "regularize_buildings": _task_regularize_buildings,
     "clip_raster_by_bbox": _task_clip_raster_by_bbox,
     "raster_to_vector": _task_raster_to_vector,
     "vectorize_mask": _task_vectorize_mask,
@@ -542,11 +589,31 @@ def main() -> int:
         _error(f"Unknown action: {action}")
         return 1
 
+    stop_metrics = threading.Event()
+    metrics_thread = None
+
+    def _metrics_loop() -> None:
+        while not stop_metrics.wait(2.0):
+            try:
+                _emit_metrics()
+            except Exception:
+                break
+
     try:
+        _emit_metrics()
+        metrics_thread = threading.Thread(target=_metrics_loop, daemon=True)
+        metrics_thread.start()
         result = handler(params)
+        stop_metrics.set()
+        if metrics_thread is not None:
+            metrics_thread.join(timeout=0.5)
+        _emit_metrics()
         _ok(result)
         return 0
     except Exception as exc:
+        stop_metrics.set()
+        if metrics_thread is not None:
+            metrics_thread.join(timeout=0.5)
         traceback.print_exc(file=sys.stderr)
         _error(str(exc))
         return 1

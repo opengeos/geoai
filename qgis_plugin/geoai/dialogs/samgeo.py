@@ -50,8 +50,10 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
 from .map_tools import PointPromptTool, BoxPromptTool
+from .processing_monitor import cancel_monitored_worker, monitor_qthread_worker
 from .._pkg_resources_compat import ensure_pkg_resources
 from ..core.lazy_torch import import_torch
+from ..core.processing_monitor import get_processing_monitor
 from ..core.samgeo_outputs import (
     add_mask_attributes,
     count_raster_labels,
@@ -349,6 +351,7 @@ class SamGeoDockWidget(QDockWidget):
 
         # Model loading worker
         self.model_load_worker = None
+        self._processing_monitor = get_processing_monitor()
 
         # Original file behind the current image (e.g. the GeoPackage when the
         # image was exported to a temporary GeoTIFF) and the RGB bands used.
@@ -1817,6 +1820,14 @@ class SamGeoDockWidget(QDockWidget):
         worker.finished.connect(_on_loaded)
         worker.error.connect(_on_error)
         worker.progress.connect(_on_progress)
+        monitor_qthread_worker(
+            self,
+            worker,
+            f"Segment Anything load model ({model_version})",
+            prefix="samgeo",
+            monitor=self._processing_monitor,
+            cancel_callback=getattr(worker, "abort", None),
+        )
         worker.start()
 
     def on_model_load_progress(self, message: str):
@@ -1934,6 +1945,18 @@ class SamGeoDockWidget(QDockWidget):
         else:
             worker.finished.connect(_drop_thread)
             worker.error.connect(_drop_thread)
+        monitor_qthread_worker(
+            self,
+            worker,
+            "Segment Anything operation",
+            prefix="samgeo",
+            monitor=getattr(self, "_processing_monitor", None),
+            cancel_callback=(
+                self.sam.abort
+                if self.sam is not None and hasattr(self.sam, "abort")
+                else None
+            ),
+        )
         worker.start()
         return True
 
@@ -3241,8 +3264,14 @@ class SamGeoDockWidget(QDockWidget):
                     except (TypeError, RuntimeError):
                         pass
             try:
-                if load_worker.isRunning() and not load_worker.wait(5000):
+                was_running = load_worker.isRunning()
+                if was_running and not load_worker.wait(5000):
                     _keep_thread_alive(load_worker)
+                cancel_monitored_worker(
+                    load_worker,
+                    was_running=was_running,
+                    monitor=getattr(self, "_processing_monitor", None),
+                )
             except RuntimeError:
                 pass
 
@@ -3309,10 +3338,16 @@ class SamGeoDockWidget(QDockWidget):
             if worker is None:
                 continue
             try:
-                if worker.isRunning() and not worker.wait(3000):
+                was_running = worker.isRunning()
+                if was_running and not worker.wait(3000):
                     _keep_thread_alive(worker)
                     if attr == "_operation_worker":
                         retained_op_worker = worker
+                cancel_monitored_worker(
+                    worker,
+                    was_running=was_running,
+                    monitor=getattr(self, "_processing_monitor", None),
+                )
             except RuntimeError:
                 pass  # Underlying C++ object already gone
         self._drop_queued_hf_task()

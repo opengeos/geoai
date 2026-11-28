@@ -43,6 +43,9 @@ from qgis.core import (
     Qgis,
 )
 
+from ..core.processing_monitor import get_processing_monitor
+from .processing_monitor import cancel_monitored_worker, monitor_qthread_worker
+
 _LIVE_THREADS = set()
 
 
@@ -214,6 +217,7 @@ class WaterSegmentationDockWidget(QDockWidget):
 
         self.worker = None
         self._temp_files = []
+        self._processing_monitor = get_processing_monitor()
 
         self._setup_ui()
 
@@ -880,6 +884,14 @@ class WaterSegmentationDockWidget(QDockWidget):
                 self._on_segmentation_progress(msg) if self.worker is w else None
             )
         )
+        monitor_qthread_worker(
+            self,
+            worker,
+            "Water segmentation (OmniWaterMask)",
+            prefix="water-segmentation",
+            monitor=self._processing_monitor,
+            cancel_callback=worker.cancel,
+        )
         worker.start()
 
     def _on_segmentation_finished(self, raster_path, vector_path):
@@ -1028,7 +1040,8 @@ class WaterSegmentationDockWidget(QDockWidget):
                         sig.disconnect()
                     except (TypeError, RuntimeError):
                         pass
-            if worker.isRunning():
+            was_running = worker.isRunning()
+            if was_running:
                 worker.cancel()
                 if not worker.wait(5000):
                     _keep_thread_alive(worker)
@@ -1044,6 +1057,11 @@ class WaterSegmentationDockWidget(QDockWidget):
                     _connect_native_finished(worker, _drop_retained)
                     if not worker.isRunning():
                         retained.discard(worker)
+            cancel_monitored_worker(
+                worker,
+                was_running=was_running,
+                monitor=getattr(self, "_processing_monitor", None),
+            )
 
         if hasattr(self, "progress_bar"):
             self.progress_bar.setVisible(False)

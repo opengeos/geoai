@@ -45,6 +45,8 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QThread, pyqtSignal
 
 from ..core.lazy_torch import import_torch, loaded_torch
+from ..core.processing_monitor import get_processing_monitor
+from .processing_monitor import cancel_monitored_worker, monitor_qthread_worker
 
 # ---------------------------------------------------------------------------
 # Lightweight DataFrame-like wrappers for when pandas is unavailable
@@ -914,6 +916,7 @@ class DeepForestDockWidget(QDockWidget):
         # Workers
         self.model_load_worker = None
         self.predict_worker = None
+        self._processing_monitor = get_processing_monitor()
 
         # GPU VRAM and adaptive defaults
         self._gpu_vram_mb = _get_gpu_memory_mb()
@@ -1607,6 +1610,14 @@ class DeepForestDockWidget(QDockWidget):
         worker.finished.connect(_on_loaded)
         worker.error.connect(_on_error)
         worker.progress.connect(_on_progress)
+        monitor_qthread_worker(
+            self,
+            worker,
+            f"DeepForest load model ({model_name})",
+            prefix="deepforest",
+            monitor=self._processing_monitor,
+            cancel_callback=getattr(worker, "abort", None),
+        )
         worker.start()
 
     def on_model_load_progress(self, message: str):
@@ -1901,6 +1912,18 @@ class DeepForestDockWidget(QDockWidget):
         self.predict_worker.finished.connect(self._on_prediction_finished)
         self.predict_worker.error.connect(self._on_prediction_error)
         self.predict_worker.progress.connect(self._on_prediction_progress)
+        monitor_qthread_worker(
+            self,
+            self.predict_worker,
+            f"DeepForest prediction ({mode})",
+            prefix="deepforest",
+            monitor=self._processing_monitor,
+            cancel_callback=(
+                self.deepforest.abort
+                if self.deepforest is not None and hasattr(self.deepforest, "abort")
+                else None
+            ),
+        )
         self.predict_worker.start()
 
     def _on_prediction_progress(self, message: str):
@@ -2526,10 +2549,16 @@ class DeepForestDockWidget(QDockWidget):
                     except (TypeError, RuntimeError):
                         pass
             try:
-                if worker.isRunning() and not worker.wait(5000):
+                was_running = worker.isRunning()
+                if was_running and not worker.wait(5000):
                     _keep_thread_alive(worker)
                     if attr_name == "predict_worker":
                         retained_predict_worker = worker
+                cancel_monitored_worker(
+                    worker,
+                    was_running=was_running,
+                    monitor=getattr(self, "_processing_monitor", None),
+                )
             except RuntimeError:
                 pass
 

@@ -19,11 +19,13 @@ from typing import Any
 try:
     from .worker_common import (
         HeartbeatThread as _HeartbeatThread,
+        emit_metrics_event as _emit_metrics_event,
         init_heartbeat_stream as _init_heartbeat_stream,
     )
 except ImportError:
     from worker_common import (
         HeartbeatThread as _HeartbeatThread,
+        emit_metrics_event as _emit_metrics_event,
         init_heartbeat_stream as _init_heartbeat_stream,
     )
 
@@ -585,6 +587,8 @@ def main() -> int:
                 result = _dispatch(req)
             finally:
                 hb.stop()
+            if req.get("action") != "shutdown":
+                _emit_metrics_event(stream=_PROTO_STDOUT)
             _send_ok(_json_safe(result))
             if req.get("action") == "shutdown":
                 return 0
