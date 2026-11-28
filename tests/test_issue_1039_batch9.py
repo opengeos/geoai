@@ -1,0 +1,780 @@
+"""Unit tests for Issue #1039 Batch 9: CLI parity, PipelineTools, and GeoAIWorkflowAgent."""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from click.testing import CliRunner
+
+from geoai.cli import collect_doctor_report, main
+
+
+def _build_agent_stubs() -> dict[str, types.ModuleType]:
+    """Build deterministic offline stubs for strands, boto3, botocore, and UI libs."""
+
+    def _passthrough_tool(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+
+        def _decorator(fn):
+            return fn
+
+        return _decorator
+
+    strands_mod = types.ModuleType("strands")
+    strands_mod.tool = _passthrough_tool
+
+    class _FakeAgent:
+        def __init__(self, **kwargs):
+            self.name = kwargs.get("name")
+            self.model = kwargs.get("model")
+            self.registered_tools = list(kwargs.get("tools", []))
+            self.system_prompt = kwargs.get("system_prompt")
+            self.callback_handler = kwargs.get("callback_handler")
+
+        def __call__(self, prompt):
+            return types.SimpleNamespace(final_text=f"echo:{prompt}")
+
+    strands_mod.Agent = _FakeAgent
+
+    class _BaseFakeModel:
+        def __init__(self, model_id="default", client_args=None, **kwargs):
+            self.config = {"model_id": model_id}
+            self.client_args = client_args if client_args is not None else {}
+            self.extra_kwargs = kwargs
+
+    class _FakeOllamaModel(_BaseFakeModel):
+        def __init__(
+            self,
+            host="http://localhost:11434",
+            model_id="llama3.1",
+            client_args=None,
+            **kwargs,
+        ):
+            super().__init__(model_id=model_id, client_args=client_args, **kwargs)
+            self.host = host
+
+    class _FakeOpenAIModel(_BaseFakeModel):
+        pass
+
+    class _FakeAnthropicModel(_BaseFakeModel):
+        pass
+
+    class _FakeGeminiModel(_BaseFakeModel):
+        pass
+
+    class _FakeBedrockModel(_BaseFakeModel):
+        pass
+
+    models_mod = types.ModuleType("strands.models")
+    models_mod.BedrockModel = _FakeBedrockModel
+    anthropic_mod = types.ModuleType("strands.models.anthropic")
+    anthropic_mod.AnthropicModel = _FakeAnthropicModel
+    ollama_mod = types.ModuleType("strands.models.ollama")
+    ollama_mod.OllamaModel = _FakeOllamaModel
+    openai_mod = types.ModuleType("strands.models.openai")
+    openai_mod.OpenAIModel = _FakeOpenAIModel
+    gemini_mod = types.ModuleType("strands.models.gemini")
+    gemini_mod.GeminiModel = _FakeGeminiModel
+
+    boto3_mod = types.ModuleType("boto3")
+    boto3_mod.Session = MagicMock
+    botocore_mod = types.ModuleType("botocore")
+    botocore_cfg = types.ModuleType("botocore.config")
+    botocore_cfg.Config = MagicMock
+
+    leafmap_pkg = types.ModuleType("leafmap")
+    leafmap_ml = types.ModuleType("leafmap.maplibregl")
+
+    class _FakeMap:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def get_layer_names(self):
+            return []
+
+    leafmap_ml.Map = _FakeMap
+    leafmap_pkg.maplibregl = leafmap_ml
+
+    ipywidgets_mod = types.ModuleType("ipywidgets")
+    ipyevents_mod = types.ModuleType("ipyevents")
+    ipyevents_mod.Event = MagicMock
+    ipython_mod = types.ModuleType("IPython")
+    ipython_disp = types.ModuleType("IPython.display")
+    ipython_disp.display = MagicMock()
+
+    return {
+        "strands": strands_mod,
+        "strands.models": models_mod,
+        "strands.models.anthropic": anthropic_mod,
+        "strands.models.ollama": ollama_mod,
+        "strands.models.openai": openai_mod,
+        "strands.models.gemini": gemini_mod,
+        "boto3": boto3_mod,
+        "botocore": botocore_mod,
+        "botocore.config": botocore_cfg,
+        "leafmap": leafmap_pkg,
+        "leafmap.maplibregl": leafmap_ml,
+        "ipywidgets": ipywidgets_mod,
+        "ipyevents": ipyevents_mod,
+        "IPython": ipython_mod,
+        "IPython.display": ipython_disp,
+    }
+
+
+class TestCLILazyAndDiagnostics(unittest.TestCase):
+    """Tests for CLI lazy import hygiene, doctor, models, embeddings, and pipeline commands."""
+
+    def setUp(self):
+        self.runner = CliRunner()
+
+    def test_cli_import_does_not_load_heavy_ml_libs(self):
+        repo_root = str(Path(__file__).resolve().parents[1])
+        code = (
+            "import sys\n"
+            f"sys.path.insert(0, {repo_root!r})\n"
+            "import geoai.cli\n"
+            "loaded = [m for m in ('torch', 'timm', 'transformers', 'geopandas', 'rasterio') if m in sys.modules]\n"
+            "assert not loaded, f'Heavy modules loaded on geoai.cli import: {loaded}'\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}",
+        )
+
+    def test_doctor_json_and_text(self):
+        with patch.dict(
+            os.environ,
+            {
+                "GEOAI_DEVICE": "cpu",
+                "GEOAI_INPUT_DIR": "/tmp/in",
+                "GEOAI_OUTPUT_DIR": "/tmp/out",
+            },
+        ):
+            res_json = self.runner.invoke(main, ["doctor", "--json"])
+            self.assertEqual(res_json.exit_code, 0, res_json.output)
+            data = json.loads(res_json.output)
+            self.assertIn("python", data)
+            self.assertIn("geoai", data)
+            self.assertIn("compute", data)
+            self.assertIn("dependencies", data)
+            self.assertIn("disk", data)
+            self.assertEqual(data["environment"]["GEOAI_DEVICE"], "cpu")
+            self.assertEqual(data["environment"]["GEOAI_INPUT_DIR"], "/tmp/in")
+            self.assertEqual(data["environment"]["GEOAI_OUTPUT_DIR"], "/tmp/out")
+            for dep in (
+                "torch",
+                "gdal",
+                "rasterio",
+                "geopandas",
+                "onnxruntime",
+                "timm",
+                "transformers",
+                "mcp",
+                "strands",
+            ):
+                self.assertIn(dep, data["dependencies"])
+
+            res_txt = self.runner.invoke(main, ["doctor"])
+            self.assertEqual(res_txt.exit_code, 0, res_txt.output)
+            self.assertIn("Python:", res_txt.output)
+            self.assertIn("Dependencies:", res_txt.output)
+
+    def test_models_list_and_info(self):
+        res = self.runner.invoke(
+            main, ["models", "list", "--category", "vision", "--json"]
+        )
+        self.assertEqual(res.exit_code, 0, res.output)
+        payload = json.loads(res.output)
+        self.assertGreater(payload["count"], 0)
+        self.assertIn("prithvi-eo-2.0-300m", payload["models"])
+
+        res_info = self.runner.invoke(
+            main, ["models", "info", "prithvi-eo-2.0-300m", "--json"]
+        )
+        self.assertEqual(res_info.exit_code, 0, res_info.output)
+        info = json.loads(res_info.output)
+        self.assertEqual(info["id"], "prithvi-eo-2.0-300m")
+        self.assertEqual(info["category"], "vision")
+
+        res_bad = self.runner.invoke(main, ["models", "info", "does-not-exist"])
+        self.assertNotEqual(res_bad.exit_code, 0)
+
+    def test_embeddings_list_and_info(self):
+        res = self.runner.invoke(main, ["embeddings", "list", "--json"])
+        self.assertEqual(res.exit_code, 0, res.output)
+        payload = json.loads(res.output)
+        self.assertGreater(payload["count"], 0)
+        self.assertIn("clay", payload["datasets"])
+        self.assertIn("google_satellite", payload["datasets"])
+
+        res_kind = self.runner.invoke(
+            main, ["embeddings", "list", "--kind", "patch", "--json"]
+        )
+        self.assertEqual(res_kind.exit_code, 0, res_kind.output)
+        patch_payload = json.loads(res_kind.output)
+        self.assertTrue(
+            all(v["kind"] == "patch" for v in patch_payload["datasets"].values())
+        )
+
+    def test_pipeline_list_steps_validate_and_dry_run(self):
+        res_steps = self.runner.invoke(main, ["pipeline", "list-steps", "--json"])
+        self.assertEqual(res_steps.exit_code, 0, res_steps.output)
+        steps_data = json.loads(res_steps.output)
+        step_types = {s["type"] for s in steps_data["steps"]}
+        self.assertIn("GlobStep", step_types)
+        self.assertIn("RasterToVectorStep", step_types)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "pipe.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "name": "test_pipe",
+                        "max_workers": 2,
+                        "steps": [
+                            {"type": "GlobStep", "extensions": [".tif"]},
+                            {"type": "CleanMaskStep", "min_island_size": 10},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (Path(td) / "tile1.tif").write_bytes(b"fake")
+
+            res_val = self.runner.invoke(
+                main, ["pipeline", "validate", str(cfg_path), "--json"]
+            )
+            self.assertEqual(res_val.exit_code, 0, res_val.output)
+            val_data = json.loads(res_val.output)
+            self.assertTrue(val_data["valid"])
+            self.assertEqual(len(val_data["steps"]), 2)
+
+            res_dry = self.runner.invoke(
+                main,
+                [
+                    "pipeline",
+                    "run",
+                    str(cfg_path),
+                    "--input-dir",
+                    td,
+                    "--dry-run",
+                    "--json",
+                ],
+            )
+            self.assertEqual(res_dry.exit_code, 0, res_dry.output)
+            dry_data = json.loads(res_dry.output)
+            self.assertTrue(dry_data["dry_run"])
+            self.assertEqual(dry_data["matched_items"], 1)
+
+            bad_cfg = Path(td) / "bad.json"
+            bad_cfg.write_text(
+                json.dumps({"name": "bad", "steps": [{"type": "NonExistentStep"}]}),
+                encoding="utf-8",
+            )
+            res_bad = self.runner.invoke(
+                main, ["pipeline", "validate", str(bad_cfg), "--json"]
+            )
+            self.assertNotEqual(res_bad.exit_code, 0)
+            bad_data = json.loads(res_bad.output)
+            self.assertFalse(bad_data["valid"])
+            self.assertTrue(bad_data["errors"])
+
+
+class TestCLIStatelessCommandGroups(unittest.TestCase):
+    """Tests for segment, detect, classify, change, raster, and vector CLI commands."""
+
+    def setUp(self):
+        self.runner = CliRunner()
+
+    def test_segment_subcommands_delegate_lazily(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "img.tif"
+            model_file = Path(td) / "model.pth"
+            img.write_bytes(b"tif")
+            model_file.write_bytes(b"pth")
+            out = str(Path(td) / "out.tif")
+
+            fake_auto_model = MagicMock()
+            fake_auto_cls = MagicMock()
+            fake_auto_cls.from_pretrained.return_value = fake_auto_model
+            fake_auto_mod = types.SimpleNamespace(AutoGeoModel=fake_auto_cls)
+
+            fake_train_mod = types.SimpleNamespace(
+                semantic_segmentation=MagicMock(),
+                object_detection=MagicMock(),
+            )
+            fake_sam_inst = MagicMock()
+            fake_sam_cls = MagicMock(return_value=fake_sam_inst)
+            fake_sam_mod = types.SimpleNamespace(SamGeo=fake_sam_cls)
+            fake_utils_mod = types.SimpleNamespace(
+                clean_instance_mask=MagicMock(return_value=out),
+            )
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "geoai.auto": fake_auto_mod,
+                    "geoai.train": fake_train_mod,
+                    "geoai.sam": fake_sam_mod,
+                },
+            ):
+                r_auto = self.runner.invoke(
+                    main,
+                    [
+                        "segment",
+                        "auto",
+                        str(img),
+                        "-m",
+                        "org/model",
+                        "-o",
+                        out,
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r_auto.exit_code, 0, r_auto.output)
+                fake_auto_cls.from_pretrained.assert_called_once()
+                fake_auto_model.predict.assert_called_once()
+
+                r_sem = self.runner.invoke(
+                    main,
+                    [
+                        "segment",
+                        "semantic",
+                        str(img),
+                        "-m",
+                        str(model_file),
+                        "-o",
+                        out,
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r_sem.exit_code, 0, r_sem.output)
+                fake_train_mod.semantic_segmentation.assert_called_once()
+
+                r_sam = self.runner.invoke(
+                    main, ["segment", "sam", str(img), "-o", out, "--json"]
+                )
+                self.assertEqual(r_sam.exit_code, 0, r_sam.output)
+                fake_sam_cls.assert_called_once()
+                fake_sam_inst.generate.assert_called_once()
+
+            with patch(
+                "geoai.utils.clean_instance_mask", fake_utils_mod.clean_instance_mask
+            ):
+                r_clean = self.runner.invoke(
+                    main,
+                    [
+                        "segment",
+                        "clean",
+                        str(img),
+                        "-o",
+                        out,
+                        "--min-area",
+                        "25",
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r_clean.exit_code, 0, r_clean.output)
+                fake_utils_mod.clean_instance_mask.assert_called_once()
+
+    def test_detect_classify_change_subcommands(self):
+        with tempfile.TemporaryDirectory() as td:
+            img1 = Path(td) / "t1.tif"
+            img2 = Path(td) / "t2.tif"
+            model_file = Path(td) / "model.pth"
+            img1.write_bytes(b"1")
+            img2.write_bytes(b"2")
+            model_file.write_bytes(b"m")
+            out = str(Path(td) / "out.geojson")
+
+            fake_train = types.SimpleNamespace(object_detection=MagicMock())
+            fake_rfdetr = types.SimpleNamespace(rfdetr_detect=MagicMock())
+            fake_moondream = types.SimpleNamespace(
+                moondream_detect=MagicMock(return_value={"objects": [{"x_min": 0.1}]})
+            )
+            fake_classify = types.SimpleNamespace(classify_image=MagicMock())
+            fake_change = types.SimpleNamespace(changestar_detect=MagicMock())
+
+            with patch.dict(
+                sys.modules,
+                {
+                    "geoai.train": fake_train,
+                    "geoai.rfdetr": fake_rfdetr,
+                    "geoai.moondream": fake_moondream,
+                    "geoai.classify": fake_classify,
+                    "geoai.change_detection": fake_change,
+                },
+            ):
+                r_obj = self.runner.invoke(
+                    main,
+                    [
+                        "detect",
+                        "objects",
+                        str(img1),
+                        "-m",
+                        str(model_file),
+                        "-o",
+                        out,
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r_obj.exit_code, 0, r_obj.output)
+                fake_train.object_detection.assert_called_once()
+
+                r_rf = self.runner.invoke(
+                    main, ["detect", "rfdetr", str(img1), "-o", out, "--json"]
+                )
+                self.assertEqual(r_rf.exit_code, 0, r_rf.output)
+                fake_rfdetr.rfdetr_detect.assert_called_once()
+
+                r_md = self.runner.invoke(
+                    main,
+                    [
+                        "detect",
+                        "moondream",
+                        str(img1),
+                        "--prompt",
+                        "building",
+                        "-o",
+                        out,
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r_md.exit_code, 0, r_md.output)
+                self.assertEqual(json.loads(r_md.output)["count"], 1)
+
+                r_cls = self.runner.invoke(
+                    main,
+                    [
+                        "classify",
+                        "predict",
+                        str(img1),
+                        "-m",
+                        str(model_file),
+                        "-o",
+                        out,
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r_cls.exit_code, 0, r_cls.output)
+                fake_classify.classify_image.assert_called_once()
+
+                r_chg = self.runner.invoke(
+                    main,
+                    ["change", "detect", str(img1), str(img2), "-o", out, "--json"],
+                )
+                self.assertEqual(r_chg.exit_code, 0, r_chg.output)
+                fake_change.changestar_detect.assert_called_once()
+
+    def test_raster_and_vector_subcommands(self):
+        with tempfile.TemporaryDirectory() as td:
+            raster_file = Path(td) / "r.tif"
+            vec_file = Path(td) / "v.geojson"
+            raster_file.write_bytes(b"tif")
+            vec_file.write_text('{"type": "FeatureCollection", "features": []}')
+            out_tif = str(Path(td) / "out.tif")
+            out_vec = str(Path(td) / "out.geojson")
+
+            fake_gdf = MagicMock()
+            fake_gdf.__len__.return_value = 2
+            fake_gdf.columns = ["area", "geometry"]
+
+            with (
+                patch(
+                    "geoai.utils.get_raster_info",
+                    return_value={"width": 64, "height": 64},
+                ),
+                patch("geoai.utils.clip_raster_by_bbox") as mock_clip,
+                patch("geoai.utils.mosaic_geotiffs") as mock_mosaic,
+                patch(
+                    "geoai.utils.raster_to_vector", return_value=fake_gdf
+                ) as mock_r2v,
+                patch("geoai.utils.get_vector_info", return_value={"feature_count": 2}),
+                patch("geoai.utils.regularize", return_value=fake_gdf) as mock_reg,
+                patch(
+                    "geoai.utils.smooth_vector", return_value=fake_gdf
+                ) as mock_smooth,
+                patch(
+                    "geoai.utils.add_geometric_properties", return_value=fake_gdf
+                ) as mock_props,
+            ):
+                r1 = self.runner.invoke(
+                    main, ["raster", "info", str(raster_file), "--json"]
+                )
+                self.assertEqual(r1.exit_code, 0, r1.output)
+                self.assertEqual(json.loads(r1.output)["width"], 64)
+
+                r2 = self.runner.invoke(
+                    main,
+                    [
+                        "raster",
+                        "clip",
+                        str(raster_file),
+                        "-o",
+                        out_tif,
+                        "--bbox",
+                        "-122.5,37.7,-122.4,37.8",
+                        "--json",
+                    ],
+                )
+                self.assertEqual(r2.exit_code, 0, r2.output)
+                mock_clip.assert_called_once()
+
+                r3 = self.runner.invoke(
+                    main, ["raster", "mosaic", td, "-o", out_tif, "--json"]
+                )
+                self.assertEqual(r3.exit_code, 0, r3.output)
+                mock_mosaic.assert_called_once()
+
+                # mosaic_geotiffs returning False must fail the CLI command
+                mock_mosaic.return_value = False
+                r3_fail = self.runner.invoke(
+                    main, ["raster", "mosaic", td, "-o", out_tif]
+                )
+                self.assertNotEqual(r3_fail.exit_code, 0)
+                mock_mosaic.return_value = None
+
+                r4 = self.runner.invoke(
+                    main,
+                    ["raster", "to-vector", str(raster_file), "-o", out_vec, "--json"],
+                )
+                self.assertEqual(r4.exit_code, 0, r4.output)
+                mock_r2v.assert_called_once()
+
+                v1 = self.runner.invoke(
+                    main, ["vector", "info", str(vec_file), "--json"]
+                )
+                self.assertEqual(v1.exit_code, 0, v1.output)
+                self.assertEqual(json.loads(v1.output)["feature_count"], 2)
+
+                v2 = self.runner.invoke(
+                    main,
+                    ["vector", "regularize", str(vec_file), "-o", out_vec, "--json"],
+                )
+                self.assertEqual(v2.exit_code, 0, v2.output)
+                mock_reg.assert_called_once()
+
+                v3 = self.runner.invoke(
+                    main, ["vector", "smooth", str(vec_file), "-o", out_vec, "--json"]
+                )
+                self.assertEqual(v3.exit_code, 0, v3.output)
+                mock_smooth.assert_called_once()
+
+                v4 = self.runner.invoke(
+                    main,
+                    ["vector", "properties", str(vec_file), "-o", out_vec, "--json"],
+                )
+                self.assertEqual(v4.exit_code, 0, v4.output)
+                mock_props.assert_called_once()
+                fake_gdf.to_file.assert_called_once_with(out_vec)
+
+
+class TestPipelineToolsSandboxing(unittest.TestCase):
+    """Tests for sandboxed PipelineTools validation, building, and dry-run execution."""
+
+    def test_list_build_validate_and_dry_run_within_workspace(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / "inputs"
+            in_dir.mkdir()
+            (in_dir / "scene.tif").write_bytes(b"tif")
+
+            tools = PipelineTools(workspace_dir=td)
+            steps_payload = json.loads(tools.list_available_steps())
+            step_names = {s["type"] for s in steps_payload["steps"]}
+            self.assertIn("GlobStep", step_names)
+            self.assertIn("CleanMaskStep", step_names)
+
+            built = json.loads(
+                tools.build_pipeline_config(
+                    steps=[
+                        {"type": "GlobStep", "extensions": [".tif"]},
+                        {"type": "CleanMaskStep", "min_island_size": 50},
+                    ],
+                    name="demo_pipe",
+                    max_workers=2,
+                    output_path="configs/demo.json",
+                )
+            )
+            self.assertTrue(built["valid"])
+            self.assertTrue(os.path.isfile(built["saved_path"]))
+
+            validated = json.loads(tools.validate_pipeline("configs/demo.json"))
+            self.assertTrue(validated["valid"])
+            self.assertEqual(validated["name"], "demo_pipe")
+
+            dry_run = json.loads(
+                tools.run_pipeline(
+                    "configs/demo.json",
+                    input_dir="inputs",
+                    output_dir="outputs",
+                    dry_run=True,
+                )
+            )
+            self.assertTrue(dry_run["success"])
+            self.assertTrue(dry_run["dry_run"])
+            self.assertEqual(dry_run["matched_count"], 1)
+
+    def test_rejects_traversal_and_outside_workspace_paths(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            outside_cfg = Path(outside) / "escape.json"
+            outside_cfg.write_text('{"name": "x", "steps": [{"type": "GlobStep"}]}')
+            tools = PipelineTools(workspace_dir=ws)
+
+            with self.assertRaises(ValueError):
+                tools.validate_pipeline("../escape.json")
+
+            with self.assertRaises(ValueError):
+                tools.validate_pipeline(str(outside_cfg))
+
+            with self.assertRaises(ValueError):
+                tools.build_pipeline_config(
+                    steps=[{"type": "GlobStep"}],
+                    name="escape",
+                    output_path="../escape.json",
+                )
+
+            inline_ok = json.dumps(
+                {"name": "ok", "steps": [{"type": "GlobStep", "extensions": [".tif"]}]}
+            )
+            with self.assertRaises(ValueError):
+                tools.run_pipeline(inline_ok, input_dir=outside, dry_run=True)
+
+            with self.assertRaises(ValueError):
+                tools.run_pipeline(inline_ok, output_dir="../outside_out", dry_run=True)
+
+            # Out-of-workspace step parameter flagged by validate_pipeline and blocked by run_pipeline
+            inline_bad_step = json.dumps(
+                {
+                    "name": "bad_step_path",
+                    "steps": [
+                        {
+                            "type": "ONNXInferenceStep",
+                            "model_path": str(Path(outside) / "model.onnx"),
+                        }
+                    ],
+                }
+            )
+            val = json.loads(tools.validate_pipeline(inline_bad_step))
+            self.assertFalse(val["valid"])
+            self.assertTrue(any("Access denied" in e for e in val["errors"]))
+
+            with self.assertRaises(ValueError):
+                tools.run_pipeline(inline_bad_step, dry_run=True)
+
+            # Symlink escape inside workspace must also be rejected
+            symlink_path = Path(ws) / "link_outside"
+            os.symlink(outside, symlink_path)
+            with self.assertRaises(ValueError):
+                tools.run_pipeline(inline_ok, input_dir="link_outside", dry_run=True)
+
+            # Unsupported executor_type must fail validation
+            bad_exec = json.dumps(
+                {
+                    "name": "bad_exec",
+                    "executor_type": "process",
+                    "steps": [{"type": "GlobStep"}],
+                }
+            )
+            exec_val = json.loads(tools.validate_pipeline(bad_exec))
+            self.assertFalse(exec_val["valid"])
+            self.assertTrue(any("executor_type" in e for e in exec_val["errors"]))
+
+            # Unsupported config extension must be rejected by build_pipeline_config
+            with self.assertRaises(ValueError):
+                tools.build_pipeline_config(
+                    steps=[{"type": "GlobStep"}],
+                    name="bad_ext",
+                    output_path="configs/demo.txt",
+                )
+
+            # Symlinked input file inside input_dir pointing outside workspace must be rejected
+            in_dir = Path(ws) / "inputs_sym"
+            in_dir.mkdir()
+            outside_tif = Path(outside) / "secret.tif"
+            outside_tif.write_bytes(b"tif")
+            os.symlink(outside_tif, in_dir / "linked.tif")
+            with self.assertRaises(ValueError):
+                tools.run_pipeline(inline_ok, input_dir="inputs_sym", dry_run=True)
+
+
+class TestGeoAIWorkflowAgent(unittest.TestCase):
+    """Tests for GeoAIWorkflowAgent tool composition with stubbed strands/boto3."""
+
+    def test_workflow_agent_composes_all_tool_groups(self):
+        stubs = _build_agent_stubs()
+        saved = {
+            k: sys.modules.pop(k)
+            for k in list(sys.modules)
+            if k.startswith("geoai.agents")
+        }
+        try:
+            with patch.dict(sys.modules, stubs):
+                agents_pkg = importlib.import_module("geoai.agents")
+                self.assertTrue(hasattr(agents_pkg, "GeoAIWorkflowAgent"))
+                self.assertTrue(hasattr(agents_pkg, "PipelineTools"))
+
+                with tempfile.TemporaryDirectory() as ws:
+                    agent = agents_pkg.GeoAIWorkflowAgent(
+                        model="llama3.1",
+                        workspace_dir=ws,
+                        include_map_tools=True,
+                    )
+                    self.assertEqual(agent.workspace_dir, os.path.realpath(ws))
+                    self.assertIsNotNone(agent.stac_tools)
+                    self.assertIsNotNone(agent.data_tools)
+                    self.assertIsNotNone(agent.pipeline_tools)
+                    self.assertIsNotNone(agent.map_tools)
+
+                    tool_names = {fn.__name__ for fn in agent.registered_tools}
+                    # STAC, Data, Pipeline, and Map tools all registered
+                    self.assertIn("search_items", tool_names)
+                    self.assertIn("inspect_raster", tool_names)
+                    self.assertIn("validate_pipeline", tool_names)
+                    self.assertIn("run_pipeline", tool_names)
+                    self.assertIn("add_basemap", tool_names)
+
+                    self.assertEqual(agent.ask("hello"), "echo:hello")
+
+                    # Headless mode without map tools
+                    headless = agents_pkg.GeoAIWorkflowAgent(
+                        model="llama3.1",
+                        workspace_dir=ws,
+                        include_map_tools=False,
+                    )
+                    self.assertIsNone(headless.map_tools)
+                    headless_names = {fn.__name__ for fn in headless.registered_tools}
+                    self.assertIn("run_pipeline", headless_names)
+                    self.assertNotIn("add_basemap", headless_names)
+        finally:
+            for k in list(sys.modules):
+                if k.startswith("geoai.agents"):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved)
+
+
+if __name__ == "__main__":
+    unittest.main()

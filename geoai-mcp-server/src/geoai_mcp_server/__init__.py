@@ -25,6 +25,7 @@ __version__ = "0.1.0"
 __author__ = "GeoAI Team"
 
 from .config import GeoAIConfig, load_config
+from .runtime import AsyncJobManager, GPUConcurrencyGate, ModelCache
 
 
 def __getattr__(name: str):
@@ -41,7 +42,10 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "AsyncJobManager",
+    "GPUConcurrencyGate",
     "GeoAIConfig",
+    "ModelCache",
     "load_config",
     "mcp",
     "main",

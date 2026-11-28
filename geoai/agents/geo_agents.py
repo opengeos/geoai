@@ -9,21 +9,81 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-import boto3
-import ipywidgets as widgets
-import leafmap.maplibregl as leafmap
-from botocore.config import Config as BotocoreConfig
-from ipyevents import Event
-from IPython.display import display
-from strands import Agent
-from strands.models import BedrockModel
-from strands.models.anthropic import AnthropicModel
-from strands.models.ollama import OllamaModel as _OllamaModel
-from strands.models.openai import OpenAIModel
-from strands.models.gemini import GeminiModel
+try:
+    import boto3
+except ImportError:
+    boto3 = None  # type: ignore[assignment]
+
+try:
+    import ipywidgets as widgets
+except ImportError:
+    widgets = None  # type: ignore[assignment]
+
+try:
+    import leafmap.maplibregl as leafmap
+except ImportError:
+    leafmap = None  # type: ignore[assignment]
+
+try:
+    from botocore.config import Config as BotocoreConfig
+except ImportError:
+    BotocoreConfig = Any  # type: ignore[misc, assignment]
+
+try:
+    from ipyevents import Event
+except ImportError:
+    Event = None  # type: ignore[assignment]
+
+try:
+    from IPython.display import display
+except ImportError:
+    display = None  # type: ignore[assignment]
+
+try:
+    from strands import Agent
+    from strands.models import BedrockModel
+    from strands.models.anthropic import AnthropicModel
+    from strands.models.ollama import OllamaModel as _OllamaModel
+    from strands.models.openai import OpenAIModel
+    from strands.models.gemini import GeminiModel
+
+    _STRANDS_AVAILABLE = True
+except ImportError:
+    _STRANDS_AVAILABLE = False
+
+    class Agent:  # type: ignore[no-redef]
+        """Fallback base class when strands-agents is not installed."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise ImportError(
+                "strands-agents is required to instantiate GeoAI agents. "
+                "Install it with: pip install strands-agents"
+            )
+
+    class _OllamaModel:  # type: ignore[no-redef]
+        """Fallback placeholder when strands-agents is not installed."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise ImportError(
+                "strands-agents is required for OllamaModel. "
+                "Install it with: pip install strands-agents"
+            )
+
+    BedrockModel = Any  # type: ignore[misc, assignment]
+    AnthropicModel = Any  # type: ignore[misc, assignment]
+    OpenAIModel = Any  # type: ignore[misc, assignment]
+    GeminiModel = Any  # type: ignore[misc, assignment]
 
 from .catalog_tools import CatalogTools
-from .map_tools import MapSession, MapTools
+from .data_tools import DataTools
+
+try:
+    from .map_tools import MapSession, MapTools
+except ImportError:
+    MapSession = None  # type: ignore[misc, assignment]
+    MapTools = None  # type: ignore[misc, assignment]
+
+from .pipeline_tools import PipelineTools
 from .stac_tools import STACTools
 
 
@@ -1062,7 +1122,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             >>> print(item['id'])
             >>> print(item['assets'][0]['key'])    # or 'title'
         """
-        _, search_payload = self._invoke_and_extract_search_payload(prompt)
+        result, search_payload = self._invoke_and_extract_search_payload(prompt)
         if search_payload is not None:
             if "error" in search_payload:
                 logger.error("Search error: %s", search_payload["error"])
@@ -1637,3 +1697,135 @@ Your response: "Found dataset: USGS/NED - USGS Elevation Data"  ← WRONG! This 
             return []
 
         return result.get("datasets", [])
+
+
+class GeoAIWorkflowAgent(Agent):
+    """Composable multi-tool geospatial AI workflow agent.
+
+    Unites STAC catalog discovery (:class:`STACTools`), sandboxed local raster
+    and vector operations (:class:`DataTools`), interactive visualization
+    (:class:`MapTools`), and sandboxed batch processing pipelines
+    (:class:`PipelineTools`) inside a single Strands agent.
+
+    Args:
+        model: Model identifier string or pre-constructed Strands model instance.
+        workspace_dir: Root workspace directory for sandboxed ``DataTools`` and
+            ``PipelineTools`` file operations. Defaults to the current working
+            directory.
+        allowed_roots: Optional list of additional allowed directories for
+            ``DataTools`` and ``PipelineTools``.
+        endpoint: STAC API endpoint URL for ``STACTools``.
+        map_instance: Optional existing leafmap ``Map`` instance.
+        include_map_tools: Whether to attach ``MapTools`` to the agent. Set to
+            False in headless environments where a map widget is not needed.
+        system_prompt: System prompt string, or ``"default"`` for the built-in
+            workflow prompt.
+        model_args: Optional keyword arguments passed to the model factory.
+        **kwargs: Additional keyword arguments forwarded to ``Agent``.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: Any = "llama3.1",
+        workspace_dir: Optional[str] = None,
+        allowed_roots: Optional[List[str]] = None,
+        endpoint: str = "https://planetarycomputer.microsoft.com/api/stac/v1",
+        map_instance: Optional[Any] = None,
+        include_map_tools: bool = True,
+        system_prompt: str = "default",
+        model_args: Optional[dict] = None,
+        **kwargs: Any,
+    ) -> None:
+        resolved_workspace = os.path.realpath(
+            workspace_dir if workspace_dir is not None else os.getcwd()
+        )
+        self.workspace_dir: str = resolved_workspace
+        self.stac_tools: STACTools = STACTools(endpoint=endpoint)
+        self.data_tools: DataTools = DataTools(
+            workspace_dir=resolved_workspace,
+            allowed_roots=allowed_roots,
+        )
+        self.pipeline_tools: PipelineTools = PipelineTools(
+            workspace_dir=resolved_workspace,
+            allowed_roots=allowed_roots,
+        )
+
+        self.session: Optional[MapSession] = None
+        self.map_tools: Optional[MapTools] = None
+        if include_map_tools:
+            if MapSession is None or MapTools is None:
+                raise ImportError(
+                    "leafmap is required when include_map_tools=True. "
+                    "Install leafmap or pass include_map_tools=False for headless mode."
+                )
+            self.session = MapSession(map_instance)
+            self.map_tools = MapTools(self.session)
+
+        self._model_factory = _resolve_model(model, model_args)
+        resolved_model = self._model_factory()
+
+        tool_list: List[Any] = [
+            # STAC discovery tools
+            self.stac_tools.list_collections,
+            self.stac_tools.search_items,
+            self.stac_tools.get_item_info,
+            self.stac_tools.geocode_location,
+            self.stac_tools.get_common_collections,
+            # Sandboxed local data tools
+            self.data_tools.inspect_raster,
+            self.data_tools.inspect_vector,
+            self.data_tools.clip_raster,
+            self.data_tools.raster_to_vector,
+            self.data_tools.list_files,
+            # Sandboxed batch pipeline tools
+            self.pipeline_tools.list_available_steps,
+            self.pipeline_tools.validate_pipeline,
+            self.pipeline_tools.build_pipeline_config,
+            self.pipeline_tools.run_pipeline,
+        ]
+
+        if self.map_tools is not None:
+            tool_list.extend(
+                [
+                    self.map_tools.fly_to,
+                    self.map_tools.zoom_to,
+                    self.map_tools.add_basemap,
+                    self.map_tools.add_vector,
+                    self.map_tools.add_raster,
+                    self.map_tools.add_cog_layer,
+                    self.map_tools.remove_layer,
+                    self.map_tools.get_layer_names,
+                ]
+            )
+
+        if system_prompt == "default":
+            system_prompt = (
+                "You are a geospatial AI workflow agent. You can search STAC "
+                "catalogs, inspect and clip local rasters and vectors inside the "
+                "configured workspace, build and validate GeoAI batch pipelines "
+                "(always validate and dry-run before full execution), and visualize "
+                "results on the map when map tools are enabled. Never fabricate "
+                "file paths, dataset IDs, or metrics; report exact tool outputs."
+            )
+
+        super().__init__(
+            name="GeoAI Workflow Agent",
+            model=resolved_model,
+            tools=tool_list,
+            system_prompt=system_prompt,
+            callback_handler=kwargs.pop("callback_handler", None),
+            **kwargs,
+        )
+
+    def ask(self, prompt: str) -> str:
+        """Send a single-turn workflow prompt to the agent.
+
+        Args:
+            prompt: Natural language instruction.
+
+        Returns:
+            The agent response as a string.
+        """
+        result = self(prompt)
+        return getattr(result, "final_text", str(result))
