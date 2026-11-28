@@ -699,3 +699,162 @@ def test_rfdetr_detect_batch_warns_when_model_and_constructor_kwargs_both_passed
                 model=_FakeModel(),
                 resolution=560,
             )
+
+
+def test_safe_cross_entropy_loss_float16_all_ignored_does_not_overflow():
+    """Large float16 all-ignored logits must produce finite zero without fp16 sum overflow."""
+    from geoai._loss import SafeCrossEntropyLoss
+
+    # (1, 2, 256, 256) of ones sums to 131072 > float16 max (65504), so naive
+    # input.sum() * 0.0 would overflow to inf * 0.0 = NaN.
+    logits = torch.ones((1, 2, 256, 256), dtype=torch.float16, requires_grad=True)
+    targets = torch.full((1, 256, 256), -100, dtype=torch.long)
+
+    loss_mean = SafeCrossEntropyLoss(ignore_index=-100, reduction="mean")(
+        logits, targets
+    )
+    assert loss_mean.dtype == torch.float16
+    assert torch.isfinite(loss_mean)
+    assert float(loss_mean) == 0.0
+    loss_mean.backward()
+    assert logits.grad is not None
+    assert torch.isfinite(logits.grad).all()
+    assert torch.all(logits.grad == 0)
+
+    logits_none = torch.ones((1, 2, 256, 256), dtype=torch.float16, requires_grad=True)
+    loss_none = SafeCrossEntropyLoss(ignore_index=-100, reduction="none")(
+        logits_none, targets
+    )
+    assert loss_none.shape == (1, 256, 256)
+    assert loss_none.dtype == torch.float16
+    assert torch.isfinite(loss_none).all()
+    assert torch.all(loss_none == 0)
+
+
+def test_classify_image_moves_reused_task_to_target_device_and_signature(tmp_path):
+    """classify_image places pre-loaded tasks on the resolved device and sets eval mode."""
+    import inspect
+
+    pytest.importorskip("rasterio")
+    from geoai import classify
+
+    # classify_images exposes explicit task and device parameters
+    sig = inspect.signature(classify.classify_images)
+    assert "task" in sig.parameters
+    assert "device" in sig.parameters
+
+    img = _write_test_geotiff(tmp_path / "img.tif", width=16, height=16)
+    out_path = tmp_path / "out.tif"
+    moved_devices = []
+    eval_called = []
+
+    class _SpySegModel:
+        def eval(self):
+            eval_called.append(True)
+            return self
+
+        def to(self, dev):
+            moved_devices.append(dev)
+            return self
+
+        def predict(self, batch_tensor):
+            b, _, h, w = batch_tensor.shape
+            return torch.zeros((b, 2, h, w), dtype=torch.float32)
+
+    preloaded_task = types.SimpleNamespace(model=_SpySegModel())
+    target_device = torch.device("cpu")
+    classify.classify_image(
+        str(img),
+        model_path="unused.ckpt",
+        output_path=str(out_path),
+        chip_size=16,
+        overlap=0,
+        batch_size=1,
+        task=preloaded_task,
+        device=target_device,
+    )
+    assert eval_called == [True]
+    assert moved_devices == [target_device]
+
+
+def test_moondream_normalize_image_preserves_global_hwc_stretching():
+    """HWC inputs in MoondreamGeo._normalize_image keep global percentile stretching."""
+    from geoai.moondream import MoondreamGeo
+
+    proc = object.__new__(MoondreamGeo)
+    hwc = np.empty((8, 8, 3), dtype=np.uint16)
+    hwc[:, :, 0] = 1000
+    hwc[:, :, 1] = 2000
+    hwc[:, :, 2] = 3000
+
+    out = proc._normalize_image(hwc)
+    assert out.dtype == np.uint8
+    assert out.shape == (8, 8, 3)
+    assert int(out[0, 0, 0]) == 0
+    assert 126 <= int(out[0, 0, 1]) <= 128
+    assert int(out[0, 0, 2]) == 255
+
+
+def test_rfdetr_deferred_mask_crop_owns_memory_not_tile_view(tmp_path):
+    """Tight crops retained before NMS must copy memory so tile mask stacks can be freed."""
+    pytest.importorskip("geopandas")
+    pytest.importorskip("rasterio")
+    pytest.importorskip("torchvision")
+
+    from geoai import rfdetr
+
+    img_path = _write_test_geotiff(tmp_path / "fullwidth.tif", width=32, height=32)
+
+    class _Det:
+        def __init__(self):
+            self.xyxy = np.array([[0.0, 4.0, 32.0, 16.0]], dtype=float)
+            self.confidence = np.array([0.9], dtype=float)
+            self.class_id = np.array([0], dtype=int)
+            # Full-width mask (spans all 32 columns), which is C-contiguous as a view
+            m = np.zeros((32, 32), dtype=bool)
+            m[4:16, 0:32] = True
+            self.mask = m[np.newaxis, ...]
+
+    class _Model:
+        class_names = ["road"]
+
+        def predict(self, images, threshold=0.5):
+            return [_Det() for _ in images]
+
+    seen_masks = []
+    real_vec = rfdetr._mask_to_georeferenced_geometry
+
+    def _spy_vec(mask, *args, **kwargs):
+        seen_masks.append(mask)
+        return real_vec(mask, *args, **kwargs)
+
+    with (
+        patch.object(rfdetr, "RFDETR_AVAILABLE", True),
+        patch.object(rfdetr, "_create_rfdetr_model", return_value=_Model()),
+        patch.object(rfdetr, "_mask_to_georeferenced_geometry", side_effect=_spy_vec),
+    ):
+        gdf = rfdetr.rfdetr_segment(
+            str(img_path),
+            model_variant="seg-medium",
+            window_size=32,
+            overlap=0,
+            batch_size=1,
+        )
+
+    assert len(gdf) == 1
+    assert len(seen_masks) == 1
+    assert seen_masks[0].base is None
+    assert seen_masks[0].flags["C_CONTIGUOUS"]
+
+
+def test_venv_constants_diagnostic_points_to_venv_constants_file():
+    """Dependency resolution diagnostic must point users to venv_constants.py."""
+    with _qgis_plugin_import_context():
+        venv_manager = importlib.import_module("geoai.core.venv_manager")
+        msg = venv_manager.format_dependency_resolution_diagnostic(
+            "No solution found for torch",
+            package_specs=["torch>=2.0.0"],
+            python_version="3.12",
+            platform_name="win32",
+        )
+        assert "venv_constants.py" in msg

@@ -570,9 +570,8 @@ def rfdetr_detect(
                                                 y1 = int(ys.max()) + 1
                                                 x0 = int(xs.min())
                                                 x1 = int(xs.max()) + 1
-                                                tight = np.ascontiguousarray(
-                                                    cropped[y0:y1, x0:x1],
-                                                    dtype=bool,
+                                                tight = cropped[y0:y1, x0:x1].astype(
+                                                    bool, order="C", copy=True
                                                 )
                                                 all_pending_masks.append(
                                                     (

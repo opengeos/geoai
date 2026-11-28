@@ -222,21 +222,27 @@ def normalize_percentile_uint8(
     low: float = 2.0,
     high: float = 98.0,
     channel_first: Optional[bool] = None,
+    per_channel: bool = True,
 ) -> np.ndarray:
     """Non-mutating percentile stretch from numeric imagery to ``uint8``.
 
     Computes float32 percentile normalization into ``[0, 255]`` without
     mutating the input array. If the input is already ``uint8``, a copy is
-    returned. For 3D CHW arrays (``shape[0] <= 4`` and ``shape[2] > 4``, or
-    ``channel_first=True``), stretching is applied independently per channel.
+    returned. When ``per_channel=True`` on 3D arrays, stretching is applied
+    independently per channel; when ``per_channel=False``, percentiles are
+    computed globally across all elements.
 
     Args:
         array: Input 2D or 3D numeric numpy array.
         low: Lower percentile in ``[0, 100]``. Defaults to ``2.0``.
         high: Upper percentile in ``[0, 100]``. Defaults to ``98.0``.
-        channel_first: Optional explicit layout hint for 3D arrays. When
-            ``None``, arrays with ``shape[0] <= 4`` are treated as CHW when
-            ``shape[-1] > 4`` (or when ``shape[0] < shape[-1]``).
+        channel_first: Optional explicit layout hint for 3D arrays when
+            ``per_channel=True``. When ``None``, arrays with ``shape[0] <= 4``
+            are treated as CHW when ``shape[-1] > 4`` (or when
+            ``shape[0] < shape[-1]``).
+        per_channel: If True, stretch each channel independently for 3D arrays.
+            If False, apply a single global percentile stretch across the whole
+            array. Defaults to ``True``.
 
     Returns:
         Normalized ``np.uint8`` array with the same shape as ``array``.
@@ -248,7 +254,7 @@ def normalize_percentile_uint8(
     if arr.size == 0:
         return np.zeros(arr.shape, dtype=np.uint8)
 
-    if arr.ndim == 3:
+    if arr.ndim == 3 and per_channel:
         if channel_first is None:
             is_chw = arr.shape[0] <= 4 and (
                 arr.shape[-1] > 4 or arr.shape[0] < arr.shape[-1]

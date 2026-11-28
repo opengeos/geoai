@@ -64,7 +64,9 @@ class SafeCrossEntropyLoss(nn.Module):
         """
         valid_mask = target != self.ignore_index
         if not torch.any(valid_mask):
-            zero = input.sum() * 0.0
+            # Sum an empty view of input to stay connected to autograd with the
+            # same dtype/device without overflowing float16 on large logit tensors.
+            zero = input.reshape(-1)[:0].sum()
             if self.reduction == "none":
                 return (
                     torch.zeros(

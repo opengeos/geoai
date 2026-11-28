@@ -405,9 +405,13 @@ class MoondreamGeo:
         """
         if data.dtype == np.uint8:
             return data
-        channel_first = data.ndim == 3 and data.shape[0] <= 4
+        is_chw = data.ndim == 3 and data.shape[0] <= 4
         return normalize_percentile_uint8(
-            data, low=2.0, high=98.0, channel_first=channel_first
+            data,
+            low=2.0,
+            high=98.0,
+            channel_first=is_chw,
+            per_channel=is_chw,
         )
 
     def encode_image(

@@ -734,13 +734,16 @@ def classify_image(
     if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
-    # Load the model if not provided by caller
+    # Load the model if not provided by caller; always place reused tasks on device
     if task is None:
         task, device = _load_classification_task(model_path, device=device)
-    elif device is None:
-        from .utils.device import get_device
+    else:
+        if device is None:
+            from .utils.device import get_device
 
-        device = get_device()
+            device = get_device()
+        task.model.eval()
+        task.model.to(device)
 
     # Process the image using a modified tiling approach
     with rasterio.open(image_path) as src:
@@ -913,6 +916,8 @@ def classify_images(
     batch_size: int = 4,
     colormap: Optional[Dict] = None,
     file_extension: str = ".tif",
+    task: Optional[Any] = None,
+    device: Optional[Any] = None,
     **kwargs: Any,
 ) -> List[str]:
     """
@@ -938,6 +943,9 @@ def classify_images(
             Defaults to None.
         file_extension (str, optional): File extension to filter by when image_paths
             is a directory. Defaults to ".tif".
+        task (Any, optional): Pre-loaded SemanticSegmentationTask instance to reuse
+            across all images without reloading weights from disk.
+        device (Any, optional): Compute device for inference. Auto-detected if None.
         **kwargs: Additional keyword arguments for the classify_image function.
 
     Returns:
@@ -992,9 +1000,6 @@ def classify_images(
         os.makedirs(output_dir)
 
     # Load model once outside the per-image loop and reuse across all images
-    call_kwargs = dict(kwargs)
-    task = call_kwargs.pop("task", None)
-    device = call_kwargs.pop("device", None)
     if task is None:
         task, device = _load_classification_task(model_path, device=device)
 
@@ -1021,7 +1026,7 @@ def classify_images(
                 colormap=colormap,
                 task=task,
                 device=device,
-                **call_kwargs,
+                **kwargs,
             )
             classified_image_paths.append(classified_image_path)
         except (RuntimeError, OSError, ValueError) as e:

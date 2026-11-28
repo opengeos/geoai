@@ -266,7 +266,7 @@ def format_dependency_resolution_diagnostic(
         lines.append("Relevant constraints: {}.".format(", ".join(relevant[:8])))
     lines.append(
         "Try updating the pinned package versions in qgis_plugin/geoai/core/"
-        "venv_manager.py, or relax exact pins when upstream packages do not "
+        "venv_constants.py, or relax exact pins when upstream packages do not "
         "publish wheels for this Python/platform combination."
     )
     if output:
