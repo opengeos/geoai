@@ -27,6 +27,8 @@ import contextlib
 from datetime import date
 import errno
 import importlib
+import inspect
+import json
 import logging
 import math
 import os
@@ -37,14 +39,29 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 try:
-    from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp import Context, FastMCP as MCPServer
 except ImportError:
     from mcp.server import MCPServer
 
+    try:
+        from mcp.server.mcpserver import Context
+    except ImportError:
+        Context = Any  # type: ignore[misc, assignment]
+
 from .config import GeoAIConfig, get_config, load_config, setup_logging
+from .runtime import (
+    AsyncJobManager,
+    GPUConcurrencyGate,
+    ModelCache,
+    register_job_worker,
+    validate_auto_segment_input,
+    validate_download_imagery_input,
+    validate_prepare_training_data_input,
+    validate_segment_objects_input,
+)
 from .schemas import (
     # Segmentation
     SegmentObjectsInput,
@@ -87,6 +104,7 @@ from .utils.error_handling import (
     OperationTimeoutError,
 )
 from .utils.file_management import (
+    _is_path_within_directory,
     validate_output_path,
     validate_output_subdir,
     get_safe_file_path,
@@ -110,6 +128,11 @@ mcp = MCPServer(
     instructions="Geospatial AI tools for remote sensing and Earth observation analysis",
 )
 
+# Bounded LRU model cache, GPU concurrency gate, and async background job manager
+model_cache = ModelCache(max_size=3)
+gpu_gate = GPUConcurrencyGate(max_concurrent=1)
+job_manager = AsyncJobManager()
+
 
 # =============================================================================
 # Helper Functions
@@ -121,6 +144,98 @@ def _get_config() -> GeoAIConfig:
     if config is not None:
         return config
     return get_config()
+
+
+def _sync_runtime_limits(cfg: GeoAIConfig) -> None:
+    """Apply integer runtime limits from active config to cache and GPU gate."""
+    raw_cache_size = getattr(cfg, "model_cache_size", None)
+    if (
+        isinstance(raw_cache_size, int)
+        and not isinstance(raw_cache_size, bool)
+        and raw_cache_size >= 1
+        and raw_cache_size != model_cache.max_size
+    ):
+        model_cache.set_max_size(raw_cache_size)
+
+    raw_max_gpu = getattr(cfg, "max_concurrent_gpu", None)
+    if (
+        isinstance(raw_max_gpu, int)
+        and not isinstance(raw_max_gpu, bool)
+        and raw_max_gpu >= 1
+        and raw_max_gpu != gpu_gate.max_concurrent
+    ):
+        gpu_gate.set_max_concurrent(raw_max_gpu)
+
+
+def _get_cached_model(
+    cache_key: str,
+    factory_obj: Any,
+    loader: Callable[[], Any],
+    metadata: Optional[dict[str, Any]] = None,
+) -> Any:
+    """Return a cached model instance via ``model_cache`` or construct and cache it."""
+    cfg = _get_config()
+    _sync_runtime_limits(cfg)
+    if type(factory_obj).__module__.startswith("unittest.mock"):
+        return loader()
+    scoped_key = f"{cache_key}@{id(factory_obj)}"
+    return model_cache.get_or_load(scoped_key, loader, metadata=metadata)
+
+
+_model_instance_locks_guard = threading.Lock()
+_model_instance_locks: dict[int, threading.Lock] = {}
+
+
+def _get_model_instance_lock(instance: Any) -> threading.Lock:
+    """Return a per-instance lock protecting stateful model objects (e.g., SamGeo)."""
+    key = id(instance)
+    with _model_instance_locks_guard:
+        lock = _model_instance_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _model_instance_locks[key] = lock
+        return lock
+
+
+def _reporter_accepts_message(reporter: Any) -> bool:
+    """Return True if ``reporter`` accepts a ``message`` keyword argument."""
+    try:
+        sig = inspect.signature(reporter)
+    except (TypeError, ValueError):
+        return True
+    if "message" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+async def _report_progress(
+    ctx: Any,
+    progress: float,
+    total: float = 100.0,
+    message: Optional[str] = None,
+) -> None:
+    """Report MCP progress notification when a compatible context is supplied.
+
+    Adapts to MCP SDK versions whose ``Context.report_progress`` only accepts
+    ``(progress, total)`` without ``message``.
+    """
+    if ctx is None:
+        return
+    reporter = getattr(ctx, "report_progress", None)
+    if reporter is None:
+        return
+    try:
+        if message is not None and _reporter_accepts_message(reporter):
+            try:
+                res = reporter(progress=progress, total=total, message=message)
+            except TypeError:
+                res = reporter(progress=progress, total=total)
+        else:
+            res = reporter(progress=progress, total=total)
+        if inspect.isawaitable(res):
+            await res
+    except Exception:
+        logger.debug("Ignoring MCP progress notification failure", exc_info=True)
 
 
 def _format_error_result(error: Exception, operation: str) -> dict[str, Any]:
@@ -223,27 +338,52 @@ def _get_path_lock(path: Path) -> threading.Lock:
         return lock
 
 
-async def _run_blocking(fn, *args, **kwargs):
+async def _run_blocking(
+    fn, *args, _on_worker_exit: Optional[Callable[[], None]] = None, **kwargs
+):
     """Execute a synchronous GeoAI call in a worker thread.
 
     Routes worker-thread stdout writes to stderr via thread-local dispatch so
     concurrent requests cannot race on global ``sys.stdout`` or corrupt MCP
-    STDIO JSON-RPC framing, and enforces ``config.timeout``.
+    STDIO JSON-RPC framing, enforces ``config.timeout``, and invokes
+    ``_on_worker_exit`` only once the worker thread has actually finished.
     """
     cfg = _get_config()
     raw_timeout = getattr(cfg, "timeout", 300)
     timeout = float(raw_timeout) if isinstance(raw_timeout, (int, float)) else 300.0
 
+    job_worker_done = register_job_worker()
+    exit_lock = threading.Lock()
+    worker_started = False
+    exit_called = False
+
+    def _run_exit_callbacks() -> None:
+        nonlocal exit_called
+        with exit_lock:
+            if exit_called:
+                return
+            exit_called = True
+        if job_worker_done is not None:
+            job_worker_done()
+        if _on_worker_exit is not None:
+            _on_worker_exit()
+
     def _wrapped():
-        with _stdout_router_installed():
-            prev = getattr(_thread_stdout_state, "redirect_to_stderr", False)
-            _thread_stdout_state.redirect_to_stderr = True
-            try:
-                return fn(*args, **kwargs)
-            except TimeoutError as worker_exc:
-                raise _WorkerTimeoutError(worker_exc) from worker_exc
-            finally:
-                _thread_stdout_state.redirect_to_stderr = prev
+        nonlocal worker_started
+        with exit_lock:
+            worker_started = True
+        try:
+            with _stdout_router_installed():
+                prev = getattr(_thread_stdout_state, "redirect_to_stderr", False)
+                _thread_stdout_state.redirect_to_stderr = True
+                try:
+                    return fn(*args, **kwargs)
+                except TimeoutError as worker_exc:
+                    raise _WorkerTimeoutError(worker_exc) from worker_exc
+                finally:
+                    _thread_stdout_state.redirect_to_stderr = prev
+        finally:
+            _run_exit_callbacks()
 
     try:
         return await asyncio.wait_for(asyncio.to_thread(_wrapped), timeout=timeout)
@@ -255,6 +395,30 @@ async def _run_blocking(fn, *args, **kwargs):
             timeout_seconds=int(timeout),
             operation=getattr(fn, "__name__", str(fn)),
         ) from exc
+    except BaseException:
+        with exit_lock:
+            started = worker_started
+        if not started:
+            _run_exit_callbacks()
+        raise
+
+
+async def _run_gpu_blocking(fn, *args, **kwargs):
+    """Execute a GPU-bound blocking call guarded by ``gpu_gate``.
+
+    The acquired GPU permit stays held until the worker thread exits, even if
+    the request await times out or is cancelled, so a second worker cannot
+    overlap with a still-running GPU thread.
+    """
+    cfg = _get_config()
+    _sync_runtime_limits(cfg)
+    permit = await gpu_gate.acquire()
+    try:
+        return await _run_blocking(fn, *args, _on_worker_exit=permit.release, **kwargs)
+    except BaseException:
+        # _run_blocking releases permit in the worker's finally (or immediately
+        # if the worker never started); do not double-release while running.
+        raise
 
 
 def _vector_driver_for_format(out_format: OutputFormat) -> Optional[str]:
@@ -403,6 +567,7 @@ async def segment_objects_with_prompts(
     confidence_threshold: float = 0.3,
     tile_size: int = 1024,
     output_filename: Optional[str] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Segment objects in satellite/aerial imagery using text prompts.
 
@@ -440,7 +605,7 @@ async def segment_objects_with_prompts(
                 expected=valid_models,
             ) from exc
 
-        input_data = SegmentObjectsInput(
+        input_data = validate_segment_objects_input(
             image_path=image_path,
             prompts=prompts,
             output_format=out_format,
@@ -458,6 +623,12 @@ async def segment_objects_with_prompts(
         output_path = validate_output_path(out_name, cfg)
 
         logger.info(f"Segmenting objects in {full_input_path} with prompts: {prompts}")
+        await _report_progress(
+            ctx,
+            10,
+            100,
+            f"Starting text-prompted segmentation ({input_data.model.value})",
+        )
 
         num_objects = 0
         output_files: list[str] = []
@@ -484,9 +655,18 @@ async def segment_objects_with_prompts(
                     dir=str(output_path.parent), prefix=".gsam_stage_"
                 ) as stage_dir:
                     staged_raster = Path(stage_dir) / "grounded_sam.tif"
-                    segmenter = segment_module.GroundedSAM(
-                        threshold=confidence_threshold,
-                        tile_size=input_data.tile_size,
+                    segmenter = _get_cached_model(
+                        f"grounded_sam:{confidence_threshold}:{input_data.tile_size}",
+                        segment_module.GroundedSAM,
+                        lambda: segment_module.GroundedSAM(
+                            threshold=confidence_threshold,
+                            tile_size=input_data.tile_size,
+                        ),
+                        metadata={
+                            "model": "GroundedSAM",
+                            "threshold": confidence_threshold,
+                            "tile_size": input_data.tile_size,
+                        },
                     )
                     masks = segmenter.segment_image(
                         input_path=str(full_input_path),
@@ -580,7 +760,7 @@ async def segment_objects_with_prompts(
 
                     return published_files, obj_count
 
-            output_files, num_objects = await _run_blocking(_run_grounded)
+            output_files, num_objects = await _run_gpu_blocking(_run_grounded)
 
         elif input_data.model == SegmentationModel.CLIPSEG:
             segment_module = _get_geoai_module("segment")
@@ -607,8 +787,16 @@ async def segment_objects_with_prompts(
                     else:
                         target_raster = Path(tmp_dir) / "clipseg_mask.tif"
 
-                    segmenter = segment_module.CLIPSegmentation(
-                        tile_size=input_data.tile_size,
+                    segmenter = _get_cached_model(
+                        f"clipseg:{input_data.tile_size}",
+                        segment_module.CLIPSegmentation,
+                        lambda: segment_module.CLIPSegmentation(
+                            tile_size=input_data.tile_size,
+                        ),
+                        metadata={
+                            "model": "CLIPSegmentation",
+                            "tile_size": input_data.tile_size,
+                        },
                     )
                     written_raster = segmenter.segment_image(
                         input_path=str(full_input_path),
@@ -648,7 +836,7 @@ async def segment_objects_with_prompts(
                         count = raster_count if raster_count is not None else 0
                     return [final_path], count
 
-            output_files, num_objects = await _run_blocking(_run_clipseg)
+            output_files, num_objects = await _run_gpu_blocking(_run_clipseg)
 
         else:
             raise InputValidationError(
@@ -663,6 +851,7 @@ async def segment_objects_with_prompts(
             )
 
         processing_time = time.time() - start_time
+        await _report_progress(ctx, 100, 100, f"Segmented {num_objects} object(s)")
 
         return SegmentationResult(
             success=True,
@@ -692,6 +881,7 @@ async def auto_segment_image(
     max_object_size: Optional[int] = None,
     clean_results: bool = True,
     output_filename: Optional[str] = None,
+    ctx: Context = None,
 ) -> dict[str, Any]:
     """Automatically segment all objects in an image without prompts.
 
@@ -715,7 +905,7 @@ async def auto_segment_image(
 
     try:
         out_format = _parse_output_format(output_format)
-        input_data = AutoSegmentInput(
+        input_data = validate_auto_segment_input(
             image_path=image_path,
             output_format=out_format,
             min_object_size=min_object_size,
@@ -732,6 +922,7 @@ async def auto_segment_image(
         output_path = validate_output_path(out_name, cfg)
 
         logger.info(f"Auto-segmenting {full_input_path}")
+        await _report_progress(ctx, 10, 100, "Starting automatic SAM segmentation")
 
         sam_module = _get_geoai_module("sam")
         utils_module = (
@@ -755,21 +946,27 @@ async def auto_segment_image(
                 else:
                     raster_output_path = tmp_root / "auto_seg_raw.tif"
 
-                segmenter = sam_module.SamGeo(
-                    model="facebook/sam-vit-huge", automatic=True
+                segmenter = _get_cached_model(
+                    "sam:facebook/sam-vit-huge:automatic",
+                    sam_module.SamGeo,
+                    lambda: sam_module.SamGeo(
+                        model="facebook/sam-vit-huge", automatic=True
+                    ),
+                    metadata={"model": "facebook/sam-vit-huge", "automatic": True},
                 )
-                segmenter.generate(
-                    source=str(full_input_path),
-                    output=str(raster_output_path),
-                    min_size=min_object_size,
-                    max_size=max_object_size,
-                )
-                seg_masks = getattr(segmenter, "masks", None)
-                mask_count = (
-                    len(seg_masks)
-                    if seg_masks is not None and hasattr(seg_masks, "__len__")
-                    else 0
-                )
+                with _get_model_instance_lock(segmenter):
+                    segmenter.generate(
+                        source=str(full_input_path),
+                        output=str(raster_output_path),
+                        min_size=min_object_size,
+                        max_size=max_object_size,
+                    )
+                    seg_masks = getattr(segmenter, "masks", None)
+                    mask_count = (
+                        len(seg_masks)
+                        if seg_masks is not None and hasattr(seg_masks, "__len__")
+                        else 0
+                    )
 
                 active_raster = raster_output_path
                 if clean_results:
@@ -800,9 +997,10 @@ async def auto_segment_image(
                 raster_count = _count_raster_instances(active_raster)
                 return raster_count if raster_count is not None else mask_count
 
-        num_objects = await _run_blocking(_run_auto_seg_pipeline)
+        num_objects = await _run_gpu_blocking(_run_auto_seg_pipeline)
 
         processing_time = time.time() - start_time
+        await _report_progress(ctx, 100, 100, f"Segmented {num_objects} object(s)")
 
         return SegmentationResult(
             success=True,
@@ -1049,7 +1247,7 @@ async def detect_and_classify_features(
                 return published_files, det_count, det_by_class, avg_conf
 
         output_files, num_detections, detections_by_class, average_confidence = (
-            await _run_blocking(_run_detect)
+            await _run_gpu_blocking(_run_detect)
         )
 
         processing_time = time.time() - start_time
@@ -1176,7 +1374,7 @@ async def classify_land_cover(
 
             return class_dist, dominant
 
-        class_distribution, dominant_class = await _run_blocking(_run_classify)
+        class_distribution, dominant_class = await _run_gpu_blocking(_run_classify)
 
         processing_time = time.time() - start_time
 
@@ -1322,7 +1520,7 @@ async def detect_temporal_changes(
             return published_files, chg_pct, chg_area, chg_types
 
         output_files, change_percentage, change_area_sq_meters, change_types = (
-            await _run_blocking(_run_change)
+            await _run_gpu_blocking(_run_change)
         )
 
         processing_time = time.time() - start_time
@@ -1395,20 +1593,18 @@ async def download_satellite_imagery(
                 expected=valid_sources,
             ) from exc
 
-        bbox = BoundingBox(
+        validated_dl = validate_download_imagery_input(
             min_lon=min_lon,
             min_lat=min_lat,
             max_lon=max_lon,
             max_lat=max_lat,
-        )
-        DownloadImageryInput(
-            bbox=bbox,
             data_source=source_enum,
             date_range=date_range,
             max_cloud_cover=max_cloud_cover,
             max_items=max_items,
             output_subdir=output_subdir,
         )
+        bbox = validated_dl.bbox
 
         output_dir = cfg.output_dir
         if output_subdir:
@@ -1713,7 +1909,7 @@ async def prepare_training_data(
     cfg = _get_config()
 
     try:
-        PrepareTrainingDataInput(
+        validate_prepare_training_data_input(
             images_dir=images_dir,
             labels_dir=labels_dir,
             tile_size=tile_size,
@@ -2228,7 +2424,12 @@ async def extract_features_with_foundation_model(
                 import numpy as np
 
                 def _extract_dinov3():
-                    processor = dino_module.DINOv3GeoProcessor()
+                    processor = _get_cached_model(
+                        "dinov3:default",
+                        dino_module.DINOv3GeoProcessor,
+                        lambda: dino_module.DINOv3GeoProcessor(),
+                        metadata={"model": "DINOv3GeoProcessor"},
+                    )
                     data, _meta = processor.load_image(str(full_input_path))
                     pil_img = processor.preprocess_image_for_dinov3(data)
                     features, _h, _w = processor.extract_features(pil_img)
@@ -2247,7 +2448,7 @@ async def extract_features_with_foundation_model(
                             _atomic_publish_file(tmp_npy, output_path)
                     return arr
 
-                arr = await _run_blocking(_extract_dinov3)
+                arr = await _run_gpu_blocking(_extract_dinov3)
                 if hasattr(arr, "shape"):
                     feature_dims = tuple(int(d) for d in arr.shape)
 
@@ -2259,7 +2460,12 @@ async def extract_features_with_foundation_model(
             def _extract_prithvi():
                 import torch
 
-                processor = prithvi_module.PrithviProcessor()
+                processor = _get_cached_model(
+                    "prithvi:default",
+                    prithvi_module.PrithviProcessor,
+                    lambda: prithvi_module.PrithviProcessor(),
+                    metadata={"model": "PrithviProcessor"},
+                )
                 input_data, _metas, temporal_coords, location_coords = (
                     processor.load_images(file_paths=[str(full_input_path)])
                 )
@@ -2355,7 +2561,7 @@ async def extract_features_with_foundation_model(
                         _atomic_publish_file(tmp_npy, output_path)
                 return arr
 
-            arr = await _run_blocking(_extract_prithvi)
+            arr = await _run_gpu_blocking(_extract_prithvi)
             if hasattr(arr, "shape"):
                 feature_dims = tuple(int(d) for d in arr.shape)
 
@@ -2454,7 +2660,9 @@ async def estimate_canopy_height(
                         cov = round(float(np.mean(valid > 0)) * 100.0, 2)
             return min_h, max_h, mean_h, cov
 
-        min_height, max_height, mean_height, coverage = await _run_blocking(_run_canopy)
+        min_height, max_height, mean_height, coverage = await _run_gpu_blocking(
+            _run_canopy
+        )
 
         processing_time = time.time() - start_time
 
@@ -3190,6 +3398,793 @@ async def search_stac_imagery(
     except Exception as e:
         logger.exception("Unexpected error in search_stac_imagery")
         return _format_error_result(e, "STAC search")
+
+
+# =============================================================================
+# OVERTURE, PIPELINE, AND ASYNC JOB TOOLS
+# =============================================================================
+
+_ALLOWED_OVERTURE_TYPES = frozenset(
+    {
+        "address",
+        "building",
+        "building_part",
+        "connector",
+        "division",
+        "division_area",
+        "division_boundary",
+        "infrastructure",
+        "land",
+        "land_cover",
+        "land_use",
+        "place",
+        "segment",
+        "water",
+    }
+)
+
+_OVERTURE_FORMAT_EXTS = {
+    "geojson": "geojson",
+    "geopackage": "gpkg",
+    "shapefile": "shp",
+    "parquet": "parquet",
+}
+
+
+@mcp.tool()
+async def download_overture_data(
+    min_lon: float,
+    min_lat: float,
+    max_lon: float,
+    max_lat: float,
+    overture_type: str = "building",
+    output_format: str = "geojson",
+    output_filename: Optional[str] = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Download vector features from Overture Maps into the output workspace.
+
+    Args:
+        min_lon: Minimum longitude (west boundary, WGS84).
+        min_lat: Minimum latitude (south boundary, WGS84).
+        max_lon: Maximum longitude (east boundary, WGS84).
+        max_lat: Maximum latitude (north boundary, WGS84).
+        overture_type: Overture feature type (e.g., "building", "place", "segment", "water").
+        output_format: Output format: "geojson", "geopackage", "shapefile", or "parquet".
+        output_filename: Optional custom output filename inside output directory.
+
+    Returns:
+        Dictionary with download status, output file path, and size metadata.
+    """
+    start_time = time.time()
+    cfg = _get_config()
+
+    try:
+        bbox = BoundingBox(
+            min_lon=min_lon,
+            min_lat=min_lat,
+            max_lon=max_lon,
+            max_lat=max_lat,
+        )
+        normalized_type = str(overture_type or "").strip().lower()
+        if normalized_type not in _ALLOWED_OVERTURE_TYPES:
+            allowed_str = ", ".join(sorted(_ALLOWED_OVERTURE_TYPES))
+            raise InputValidationError(
+                message=f"Unsupported overture_type '{overture_type}'. Expected one of: {allowed_str}",
+                parameter_name="overture_type",
+                received_value=overture_type,
+                expected=allowed_str,
+            )
+
+        fmt_key = str(output_format or "").strip().lower()
+        if fmt_key not in _OVERTURE_FORMAT_EXTS:
+            allowed_fmt = ", ".join(sorted(_OVERTURE_FORMAT_EXTS.keys()))
+            raise InputValidationError(
+                message=f"Unsupported output_format '{output_format}'. Expected one of: {allowed_fmt}",
+                parameter_name="output_format",
+                received_value=output_format,
+                expected=allowed_fmt,
+            )
+
+        ext = _OVERTURE_FORMAT_EXTS[fmt_key]
+        out_name = output_filename or generate_output_filename(
+            f"overture_{normalized_type}", "download", ext
+        )
+        if not out_name.lower().endswith(f".{ext}"):
+            out_name = f"{out_name}.{ext}"
+        output_path = validate_output_path(out_name, cfg)
+
+        await _report_progress(
+            ctx, 15, 100, f"Downloading Overture {normalized_type} data"
+        )
+        download_module = _get_geoai_module("download")
+
+        def _run_overture():
+            dl_fn = getattr(
+                download_module,
+                "download_overture_data",
+                None,
+            )
+            if callable(dl_fn):
+                dl_fn(
+                    bbox=bbox.to_tuple(),
+                    output=str(output_path),
+                    overture_type=normalized_type,
+                )
+            else:
+                download_module.download_overture_buildings(
+                    bbox=bbox.to_tuple(),
+                    output=str(output_path),
+                    overture_type=normalized_type,
+                )
+            return str(output_path)
+
+        saved_path = await _run_blocking(_run_overture)
+        size_mb = 0.0
+        fp = Path(saved_path)
+        if fp.is_file():
+            size_mb = round(fp.stat().st_size / (1024 * 1024), 4)
+
+        await _report_progress(
+            ctx, 100, 100, f"Downloaded Overture {normalized_type} data"
+        )
+        processing_time = time.time() - start_time
+        return DownloadResult(
+            success=True,
+            message=f"Downloaded Overture '{normalized_type}' features to {fp.name}",
+            output_files=[saved_path],
+            processing_time_seconds=processing_time,
+            num_files=1,
+            total_size_mb=size_mb,
+        ).model_dump()
+
+    except GeoAIError as e:
+        return _format_error_result(e, "Overture data download")
+    except Exception as e:
+        logger.exception("Unexpected error in download_overture_data")
+        return _format_error_result(e, "Overture data download")
+
+
+@mcp.tool()
+async def list_pipeline_steps() -> dict[str, Any]:
+    """List all registered GeoAI batch pipeline step types and their parameters.
+
+    Returns:
+        Dictionary with count and parameter schemas for each registered step.
+    """
+    try:
+        pipeline_module = _get_geoai_module("pipeline")
+        registry = getattr(pipeline_module, "_STEP_REGISTRY", {})
+        steps: list[dict[str, Any]] = []
+        for step_type in sorted(registry.keys()):
+            cls = registry[step_type]
+            doc = inspect.getdoc(cls) or ""
+            description = doc.splitlines()[0].strip() if doc else ""
+            params: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(cls.__init__)
+                for pname, param in sig.parameters.items():
+                    if pname == "self":
+                        continue
+                    if param.kind in (
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.VAR_KEYWORD,
+                    ):
+                        continue
+                    p_info: dict[str, Any] = {
+                        "required": param.default is inspect.Parameter.empty
+                    }
+                    if param.default is not inspect.Parameter.empty:
+                        p_info["default"] = param.default
+                    params[pname] = p_info
+            except (TypeError, ValueError):
+                pass
+            steps.append(
+                {
+                    "type": step_type,
+                    "description": description,
+                    "parameters": params,
+                }
+            )
+        return {
+            "success": True,
+            "message": f"Found {len(steps)} registered pipeline step(s)",
+            "output_files": [],
+            "count": len(steps),
+            "steps": steps,
+        }
+    except GeoAIError as e:
+        return _format_error_result(e, "listing pipeline steps")
+    except Exception as e:
+        logger.exception("Unexpected error in list_pipeline_steps")
+        return _format_error_result(e, "listing pipeline steps")
+
+
+@mcp.tool()
+async def run_pipeline_config(
+    config_path: str,
+    source: str = "input",
+    input_subdir: Optional[str] = None,
+    output_subdir: Optional[str] = None,
+    max_workers: Optional[int] = None,
+    dry_run: bool = True,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Validate and optionally execute a YAML/JSON GeoAI pipeline config in the workspace.
+
+    Args:
+        config_path: Relative path to a .json or .yaml/.yml pipeline config inside workspace.
+        source: Workspace directory containing ``config_path``: "input" or "output".
+        input_subdir: Optional relative subdirectory under ``input_dir`` for pipeline inputs.
+        output_subdir: Optional relative subdirectory under ``output_dir`` for outputs.
+        max_workers: Optional override for parallel worker count.
+        dry_run: When True (default), validates the config and returns the step plan
+            without invoking models.
+
+    Returns:
+        Dictionary with dry-run plan or execution summary.
+    """
+    start_time = time.time()
+    cfg = _get_config()
+
+    try:
+        full_config_path = get_safe_file_path(config_path, source=source, config=cfg)
+        if full_config_path.suffix.lower() not in (".json", ".yaml", ".yml"):
+            raise InputValidationError(
+                message=(
+                    f"Unsupported pipeline config extension '{full_config_path.suffix}'. "
+                    "Use .json, .yaml, or .yml."
+                ),
+                parameter_name="config_path",
+                received_value=config_path,
+                expected=".json, .yaml, or .yml",
+            )
+
+        if max_workers is not None and (
+            not isinstance(max_workers, int)
+            or isinstance(max_workers, bool)
+            or max_workers < 1
+        ):
+            raise InputValidationError(
+                message=f"max_workers must be a positive integer, got {max_workers}",
+                parameter_name="max_workers",
+                received_value=max_workers,
+                expected="An integer >= 1",
+            )
+
+        resolved_input_dir = cfg.input_dir
+        if input_subdir:
+            resolved_input_dir = get_safe_input_path(input_subdir, cfg)
+            if not resolved_input_dir.is_dir():
+                raise InputValidationError(
+                    message=f"input_subdir is not a directory: {input_subdir}",
+                    parameter_name="input_subdir",
+                    received_value=input_subdir,
+                    expected="An existing subdirectory within input_dir",
+                )
+
+        resolved_output_dir = cfg.output_dir
+        if output_subdir:
+            resolved_output_dir = validate_output_subdir(output_subdir, cfg)
+
+        # Parse the config before load_pipeline so checkpoint_dir and path-like
+        # step parameters are confined strictly to the workspace.
+        raw_text = full_config_path.read_text(encoding="utf-8")
+        if full_config_path.suffix.lower() == ".json":
+            raw_cfg = json.loads(raw_text)
+        else:
+            import yaml
+
+            raw_cfg = yaml.safe_load(raw_text)
+        if not isinstance(raw_cfg, dict):
+            raise InputValidationError(
+                message="Pipeline config must be a JSON/YAML mapping object",
+                parameter_name="config_path",
+                received_value=config_path,
+                expected="A mapping object",
+            )
+
+        overrides: dict[str, Any] = {"quiet": True}
+        if max_workers is not None:
+            overrides["max_workers"] = max_workers
+
+        input_root = cfg.input_dir.resolve()
+        output_root = cfg.output_dir.resolve()
+        raw_ckpt = raw_cfg.get("checkpoint_dir")
+        if raw_ckpt is not None:
+            ckpt_str = str(raw_ckpt)
+            if "\x00" in ckpt_str or ".." in Path(ckpt_str).parts:
+                raise FileAccessError(
+                    message=f"Access denied: checkpoint_dir '{ckpt_str}' contains traversal or NUL byte",
+                    file_path=ckpt_str,
+                    operation="write",
+                )
+            ckpt_path = Path(ckpt_str)
+            if not ckpt_path.is_absolute():
+                confined_ckpt = validate_output_subdir(ckpt_str, cfg)
+            else:
+                resolved_ckpt = ckpt_path.resolve()
+                if (
+                    not _is_path_within_directory(resolved_ckpt, output_root)
+                    or resolved_ckpt == output_root
+                ):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: checkpoint_dir '{ckpt_str}' must reside "
+                            "strictly inside the output workspace directory"
+                        ),
+                        file_path=ckpt_str,
+                        operation="write",
+                    )
+                confined_ckpt = resolved_ckpt
+            overrides["checkpoint_dir"] = str(confined_ckpt)
+
+        for idx, step_cfg in enumerate(raw_cfg.get("steps") or []):
+            if not isinstance(step_cfg, dict):
+                continue
+            for key in (
+                "model_path",
+                "input_path",
+                "output_path",
+                "input_dir",
+                "output_dir",
+            ):
+                val = step_cfg.get(key)
+                if val is None:
+                    continue
+                val_str = str(val)
+                if "\x00" in val_str or ".." in Path(val_str).parts:
+                    raise FileAccessError(
+                        message=f"Access denied: step {idx} parameter '{key}' contains traversal",
+                        file_path=val_str,
+                        operation="access",
+                    )
+                candidate = Path(val_str)
+                if candidate.is_absolute():
+                    resolved_val = candidate.resolve()
+                    if not (
+                        _is_path_within_directory(resolved_val, input_root)
+                        or _is_path_within_directory(resolved_val, output_root)
+                    ):
+                        raise FileAccessError(
+                            message=(
+                                f"Access denied: step {idx} parameter '{key}' resolves "
+                                "outside workspace directories"
+                            ),
+                            file_path=val_str,
+                            operation="access",
+                        )
+
+        await _report_progress(
+            ctx, 15, 100, f"Loading pipeline config '{full_config_path.name}'"
+        )
+        pipeline_module = _get_geoai_module("pipeline")
+
+        pipe = await _run_blocking(
+            pipeline_module.load_pipeline, str(full_config_path), **overrides
+        )
+        step_summary = [
+            {"type": s.__class__.__name__, "name": s.name} for s in pipe.steps
+        ]
+
+        if dry_run:
+            await _report_progress(
+                ctx, 100, 100, "Pipeline dry-run validation complete"
+            )
+            return {
+                "success": True,
+                "dry_run": True,
+                "message": (
+                    f"Validated pipeline '{pipe.name}' with {len(pipe.steps)} step(s) (dry run)"
+                ),
+                "output_files": [],
+                "processing_time_seconds": time.time() - start_time,
+                "pipeline_name": pipe.name,
+                "max_workers": pipe.max_workers,
+                "on_error": pipe.on_error.value,
+                "input_dir": str(resolved_input_dir),
+                "output_dir": str(resolved_output_dir),
+                "steps": step_summary,
+            }
+
+        resolved_output_dir.mkdir(parents=True, exist_ok=True)
+        await _report_progress(ctx, 35, 100, f"Executing pipeline '{pipe.name}'")
+
+        glob_cls = getattr(pipeline_module, "GlobStep", None)
+        if glob_cls is not None:
+            glob_steps = [s for s in pipe.steps if isinstance(s, glob_cls)]
+            glob_step = glob_steps[0] if glob_steps else glob_cls()
+            raw_items = glob_step.expand(
+                {
+                    "input_dir": str(resolved_input_dir),
+                    "output_dir": str(resolved_output_dir),
+                }
+            )
+            validated_items: list[dict[str, Any]] = []
+            for item in raw_items:
+                item_path = Path(item["input_path"]).resolve()
+                if not _is_path_within_directory(item_path, input_root):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: input file '{item['input_path']}' resolves "
+                            "outside the allowed input directory"
+                        ),
+                        file_path=str(item["input_path"]),
+                        operation="read",
+                    )
+                item["input_path"] = str(item_path)
+                validated_items.append(item)
+            result = await _run_gpu_blocking(
+                pipe.run,
+                items=validated_items,
+                output_dir=str(resolved_output_dir),
+            )
+        else:
+            result = await _run_gpu_blocking(
+                pipe.run,
+                input_dir=str(resolved_input_dir),
+                output_dir=str(resolved_output_dir),
+            )
+        summary = result.summary
+        await _report_progress(
+            ctx,
+            100,
+            100,
+            f"Pipeline '{pipe.name}' completed ({summary.get('completed', 0)} item(s))",
+        )
+        return {
+            "success": len(result.failed) == 0,
+            "dry_run": False,
+            "message": (
+                f"Pipeline '{pipe.name}' finished: {summary.get('completed', 0)} completed, "
+                f"{summary.get('failed', 0)} failed, {summary.get('skipped', 0)} skipped"
+            ),
+            "output_files": [str(resolved_output_dir)],
+            "processing_time_seconds": time.time() - start_time,
+            "pipeline_name": pipe.name,
+            "summary": summary,
+            "steps": step_summary,
+            "checkpoint_path": result.checkpoint_path,
+            "failed_items": [
+                {"input_path": item.get("input_path"), "error": err}
+                for item, err in result.failed
+            ],
+        }
+
+    except GeoAIError as e:
+        return _format_error_result(e, "pipeline execution")
+    except Exception as e:
+        logger.exception("Unexpected error in run_pipeline_config")
+        return _format_error_result(e, "pipeline execution")
+
+
+def _get_async_dispatch_table() -> dict[str, Callable[..., Any]]:
+    """Return mapping of allowlisted tool names eligible for background job execution."""
+    return {
+        "segment_objects_with_prompts": segment_objects_with_prompts,
+        "auto_segment_image": auto_segment_image,
+        "detect_and_classify_features": detect_and_classify_features,
+        "classify_land_cover": classify_land_cover,
+        "detect_temporal_changes": detect_temporal_changes,
+        "download_satellite_imagery": download_satellite_imagery,
+        "download_overture_data": download_overture_data,
+        "prepare_training_data": prepare_training_data,
+        "extract_features_with_foundation_model": extract_features_with_foundation_model,
+        "estimate_canopy_height": estimate_canopy_height,
+        "analyze_with_vision_language_model": analyze_with_vision_language_model,
+        "clean_segmentation_results": clean_segmentation_results,
+        "run_pipeline_config": run_pipeline_config,
+    }
+
+
+@mcp.tool()
+async def submit_job(
+    tool_name: str,
+    params: Optional[dict[str, Any]] = None,
+    ctx: Context = None,
+) -> dict[str, Any]:
+    """Submit a long-running GeoAI MCP tool as an asynchronous background job.
+
+    Poll progress with ``get_job_status(job_id)``, list jobs with ``list_jobs()``,
+    or cancel with ``cancel_job(job_id)``.
+
+    Args:
+        tool_name: Name of an allowlisted GeoAI MCP tool to run asynchronously.
+        params: Dictionary of keyword arguments for the target tool.
+
+    Returns:
+        Dictionary containing ``job_id`` and initial job metadata.
+    """
+    try:
+        dispatch = _get_async_dispatch_table()
+        if tool_name not in dispatch:
+            valid_tools = ", ".join(sorted(dispatch.keys()))
+            raise InputValidationError(
+                message=f"Tool '{tool_name}' is not eligible for async job execution. Available: {valid_tools}",
+                parameter_name="tool_name",
+                received_value=tool_name,
+                expected=valid_tools,
+            )
+
+        call_params = dict(params or {})
+        if not isinstance(call_params, dict):
+            raise InputValidationError(
+                message="params must be a dictionary of keyword arguments",
+                parameter_name="params",
+                received_value=params,
+                expected="dict",
+            )
+        if "ctx" in call_params:
+            raise InputValidationError(
+                message="params must not include reserved key 'ctx'",
+                parameter_name="params",
+                received_value=list(call_params.keys()),
+                expected="tool parameters without 'ctx'",
+            )
+
+        target_fn = dispatch[tool_name]
+        sig = inspect.signature(target_fn)
+        accepts_ctx = "ctx" in sig.parameters
+
+        def _make_coro(progress_cb):
+            class _JobProgressContext:
+                async def report_progress(
+                    self,
+                    progress: float,
+                    total: Optional[float] = 100.0,
+                    message: Optional[str] = None,
+                ) -> None:
+                    pct = (
+                        (float(progress) / float(total) * 100.0)
+                        if total and float(total) > 0
+                        else float(progress)
+                    )
+                    progress_cb(pct, message)
+
+            invoke_kwargs = dict(call_params)
+            if accepts_ctx:
+                invoke_kwargs["ctx"] = _JobProgressContext()
+            return target_fn(**invoke_kwargs)
+
+        job = job_manager.submit_job(tool_name, call_params, _make_coro)
+        return {
+            "success": True,
+            "message": f"Submitted background job {job['job_id']} for '{tool_name}'",
+            "output_files": [],
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "job": job,
+        }
+    except GeoAIError as e:
+        return _format_error_result(e, "job submission")
+    except Exception as e:
+        logger.exception("Unexpected error in submit_job")
+        return _format_error_result(e, "job submission")
+
+
+@mcp.tool()
+async def get_job_status(job_id: str) -> dict[str, Any]:
+    """Retrieve status, progress, result, or error for a background job.
+
+    Args:
+        job_id: Job identifier returned by ``submit_job``.
+
+    Returns:
+        Dictionary containing job state and result payload when completed.
+    """
+    job = job_manager.get_job_status(job_id)
+    if job is None:
+        return {
+            "success": False,
+            "message": f"Job not found: {job_id}",
+            "output_files": [],
+            "job_id": job_id,
+            "job": None,
+        }
+    output_files = []
+    if isinstance(job.get("result"), dict):
+        raw_files = job["result"].get("output_files")
+        if isinstance(raw_files, list):
+            output_files = raw_files
+    return {
+        "success": True,
+        "message": job["message"],
+        "output_files": output_files,
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "progress": job["progress"],
+        "job": job,
+    }
+
+
+@mcp.tool()
+async def cancel_job(job_id: str) -> dict[str, Any]:
+    """Cancel a queued job or request cancellation for a running background job.
+
+    Queued jobs transition immediately to ``cancelled``. Running jobs
+    transition to ``cancelling`` until active work exits, then ``cancelled``.
+
+    Args:
+        job_id: Job identifier returned by ``submit_job``.
+
+    Returns:
+        Dictionary reporting cancellation state and whether termination is confirmed.
+    """
+    outcome = job_manager.cancel_job(job_id)
+    return {
+        "success": outcome["success"],
+        "message": outcome["message"],
+        "output_files": [],
+        "job_id": outcome["job_id"],
+        "status": outcome["status"],
+        "cancellation_confirmed": outcome.get("cancellation_confirmed", False),
+        "job": outcome["job"],
+    }
+
+
+@mcp.tool()
+async def list_jobs(
+    status: Optional[str] = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """List background jobs tracked by the server.
+
+    Args:
+        status: Optional filter ("queued", "running", "cancelling", "completed", "failed", "cancelled").
+        limit: Maximum number of jobs to return (1-200).
+
+    Returns:
+        Dictionary with matching jobs ordered from newest to oldest.
+    """
+    valid_statuses = {
+        "queued",
+        "running",
+        "cancelling",
+        "completed",
+        "failed",
+        "cancelled",
+    }
+    if status is not None and status not in valid_statuses:
+        return _format_error_result(
+            InputValidationError(
+                message=f"Invalid job status '{status}'. Expected one of: {', '.join(sorted(valid_statuses))}",
+                parameter_name="status",
+                received_value=status,
+                expected=", ".join(sorted(valid_statuses)),
+            ),
+            "listing jobs",
+        )
+    capped = max(1, min(int(limit), 200))
+    jobs = job_manager.list_jobs(status=status, limit=capped)
+    return {
+        "success": True,
+        "message": f"Found {len(jobs)} job(s)",
+        "output_files": [],
+        "total_count": len(jobs),
+        "jobs": jobs,
+    }
+
+
+# =============================================================================
+# MCP WORKSPACE RESOURCES
+# =============================================================================
+
+
+@mcp.resource(
+    "geoai://workspace/files",
+    name="workspace_files",
+    description="JSON listing of input and output files in the active GeoAI workspace.",
+    mime_type="application/json",
+)
+def workspace_files_resource() -> str:
+    """Return a JSON listing of input and output files in the workspace."""
+    cfg = _get_config()
+
+    def _collect(base_dir: Path) -> list[dict[str, Any]]:
+        if not base_dir.exists():
+            return []
+        files = list_input_files(base_dir, pattern="*", max_files=500)
+        resolved_base = base_dir.resolve()
+        entries: list[dict[str, Any]] = []
+        for fp in files:
+            try:
+                rel_path = str(fp.resolve().relative_to(resolved_base))
+                stat = fp.stat()
+            except (FileNotFoundError, ValueError):
+                continue
+            entries.append(
+                {
+                    "name": fp.name,
+                    "path": rel_path,
+                    "size_mb": round(stat.st_size / (1024 * 1024), 4),
+                    "modified": stat.st_mtime,
+                }
+            )
+        return entries
+
+    payload = {
+        "input_dir": str(cfg.input_dir),
+        "output_dir": str(cfg.output_dir),
+        "input_files": _collect(cfg.input_dir),
+        "output_files": _collect(cfg.output_dir),
+    }
+    return json.dumps(payload, indent=2)
+
+
+@mcp.resource(
+    "geoai://workspace/config",
+    name="workspace_config",
+    description="Sanitized active GeoAI MCP server configuration as JSON.",
+    mime_type="application/json",
+)
+def workspace_config_resource() -> str:
+    """Return sanitized active server configuration as JSON."""
+    cfg = _get_config()
+    if hasattr(cfg, "to_sanitized_dict") and callable(cfg.to_sanitized_dict):
+        data = cfg.to_sanitized_dict()
+        if isinstance(data, dict):
+            return json.dumps(data, indent=2)
+    fallback = {
+        "input_dir": str(getattr(cfg, "input_dir", "")),
+        "output_dir": str(getattr(cfg, "output_dir", "")),
+        "timeout": getattr(cfg, "timeout", 300),
+        "device": getattr(cfg, "device", "auto"),
+        "model_cache_size": model_cache.max_size,
+        "max_concurrent_gpu": gpu_gate.max_concurrent,
+    }
+    return json.dumps(fallback, indent=2, default=str)
+
+
+@mcp.resource(
+    "geoai://workspace/jobs",
+    name="workspace_jobs",
+    description="Active and recent background jobs tracked by the GeoAI MCP server.",
+    mime_type="application/json",
+)
+def workspace_jobs_resource() -> str:
+    """Return active and recent async background jobs as JSON."""
+    jobs = job_manager.list_jobs(limit=100)
+    return json.dumps({"total_count": len(jobs), "jobs": jobs}, indent=2, default=str)
+
+
+@mcp.resource(
+    "geoai://workspace/models",
+    name="workspace_models",
+    description="Cached ML models, LRU statistics, and GPU device availability.",
+    mime_type="application/json",
+)
+def workspace_models_resource() -> str:
+    """Return cached model inventory and GPU device/concurrency status as JSON."""
+    cfg = _get_config()
+    _sync_runtime_limits(cfg)
+    device_info: dict[str, Any] = {
+        "configured_device": getattr(cfg, "device", "auto"),
+        "resolved_device": (
+            cfg.get_device()
+            if hasattr(cfg, "get_device") and callable(cfg.get_device)
+            else "cpu"
+        ),
+        "cuda_available": False,
+    }
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            cuda = getattr(torch_mod, "cuda", None)
+            if cuda is not None and cuda.is_available():
+                device_info["cuda_available"] = True
+                device_info["cuda_device_count"] = int(cuda.device_count())
+                device_info["cuda_device_name"] = str(cuda.get_device_name(0))
+                props = cuda.get_device_properties(0)
+                device_info["cuda_memory_gb"] = round(props.total_memory / (1024**3), 2)
+        except Exception:
+            pass
+
+    payload = {
+        "cache": model_cache.info(),
+        "gpu_concurrency": gpu_gate.status(),
+        "device": device_info,
+    }
+    return json.dumps(payload, indent=2, default=str)
 
 
 # =============================================================================

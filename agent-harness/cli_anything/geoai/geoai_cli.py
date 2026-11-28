@@ -1105,6 +1105,21 @@ def system_info():
     output(data)
 
 
+@cli.command("doctor")
+@handle_error
+def doctor():
+    """Run environment, GPU/device, and dependency health checks."""
+    try:
+        from geoai.cli import collect_doctor_report
+
+        data = collect_doctor_report()
+    except ImportError:
+        from cli_anything.geoai.utils.geoai_backend import get_system_info
+
+        data = get_system_info()
+    output(data)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # REPL command
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1122,6 +1137,7 @@ _REPL_COMMANDS = {
     "pipeline": "run | show",
     "session": "status | undo | redo | history",
     "system-info": "show system and dependency information",
+    "doctor": "run environment and dependency diagnostics",
     "help": "show this help",
     "quit": "exit REPL",
 }

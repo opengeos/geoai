@@ -138,6 +138,12 @@ _LAZY_SYMBOL_MAP = {
     "PipelineResult": ("pipeline", None),
     "load_pipeline": ("pipeline", None),
     "register_step": ("pipeline", None),
+    "STACDownloadStep": ("pipeline", None),
+    "CloudMaskStep": ("pipeline", None),
+    "TemporalCompositeStep": ("pipeline", None),
+    "RegularizeVectorStep": ("pipeline", None),
+    "SmoothVectorStep": ("pipeline", None),
+    "MosaicStep": ("pipeline", None),
     # --- geoai.geoai (classes/functions defined in geoai.py) ---
     "LeafMap": ("geoai", None),
     "Map": ("geoai", None),
@@ -153,6 +159,9 @@ _LAZY_SYMBOL_MAP = {
     # --- geoai.networks ---
     "simplify_road_network": ("networks", None),
     # --- geoai.download ---
+    "STAC_ENDPOINTS": ("download", None),
+    "stac_search": ("download", None),
+    "stac_download_aoi": ("download", None),
     "download_naip": ("download", None),
     "download_overture_buildings": ("download", None),
     "download_pc_stac_item": ("download", None),
@@ -295,6 +304,7 @@ _LAZY_SYMBOL_MAP = {
     "calc_f1_score": ("utils", None),
     "create_raster_dataset": ("utils", None),
     "create_segmentation_dataset": ("utils", None),
+    "create_spatial_splits": ("utils", None),
     "create_geo_sampler": ("utils", None),
     "create_geo_dataloader": ("utils", None),
     "create_geo_dataloaders": ("utils", None),
@@ -303,6 +313,10 @@ _LAZY_SYMBOL_MAP = {
     "predict_torchgeo_segmentation_batch": ("utils", None),
     "plot_torchgeo_segmentation_predictions": ("utils", None),
     "train_torchgeo_segmentation_model": ("utils", None),
+    "spatial_train_val_test_split": ("utils", None),
+    "validate_training_dataset": ("utils", None),
+    "write_cog": ("utils", None),
+    "write_vector": ("utils", None),
     # --- geoai.landcover_utils ---
     "export_landcover_tiles": ("landcover_utils", None),
     "normalize_radiometric": ("landcover_utils", None),
@@ -413,6 +427,7 @@ _LAZY_SYMBOL_MAP = {
     "vllm_caption": ("vllm_geo", None),
     "vllm_query": ("vllm_geo", None),
     "vllm_detect": ("vllm_geo", None),
+    "vllm_compare": ("vllm_geo", None),
     "check_vllm_available": ("vllm_geo", None),
     # --- geoai.prithvi ---
     "PrithviProcessor": ("prithvi", None),
@@ -430,6 +445,7 @@ _LAZY_SYMBOL_MAP = {
     "ChangeStarDetection": ("change_detection", None),
     "changestar_detect": ("change_detection", None),
     "list_changestar_models": ("change_detection", None),
+    "embedding_change_detection": ("change_detection", None),
     # --- geoai.canopy ---
     "CanopyHeightEstimation": ("canopy", None),
     "canopy_height_estimation": ("canopy", None),
@@ -458,6 +474,7 @@ _LAZY_SYMBOL_MAP = {
     "embedding_to_geotiff": ("embeddings", None),
     "download_google_satellite_embedding": ("embeddings", None),
     "EMBEDDING_DATASETS": ("embeddings", None),
+    "GeoEmbeddingIndex": ("embeddings", None),
     # --- geoai.ftw ---
     "FTW_COUNTRIES": ("ftw", None),
     "download_ftw": ("ftw", None),
@@ -518,6 +535,15 @@ _LAZY_SYMBOL_MAP = {
     "get_foundation_model_info": ("foundation_models", None),
     "check_terratorch_available": ("foundation_models", None),
     "load_foundation_model": ("foundation_models", None),
+    "GeoFoundationBackbone": ("foundation_models", None),
+    "DINOv3BackboneAdapter": ("foundation_models", None),
+    "PrithviBackboneAdapter": ("foundation_models", None),
+    "UniverSatBackboneAdapter": ("foundation_models", None),
+    "TerraTorchBackboneAdapter": ("foundation_models", None),
+    "TimmBackboneAdapter": ("foundation_models", None),
+    "LoRALinear": ("foundation_models", None),
+    "inject_lora": ("foundation_models", None),
+    "FoundationSegmenter": ("foundation_models", None),
 }
 
 # Submodules that can be imported via `from geoai import <submodule>`
