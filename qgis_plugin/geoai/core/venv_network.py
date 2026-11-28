@@ -1,22 +1,46 @@
 """Network, TLS, proxy, error classification, and subprocess env helpers for QGIS venv management."""
 
+import importlib.util
 import os
 import re
 import sys
 import textwrap
 from typing import List, Optional, Tuple
 
-from .venv_constants import (
-    CACHE_DIR,
-    _ALLOW_INSECURE_TLS_ENV,
-    _ERROR_DETAIL_LIMIT,
-    _INSECURE_PACKAGE_HOSTS,
-    _NETWORK_ERROR_PATTERNS,
-    _SSL_ERROR_PATTERNS,
-    _SSL_WORD_RE,
-    _WINDOWS_CRASH_CODES,
-    _looks_like_resolution_conflict,
-    format_dependency_resolution_diagnostic,
+
+def _load_sibling_module(module_name: str):
+    """Load a sibling module when imported standalone without a parent package."""
+    module_key = f"_geoai_qgis_{module_name}"
+    if module_key in sys.modules:
+        return sys.modules[module_key]
+    sibling_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), f"{module_name}.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_key, sibling_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load sibling module {sibling_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+if __package__:
+    from . import venv_constants as _venv_constants
+else:
+    _venv_constants = _load_sibling_module("venv_constants")
+
+CACHE_DIR = _venv_constants.CACHE_DIR
+_ALLOW_INSECURE_TLS_ENV = _venv_constants._ALLOW_INSECURE_TLS_ENV
+_ERROR_DETAIL_LIMIT = _venv_constants._ERROR_DETAIL_LIMIT
+_INSECURE_PACKAGE_HOSTS = _venv_constants._INSECURE_PACKAGE_HOSTS
+_NETWORK_ERROR_PATTERNS = _venv_constants._NETWORK_ERROR_PATTERNS
+_SSL_ERROR_PATTERNS = _venv_constants._SSL_ERROR_PATTERNS
+_SSL_WORD_RE = _venv_constants._SSL_WORD_RE
+_WINDOWS_CRASH_CODES = _venv_constants._WINDOWS_CRASH_CODES
+_looks_like_resolution_conflict = _venv_constants._looks_like_resolution_conflict
+format_dependency_resolution_diagnostic = (
+    _venv_constants.format_dependency_resolution_diagnostic
 )
 
 

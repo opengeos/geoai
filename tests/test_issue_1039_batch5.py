@@ -610,3 +610,92 @@ def test_qgis_venv_manager_reexports_extracted_submodules():
         assert venv_manager._is_ssl_error("CERTIFICATE_VERIFY_FAILED") is True
         assert venv_manager._version_satisfies("2.5.0", ">=2.0.0") is True
         assert venv_manager._is_python_executable_name("/usr/bin/python3.12") is True
+
+
+def test_qgis_venv_manager_loads_standalone_via_spec_from_file_location():
+    """venv_manager.py must load cleanly without a parent package (used by CI resolver)."""
+    import importlib.util
+
+    with _qgis_plugin_import_context():
+        venv_manager_path = QGIS_PLUGIN_DIR / "geoai" / "core" / "venv_manager.py"
+        spec = importlib.util.spec_from_file_location(
+            "geoai_qgis_venv_manager_standalone_test", venv_manager_path
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+
+        specs = mod.get_qgis_dependency_specs(
+            platform_name="win32", python_version="3.12", include_python=False
+        )
+        assert any(s.startswith("geoai-py") for s in specs)
+        assert mod._is_ssl_error("CERTIFICATE_VERIFY_FAILED") is True
+        assert mod._is_python_executable_name("/usr/bin/python3.12") is True
+
+
+def test_moondream_apply_nms_uses_score_sorted_order():
+    """MoondreamGeo._apply_nms must keep the higher-scoring overlapping box."""
+    from geoai.moondream import MoondreamGeo
+
+    proc = object.__new__(MoondreamGeo)
+    # The second box has a larger y2 (0.55 > 0.50) so the legacy y2-sorted NMS
+    # would have kept it despite its much lower score. Score-sorted NMS keeps
+    # the higher-scoring box instead.
+    detections = [
+        {
+            "id": "lower_score_lower_edge",
+            "x_min": 0.10,
+            "y_min": 0.10,
+            "x_max": 0.50,
+            "y_max": 0.55,
+            "score": 0.40,
+        },
+        {
+            "id": "higher_score",
+            "x_min": 0.10,
+            "y_min": 0.10,
+            "x_max": 0.50,
+            "y_max": 0.50,
+            "score": 0.95,
+        },
+    ]
+    kept = proc._apply_nms(detections, iou_threshold=0.5)
+    assert [d["id"] for d in kept] == ["higher_score"]
+
+
+def test_rfdetr_detect_batch_warns_when_model_and_constructor_kwargs_both_passed(
+    tmp_path,
+):
+    """Passing both a pre-loaded model and constructor kwargs emits a UserWarning."""
+    pytest.importorskip("geopandas")
+    pytest.importorskip("rasterio")
+    pytest.importorskip("torchvision")
+
+    from geoai import rfdetr
+
+    img = _write_test_geotiff(tmp_path / "single.tif", width=32, height=32)
+
+    class _EmptyDet:
+        xyxy = np.empty((0, 4), dtype=float)
+        confidence = np.empty((0,), dtype=float)
+        class_id = np.empty((0,), dtype=int)
+        mask = None
+
+    class _FakeModel:
+        class_names = ["obj"]
+
+        def predict(self, images, threshold=0.5):
+            return [_EmptyDet() for _ in images]
+
+    with patch.object(rfdetr, "RFDETR_AVAILABLE", True):
+        with pytest.warns(UserWarning, match="Ignoring model constructor kwargs"):
+            rfdetr.rfdetr_detect_batch(
+                [str(img)],
+                model_variant="base",
+                window_size=32,
+                overlap=0,
+                batch_size=1,
+                model=_FakeModel(),
+                resolution=560,
+            )

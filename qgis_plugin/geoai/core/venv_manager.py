@@ -9,6 +9,7 @@ Source: https://github.com/TerraLabAI/QGIS_AI-Segmentation/blob/main/src/core/ve
 """
 
 import hashlib
+import importlib.util
 import os
 import platform
 import re
@@ -22,77 +23,104 @@ from typing import Callable, List, Optional, Tuple
 
 from qgis.core import Qgis, QgsMessageLog
 
-from .venv_constants import (
-    CACHE_DIR,
-    CUDA_FLAG_FILE,
-    DEPS_HASH_FILE,
-    PYTHON_VERSION,
-    REQUIRED_PACKAGES,
-    VENV_DIR,
-    _ALLOW_INSECURE_TLS_ENV,
-    _CLASSIFY_OUTPUT_LIMIT,
-    _CUDA_DRIVER_REQUIREMENTS,
-    _CUDA_LOGIC_VERSION,
-    _ERROR_DETAIL_LIMIT,
-    _INSECURE_PACKAGE_HOSTS,
-    _INSTALL_LOGIC_VERSION,
-    _MIN_COMPUTE_CAP_FOR_CU128,
-    _NETWORK_ERROR_PATTERNS,
-    _OPENMP_RUNTIME_NAMES,
-    _SSL_ERROR_PATTERNS,
-    _SSL_WORD_RE,
-    _TORCH_DISTRIBUTIONS,
-    _UV_MULTI_INDEX_STRATEGY,
-    _WINDOWS_CRASH_CODES,
-    _compare_versions,
-    _extract_relevant_specs,
-    _fallback_version_parts,
-    _get_required_packages,
-    _get_required_packages_for_platform,
-    _looks_like_resolution_conflict,
-    _normalize_dist_name,
-    _package_dir_name,
-    _read_dist_version,
-    _uv_platform_name,
-    _version_satisfies,
-    format_dependency_resolution_diagnostic,
-    get_qgis_dependency_specs,
+
+def _load_sibling_module(module_name: str):
+    """Load a sibling module when venv_manager.py is loaded standalone."""
+    module_key = f"_geoai_qgis_{module_name}"
+    if module_key in sys.modules:
+        return sys.modules[module_key]
+    sibling_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), f"{module_name}.py"
+    )
+    spec = importlib.util.spec_from_file_location(module_key, sibling_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load sibling module {sibling_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[module_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+if __package__:
+    from . import venv_constants as _venv_constants
+    from . import venv_network as _venv_network
+    from . import venv_paths as _venv_paths
+else:
+    _venv_constants = _load_sibling_module("venv_constants")
+    _venv_network = _load_sibling_module("venv_network")
+    _venv_paths = _load_sibling_module("venv_paths")
+
+CACHE_DIR = _venv_constants.CACHE_DIR
+CUDA_FLAG_FILE = _venv_constants.CUDA_FLAG_FILE
+DEPS_HASH_FILE = _venv_constants.DEPS_HASH_FILE
+PYTHON_VERSION = _venv_constants.PYTHON_VERSION
+REQUIRED_PACKAGES = _venv_constants.REQUIRED_PACKAGES
+VENV_DIR = _venv_constants.VENV_DIR
+_ALLOW_INSECURE_TLS_ENV = _venv_constants._ALLOW_INSECURE_TLS_ENV
+_CLASSIFY_OUTPUT_LIMIT = _venv_constants._CLASSIFY_OUTPUT_LIMIT
+_CUDA_DRIVER_REQUIREMENTS = _venv_constants._CUDA_DRIVER_REQUIREMENTS
+_CUDA_LOGIC_VERSION = _venv_constants._CUDA_LOGIC_VERSION
+_ERROR_DETAIL_LIMIT = _venv_constants._ERROR_DETAIL_LIMIT
+_INSECURE_PACKAGE_HOSTS = _venv_constants._INSECURE_PACKAGE_HOSTS
+_INSTALL_LOGIC_VERSION = _venv_constants._INSTALL_LOGIC_VERSION
+_MIN_COMPUTE_CAP_FOR_CU128 = _venv_constants._MIN_COMPUTE_CAP_FOR_CU128
+_NETWORK_ERROR_PATTERNS = _venv_constants._NETWORK_ERROR_PATTERNS
+_OPENMP_RUNTIME_NAMES = _venv_constants._OPENMP_RUNTIME_NAMES
+_SSL_ERROR_PATTERNS = _venv_constants._SSL_ERROR_PATTERNS
+_SSL_WORD_RE = _venv_constants._SSL_WORD_RE
+_TORCH_DISTRIBUTIONS = _venv_constants._TORCH_DISTRIBUTIONS
+_UV_MULTI_INDEX_STRATEGY = _venv_constants._UV_MULTI_INDEX_STRATEGY
+_WINDOWS_CRASH_CODES = _venv_constants._WINDOWS_CRASH_CODES
+_compare_versions = _venv_constants._compare_versions
+_extract_relevant_specs = _venv_constants._extract_relevant_specs
+_fallback_version_parts = _venv_constants._fallback_version_parts
+_get_required_packages = _venv_constants._get_required_packages
+_get_required_packages_for_platform = (
+    _venv_constants._get_required_packages_for_platform
 )
-from .venv_network import (
-    _PipResult,
-    _append_space_separated_env,
-    _apply_package_host_env,
-    _classify_batch_error,
-    _get_pip_proxy_args,
-    _get_pip_ssl_flags,
-    _get_uv_insecure_host_flags,
-    _get_uv_ssl_flags,
-    _get_windows_dll_setup_code,
-    _is_antivirus_error,
-    _is_hash_mismatch,
-    _is_insecure_tls_allowed,
-    _is_network_error,
-    _is_proxy_auth_error,
-    _is_ssl_error,
-    _is_ssl_module_missing,
-    _is_windows_process_crash,
-    _parse_pip_download_line,
-    _truncate_error,
-    build_clean_env_for_venv,
-    describe_install_failure,
+_looks_like_resolution_conflict = _venv_constants._looks_like_resolution_conflict
+_normalize_dist_name = _venv_constants._normalize_dist_name
+_package_dir_name = _venv_constants._package_dir_name
+_read_dist_version = _venv_constants._read_dist_version
+_uv_platform_name = _venv_constants._uv_platform_name
+_version_satisfies = _venv_constants._version_satisfies
+format_dependency_resolution_diagnostic = (
+    _venv_constants.format_dependency_resolution_diagnostic
 )
-from .venv_paths import (
-    _is_macos_qgis_app_bundle_python,
-    _is_python_executable_name,
-    _is_qgis_fallback_python,
-    _qgis_dll_directories,
-    get_subprocess_kwargs,
-    read_pyvenv_cfg,
-    read_pyvenv_cfg_version,
-    resolve_venv_pip_path,
-    resolve_venv_python_path,
-    resolve_venv_site_packages,
-)
+get_qgis_dependency_specs = _venv_constants.get_qgis_dependency_specs
+
+_PipResult = _venv_network._PipResult
+_append_space_separated_env = _venv_network._append_space_separated_env
+_apply_package_host_env = _venv_network._apply_package_host_env
+_classify_batch_error = _venv_network._classify_batch_error
+_get_pip_proxy_args = _venv_network._get_pip_proxy_args
+_get_pip_ssl_flags = _venv_network._get_pip_ssl_flags
+_get_uv_insecure_host_flags = _venv_network._get_uv_insecure_host_flags
+_get_uv_ssl_flags = _venv_network._get_uv_ssl_flags
+_get_windows_dll_setup_code = _venv_network._get_windows_dll_setup_code
+_is_antivirus_error = _venv_network._is_antivirus_error
+_is_hash_mismatch = _venv_network._is_hash_mismatch
+_is_insecure_tls_allowed = _venv_network._is_insecure_tls_allowed
+_is_network_error = _venv_network._is_network_error
+_is_proxy_auth_error = _venv_network._is_proxy_auth_error
+_is_ssl_error = _venv_network._is_ssl_error
+_is_ssl_module_missing = _venv_network._is_ssl_module_missing
+_is_windows_process_crash = _venv_network._is_windows_process_crash
+_parse_pip_download_line = _venv_network._parse_pip_download_line
+_truncate_error = _venv_network._truncate_error
+build_clean_env_for_venv = _venv_network.build_clean_env_for_venv
+describe_install_failure = _venv_network.describe_install_failure
+
+_is_macos_qgis_app_bundle_python = _venv_paths._is_macos_qgis_app_bundle_python
+_is_python_executable_name = _venv_paths._is_python_executable_name
+_is_qgis_fallback_python = _venv_paths._is_qgis_fallback_python
+_qgis_dll_directories = _venv_paths._qgis_dll_directories
+get_subprocess_kwargs = _venv_paths.get_subprocess_kwargs
+read_pyvenv_cfg = _venv_paths.read_pyvenv_cfg
+read_pyvenv_cfg_version = _venv_paths.read_pyvenv_cfg_version
+resolve_venv_pip_path = _venv_paths.resolve_venv_pip_path
+resolve_venv_python_path = _venv_paths.resolve_venv_python_path
+resolve_venv_site_packages = _venv_paths.resolve_venv_site_packages
 
 # Cache for detect_nvidia_gpu(); avoids re-running nvidia-smi.
 _gpu_detect_cache = None  # type: Optional[Tuple[bool, dict]]

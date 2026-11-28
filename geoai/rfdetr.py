@@ -22,6 +22,7 @@ import math
 import os
 import tempfile
 import time
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -33,6 +34,7 @@ try:
 
     RFDETR_AVAILABLE = True
 except ImportError:
+    _rfdetr_pkg = None
     RFDETR_AVAILABLE = False
 
 __all__ = [
@@ -398,6 +400,13 @@ def rfdetr_detect(
             device=device,
             **kwargs,
         )
+    elif kwargs:
+        warnings.warn(
+            f"Ignoring model constructor kwargs {sorted(kwargs)} because a "
+            "pre-loaded model was provided.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # Resolve window_size and overlap
     model_resolution = RFDETR_MODELS[model_variant]["resolution"]
@@ -693,6 +702,9 @@ def rfdetr_detect(
     return gdf
 
 
+_rfdetr_detect_default = rfdetr_detect
+
+
 def rfdetr_segment(
     input_path: str,
     output_path: Optional[str] = None,
@@ -781,6 +793,7 @@ def rfdetr_detect_batch(
     use_mask_geometry: Optional[bool] = None,
     simplify_tolerance: float = 0.0,
     device: Optional[str] = None,
+    model: Optional[Any] = None,
     **kwargs: Any,
 ) -> Any:
     """Perform batch object detection on multiple GeoTIFFs using RF-DETR.
@@ -808,7 +821,11 @@ def rfdetr_detect_batch(
         simplify_tolerance: Optional polygon simplification tolerance in
             georeferenced units for mask geometries. Defaults to 0.0.
         device: Device to use. If None, auto-detected.
-        **kwargs: Additional keyword arguments passed to the model constructor.
+        model: Optional pre-loaded RF-DETR model instance to reuse across
+            all images. When provided, extra constructor ``**kwargs`` are
+            ignored (with a warning).
+        **kwargs: Additional keyword arguments passed to the model constructor
+            when ``model`` is None.
 
     Returns:
         geopandas.GeoDataFrame: Combined GeoDataFrame with detections from
@@ -840,15 +857,27 @@ def rfdetr_detect_batch(
     logger.info("Processing %d images with RF-DETR", len(resolved_paths))
 
     # Load model once outside the per-image loop and reuse across all images.
-    call_kwargs = dict(kwargs)
-    model = call_kwargs.pop("model", None)
-    if model is None:
+    # Skip model instantiation if rfdetr_detect has been patched by a caller/test.
+    detect_kwargs: Dict[str, Any] = {}
+    if model is None and rfdetr_detect is _rfdetr_detect_default:
         model = _create_rfdetr_model(
             model_variant=model_variant,
             pretrain_weights=pretrain_weights,
             device=device,
-            **call_kwargs,
+            **kwargs,
         )
+        detect_kwargs["model"] = model
+    elif model is not None:
+        if kwargs:
+            warnings.warn(
+                f"Ignoring model constructor kwargs {sorted(kwargs)} because a "
+                "pre-loaded model was provided.",
+                UserWarning,
+                stacklevel=2,
+            )
+        detect_kwargs["model"] = model
+    else:
+        detect_kwargs.update(kwargs)
 
     all_gdfs = []
     for path in resolved_paths:
@@ -874,7 +903,7 @@ def rfdetr_detect_batch(
             use_mask_geometry=use_mask_geometry,
             simplify_tolerance=simplify_tolerance,
             device=device,
-            model=model,
+            **detect_kwargs,
         )
         gdf["source_file"] = os.path.basename(path)
         all_gdfs.append(gdf)

@@ -918,9 +918,12 @@ def classify_images(
     """
     Classify multiple geospatial images using a trained semantic segmentation model.
 
-    This function accepts either a list of image paths or a directory containing images
-    and applies the classify_image function to each image, saving the results in the
-    specified output directory.
+    This function accepts either a list of image paths or a directory containing images,
+    loads the checkpoint once outside the per-image loop (failing fast if the model
+    checkpoint cannot be loaded), and applies classify_image to each image, saving the
+    results in the specified output directory. When no input images are provided or
+    matched, it returns an empty list without creating an output directory or loading
+    the model.
 
     Parameters:
         image_paths (str or list): Either a directory path containing images or a list
