@@ -161,7 +161,10 @@ def test_plugin_registers_and_unregisters_processing_provider(monkeypatch):
 
     registry = MagicMock()
     monkeypatch.setattr(
-        qgis.core.QgsApplication, "processingRegistry", lambda: registry
+        qgis.core.QgsApplication,
+        "processingRegistry",
+        lambda: registry,
+        raising=False,
     )
 
     iface = _FakeIface()
@@ -541,8 +544,11 @@ def test_monitor_cancel_callback_and_dock_ui(isolated_monitor):
     cancelled_flags = []
     task_id = "cancel-ui-1"
     isolated_monitor.submit(task_id, "Long inference")
-    isolated_monitor.register_cancel_callback(
-        task_id, lambda: cancelled_flags.append(1)
+    assert (
+        isolated_monitor.register_cancel_callback(
+            task_id, lambda: cancelled_flags.append(1)
+        )
+        is True
     )
     isolated_monitor.start(task_id)
     isolated_monitor.update_worker_metrics(
@@ -572,6 +578,7 @@ def test_monitor_cancel_callback_and_dock_ui(isolated_monitor):
         assert isolated_monitor.get(task_id).status == TaskStatus.CANCELLED
         assert not dock.cancel_button.isEnabled()
         assert not isolated_monitor.has_cancel_callback(task_id)
+        assert isolated_monitor.register_cancel_callback(task_id, lambda: None) is False
     finally:
         dock.close()
 
@@ -1256,7 +1263,10 @@ def test_plugin_init_processing_ignores_rejected_provider(monkeypatch):
     registry = MagicMock()
     registry.addProvider.return_value = False
     monkeypatch.setattr(
-        qgis.core.QgsApplication, "processingRegistry", lambda: registry
+        qgis.core.QgsApplication,
+        "processingRegistry",
+        lambda: registry,
+        raising=False,
     )
 
     iface = _FakeIface()

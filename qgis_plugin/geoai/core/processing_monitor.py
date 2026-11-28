@@ -231,8 +231,15 @@ class ProcessingMonitor:
 
     def register_cancel_callback(
         self, task_id: str, callback: Callable[[], None]
-    ) -> None:
-        """Register a cooperative cancellation callback for a task."""
+    ) -> bool:
+        """Register a cooperative cancellation callback for an active task.
+
+        Returns:
+            True if the callback was registered, False if the task does not
+            exist, is already in a terminal state, or ``callback`` is not
+            callable.
+        """
+        registered = False
         with self._lock:
             if task_id in self._tasks and callable(callback):
                 task = self._tasks[task_id]
@@ -242,7 +249,10 @@ class ProcessingMonitor:
                     TaskStatus.CANCELLED,
                 ):
                     self._cancel_callbacks[task_id] = callback
-        self._notify()
+                    registered = True
+        if registered:
+            self._notify()
+        return registered
 
     def unregister_cancel_callback(self, task_id: str) -> None:
         """Remove any registered cancellation callback for a task."""

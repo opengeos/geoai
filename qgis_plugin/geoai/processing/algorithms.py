@@ -419,9 +419,9 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
                     pass  # nosec B110
 
         monitor.submit(task_id, f"Processing: {self.displayName()}")
-        monitor.register_cancel_callback(task_id, _request_cancel)
+        registered = monitor.register_cancel_callback(task_id, _request_cancel)
         if (
-            not monitor.has_cancel_callback(task_id)
+            not registered
             or cancel_event.is_set()
             or (feedback is not None and feedback.isCanceled())
         ):
