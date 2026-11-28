@@ -37,9 +37,12 @@ class GeoAIConfig:
     log_level: str = field(default_factory=lambda: os.getenv("GEOAI_LOG_LEVEL", "INFO"))
     log_file: Optional[str] = field(default_factory=lambda: os.getenv("GEOAI_LOG_FILE"))
 
-    # Model configuration
+    # Model and GPU concurrency configuration
     model_cache_size: int = field(
         default_factory=lambda: int(os.getenv("GEOAI_MODEL_CACHE_SIZE", "3"))
+    )
+    max_concurrent_gpu: int = field(
+        default_factory=lambda: int(os.getenv("GEOAI_MAX_CONCURRENT_GPU", "1"))
     )
 
     def __post_init__(self) -> None:
@@ -97,7 +100,32 @@ class GeoAIConfig:
                 f"Invalid log level '{self.log_level}'. Must be one of: {valid_levels}"
             )
 
+        # Validate model cache and GPU concurrency limits
+        if self.model_cache_size < 1:
+            errors.append(
+                f"model_cache_size must be at least 1: {self.model_cache_size}"
+            )
+        if self.max_concurrent_gpu < 1:
+            errors.append(
+                f"max_concurrent_gpu must be at least 1: {self.max_concurrent_gpu}"
+            )
+
         return errors
+
+    def to_sanitized_dict(self) -> dict:
+        """Return a JSON-safe, sanitized view of the active configuration."""
+        return {
+            "input_dir": str(self.input_dir),
+            "output_dir": str(self.output_dir),
+            "timeout": int(self.timeout),
+            "max_memory_gb": int(self.max_memory_gb),
+            "device": self.device,
+            "resolved_device": self.get_device(),
+            "log_level": self.log_level,
+            "log_file_configured": bool(self.log_file),
+            "model_cache_size": int(self.model_cache_size),
+            "max_concurrent_gpu": int(self.max_concurrent_gpu),
+        }
 
     def get_device(self) -> str:
         """Get the actual device to use, resolving 'auto' if needed.

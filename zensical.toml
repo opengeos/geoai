@@ -122,6 +122,7 @@ nav = [
     { "wetland_dynamics_lidar" = "examples/wetland_dynamics_lidar.md" },
     { "wetland_mapping" = "examples/wetland_mapping.md" },
     { "wetland_sam3" = "examples/wetland_sam3.md" },
+    { "workflow_agent_and_cli" = "examples/workflow_agent_and_cli.md" },
   ] },
   { "Workshops" = [
     { "GeoAI_Workshop_2025" = "workshops/GeoAI_Workshop_2025.md" },
