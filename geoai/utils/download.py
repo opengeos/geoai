@@ -208,11 +208,14 @@ def download_file(
                 )
                 if single_top_dir:
                     os.makedirs(staged_target, exist_ok=True)
-                if os.path.isdir(extract_dir) and not os.path.islink(extract_dir):
-                    shutil.rmtree(extract_dir)
-                elif os.path.lexists(extract_dir):
+                if not os.path.lexists(extract_dir):
+                    os.replace(staged_target, extract_dir)
+                elif os.path.isdir(extract_dir) and not os.path.islink(extract_dir):
+                    # Merge staged archive members without deleting unrelated files
+                    shutil.copytree(staged_target, extract_dir, dirs_exist_ok=True)
+                else:
                     os.remove(extract_dir)
-                os.replace(staged_target, extract_dir)
+                    os.replace(staged_target, extract_dir)
             finally:
                 if os.path.exists(stage_dir):
                     shutil.rmtree(stage_dir, ignore_errors=True)

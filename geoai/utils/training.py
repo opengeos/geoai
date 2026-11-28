@@ -3574,6 +3574,7 @@ def export_training_data(
 
                 # Read image data (boundless=True pads when raster is smaller than tile size)
                 orig_image_data = src.read(window=window, boundless=True)
+                primary_band_count = orig_image_data.shape[0]
                 geotiff_data = orig_image_data.copy()
 
                 # Create a normalized copy for regular image formats
@@ -3715,16 +3716,32 @@ def export_training_data(
                         )
                         work_dtype = np.float64 if needs_f64 else np.float32
                         nodata_val = src.nodata
+                        nodata_val2 = src2.nodata if src2 else None
                         nodata_is_nan = (
                             nodata_val is not None
                             and isinstance(nodata_val, (float, np.floating))
                             and np.isnan(nodata_val)
                         )
+                        nodata2_is_nan = (
+                            nodata_val2 is not None
+                            and isinstance(nodata_val2, (float, np.floating))
+                            and np.isnan(nodata_val2)
+                        )
                         geo_work = geotiff_data.astype(work_dtype)
-                        if nodata_val is not None:
+                        if nodata_val is not None or nodata_val2 is not None:
                             valid_mask = np.isfinite(geo_work)
-                            if not nodata_is_nan:
-                                valid_mask &= geotiff_data != nodata_val
+                            if nodata_val is not None and not nodata_is_nan:
+                                valid_mask[:primary_band_count] &= (
+                                    geotiff_data[:primary_band_count] != nodata_val
+                                )
+                            if (
+                                src2 is not None
+                                and nodata_val2 is not None
+                                and not nodata2_is_nan
+                            ):
+                                valid_mask[primary_band_count:] &= (
+                                    geotiff_data[primary_band_count:] != nodata_val2
+                                )
                             geo_masked = np.where(valid_mask, geo_work, 0.0)
                             geo_aug = rotate_fn(
                                 torch.from_numpy(geo_masked),
@@ -3743,23 +3760,32 @@ def export_training_data(
                                 out=np.zeros_like(geo_aug),
                                 where=valid_rot,
                             )
+                            fill_nodata = (
+                                nodata_val if nodata_val is not None else nodata_val2
+                            )
+                            fill_is_nan = (
+                                nodata_is_nan
+                                if nodata_val is not None
+                                else nodata2_is_nan
+                            )
                             if np.issubdtype(geotiff_dtype, np.integer):
                                 info = np.iinfo(geotiff_dtype)
                                 geotiff_data = np.clip(
                                     np.rint(geo_norm), info.min, info.max
                                 ).astype(geotiff_dtype)
                                 if (
-                                    not nodata_is_nan
-                                    and np.isfinite(nodata_val)
-                                    and info.min <= nodata_val <= info.max
+                                    fill_nodata is not None
+                                    and not fill_is_nan
+                                    and np.isfinite(fill_nodata)
+                                    and info.min <= fill_nodata <= info.max
                                 ):
                                     geotiff_data[~valid_rot] = geotiff_dtype.type(
-                                        int(nodata_val)
+                                        int(fill_nodata)
                                     )
                             else:
                                 geotiff_data = geo_norm.astype(geotiff_dtype)
                                 geotiff_data[~valid_rot] = geotiff_dtype.type(
-                                    nodata_val
+                                    np.nan if fill_is_nan else fill_nodata
                                 )
                         else:
                             geo_tensor = torch.from_numpy(geo_work)
