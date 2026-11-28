@@ -3719,6 +3719,7 @@ async def run_pipeline_config(
                 confined_ckpt = resolved_ckpt
             overrides["checkpoint_dir"] = str(confined_ckpt)
 
+        _STEP_REMOTE_CAPABLE_KEYS = frozenset({"model_path", "checkpoint_path"})
         _STEP_READ_PATH_KEYS = (
             "model_path",
             "checkpoint_path",
@@ -3729,46 +3730,113 @@ async def run_pipeline_config(
         _STEP_WRITE_PATH_KEYS = (
             "output_path",
             "output_dir",
+            "checkpoint_dir",
         )
         _STEP_FILENAME_KEYS = ("output_filename",)
+        _STEP_COMPONENT_KEYS = ("suffix", "output_format")
+        effective_output_root = resolved_output_dir.resolve()
 
         def _sanitize_single_step_path(
-            raw_val: Any, step_idx: int, param_key: str, is_write_key: bool
+            raw_val: Any,
+            step_idx: int,
+            param_key: str,
+            is_write_key: bool,
+            allow_remote: bool = False,
         ) -> str:
             val_str = str(raw_val)
             if not val_str:
                 return val_str
-            if "\x00" in val_str or ".." in Path(val_str).parts:
+            candidate = Path(val_str)
+            if "\x00" in val_str or ".." in candidate.parts:
                 raise FileAccessError(
                     message=f"Access denied: step {step_idx} parameter '{param_key}' contains traversal",
                     file_path=val_str,
                     operation="write" if is_write_key else "read",
                 )
-            candidate = Path(val_str)
-            if candidate.is_absolute():
+            is_abs = (
+                candidate.is_absolute()
+                or val_str.startswith(("/", "\\"))
+                or bool(candidate.drive)
+            )
+            if is_abs:
                 resolved_val = candidate.resolve()
-            elif is_write_key:
-                resolved_val = (output_root / candidate).resolve()
-            else:
-                resolved_val = (input_root / candidate).resolve()
+                if is_write_key:
+                    allowed = _is_path_within_directory(resolved_val, output_root)
+                else:
+                    allowed = _is_path_within_directory(
+                        resolved_val, input_root
+                    ) or _is_path_within_directory(resolved_val, output_root)
+                if not allowed:
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: step {step_idx} parameter '{param_key}' resolves "
+                            "outside workspace directories"
+                        ),
+                        file_path=val_str,
+                        operation="write" if is_write_key else "read",
+                    )
+                return str(resolved_val)
 
             if is_write_key:
-                allowed = _is_path_within_directory(resolved_val, output_root)
-            else:
-                allowed = _is_path_within_directory(
-                    resolved_val, input_root
-                ) or _is_path_within_directory(resolved_val, output_root)
+                base_root = (
+                    output_root
+                    if param_key == "checkpoint_dir"
+                    else effective_output_root
+                )
+                resolved_val = (base_root / candidate).resolve()
+                if not (
+                    _is_path_within_directory(resolved_val, base_root)
+                    and _is_path_within_directory(resolved_val, output_root)
+                ):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: step {step_idx} parameter '{param_key}' resolves "
+                            "outside workspace directories"
+                        ),
+                        file_path=val_str,
+                        operation="write",
+                    )
+                return str(resolved_val)
 
-            if not allowed:
+            in_candidate = input_root / candidate
+            resolved_in = in_candidate.resolve()
+            if not (
+                _is_path_within_directory(resolved_in, input_root)
+                or _is_path_within_directory(resolved_in, output_root)
+            ):
                 raise FileAccessError(
                     message=(
                         f"Access denied: step {step_idx} parameter '{param_key}' resolves "
                         "outside workspace directories"
                     ),
                     file_path=val_str,
-                    operation="write" if is_write_key else "read",
+                    operation="read",
                 )
-            return str(resolved_val)
+
+            if allow_remote:
+                if in_candidate.exists():
+                    return str(resolved_in)
+                cwd_candidate = Path.cwd() / candidate
+                if cwd_candidate.exists() or cwd_candidate.is_symlink():
+                    resolved_cwd = cwd_candidate.resolve()
+                    if not (
+                        _is_path_within_directory(resolved_cwd, input_root)
+                        or _is_path_within_directory(resolved_cwd, output_root)
+                    ):
+                        raise FileAccessError(
+                            message=(
+                                f"Access denied: step {step_idx} parameter '{param_key}' "
+                                "resolves outside workspace directories"
+                            ),
+                            file_path=val_str,
+                            operation="read",
+                        )
+                    return str(resolved_cwd)
+                # Preserve remote HuggingFace repo IDs (e.g. "org/model") or
+                # remote checkpoint filenames that do not exist locally.
+                return val_str
+
+            return str(resolved_in)
 
         raw_steps = raw_cfg.get("steps")
         if raw_steps is not None and not isinstance(raw_steps, list):
@@ -3797,15 +3865,26 @@ async def run_pipeline_config(
                 if val is None:
                     continue
                 is_write_key = key in _STEP_WRITE_PATH_KEYS
+                allow_remote = key in _STEP_REMOTE_CAPABLE_KEYS
                 if isinstance(val, (list, tuple)):
                     step_copy[key] = [
-                        _sanitize_single_step_path(item, idx, key, is_write_key)
+                        _sanitize_single_step_path(
+                            item, idx, key, is_write_key, allow_remote=allow_remote
+                        )
                         for item in val
                     ]
                 else:
                     step_copy[key] = _sanitize_single_step_path(
-                        val, idx, key, is_write_key
+                        val, idx, key, is_write_key, allow_remote=allow_remote
                     )
+
+            # STACDownloadStep.aoi accepts a vector file path when passed as a string
+            aoi_val = step_copy.get("aoi")
+            if isinstance(aoi_val, str) and aoi_val:
+                step_copy["aoi"] = _sanitize_single_step_path(
+                    aoi_val, idx, "aoi", is_write_key=False, allow_remote=False
+                )
+
             for key in _STEP_FILENAME_KEYS:
                 val = step_copy.get(key)
                 if val is None:
@@ -3817,6 +3896,8 @@ async def run_pipeline_config(
                 if (
                     "\x00" in val_str
                     or candidate.is_absolute()
+                    or val_str.startswith(("/", "\\"))
+                    or bool(candidate.drive)
                     or ".." in candidate.parts
                 ):
                     raise FileAccessError(
@@ -3827,8 +3908,12 @@ async def run_pipeline_config(
                         file_path=val_str,
                         operation="write",
                     )
-                resolved_out = (output_root / candidate).resolve()
-                if not _is_path_within_directory(resolved_out, output_root):
+                resolved_out = (effective_output_root / candidate).resolve()
+                if (
+                    not _is_path_within_directory(resolved_out, effective_output_root)
+                    or not _is_path_within_directory(resolved_out, output_root)
+                    or resolved_out == effective_output_root
+                ):
                     raise FileAccessError(
                         message=(
                             f"Access denied: step {idx} parameter '{key}' resolves "
@@ -3837,6 +3922,29 @@ async def run_pipeline_config(
                         file_path=val_str,
                         operation="write",
                     )
+                step_copy[key] = str(resolved_out.relative_to(effective_output_root))
+
+            for key in _STEP_COMPONENT_KEYS:
+                val = step_copy.get(key)
+                if val is None:
+                    continue
+                val_str = str(val)
+                if (
+                    "\x00" in val_str
+                    or "/" in val_str
+                    or "\\" in val_str
+                    or ".." in val_str
+                    or ":" in val_str
+                ):
+                    raise FileAccessError(
+                        message=(
+                            f"Access denied: step {idx} parameter '{key}' must not "
+                            "contain path separators or traversal"
+                        ),
+                        file_path=val_str,
+                        operation="write",
+                    )
+
             sanitized_steps.append(step_copy)
 
         sanitized_cfg = dict(raw_cfg)

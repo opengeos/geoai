@@ -13,8 +13,9 @@ The `geoai.foundation_models` module provides a curated catalog of remote sensin
 from geoai.foundation_models import FoundationSegmenter, load_foundation_model
 
 # Use a transformer backbone with nn.Linear projections so LoRA adapters are injected.
-# vit_tiny_patch16_224 expects 224x224 inputs by default; pass dynamic_img_size=True
-# (or img_size=256) to support arbitrary patch-divisible tile sizes such as 256x256.
+# vit_tiny_patch16_224 expects 224x224 inputs by default. Pass dynamic_img_size=True
+# for varying patch-divisible tile sizes, or pass img_size=256 to lock a fixed 256x256
+# input size (which rejects other sizes such as 224x224).
 backbone = load_foundation_model(
     "vit_tiny_patch16_224",
     backend="timm",

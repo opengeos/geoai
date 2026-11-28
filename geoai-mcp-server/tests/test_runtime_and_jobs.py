@@ -767,6 +767,126 @@ class TestMCPProgressJobsResourcesAndNewTools:
                 assert bad_mosaic["success"] is False
                 assert "access denied" in bad_mosaic["message"].lower()
 
+                # Remote HuggingFace model IDs and remote checkpoint filenames absent locally are preserved
+                remote_cfg = temp_input_dir / "remote_model_step.json"
+                remote_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "remote_model_step",
+                            "steps": [
+                                {
+                                    "type": "SemanticSegmentationStep",
+                                    "model_path": "opengeos/building-segmentation",
+                                },
+                                {
+                                    "type": "CanopyHeightStep",
+                                    "checkpoint_path": "checkpoint.pth",
+                                },
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                captured_remote: list = []
+
+                def _capture_remote_pipeline(*args, **kwargs):
+                    p = orig_pipeline_cls(*args, **kwargs)
+                    captured_remote.append(p)
+                    return p
+
+                with patch.object(
+                    real_pipeline_mod, "Pipeline", _capture_remote_pipeline
+                ):
+                    rem_res = await run_pipeline_config(
+                        config_path="remote_model_step.json", dry_run=True
+                    )
+                assert rem_res["success"] is True
+                assert len(captured_remote) == 1
+                assert (
+                    captured_remote[0].steps[0].model_path
+                    == "opengeos/building-segmentation"
+                )
+                assert captured_remote[0].steps[1].checkpoint_path == "checkpoint.pth"
+
+                # STACDownloadStep escaping string aoi file path must be rejected
+                bad_aoi_cfg = temp_input_dir / "bad_aoi.json"
+                bad_aoi_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_aoi",
+                            "steps": [
+                                {
+                                    "type": "STACDownloadStep",
+                                    "collection": "sentinel-2-l2a",
+                                    "aoi": "/etc/hosts",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_aoi = await run_pipeline_config(
+                    config_path="bad_aoi.json", dry_run=True
+                )
+                assert bad_aoi["success"] is False
+                assert "access denied" in bad_aoi["message"].lower()
+
+                # Path separators or traversal in suffix must be rejected
+                bad_suffix_cfg = temp_input_dir / "bad_suffix.json"
+                bad_suffix_cfg.write_text(
+                    json.dumps(
+                        {
+                            "name": "bad_suffix",
+                            "steps": [
+                                {
+                                    "type": "CleanMaskStep",
+                                    "suffix": "/../../escaped",
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_suffix = await run_pipeline_config(
+                    config_path="bad_suffix.json", dry_run=True
+                )
+                assert bad_suffix["success"] is False
+                assert "access denied" in bad_suffix["message"].lower()
+
+                # output_filename symlink escape inside output_subdir must be rejected
+                subdir = temp_output_dir / "jobs"
+                subdir.mkdir(exist_ok=True)
+                outside_dir = temp_output_dir.parent / "outside_dir"
+                outside_dir.mkdir(exist_ok=True)
+                escape_subdir_link = subdir / "link"
+                try:
+                    escape_subdir_link.symlink_to(outside_dir)
+                    subdir_mosaic_cfg = temp_input_dir / "subdir_mosaic.json"
+                    subdir_mosaic_cfg.write_text(
+                        json.dumps(
+                            {
+                                "name": "subdir_mosaic",
+                                "steps": [
+                                    {
+                                        "type": "MosaicStep",
+                                        "output_filename": "link/mosaic.tif",
+                                    }
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    bad_sub_mosaic = await run_pipeline_config(
+                        config_path="subdir_mosaic.json",
+                        output_subdir="jobs",
+                        dry_run=True,
+                    )
+                    assert bad_sub_mosaic["success"] is False
+                    assert "access denied" in bad_sub_mosaic["message"].lower()
+                finally:
+                    escape_subdir_link.unlink(missing_ok=True)
+                    outside_dir.rmdir()
+
                 # Submit pipeline dry-run as async background job
                 sub = await submit_job(
                     tool_name="run_pipeline_config",
