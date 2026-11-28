@@ -36,15 +36,19 @@ dependencies = {file = ["requirements.txt"]}
 
 [project.optional-dependencies]
 extra = ["torchange", "lightly-train", "multiclean", "omnicloudmask", "omniwatermask", "quackosm"]
+viz = ["localtileserver", "contextily", "maplibre", "mapclassify", "jupyter-server-proxy", "leafmap>=0.64.7"]
+download = ["pystac-client", "planetary-computer", "overturemaps", "leafmap>=0.64.7"]
+caption = ["spacy>=3.8.18", "transformers>=5.24.1", "einops>=0.8.2", "pyvips"]
 osd = ["opticallyshallowdeep"]
 building = ["buildingregulariser"]
 agents = ["strands-agents", "strands-agents-tools", "strands-agents[ollama]", "strands-agents[anthropic]", "strands-agents[openai]"]
-onnx = ["onnx>=1.21.0", "onnxruntime"]
+onnx = ["onnx>=1.21.0", "onnxruntime", "onnxscript"]
 sr = ["opensr-model"]
 rfdetr = ["rfdetr"]
 terratorch = ["terratorch>=1.0"]
 vllm = ["vllm"]
 networks = ["neatnet", "osmnx"]
+all = ["geoai-py[extra,viz,download,caption,onnx]"]
 
 [tool.uv]
 # Enforce minimum versions for transitive dependencies to resolve

@@ -3,9 +3,12 @@
 import inspect
 import logging
 import os
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from torchgeo.trainers import SemanticSegmentationTask
 
 _logger = logging.getLogger(__name__)
 
@@ -635,6 +638,34 @@ def _classify_image(
     return output_path
 
 
+def _load_classification_task(
+    model_path: str,
+    device: Optional[Any] = None,
+) -> Tuple[Any, Any]:
+    """Load a TorchGeo semantic segmentation checkpoint onto the target device.
+
+    Args:
+        model_path: Path to the trained model checkpoint.
+        device: Optional torch device. Auto-detected if None.
+
+    Returns:
+        Tuple of ``(task, device)`` with ``task.model`` in eval mode.
+    """
+    from torchgeo.trainers import SemanticSegmentationTask
+
+    from .utils.device import get_device
+
+    if device is None:
+        device = get_device()
+    _logger.info("Loading model from %s...", model_path)
+    task = SemanticSegmentationTask.load_from_checkpoint(
+        model_path, map_location=device
+    )
+    task.model.eval()
+    task.model.to(device)
+    return task, device
+
+
 def classify_image(
     image_path: str,
     model_path: str,
@@ -643,6 +674,8 @@ def classify_image(
     overlap: int = 256,
     batch_size: int = 4,
     colormap: Optional[Dict] = None,
+    task: Optional[Any] = None,
+    device: Optional[Any] = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -665,6 +698,10 @@ def classify_image(
         batch_size (int, optional): Batch size for inference. Defaults to 4.
         colormap (dict, optional): Colormap to apply to the output image.
                                    Defaults to None.
+        task (Any, optional): Pre-loaded SemanticSegmentationTask instance to reuse
+            across multiple images without reloading weights from disk.
+        device (Any, optional): Compute device to run inference on. Auto-detected
+            if None.
         **kwargs: Additional keyword arguments for DataLoader.
 
     Returns:
@@ -676,7 +713,6 @@ def classify_image(
     import rasterio
     import torch
     from rasterio.errors import NotGeoreferencedWarning
-    from torchgeo.trainers import SemanticSegmentationTask
 
     # Disable specific GDAL/rasterio warnings
     warnings.filterwarnings("ignore", category=UserWarning, module="rasterio._.*")
@@ -698,16 +734,13 @@ def classify_image(
     if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir)
 
-    # Load the model
-    from .utils.device import get_device
+    # Load the model if not provided by caller
+    if task is None:
+        task, device = _load_classification_task(model_path, device=device)
+    elif device is None:
+        from .utils.device import get_device
 
-    device = get_device()
-    _logger.info("Loading model from %s...", model_path)
-    task = SemanticSegmentationTask.load_from_checkpoint(
-        model_path, map_location=device
-    )
-    task.model.eval()
-    task.model.to(device)
+        device = get_device()
 
     # Process the image using a modified tiling approach
     with rasterio.open(image_path) as src:
@@ -948,9 +981,19 @@ def classify_images(
             "image_paths must be either a directory path or a list of file paths"
         )
 
+    if not image_path_list:
+        return []
+
     # Create output directory if it doesn't exist
-    if not os.path.exists(output_dir):
+    if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir)
+
+    # Load model once outside the per-image loop and reuse across all images
+    call_kwargs = dict(kwargs)
+    task = call_kwargs.pop("task", None)
+    device = call_kwargs.pop("device", None)
+    if task is None:
+        task, device = _load_classification_task(model_path, device=device)
 
     classified_image_paths = []
 
@@ -965,7 +1008,7 @@ def classify_images(
                 output_dir, f"{base_filename}_classified{file_extension}"
             )
 
-            # Perform classification
+            # Perform classification reusing the pre-loaded model
             classified_image_path = classify_image(
                 image_path,
                 model_path,
@@ -973,7 +1016,9 @@ def classify_images(
                 chip_size=chip_size,
                 batch_size=batch_size,
                 colormap=colormap,
-                **kwargs,
+                task=task,
+                device=device,
+                **call_kwargs,
             )
             classified_image_paths.append(classified_image_path)
         except (RuntimeError, OSError, ValueError) as e:
