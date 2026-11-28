@@ -908,6 +908,15 @@ def train_timm_segmentation_model(
         transform=val_transforms,
     )
 
+    if device is None:
+        lightning_accelerator = "auto"
+    elif isinstance(device, str) and device.lower().startswith("cuda"):
+        lightning_accelerator = "gpu"
+        if ":" in device and "devices" not in kwargs:
+            kwargs["devices"] = [int(device.split(":", 1)[1])]
+    else:
+        lightning_accelerator = device
+
     # Train model
     model = train_timm_segmentation(
         train_dataset=train_dataset,
@@ -927,7 +936,7 @@ def train_timm_segmentation_model(
         freeze_encoder=freeze_encoder,
         class_weights=class_weights,
         loss_fn=loss_fn,
-        accelerator="auto" if device is None else device,
+        accelerator=lightning_accelerator,
         monitor_metric=monitor_metric,
         mode=mode,
         patience=patience,

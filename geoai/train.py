@@ -1913,11 +1913,17 @@ def train_MaskRCNN_model(
         )
 
         # Checking IoU improvement for earlystop and prevent overfitting
+        model_to_save = (
+            model.module if isinstance(model, torch.nn.DataParallel) else model
+        )
+        should_stop = False
         if current_iou > best_iou + early_stopping_min_delta:
             best_iou = current_iou
             epochs_without_improvement = 0
             logger.info("Saving best model with IoU: %.4f", best_iou)
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
+            torch.save(
+                model_to_save.state_dict(), os.path.join(output_dir, "best_model.pth")
+            )
             torch.save(
                 training_history, os.path.join(output_dir, "training_history.pth")
             )
@@ -1927,7 +1933,22 @@ def train_MaskRCNN_model(
                 early_stopping_patience is not None
                 and epochs_without_improvement >= early_stopping_patience
             ):
-                break
+                should_stop = True
+
+        # Save resumable checkpoint after updating best_iou (and before any break)
+        torch.save(
+            {
+                "epoch": epoch,
+                "model_state_dict": model_to_save.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": lr_scheduler.state_dict(),
+                "best_iou": best_iou,
+            },
+            os.path.join(output_dir, "last_checkpoint.pth"),
+        )
+
+        if should_stop:
+            break
 
     # Save final model
     torch.save(model.state_dict(), os.path.join(output_dir, "final_model.pth"))
@@ -4941,6 +4962,23 @@ def train_segmentation_model(
         logger.info(f"Using {torch.cuda.device_count()} GPUs for training")
         model = torch.nn.DataParallel(model)
 
+    class _SafeCrossEntropyLoss(torch.nn.Module):
+        """CrossEntropyLoss that returns graph-connected 0.0 when all targets are ignored."""
+
+        def __init__(self, weight=None, ignore_index=-100):
+            super().__init__()
+            self._ce = torch.nn.CrossEntropyLoss(
+                weight=weight, ignore_index=ignore_index
+            )
+            self.ignore_index = ignore_index
+
+        def forward(self, logits, targets):
+            if self.ignore_index is not None and not torch.any(
+                targets != self.ignore_index
+            ):
+                return logits.sum() * 0.0
+            return self._ce(logits, targets)
+
     # Set up loss function
     if loss_fn is not None:
         criterion = loss_fn.to(device)
@@ -4954,14 +4992,14 @@ def train_segmentation_model(
         if ignore_index is None:
             criterion = torch.nn.CrossEntropyLoss(weight=weight_tensor)
         else:
-            criterion = torch.nn.CrossEntropyLoss(
+            criterion = _SafeCrossEntropyLoss(
                 weight=weight_tensor, ignore_index=ignore_index
             )
     else:
         if ignore_index is None:
             criterion = torch.nn.CrossEntropyLoss()
         else:
-            criterion = torch.nn.CrossEntropyLoss(ignore_index=ignore_index)
+            criterion = _SafeCrossEntropyLoss(ignore_index=ignore_index)
 
     # Save the first finite validation score, including zero-valued fold reruns.
     best_iou = float("-inf")
@@ -4987,13 +5025,22 @@ def train_segmentation_model(
         try:
             checkpoint = _safe_torch_load(checkpoint_path, map_location=device)
 
+            raw_state = (
+                checkpoint["model_state_dict"]
+                if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint
+                else checkpoint
+            )
+            target_model = (
+                model.module if isinstance(model, torch.nn.DataParallel) else model
+            )
+            normalized_state = {
+                (k[7:] if k.startswith("module.") else k): v
+                for k, v in raw_state.items()
+            }
+            target_model.load_state_dict(normalized_state)
             if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
-                # Load model state
-                model.load_state_dict(checkpoint["model_state_dict"])
                 logger.info("Loaded model weights from checkpoint")
             else:
-                # Assume it's just model weights
-                model.load_state_dict(checkpoint)
                 logger.info("Loaded model weights only")
 
         except Exception as e:
@@ -5155,12 +5202,17 @@ def train_segmentation_model(
         best_iou = max(best_iou, eval_metrics["IoU"])
         best_val_loss = min(best_val_loss, eval_metrics["loss"])
         improved = score < best_score if monitor == "val_loss" else score > best_score
+        model_to_save = (
+            model.module if isinstance(model, torch.nn.DataParallel) else model
+        )
         if improved:
             best_score = score
             best_epoch = epoch + 1
             epochs_without_improvement = 0
             logger.info("Saving best model with %s: %.4f", monitor, best_score)
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
+            torch.save(
+                model_to_save.state_dict(), os.path.join(output_dir, "best_model.pth")
+            )
             _save_normalization_sidecar(output_dir, norm_config)
             _write_json(
                 Path(output_dir) / "model_selection.json",
@@ -5190,7 +5242,7 @@ def train_segmentation_model(
             torch.save(
                 {
                     "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
+                    "model_state_dict": model_to_save.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "scheduler_state_dict": lr_scheduler.state_dict(),
                     "best_iou": best_iou,
@@ -5214,7 +5266,12 @@ def train_segmentation_model(
             )
 
     # Save final model
-    torch.save(model.state_dict(), os.path.join(output_dir, "final_model.pth"))
+    final_model_to_save = (
+        model.module if isinstance(model, torch.nn.DataParallel) else model
+    )
+    torch.save(
+        final_model_to_save.state_dict(), os.path.join(output_dir, "final_model.pth")
+    )
     _save_normalization_sidecar(output_dir, norm_config)
 
     # Save training history

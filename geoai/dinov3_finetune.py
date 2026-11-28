@@ -1006,6 +1006,9 @@ def dinov3_segment_geotiff(
     quiet: bool = False,
     input_scaling: Optional[str] = None,
     input_scale: Optional[float] = None,
+    use_lora: bool = False,
+    lora_rank: Optional[int] = None,
+    lora_alpha: Optional[float] = None,
 ) -> None:
     """Run sliding-window segmentation inference on a GeoTIFF.
 
@@ -1063,14 +1066,27 @@ def dinov3_segment_geotiff(
         )
         ckpt_scaling = getattr(model_module, "input_scaling", None)
     else:
+        raw_state = _load_torch_checkpoint_safe(checkpoint_path, map_location=dev)
+        state, ckpt_scaling = _unwrap_state_dict(raw_state)
+        lora_a_tensors = [
+            v for k, v in state.items() if k.endswith(".lora_A") and hasattr(v, "shape")
+        ]
+        detected_lora = use_lora or bool(lora_a_tensors)
+        resolved_lora_rank = lora_rank
+        if resolved_lora_rank is None:
+            if lora_a_tensors and len(lora_a_tensors[0].shape) >= 1:
+                resolved_lora_rank = int(lora_a_tensors[0].shape[0])
+            else:
+                resolved_lora_rank = 4
         model_module = DINOv3Segmenter(
             model_name=model_name,
             weights_path=weights_path,
             num_classes=num_classes,
             decoder_features=decoder_features,
+            use_lora=detected_lora,
+            lora_rank=resolved_lora_rank,
+            lora_alpha=lora_alpha,
         )
-        raw_state = _load_torch_checkpoint_safe(checkpoint_path, map_location=dev)
-        state, ckpt_scaling = _unwrap_state_dict(raw_state)
         model_module.load_state_dict(state, strict=False)
 
     effective_scaling = (
@@ -1187,6 +1203,14 @@ def dinov3_segment_geotiff(
                 dst.write(pred, 1, window=out_window)
 
         meta.pop("photometric", None)
+        if meta.get("nodata") is not None:
+            try:
+                nd_f = float(meta["nodata"])
+            except (TypeError, ValueError):
+                meta["nodata"] = None
+            else:
+                if not np.isfinite(nd_f) or nd_f < 0 or nd_f > 255 or nd_f != int(nd_f):
+                    meta["nodata"] = None
         meta.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
         out_dir = os.path.dirname(os.path.abspath(output_path))
         if out_dir:
