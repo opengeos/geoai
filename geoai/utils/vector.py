@@ -31,6 +31,7 @@ __all__ = [
     "boxes_to_vector",
     "geojson_to_xy",
     "smooth_vector",
+    "write_vector",
 ]
 
 
@@ -1051,3 +1052,115 @@ def smooth_vector(
     if output_path is not None:
         smoothed_vector_data.to_file(output_path)
     return smoothed_vector_data
+
+
+def write_vector(
+    gdf: gpd.GeoDataFrame,
+    output_path: Union[str, os.PathLike],
+    driver: Optional[str] = None,
+    overwrite: bool = True,
+    **kwargs: Any,
+) -> str:
+    """Write a GeoDataFrame to a cloud-native or standard geospatial vector format.
+
+    Dispatches automatically by file extension when ``driver`` is ``None``:
+
+    - ``.parquet`` / ``.pq`` / ``.geoparquet``: GeoParquet via ``gdf.to_parquet``
+      (atomic write via temporary file and ``os.replace``).
+    - ``.fgb``: FlatGeobuf (atomic write).
+    - ``.gpkg``: GeoPackage (atomic write).
+    - ``.geojson`` / ``.json``: GeoJSON (atomic write).
+    - ``.shp``: ESRI Shapefile.
+
+    Missing parent directories are created automatically.
+
+    Args:
+        gdf: Input ``geopandas.GeoDataFrame`` to write.
+        output_path: Destination vector file path.
+        driver: Optional explicit driver name (e.g. ``"GPKG"``, ``"GeoJSON"``,
+            ``"FlatGeobuf"``, ``"ESRI Shapefile"``, or ``"Parquet"``). When
+            ``None``, inferred from the file extension.
+        overwrite: If ``False`` and ``output_path`` already exists, raises
+            ``FileExistsError``. Defaults to ``True``.
+        **kwargs: Additional keyword arguments forwarded to ``gdf.to_parquet``
+            or ``gdf.to_file``.
+
+    Returns:
+        str: Path to the written vector file.
+
+    Raises:
+        TypeError: If ``gdf`` is not a ``geopandas.GeoDataFrame``.
+        FileExistsError: If ``overwrite`` is ``False`` and the file exists.
+        ValueError: If the extension is unsupported and no ``driver`` is given.
+    """
+    import tempfile
+
+    if not isinstance(gdf, gpd.GeoDataFrame):
+        raise TypeError(f"Expected a geopandas.GeoDataFrame, got {type(gdf).__name__}")
+
+    out_path = os.fspath(output_path)
+    if not overwrite and os.path.exists(out_path):
+        raise FileExistsError(f"Output file already exists: {out_path}")
+
+    parent_dir = os.path.dirname(os.path.abspath(out_path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    ext = os.path.splitext(out_path)[1].lower()
+    ext_to_driver = {
+        ".fgb": "FlatGeobuf",
+        ".gpkg": "GPKG",
+        ".geojson": "GeoJSON",
+        ".json": "GeoJSON",
+        ".shp": "ESRI Shapefile",
+    }
+    parquet_exts = {".parquet", ".pq", ".geoparquet"}
+
+    use_parquet = (
+        driver is not None and driver.lower() in {"parquet", "geoparquet"}
+    ) or (driver is None and ext in parquet_exts)
+
+    if use_parquet:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=parent_dir, prefix=".geoai_vec_", suffix=ext or ".parquet"
+        )
+        os.close(fd)
+        try:
+            gdf.to_parquet(tmp_path, **kwargs)
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+        return out_path
+
+    resolved_driver = driver if driver is not None else ext_to_driver.get(ext)
+    if resolved_driver is None:
+        supported = sorted(list(parquet_exts) + list(ext_to_driver.keys()))
+        raise ValueError(
+            f"Unsupported vector file extension {ext!r}. "
+            f"Supported extensions: {supported}, or pass an explicit driver."
+        )
+
+    # Shapefiles write multiple sidecar files (.dbf, .shx, .prj), so write directly
+    if resolved_driver.lower() == "esri shapefile" or ext == ".shp":
+        gdf.to_file(out_path, driver=resolved_driver, **kwargs)
+        return out_path
+
+    # Single-file OGR formats can be written atomically inside a sibling temp
+    # directory using the target basename so drivers like GPKG preserve the
+    # expected default layer name.
+    import shutil
+
+    tmp_dir = tempfile.mkdtemp(dir=parent_dir, prefix=".geoai_vec_")
+    tmp_path = os.path.join(tmp_dir, os.path.basename(out_path))
+    try:
+        gdf.to_file(tmp_path, driver=resolved_driver, **kwargs)
+        os.replace(tmp_path, out_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return out_path

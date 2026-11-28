@@ -55,6 +55,7 @@ __all__ = [
     "get_raster_resolution",
     "stack_bands",
     "clean_instance_mask",
+    "write_cog",
 ]
 
 
@@ -2353,3 +2354,210 @@ def clean_instance_mask(
         dst.write(cleaned, 1)
 
     return output_path
+
+
+def write_cog(
+    data: Union[np.ndarray, "xr.DataArray"],
+    output_path: Union[str, os.PathLike],
+    profile: Optional[Dict[str, Any]] = None,
+    transform: Optional[Any] = None,
+    crs: Optional[Any] = None,
+    nodata: Optional[float] = None,
+    compress: str = "DEFLATE",
+    blocksize: int = 512,
+    overview_resampling: str = "nearest",
+    build_overviews: bool = True,
+    predictor: Optional[int] = None,
+    bigtiff: str = "IF_SAFER",
+    **kwargs: Any,
+) -> str:
+    """Write a raster array or DataArray to a Cloud Optimized GeoTIFF (COG).
+
+    Automatically selects the optimal TIFF compression predictor when
+    ``predictor`` is ``None``: ``3`` (floating-point differencing) for real
+    floating-point dtypes (``float16``, ``float32``, ``float64``) and ``2``
+    (horizontal differencing) for integer dtypes, excluding complex types.
+    Missing parent directories are created automatically and writes are
+    performed atomically via a temporary file and ``os.replace``.
+
+    Args:
+        data: 2D ``(H, W)`` or 3D ``(C, H, W)`` NumPy array, or an
+            ``xarray.DataArray`` with ``rio`` spatial metadata.
+        output_path: Destination file path for the Cloud Optimized GeoTIFF.
+        profile: Optional base rasterio profile dict. Explicit arguments
+            (``transform``, ``crs``, ``nodata``) override keys in ``profile``.
+        transform: Affine geotransform for the raster.
+        crs: Coordinate reference system (EPSG string, WKT, or ``CRS``).
+        nodata: Optional nodata value.
+        compress: Compression codec (e.g., ``"DEFLATE"``, ``"LZW"``,
+            ``"ZSTD"``, ``"NONE"``). Defaults to ``"DEFLATE"``.
+        blocksize: Internal tile block size in pixels (must be a positive
+            multiple of 16). Defaults to ``512``.
+        overview_resampling: Resampling algorithm for overviews (e.g.,
+            ``"nearest"``, ``"average"``, ``"bilinear"``, ``"cubic"``,
+            ``"mode"``). Defaults to ``"nearest"``.
+        build_overviews: Whether to generate internal overviews. Defaults to
+            ``True``.
+        predictor: TIFF compression predictor (``1``, ``2``, or ``3``). When
+            ``None``, automatically selects ``3`` for real floating-point
+            dtypes and ``2`` for integer dtypes when using a predictor-capable
+            compression codec.
+        bigtiff: BigTIFF creation option (``"IF_SAFER"``, ``"IF_NEEDED"``,
+            ``"YES"``, ``"NO"``). Defaults to ``"IF_SAFER"``.
+        **kwargs: Additional rasterio/GDAL creation options.
+
+    Returns:
+        str: Absolute or normalized path to the written COG file.
+
+    Raises:
+        ValueError: If ``data`` is not 2D or 3D, or if ``blocksize`` is invalid.
+    """
+    from rasterio.enums import Resampling
+    from rasterio.shutil import copy as rio_copy
+
+    if blocksize < 16 or blocksize % 16 != 0:
+        raise ValueError(
+            f"blocksize must be a multiple of 16 and >= 16, got {blocksize}"
+        )
+
+    # Extract array and spatial metadata from xarray.DataArray if provided
+    if isinstance(data, xr.DataArray):
+        if crs is None and hasattr(data, "rio"):
+            try:
+                crs = data.rio.crs
+            except Exception:
+                pass
+        if transform is None and hasattr(data, "rio"):
+            try:
+                transform = data.rio.transform()
+            except Exception:
+                pass
+        if nodata is None and hasattr(data, "rio"):
+            try:
+                nodata = data.rio.nodata
+            except Exception:
+                pass
+        arr = np.asarray(data.values)
+    else:
+        arr = np.asarray(data)
+
+    if arr.ndim == 2:
+        arr = arr[np.newaxis, :, :]
+    elif arr.ndim != 3:
+        raise ValueError(
+            f"Expected 2D (H, W) or 3D (C, H, W) array, got shape {arr.shape}"
+        )
+
+    count, height, width = arr.shape
+    np_dtype = arr.dtype
+
+    # Auto-select predictor: 3 for real floats, 2 for integers, None for complex
+    compress_upper = (compress or "NONE").upper()
+    predictor_codecs = {"DEFLATE", "LZW", "ZSTD"}
+    resolved_predictor = predictor
+    if resolved_predictor is None and compress_upper in predictor_codecs:
+        if np.issubdtype(np_dtype, np.floating) and not np.issubdtype(
+            np_dtype, np.complexfloating
+        ):
+            resolved_predictor = 3
+        elif np.issubdtype(np_dtype, np.integer):
+            resolved_predictor = 2
+
+    # Resolve overview resampling enum
+    if isinstance(overview_resampling, Resampling):
+        resampling_enum = overview_resampling
+        resampling_name = overview_resampling.name
+    else:
+        resampling_name = str(overview_resampling).lower()
+        resampling_enum = getattr(Resampling, resampling_name, Resampling.nearest)
+
+    out_path = os.fspath(output_path)
+    parent_dir = os.path.dirname(os.path.abspath(out_path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    # Assemble base GTiff profile
+    gtiff_profile: Dict[str, Any] = dict(profile) if profile is not None else {}
+    for stale_key in ("blockxsize", "blockysize", "tiled", "driver"):
+        gtiff_profile.pop(stale_key, None)
+    gtiff_profile.update(
+        {
+            "driver": "GTiff",
+            "height": height,
+            "width": width,
+            "count": count,
+            "dtype": str(np_dtype),
+            "tiled": True,
+            "blockxsize": blocksize,
+            "blockysize": blocksize,
+            "compress": compress_upper,
+            "bigtiff": bigtiff,
+        }
+    )
+    if transform is not None:
+        gtiff_profile["transform"] = transform
+    if crs is not None:
+        gtiff_profile["crs"] = crs
+    if nodata is not None:
+        gtiff_profile["nodata"] = nodata
+    if resolved_predictor is not None:
+        gtiff_profile["predictor"] = resolved_predictor
+
+    # Extra creation options
+    extra_opts = dict(kwargs)
+    gtiff_profile.update(extra_opts)
+
+    # Build overview levels list if requested
+    overview_factors: List[int] = []
+    if build_overviews:
+        factor = 2
+        min_dim = min(height, width)
+        while min_dim // factor >= 2 and (
+            max(height, width) // factor >= max(16, blocksize // 4) or factor <= 4
+        ):
+            overview_factors.append(factor)
+            factor *= 2
+            if factor > 64:
+                break
+
+    tmp_dir = tempfile.mkdtemp(dir=parent_dir, prefix=".geoai_cog_")
+    tmp_gtiff = os.path.join(tmp_dir, "intermediate.tif")
+    tmp_final = os.path.join(tmp_dir, "output_cog.tif")
+    try:
+        with rasterio.open(tmp_gtiff, "w", **gtiff_profile) as dst:
+            dst.write(arr)
+            if build_overviews and overview_factors:
+                dst.build_overviews(overview_factors, resampling_enum)
+                dst.update_tags(ns="rio_overview", resampling=resampling_name)
+
+        cog_options: Dict[str, Any] = {
+            "driver": "COG",
+            "compress": compress_upper,
+            "blocksize": blocksize,
+            "bigtiff": bigtiff,
+            "overview_resampling": resampling_name,
+            "overviews": "AUTO" if build_overviews else "NONE",
+        }
+        if resolved_predictor is not None:
+            cog_options["predictor"] = resolved_predictor
+        cog_options.update(extra_opts)
+
+        try:
+            rio_copy(tmp_gtiff, tmp_final, **cog_options)
+            target_tmp = tmp_final
+        except (
+            rasterio.errors.RasterioIOError,
+            rasterio.errors.DriverRegistrationError,
+            ValueError,
+        ) as exc:
+            logger.warning(
+                "COG driver unavailable or failed (%s); falling back to tiled GeoTIFF with overviews.",
+                exc,
+            )
+            target_tmp = tmp_gtiff
+
+        os.replace(target_tmp, out_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return out_path

@@ -75,6 +75,7 @@ from .raster import (
     read_vector,
     stack_bands,
     vector_to_raster,
+    write_cog,
     write_colormap,
 )
 from .vector import (
@@ -90,6 +91,7 @@ from .vector import (
     smooth_vector,
     vector_to_geojson,
     visualize_vector_by_attribute,
+    write_vector,
 )
 
 # ---------------------------------------------------------------------------
@@ -112,6 +114,7 @@ _LAZY_IMPORTS: dict = {
     "create_geo_sampler": "sampling",
     "create_raster_dataset": "sampling",
     "create_segmentation_dataset": "sampling",
+    "create_spatial_splits": "sampling",
     "create_torchgeo_segmentation_dataloaders": "sampling",
     "geo_sample_to_tuple": "sampling",
     "plot_torchgeo_segmentation_predictions": "sampling",
@@ -124,6 +127,8 @@ _LAZY_IMPORTS: dict = {
     "export_training_data": "training",
     "flipnslide_augmentation": "training",
     "get_default_augmentation_transforms": "training",
+    "spatial_train_val_test_split": "training",
+    "validate_training_dataset": "training",
     # .visualization
     "create_overview_image": "visualization",
     "create_split_map": "visualization",
@@ -233,6 +238,7 @@ __all__ = [
     "calc_f1_score",
     "create_raster_dataset",
     "create_segmentation_dataset",
+    "create_spatial_splits",
     "create_geo_sampler",
     "create_geo_dataloader",
     "create_geo_dataloaders",
@@ -241,4 +247,8 @@ __all__ = [
     "predict_torchgeo_segmentation_batch",
     "plot_torchgeo_segmentation_predictions",
     "train_torchgeo_segmentation_model",
+    "spatial_train_val_test_split",
+    "validate_training_dataset",
+    "write_cog",
+    "write_vector",
 ]
