@@ -2,12 +2,15 @@
 
 GeoAI includes two companion tools for connecting geospatial AI workflows to LLM applications and AI coding agents:
 
-- **GeoAI MCP Server (`geoai-mcp-server`)**: A locally hosted Model Context Protocol (MCP) server for conversational AI clients such as Claude Desktop.
+- **GeoAI MCP Server (`geoai-mcp-server`)**: A locally hosted Model Context Protocol (MCP) server for conversational AI clients such as Claude Desktop, featuring bounded LRU model caching, GPU concurrency gating, async background jobs, and workspace resources.
 - **Agent CLI Harness (`cli-anything-geoai`)**: A structured command-line harness (with interactive REPL and `--json` output) designed for AI coding agents such as Claude Code and automated workflows.
+
+!!! example "Related Examples"
+    - [Workflow Agent and CLI](examples/workflow_agent_and_cli.md)
 
 ## GeoAI MCP Server (`geoai-mcp-server`)
 
-Located in the repository's [`geoai-mcp-server/`](https://github.com/opengeos/geoai/tree/main/geoai-mcp-server) directory, the MCP server exposes GeoAI's segmentation, detection, change detection, imagery download, foundation model, canopy height, and vision-language model capabilities through a sandboxed MCP interface.
+Located in the repository's [`geoai-mcp-server/`](https://github.com/opengeos/geoai/tree/main/geoai-mcp-server) directory, the MCP server exposes GeoAI's segmentation, detection, change detection, STAC/Overture data retrieval, foundation model, canopy height, vision-language, batch pipeline, and asynchronous job management capabilities through a sandboxed MCP interface.
 
 ### Installation
 
@@ -44,7 +47,9 @@ Add the server to your Claude Desktop configuration file:
       "env": {
         "GEOAI_INPUT_DIR": "/path/to/your/input/data",
         "GEOAI_OUTPUT_DIR": "/path/to/your/output/results",
-        "GEOAI_LOG_LEVEL": "INFO"
+        "GEOAI_LOG_LEVEL": "INFO",
+        "GEOAI_MODEL_CACHE_SIZE": "3",
+        "GEOAI_MAX_CONCURRENT_GPU": "1"
       }
     }
   }
@@ -57,33 +62,64 @@ Use the absolute path to the virtual environment's Python interpreter (on Window
 
 | Category | Tool | Description |
 | -------- | ---- | ----------- |
-| Segmentation | `segment_objects_with_prompts` | Segment objects in imagery using natural language text prompts. |
-| Segmentation | `auto_segment_image` | Automatically segment objects in an image without prompts. |
+| Segmentation | `segment_objects_with_prompts` | Segment objects in imagery using natural language text prompts (GroundedSAM or CLIPSeg). |
+| Segmentation | `auto_segment_image` | Automatically segment objects in an image without prompts (SAM/SAM2). |
 | Detection & Classification | `detect_and_classify_features` | Detect and classify features such as buildings, vehicles, and ships. |
 | Detection & Classification | `classify_land_cover` | Perform pixel-wise land cover classification. |
 | Change Detection | `detect_temporal_changes` | Compare two co-registered images to identify temporal changes. |
+| Data & Training | `search_stac_imagery` | Search Microsoft Planetary Computer STAC collections (read-only) with cloud cover and date filters. |
 | Data & Training | `download_satellite_imagery` | Download NAIP, Sentinel-2, or Landsat imagery for a bounding box (WGS84). |
+| Data & Training | `download_overture_data` | Download Overture Maps vector features (`building`, `place`, `segment`, `water`, etc.) as GeoJSON, GeoPackage, Shapefile, or Parquet. |
 | Data & Training | `prepare_training_data` | Export tiled training datasets from imagery and labels. |
 | Foundation Models & VLM | `extract_features_with_foundation_model` | Extract embeddings or features with DINOv3 or Prithvi. |
 | Foundation Models & VLM | `estimate_canopy_height` | Estimate vegetation canopy height from RGB imagery. |
 | Foundation Models & VLM | `analyze_with_vision_language_model` | Caption, query, or detect objects with a vision-language model. |
+| Pipelines | `list_pipeline_steps` | List all registered GeoAI batch pipeline step types and their parameter schemas. |
+| Pipelines | `run_pipeline_config` | Validate (`dry_run=True`, default) or execute a sandboxed YAML/JSON GeoAI pipeline config in the workspace. |
+| Async Background Jobs | `submit_job` | Submit an allowlisted long-running MCP tool (segmentation, detection, download, pipeline, etc.) as an asynchronous background job and return a `job_id`. |
+| Async Background Jobs | `get_job_status` | Poll status (`queued`, `running`, `cancelling`, `completed`, `failed`, `cancelled`), progress percentage, result payload, or error for a `job_id`. |
+| Async Background Jobs | `cancel_job` | Cancel a queued job immediately or request cooperative cancellation for a running job. |
+| Async Background Jobs | `list_jobs` | List tracked background jobs ordered newest first, with optional `status` filter and `limit`. |
 | Utilities & Inspection | `clean_segmentation_results` | Post-process and clean segmentation masks or vectors. |
-| Utilities & Inspection | `list_available_files` | List and inspect available files in the sandboxed input/output directories. |
+| Utilities & Inspection | `list_available_files` | List files in the sandboxed input or output directories. |
+| Utilities & Inspection | `inspect_raster` | Read-only inspection of raster metadata (CRS, bounds, resolution, NoData, bands) with optional per-band statistics. |
+| Utilities & Inspection | `inspect_vector` | Read-only inspection of vector metadata (feature count, CRS, geometry types, bounds, attribute columns). |
+
+### MCP Workspace Resources
+
+In addition to tools, the server exposes four read-only JSON MCP resources so clients can inspect workspace state directly:
+
+| Resource URI | Name | Description |
+| ------------ | ---- | ----------- |
+| `geoai://workspace/files` | `workspace_files` | Listing of input and output files in the active sandboxed workspace, including relative path, size (MB), and modified time. |
+| `geoai://workspace/config` | `workspace_config` | Sanitized active server configuration (`input_dir`, `output_dir`, `timeout`, `max_memory_gb`, `device`, `resolved_device`, `model_cache_size`, `max_concurrent_gpu`). |
+| `geoai://workspace/jobs` | `workspace_jobs` | Snapshot of active and recent asynchronous background jobs tracked by `AsyncJobManager`. |
+| `geoai://workspace/models` | `workspace_models` | Cached ML model inventory, LRU hit/miss/eviction statistics, GPU concurrency gate status, and CUDA device metadata. |
+
+### Runtime Controls and Architecture
+
+The runtime layer (`geoai_mcp_server.runtime`) provides thread-safe concurrency and resource management for long-running ML workloads:
+
+- **Bounded LRU Model Cache (`ModelCache`)**: Keeps up to `GEOAI_MODEL_CACHE_SIZE` (default `3`) loaded models in memory, deduplicates concurrent cold loads for the same model key, and runs `gc.collect()` plus `torch.cuda.empty_cache()` whenever an entry is evicted.
+- **GPU Concurrency Gate (`GPUConcurrencyGate`)**: Limits simultaneous GPU-bound operations to `GEOAI_MAX_CONCURRENT_GPU` (default `1`) using worker-scoped `GPUPermit` handles that remain held until the worker thread exits, preventing VRAM oversubscription even if an RPC call times out or is cancelled.
+- **Async Job Store (`AsyncJobManager`)**: Runs long-running allowlisted tools asynchronously via `submit_job`, streams progress updates into job records, tracks in-flight worker threads during cancellation, and retains up to 200 finished job records in memory.
+- **STDIO-Safe Worker Routing**: Blocking GeoAI calls execute on worker threads whose stdout writes are routed to `stderr`, protecting MCP JSON-RPC framing on `stdout`.
 
 ### Configuration and Security
 
-All file operations are sandboxed to `GEOAI_INPUT_DIR` and `GEOAI_OUTPUT_DIR` with path-traversal protection and glob validation. Supported environment variables:
+All file operations are sandboxed to `GEOAI_INPUT_DIR` and `GEOAI_OUTPUT_DIR` with path-traversal protection, symlink containment checks, atomic output publication, and glob validation. Supported environment variables:
 
 | Variable | Description | Default |
 | -------- | ----------- | ------- |
 | `GEOAI_INPUT_DIR` | Sandboxed directory for input files | `./input` |
 | `GEOAI_OUTPUT_DIR` | Sandboxed directory for output results | `./output` |
-| `GEOAI_TIMEOUT` | Operation timeout in seconds | `300` |
+| `GEOAI_TIMEOUT` | Operation timeout in seconds (10 to 3600) | `300` |
 | `GEOAI_MAX_MEMORY_GB` | Maximum memory budget in GB | `8` |
 | `GEOAI_DEVICE` | Compute device (`auto`, `cuda`, `mps`, `cpu`) | `auto` |
-| `GEOAI_LOG_LEVEL` | Server log level (`INFO`, `DEBUG`, etc.) | `INFO` |
+| `GEOAI_LOG_LEVEL` | Server log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) | `INFO` |
 | `GEOAI_LOG_FILE` | Optional log file path | `None` (stderr only) |
-| `GEOAI_MODEL_CACHE_SIZE` | Maximum number of cached models | `3` |
+| `GEOAI_MODEL_CACHE_SIZE` | Maximum number of models retained in the LRU `ModelCache` (minimum `1`) | `3` |
+| `GEOAI_MAX_CONCURRENT_GPU` | Maximum simultaneous GPU operations admitted by `GPUConcurrencyGate` (minimum `1`) | `1` |
 
 ## Agent CLI Harness (`cli-anything-geoai`)
 

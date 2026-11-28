@@ -63,26 +63,34 @@ mamba install -c conda-forge geoai
 <a id="optional-dependencies"></a>
 ## 📦 Optional Dependencies (Extras)
 
-GeoAI defines 10 optional dependency groups in `pyproject.toml` so you only install heavy or specialized packages when you need them:
+GeoAI defines 14 optional dependency groups in `pyproject.toml` so you only install heavy or specialized packages when you need them:
 
 | Extra | Packages | Capabilities |
 | ----- | -------- | ------------ |
 | `extra` | `torchange`, `lightly-train`, `multiclean`, `omnicloudmask`, `omniwatermask`, `quackosm` | Change detection, self-supervised pretraining, mask cleaning, cloud/water masking, and OSM downloads |
-| `agents` | `strands-agents`, `strands-agents-tools`, `strands-agents[ollama]`, `strands-agents[anthropic]`, `strands-agents[openai]` | AI geospatial agents (`GeoAgent`, `STACAgent`, `CatalogAgent`, `DataTools`) |
-| `onnx` | `onnx>=1.21.0`, `onnxruntime` | ONNX model export and inference (`geoai.onnx`, `ONNXInferenceStep`) |
-| `rfdetr` | `rfdetr` | RF-DETR object detection and segmentation (`geoai.rfdetr`) |
-| `terratorch` | `terratorch>=1.0` | Geospatial foundation models via TerraTorch and Prithvi (`geoai.prithvi`, `geoai.foundation_models`) |
-| `sr` | `opensr-model` | Satellite imagery super-resolution (`geoai.tools.sr`) |
-| `vllm` | `vllm` | High-throughput vision-language model inference (`geoai.vllm_geo`) |
-| `networks` | `neatnet`, `osmnx` | Road network simplification and spatial graph analysis (`geoai.networks`) |
+| `viz` | `localtileserver`, `contextily`, `maplibre`, `mapclassify`, `jupyter-server-proxy`, `leafmap>=0.64.7` | Interactive map visualization, tile serving, and Jupyter mapping widgets |
+| `download` | `pystac-client`, `planetary-computer`, `overturemaps`, `leafmap>=0.64.7` | STAC catalog search, Planetary Computer and AOI-clipped downloads, and Overture Maps retrieval |
+| `caption` | `spacy>=3.8.18`, `transformers>=5.24.1`, `einops>=0.8.2`, `pyvips` | Image captioning, vision-language models (Moondream), and text-guided processing |
 | `osd` | `opticallyshallowdeep` | Optically shallow and deep water classification (`geoai.osd`) |
 | `building` | `buildingregulariser` | Building footprint regularization and orthogonalization (`geoai.orthogonalization`) |
+| `agents` | `strands-agents`, `strands-agents-tools`, `strands-agents[ollama]`, `strands-agents[anthropic]`, `strands-agents[openai]` | AI geospatial agents (`GeoAgent`, `STACAgent`, `CatalogAgent`, `GeoAIWorkflowAgent`, `DataTools`, `PipelineTools`) |
+| `onnx` | `onnx>=1.21.0`, `onnxruntime`, `onnxscript` | PyTorch-to-ONNX export and ONNX Runtime inference (`geoai.onnx`, `ONNXInferenceStep`) |
+| `sr` | `opensr-model` | Satellite imagery super-resolution (`geoai.tools.sr`) |
+| `rfdetr` | `rfdetr` | RF-DETR object detection and segmentation (`geoai.rfdetr`) |
+| `terratorch` | `terratorch>=1.0` | Geospatial foundation models via TerraTorch and Prithvi (`geoai.prithvi`, `geoai.foundation_models`) |
+| `vllm` | `vllm` | High-throughput vision-language model inference and bi-temporal comparison (`geoai.vllm_geo`) |
+| `networks` | `neatnet`, `osmnx` | Road network simplification and spatial graph analysis (`geoai.networks`) |
+| `all` | `geoai-py[extra,viz,download,caption,onnx]` | Bundles the core optional workflow extras (`extra`, `viz`, `download`, `caption`, and `onnx`) |
+
+!!! note "What `all` includes vs. specialized opt-in stacks"
+    `geoai-py[all]` installs the common geospatial workflow extras (`extra`, `viz`, `download`, `caption`, and `onnx`). Heavy or specialized stacks with stricter hardware or dependency requirements (`agents`, `osd`, `building`, `sr`, `rfdetr`, `terratorch`, `vllm`, and `networks`) remain opt-in and can be installed individually or combined as needed.
 
 Install one or more extras by combining them in quotes:
 
 ```bash
-pip install "geoai-py[extra]"
+pip install "geoai-py[all]"
 pip install "geoai-py[agents,onnx]"
+pip install "geoai-py[terratorch,vllm]"
 ```
 
 ## 🔧 Advanced Installation Options
@@ -145,11 +153,18 @@ pip install git+https://github.com/opengeos/geoai.git@branch-name
 
 ## ✓ Verifying Installation
 
-To verify your installation, run:
+To verify your installation in Python, run:
 
 ```python
 import geoai
 print(geoai.__version__)
+```
+
+You can also run the built-in CLI environment diagnostics to check Python, GeoAI, PyTorch/CUDA/MPS device resolution, optional dependencies, disk space, and environment variables:
+
+```bash
+geoai doctor
+geoai doctor --json
 ```
 
 ## ⚙️ Runtime Environment Variables

@@ -4,7 +4,10 @@
 [![image](https://img.shields.io/badge/YouTube-Tutorials-red)](https://www.youtube.com/playlist?list=PLAxJ4-o7ZoPcvENqwaPa_QwbbkZ5sctZE)
 [![DOI](https://joss.theoj.org/papers/10.21105/joss.09605/status.svg)](https://doi.org/10.21105/joss.09605)
 
-A [QGIS plugin](https://plugins.qgis.org/plugins/geoai) that brings the [geoai](https://github.com/opengeos/geoai) models into dockable panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, Instance Segmentation, and AI Processing Monitor) so you can keep QGIS as your main workspace while experimenting with GeoAI. It supports QGIS 3.28+ and QGIS 4.0 (PyQt6) on Linux, Windows, and macOS. For better performance, it is recommended to use a GPU with CUDA support. Apple Silicon users can use the Apple MPS backend for GPU acceleration. If no GPU is available, the plugin will run on CPU.
+A [QGIS plugin](https://plugins.qgis.org/plugins/geoai) that brings the [geoai](https://github.com/opengeos/geoai) models into dockable panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, Instance Segmentation, and AI Processing Monitor) and a native **QGIS Processing Toolbox Provider** so you can keep QGIS as your main workspace while running GeoAI models interactively, in batch, or inside the Graphical Modeler. It supports QGIS 3.28+ and QGIS 4.0 (PyQt6) on Linux, Windows, and macOS. For better performance, it is recommended to use a GPU with CUDA support. Apple Silicon users can use the Apple MPS backend for GPU acceleration. If no GPU is available, the plugin will run on CPU.
+
+!!! example "Related Examples"
+    - [QGIS Processing Provider](examples/qgis_processing_provider.md)
 
 ## Quick Start
 
@@ -87,9 +90,15 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 
 ### AI Processing Monitor Panel
 
-- **Live Task Tracking**: Open **GeoAI → AI Processing Monitor** to observe Semantic Segmentation operations (tile export, model training, inference, vectorization, and vector smoothing) while they run without blocking the QGIS map canvas
-- **Lifecycle and Progress**: Displays task states (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`), monotonic elapsed time, start and end timestamps, epoch-based progress bars for training, and indeterminate progress indicators for message-only operations
-- **Error Diagnostics and GPU Metrics**: Categorizes failures (missing input, missing dependency, GPU/CUDA, output writing, processing) with preserved technical tracebacks, shows optional PyTorch CUDA memory statistics when accessible, and lets you remove completed entries with **Clear finished**
+- **Unified Cross-Panel Task Tracking**: Open **GeoAI → AI Processing Monitor** to observe tasks across all 7 GeoAI dock panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, and Instance Segmentation) as well as native **QGIS Processing Toolbox** algorithms without blocking the QGIS map canvas
+- **Lifecycle and Progress**: Displays task states (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`), monotonic elapsed time, start and end timestamps, percentage progress bars when reported by workers, and indeterminate progress indicators for message-only operations
+- **Live Worker GPU/VRAM Telemetry and Cancellation**: Reports real-time GPU memory (`allocated`, `reserved`, `peak_allocated`, and total VRAM) plus worker process RAM directly from the isolated subprocess worker, categorizes failures with preserved technical tracebacks, supports cooperative cancellation via the **Cancel Task** button, and lets you remove finished entries with **Clear finished**
+
+### QGIS Processing Toolbox Provider
+
+- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 7 algorithms across three groups (**Deep Learning**, **Vector Post-processing**, and **Training Data**) directly inside the **Processing Toolbox**
+- **Graphical Modeler, Batch Processing, and PyQGIS**: Chain GeoAI algorithms with native QGIS, GDAL, and GRASS tools in the Graphical Modeler, run them in Batch Processing mode, or invoke them from the QGIS Python Console with `processing.run("geoai:...", ...)`
+- **Isolated Subprocess Execution and Unified Monitoring**: Every Processing algorithm executes inside the managed GeoAI virtual environment subprocess (`~/.qgis_geoai/`), forwards progress and cancellation to `QgsProcessingFeedback`, and appears automatically in the **AI Processing Monitor** panel
 
 ### Isolated Managed Subprocess Architecture
 
@@ -684,14 +693,87 @@ Steps:
     - **Train Model**: Select the images and labels directories, configure model parameters (number of channels, number of classes, batch size, epochs, learning rate, validation split), and start Mask R-CNN training.
     - **Run Inference**: Select input raster layer or file, specify the trained model path, configure inference parameters, run inference, and optionally vectorize the results with smoothing.
 
+### QGIS Processing Toolbox Provider
+
+When the GeoAI plugin is enabled, `GeoAIProcessingProvider` (`hasProcessingProvider=yes`) registers the **GeoAI** provider in the native **Processing Toolbox** (`Processing` → `Toolbox` → `GeoAI`). Every algorithm runs in the isolated managed virtual environment subprocess, supports cooperative cancellation, forwards progress to `QgsProcessingFeedback`, and is tracked automatically in the **AI Processing Monitor**.
+
+#### Available Processing Algorithms
+
+| Algorithm ID | Display Name | Group | Description |
+| ------------ | ------------ | ----- | ----------- |
+| `geoai:semantic_segmentation` | Semantic Segmentation | Deep Learning | Run sliding-window semantic segmentation on an input raster using a trained PyTorch model (`unet`, `unetplusplus`, `deeplabv3`, `deeplabv3plus`, `fpn`, `pspnet`, `linknet`, `manet`, `pan`). |
+| `geoai:object_detection` | Object Detection | Deep Learning | Detect objects on a georeferenced raster using a trained Mask R-CNN checkpoint with sliding-window inference. |
+| `geoai:instance_segmentation` | Instance Segmentation | Deep Learning | Perform instance-level Mask R-CNN segmentation on a raster, writing an instance ID GeoTIFF with configurable confidence and NMS IoU thresholds. |
+| `geoai:image_classification` | Image Classification | Deep Learning | Classify a geospatial raster into thematic classes using a trained TorchGeo / PyTorch Lightning checkpoint. |
+| `geoai:regularize_buildings` | Regularize Building Footprints | Vector Post-processing | Align polygon edges to parallel, perpendicular, and optional 45-degree directions while preserving circular structures. |
+| `geoai:mask_to_vector` | Mask to Vector Polygons | Vector Post-processing | Convert a binary or multi-class segmentation mask raster into vector polygons (GeoJSON, GeoPackage, or Shapefile) with area filtering, simplification, or building orthogonalization. |
+| `geoai:export_training_tiles` | Export Training Tiles | Training Data | Slice a raster and optional vector or raster labels into georeferenced GeoTIFF chips with `PASCAL_VOC`, `COCO`, or `YOLO` metadata. |
+
+#### Graphical Modeler, Batch Processing, and Python Console
+
+Because these tools are standard `QgsProcessingAlgorithm` implementations, you can:
+
+- Drag and drop GeoAI algorithms into the **QGIS Graphical Modeler** (for example, chaining `geoai:semantic_segmentation` → `geoai:mask_to_vector` → `geoai:regularize_buildings`).
+- Click **Run as Batch Process...** in any algorithm dialog to process folders of rasters or vector layers.
+- Script reproducible workflows directly in the **QGIS Python Console**:
+
+```python
+import processing
+
+seg_result = processing.run(
+    "geoai:semantic_segmentation",
+    {
+        "INPUT": "/path/to/naip.tif",
+        "MODEL_PATH": "/path/to/unet_resnet34.pth",
+        "ARCHITECTURE": 0,  # 0 = "unet"
+        "ENCODER": "resnet34",
+        "NUM_CHANNELS": 3,
+        "NUM_CLASSES": 2,
+        "WINDOW_SIZE": 512,
+        "OVERLAP": 256,
+        "BATCH_SIZE": 4,
+        "OUTPUT": "/path/to/buildings_mask.tif",
+    },
+)
+
+vec_result = processing.run(
+    "geoai:mask_to_vector",
+    {
+        "INPUT": seg_result["OUTPUT"],
+        "MIN_AREA": 10.0,
+        "SIMPLIFY_TOLERANCE": 0.5,
+        "ORTHOGONALIZE": False,
+        "OUTPUT": "/path/to/buildings_raw.gpkg",
+    },
+)
+
+reg_result = processing.run(
+    "geoai:regularize_buildings",
+    {
+        "INPUT": vec_result["OUTPUT"],
+        "PARALLEL_THRESHOLD": 1.0,
+        "SIMPLIFY": True,
+        "SIMPLIFY_TOLERANCE": 0.5,
+        "ALLOW_45_DEGREE": True,
+        "ALLOW_CIRCLES": True,
+        "CIRCLE_THRESHOLD": 0.9,
+        "OUTPUT": "/path/to/buildings_regularized.gpkg",
+    },
+)
+```
+
+For a walkthrough of the Processing provider and task monitor architecture, see the [QGIS Processing Provider](examples/qgis_processing_provider.md) example notebook.
+
 ### AI Processing Monitor
 
-Open `GeoAI` menu → `AI Processing Monitor` to monitor Semantic Segmentation operations (tile export, model training, inference, vectorization, and vector smoothing) in real time without blocking the QGIS map canvas.
+Open `GeoAI` menu → `AI Processing Monitor` to monitor tasks across all 7 GeoAI dock panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, and Instance Segmentation) and all native **QGIS Processing Toolbox** algorithms in real time without blocking the QGIS map canvas.
 
-- Each running or completed operation appears in the task list with its lifecycle state (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, or `CANCELLED`).
-- Selecting a task shows its monotonic elapsed duration, start and end wall-clock timestamps, progress status (epoch-based percentage for training, indeterminate progress bar for message-only operations), progress messages, and optional PyTorch CUDA memory statistics when accessible.
+- Each running or completed operation appears in the unified task list with its lifecycle state (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, or `CANCELLED`).
+- Selecting a task shows its monotonic elapsed duration, start and end wall-clock timestamps, progress status (percentage bar when epoch/tile/batch progress is reported, or an indeterminate bar for message-only operations), and progress messages.
+- **Worker GPU/VRAM and RAM Telemetry**: Isolated worker subprocesses report live GPU device name, allocated VRAM (with total VRAM when available), reserved VRAM, peak allocated VRAM, and worker process RAM directly to the monitor dock.
+- **Cancel Task**: Click **Cancel Task** to cooperatively cancel the selected running or queued task (restoring panel controls cleanly when the worker exits).
 - Failed tasks display a concise error category alongside the full technical traceback for debugging.
-- Click **Clear finished** to remove completed or failed entries while retaining active tasks.
+- Click **Clear finished** to remove completed, cancelled, or failed entries while retaining active tasks.
 
 ### Clear GPU Memory
 
