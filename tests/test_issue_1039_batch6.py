@@ -1640,3 +1640,183 @@ class TestReviewRegressions:
             "mean": [5.0],
             "std": [2.0],
         }
+
+    def test_onnx_and_train_second_batch_regressions(self, tmp_path: Path):
+        from geoai import onnx as geoai_onnx
+        from geoai.onnx import ONNXGeoModel
+        from geoai.train import train_one_epoch
+
+        # 1. _normalize_export_metadata_norm preserves singular min/max aliases
+        norm_mm = geoai_onnx._normalize_export_metadata_norm(
+            {"method": "minmax", "min": [10.0], "max": [30.0]}
+        )
+        assert norm_mm["mins"] == [10.0]
+        assert norm_mm["maxs"] == [30.0]
+
+        # 2. Live nn.Module is not switched to eval() in place during export
+        live_model = _LinearConvModel(in_channels=3, out_channels=2)
+        live_model.train()
+        assert live_model.training is True
+
+        fake_onnx = MagicMock()
+        fake_ort = MagicMock()
+        fake_session = MagicMock()
+        fake_in = MagicMock()
+        fake_in.name = "pixel_values"
+        fake_session.get_inputs.return_value = [fake_in]
+
+        def _fake_export(m, dummy, out_p, **kw):
+            Path(out_p).write_bytes(b"fake")
+
+        # Return mismatched broadcastable shape (1, 1, 16, 16) vs (1, 2, 16, 16)
+        fake_session.run.return_value = [np.zeros((1, 1, 16, 16), dtype=np.float32)]
+        fake_ort.InferenceSession.return_value = fake_session
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch("torch.onnx.export", side_effect=_fake_export),
+        ):
+            rep = geoai_onnx.export_pytorch_to_onnx(
+                live_model,
+                str(tmp_path / "shape_mismatch.onnx"),
+                input_shape=(1, 3, 16, 16),
+                verify_parity=True,
+            )
+        assert live_model.training is True
+        assert rep["parity_ok"] is False
+        assert rep["max_abs_diff"] is None
+
+        # 3. Matching empty outputs in parity check succeed with diff 0.0
+        class EmptyDetModel(nn.Module):
+            def forward(self, x):
+                return (
+                    torch.zeros((1, 0, 3), dtype=torch.float32),
+                    torch.zeros((1, 0, 4), dtype=torch.float32),
+                )
+
+        fake_session.run.return_value = [
+            np.zeros((1, 0, 3), dtype=np.float32),
+            np.zeros((1, 0, 4), dtype=np.float32),
+        ]
+        with (
+            patch.dict(sys.modules, {"onnx": fake_onnx, "onnxruntime": fake_ort}),
+            patch("torch.onnx.export", side_effect=_fake_export),
+        ):
+            rep_empty = geoai_onnx.export_pytorch_to_onnx(
+                EmptyDetModel(),
+                str(tmp_path / "empty_det.onnx"),
+                input_shape=(1, 3, 16, 16),
+                task="object-detection",
+                num_classes=2,
+                verify_parity=True,
+            )
+        assert rep_empty["parity_ok"] is True
+        assert rep_empty["max_abs_diff"] == pytest.approx(0.0)
+        empty_meta = json.loads(
+            Path(rep_empty["metadata_path"]).read_text(encoding="utf-8")
+        )
+        assert empty_meta["has_background_class"] is True
+        assert empty_meta["num_labels"] == 2
+
+        # 4. ONNXGeoModel: background class decoder, xyxy_px scaling, raster norm, NaN NMS
+        gm = object.__new__(ONNXGeoModel)
+        gm.task = "object-detection"
+        gm.tile_size = 64
+        gm.overlap = 16
+        gm.nms_iou_threshold = 0.5
+        gm._model_height = 256
+        gm._model_width = 256
+        gm.metadata = {
+            "has_background_class": True,
+            "num_labels": 2,
+            "box_format": "xyxy_px",
+        }
+        # Trailing logit 10.0 is no-object -> foreground probs < 0.01 -> filtered out
+        bg_logits = np.array([[[2.0, 1.0, 10.0]]], dtype=np.float32)
+        bg_boxes = np.array([[[64.0, 64.0, 128.0, 128.0]]], dtype=np.float32)
+        res_bg = gm._process_outputs(
+            [bg_logits, bg_boxes],
+            original_size=(128, 128),
+            box_threshold=0.3,
+            model_input_size=(256, 256),
+        )
+        assert len(res_bg["boxes"]) == 0
+
+        # Foreground detection scales [64, 64, 128, 128] in 256x256 -> [32, 32, 64, 64] in 128x128
+        fg_logits = np.array([[[10.0, 1.0, 0.0]]], dtype=np.float32)
+        res_fg = gm._process_outputs(
+            [fg_logits, bg_boxes],
+            original_size=(128, 128),
+            box_threshold=0.3,
+            model_input_size=(256, 256),
+        )
+        np.testing.assert_allclose(
+            res_fg["boxes"][0], [32.0, 32.0, 64.0, 64.0], atol=1e-5
+        )
+
+        # NaN NMS threshold rejected before tiling
+        with pytest.raises(ValueError, match="nms_iou_threshold"):
+            gm._predict_tiled(
+                np.zeros((3, 64, 64), dtype=np.uint8),
+                None,
+                nms_iou_threshold=float("nan"),
+            )
+
+        # Shared raster percentile & welford normalization in _prepare_input
+        gm._model_height = None
+        gm._model_width = None
+        gm.metadata = {
+            "normalization": {
+                "method": "percentile",
+                "p_low": [50.0, 50.0, 50.0],
+                "p_high": [150.0, 150.0, 150.0],
+            }
+        }
+        raw_100 = np.full((3, 8, 8), 100.0, dtype=np.float32)
+        prep_pct = gm._prepare_input(raw_100)
+        np.testing.assert_allclose(prep_pct, 0.5, atol=1e-5)
+
+        gm.metadata = {
+            "normalization": {
+                "method": "welford",
+                "mean": [100.0, 100.0, 100.0],
+                "std": [10.0, 10.0, 10.0],
+            }
+        }
+        prep_wf = gm._prepare_input(raw_100)
+        np.testing.assert_allclose(prep_wf, 0.0, atol=1e-5)
+
+        # 5. Partial detection gradient accumulation window normalizes by accum_count
+        class _ToyDet(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = nn.Parameter(torch.tensor([1.0]))
+
+            def forward(self, images, targets):
+                return {"loss": self.w.sum() * 0.1}
+
+        m_ref = _ToyDet()
+        opt_ref = torch.optim.SGD(m_ref.parameters(), lr=1.0)
+        m_acc = _ToyDet()
+        opt_acc = torch.optim.SGD(m_acc.parameters(), lr=1.0)
+        one_batch = [([torch.zeros(3, 4, 4)], [{"boxes": torch.zeros(0, 4)}])]
+        train_one_epoch(
+            m_ref,
+            opt_ref,
+            one_batch,
+            torch.device("cpu"),
+            epoch=0,
+            verbose=False,
+            grad_accum_steps=1,
+        )
+        train_one_epoch(
+            m_acc,
+            opt_acc,
+            one_batch,
+            torch.device("cpu"),
+            epoch=0,
+            verbose=False,
+            grad_accum_steps=4,
+        )
+        np.testing.assert_allclose(
+            m_acc.w.detach().numpy(), m_ref.w.detach().numpy(), atol=1e-6
+        )

@@ -1326,12 +1326,25 @@ def train_one_epoch(
         accum_count += 1
         is_last = (i + 1) == total_steps
         if accum_count >= grad_accum_steps or is_last:
+            grad_scale = (
+                float(grad_accum_steps) / float(accum_count)
+                if accum_count < grad_accum_steps
+                else 1.0
+            )
             if scaler is not None:
                 scaler.unscale_(optimizer)
+                if grad_scale != 1.0:
+                    for param in model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(grad_scale)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
+                if grad_scale != 1.0:
+                    for param in model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(grad_scale)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
             optimizer.zero_grad(set_to_none=True)
@@ -1352,12 +1365,25 @@ def train_one_epoch(
 
     # Flush any remaining accumulated gradients if the last batch was skipped
     if accum_count > 0:
+        grad_scale = (
+            float(grad_accum_steps) / float(accum_count)
+            if accum_count < grad_accum_steps
+            else 1.0
+        )
         if scaler is not None:
             scaler.unscale_(optimizer)
+            if grad_scale != 1.0:
+                for param in model.parameters():
+                    if param.grad is not None:
+                        param.grad.mul_(grad_scale)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
             scaler.update()
         else:
+            if grad_scale != 1.0:
+                for param in model.parameters():
+                    if param.grad is not None:
+                        param.grad.mul_(grad_scale)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
         optimizer.zero_grad(set_to_none=True)
@@ -5371,6 +5397,7 @@ def train_segmentation_model(
         model_to_save = (
             model.module if isinstance(model, torch.nn.DataParallel) else model
         )
+        should_early_stop = False
         if improved:
             best_score = score
             best_epoch = epoch + 1
@@ -5401,7 +5428,7 @@ def train_segmentation_model(
                     f"\nEarly stopping triggered after {epochs_without_improvement} epochs without improvement"
                 )
                 logger.info("Best %s: %.4f (epoch %s)", monitor, best_score, best_epoch)
-                break
+                should_early_stop = True
 
         # Build resumable checkpoint payload
         resume_payload = {
@@ -5435,6 +5462,9 @@ def train_segmentation_model(
                 resume_payload,
                 os.path.join(output_dir, f"checkpoint_epoch_{epoch+1}.pth"),
             )
+
+        if should_early_stop:
+            break
 
     # Save final model
     final_model_to_save = (

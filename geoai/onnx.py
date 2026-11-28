@@ -344,6 +344,7 @@ def _load_pytorch_model_for_onnx(
     encoder_name: Optional[str],
     num_classes: Optional[int],
     in_channels: Optional[int],
+    input_shape: Optional[Tuple[int, int, int, int]] = None,
     **kwargs: Any,
 ) -> Tuple[Any, Dict[str, Any]]:
     """Resolve an ``nn.Module`` or GeoAI checkpoint path into an eval model.
@@ -455,12 +456,19 @@ def _load_pytorch_model_for_onnx(
             cleaned_state = model_only
 
     task_norm = str(task).lower()
-    resolved_in_ch = int(ch_count) if ch_count is not None else 3
+    if ch_count is not None:
+        resolved_in_ch = int(ch_count)
+    elif input_shape is not None and len(input_shape) >= 2:
+        resolved_in_ch = int(input_shape[1])
+    else:
+        resolved_in_ch = 3
     resolved_num_cls = (
         int(cls_count)
         if cls_count is not None
         else (1 if task_norm == "regression" else 2)
     )
+
+    wrap_regression_squeeze = False
 
     if (
         arch is not None
@@ -473,12 +481,17 @@ def _load_pytorch_model_for_onnx(
     ):
         from .esrgan import ESRGANGenerator
 
+        esrgan_out_nc = kwargs.get("out_nc", kwargs.get("out_channels", resolved_in_ch))
+        esrgan_nf = kwargs.get("nf", kwargs.get("num_features", 64))
+        esrgan_nb = kwargs.get("nb", kwargs.get("num_blocks", 16))
+        esrgan_gc = kwargs.get("gc", 32)
         model = ESRGANGenerator(
-            in_channels=resolved_in_ch,
-            out_channels=kwargs.get("out_channels", resolved_in_ch),
+            in_nc=resolved_in_ch,
+            out_nc=esrgan_out_nc,
+            nf=esrgan_nf,
+            nb=esrgan_nb,
+            gc=esrgan_gc,
             scale=kwargs.get("scale", 4),
-            num_features=kwargs.get("num_features", 64),
-            num_blocks=kwargs.get("num_blocks", 23),
         )
     elif arch is not None:
         try:
@@ -497,6 +510,8 @@ def _load_pytorch_model_for_onnx(
             in_channels=resolved_in_ch,
             classes=resolved_num_cls,
         )
+        if task_norm == "regression" and resolved_num_cls == 1:
+            wrap_regression_squeeze = True
     elif task_norm in ("classification", "image-classification") and enc is not None:
         try:
             import timm
@@ -520,6 +535,24 @@ def _load_pytorch_model_for_onnx(
         )
 
     model.load_state_dict(cleaned_state, strict=kwargs.get("strict", True))
+
+    if wrap_regression_squeeze:
+
+        class _RegressionSqueezeWrapper(torch.nn.Module):
+            """Match PixelRegressionModel.forward output shape (N, H, W)."""
+
+            def __init__(self, inner: torch.nn.Module) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                out = self.inner(x)
+                if out.ndim == 4 and out.shape[1] == 1:
+                    return out.squeeze(1)
+                return out
+
+        model = _RegressionSqueezeWrapper(model)
+
     inferred.update(
         {
             "architecture": arch,
@@ -553,10 +586,14 @@ def _normalize_export_metadata_norm(
         out["p_low"] = [float(v) for v in norm["p_low"]]
     if "p_high" in norm and norm["p_high"] is not None:
         out["p_high"] = [float(v) for v in norm["p_high"]]
-    if "mins" in norm and norm["mins"] is not None:
-        out["mins"] = [float(v) for v in norm["mins"]]
-    if "maxs" in norm and norm["maxs"] is not None:
-        out["maxs"] = [float(v) for v in norm["maxs"]]
+    mins_raw = norm.get("mins", norm.get("min"))
+    maxs_raw = norm.get("maxs", norm.get("max"))
+    if mins_raw is not None:
+        out["mins"] = [float(v) for v in mins_raw]
+    if maxs_raw is not None:
+        out["maxs"] = [float(v) for v in maxs_raw]
+    if "nodata" in norm and norm["nodata"] is not None:
+        out["nodata"] = float(norm["nodata"])
     method = norm.get("method", norm.get("mode"))
     if method is not None:
         out["method"] = str(method)
@@ -677,6 +714,9 @@ def export_pytorch_to_onnx(
             f"Unsupported quantize mode: {quantize!r}. Use 'fp16', 'int8', or None."
         )
 
+    import copy
+
+    is_live_module = isinstance(model_or_checkpoint, torch.nn.Module)
     model, inferred = _load_pytorch_model_for_onnx(
         model_or_checkpoint=model_or_checkpoint,
         task=task,
@@ -684,9 +724,16 @@ def export_pytorch_to_onnx(
         encoder_name=encoder_name,
         num_classes=num_classes,
         in_channels=in_channels,
+        input_shape=input_shape,
         **kwargs,
     )
-    model = model.to("cpu").eval()
+
+    # Isolate caller-owned live modules so moving to CPU and eval() never
+    # mutates the caller's training state or device placement.
+    if is_live_module:
+        export_model = copy.deepcopy(model).to("cpu").eval()
+    else:
+        export_model = model.to("cpu").eval()
 
     resolved_in_channels = (
         int(in_channels)
@@ -702,7 +749,7 @@ def export_pytorch_to_onnx(
     dummy_input = torch.randn(*resolved_shape, dtype=torch.float32)
 
     with torch.no_grad():
-        dry_output = model(dummy_input)
+        dry_output = export_model(dummy_input)
 
     if isinstance(dry_output, (tuple, list)):
         pt_outputs = [t.detach().cpu().numpy() for t in dry_output]
@@ -790,7 +837,7 @@ def export_pytorch_to_onnx(
     parity_ok: Optional[bool] = None
 
     try:
-        torch.onnx.export(model, dummy_input, staged_onnx, **export_kwargs)
+        torch.onnx.export(export_model, dummy_input, staged_onnx, **export_kwargs)
 
         onnx_model = onnx.load(staged_onnx)
         onnx.checker.check_model(onnx_model)
@@ -853,6 +900,19 @@ def export_pytorch_to_onnx(
             "normalization": resolved_norm,
             "box_format": resolved_box_format,
         }
+        if task_norm == "object-detection":
+            explicit_bg = kwargs.get("has_background_class")
+            logits_dim = (
+                int(pt_outputs[0].shape[-1]) if pt_outputs[0].ndim >= 2 else None
+            )
+            if explicit_bg is not None:
+                has_bg = bool(explicit_bg)
+            elif num_classes is not None and logits_dim is not None:
+                has_bg = logits_dim == int(num_classes) + 1
+            else:
+                has_bg = False
+            meta["has_background_class"] = has_bg
+            meta["num_labels"] = int(resolved_num_classes)
         if architecture or inferred.get("architecture"):
             meta["architecture"] = architecture or inferred.get("architecture")
         if encoder_name or inferred.get("encoder_name"):
@@ -881,18 +941,45 @@ def export_pytorch_to_onnx(
                 )
                 ort_in_name = sess.get_inputs()[0].name
                 ort_outputs = sess.run(None, {ort_in_name: dummy_input.numpy()})
-                diffs = [
-                    float(np.max(np.abs(pt_arr - np.asarray(ort_arr))))
-                    for pt_arr, ort_arr in zip(pt_outputs, ort_outputs)
-                ]
-                max_abs_diff = max(diffs) if diffs else 0.0
-                parity_ok = bool(max_abs_diff <= parity_atol)
-                if not parity_ok:
+                ort_arrays = [np.asarray(arr) for arr in ort_outputs]
+                if len(pt_outputs) != len(ort_arrays):
+                    parity_ok = False
+                    max_abs_diff = None
                     logger.warning(
-                        "ONNX numerical parity exceeded tolerance: max_abs_diff=%.6g > atol=%.6g",
-                        max_abs_diff,
-                        parity_atol,
+                        "ONNX parity check failed: output count mismatch "
+                        "(PyTorch=%d vs ONNX=%d)",
+                        len(pt_outputs),
+                        len(ort_arrays),
                     )
+                elif any(
+                    pt_arr.shape != ort_arr.shape
+                    for pt_arr, ort_arr in zip(pt_outputs, ort_arrays)
+                ):
+                    parity_ok = False
+                    max_abs_diff = None
+                    logger.warning(
+                        "ONNX parity check failed: output shape mismatch "
+                        "(PyTorch=%s vs ONNX=%s)",
+                        [arr.shape for arr in pt_outputs],
+                        [arr.shape for arr in ort_arrays],
+                    )
+                else:
+                    diffs = [
+                        (
+                            0.0
+                            if pt_arr.size == 0
+                            else float(np.max(np.abs(pt_arr - ort_arr)))
+                        )
+                        for pt_arr, ort_arr in zip(pt_outputs, ort_arrays)
+                    ]
+                    max_abs_diff = max(diffs) if diffs else 0.0
+                    parity_ok = bool(max_abs_diff <= parity_atol)
+                    if not parity_ok:
+                        logger.warning(
+                            "ONNX numerical parity exceeded tolerance: max_abs_diff=%.6g > atol=%.6g",
+                            max_abs_diff,
+                            parity_atol,
+                        )
             except ImportError:
                 logger.info(
                     "onnxruntime not installed; skipping ONNX parity verification."
@@ -972,12 +1059,15 @@ class ONNXGeoModel:
             overlap: Overlap between adjacent tiles (in pixels).
             metadata: Optional pre-loaded metadata dict.  When *None* the
                 constructor looks for ``<model_path>.json``.
-            nms_iou_threshold: IoU threshold for non-maximum suppression when
-                merging tiled object detections. Defaults to 0.5.
+            nms_iou_threshold: IoU threshold in ``[0.0, 1.0]`` for non-maximum
+                suppression when merging tiled object detections. Defaults to
+                0.5.
 
         Raises:
             FileNotFoundError: If *model_path* does not exist.
             ImportError: If onnxruntime is not installed.
+            ValueError: If *nms_iou_threshold* is not finite or outside
+                ``[0.0, 1.0]``.
         """
         _check_onnx_deps()
         import onnxruntime as ort
@@ -985,10 +1075,17 @@ class ONNXGeoModel:
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"ONNX model not found: {model_path}")
 
+        nms_val = float(nms_iou_threshold)
+        if not np.isfinite(nms_val) or not (0.0 <= nms_val <= 1.0):
+            raise ValueError(
+                "nms_iou_threshold must be a finite number in [0.0, 1.0], "
+                f"got {nms_iou_threshold!r}."
+            )
+
         self.model_path = os.path.abspath(model_path)
         self.tile_size = tile_size
         self.overlap = overlap
-        self.nms_iou_threshold = float(nms_iou_threshold)
+        self.nms_iou_threshold = nms_val
 
         # Load sidecar metadata
         if metadata is not None:
@@ -1170,13 +1267,68 @@ class ONNXGeoModel:
         # Lazy import to avoid QGIS opencv conflicts
         import cv2
 
-        # CHW → HWC
+        meta = getattr(self, "metadata", None) or {}
+        norm_meta = (
+            meta.get("normalization")
+            if isinstance(meta.get("normalization"), dict)
+            else {}
+        )
+        rescale_factor = meta.get("rescale_factor", norm_meta.get("scale"))
+        norm_method = str(norm_meta.get("method", norm_meta.get("mode", ""))).lower()
+        has_raster_norm = (
+            bool(norm_meta)
+            and rescale_factor is None
+            and (
+                ("p_low" in norm_meta and "p_high" in norm_meta)
+                or ("mins" in norm_meta and "maxs" in norm_meta)
+                or ("min" in norm_meta and "max" in norm_meta)
+                or (
+                    norm_method in ("welford", "zscore", "percentile", "minmax", "both")
+                    and (
+                        ("mean" in norm_meta and "std" in norm_meta)
+                        or ("means" in norm_meta and "stds" in norm_meta)
+                    )
+                )
+            )
+        )
+
+        # CHW -> HWC
         if data.ndim == 3:
             img = data.transpose(1, 2, 0)
         else:
             img = data
 
-        # Ensure 3 channels
+        if has_raster_norm:
+            from .utils.normalization import apply_normalization
+
+            expected_c = meta.get("in_channels", meta.get("input_channels"))
+            if img.ndim == 2:
+                img = img[..., np.newaxis]
+            if expected_c is not None and img.shape[-1] > int(expected_c):
+                img = img[..., : int(expected_c)]
+
+            img = apply_normalization(img, norm_meta, channel_first=False)
+
+            th = target_height or self._model_height
+            tw = target_width or self._model_width
+            if th and tw and (img.shape[0] != th or img.shape[1] != tw):
+                if img.shape[-1] <= 4:
+                    resized = cv2.resize(img, (tw, th), interpolation=cv2.INTER_LINEAR)
+                    if resized.ndim == 2:
+                        resized = resized[..., np.newaxis]
+                    img = resized.astype(np.float32, copy=False)
+                else:
+                    bands_r = [
+                        cv2.resize(
+                            img[..., c], (tw, th), interpolation=cv2.INTER_LINEAR
+                        )
+                        for c in range(img.shape[-1])
+                    ]
+                    img = np.stack(bands_r, axis=-1).astype(np.float32, copy=False)
+
+            return img.transpose(2, 0, 1)[np.newaxis, ...]
+
+        # Legacy image-processor path: ensure 3 channels
         if img.ndim == 2:
             img = np.stack([img] * 3, axis=-1)
         elif img.shape[-1] == 1:
@@ -1203,13 +1355,6 @@ class ONNXGeoModel:
             img = cv2.resize(img, (tw, th), interpolation=cv2.INTER_LINEAR)
 
         # Normalize to float32 [0, 1] (or processor rescale_factor)
-        meta = getattr(self, "metadata", None) or {}
-        norm_meta = (
-            meta.get("normalization")
-            if isinstance(meta.get("normalization"), dict)
-            else {}
-        )
-        rescale_factor = meta.get("rescale_factor", norm_meta.get("scale"))
         if rescale_factor is not None:
             img = img.astype(np.float32) * float(rescale_factor)
         else:
@@ -1245,11 +1390,12 @@ class ONNXGeoModel:
         bands: Optional[List[int]] = None,
         threshold: float = 0.5,
         box_threshold: float = 0.3,
-        nms_iou_threshold: Optional[float] = None,
         min_object_area: int = 100,
         simplify_tolerance: float = 1.0,
         batch_size: int = 1,
         return_probabilities: bool = False,
+        *,
+        nms_iou_threshold: Optional[float] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Run inference on a GeoTIFF or image.
@@ -1271,6 +1417,10 @@ class ONNXGeoModel:
             batch_size: Batch size for tiled processing (reserved for
                 future use).
             return_probabilities: Whether to return probability maps.
+            nms_iou_threshold: Optional keyword-only IoU threshold override in
+                ``[0.0, 1.0]`` for non-maximum suppression when merging tiled
+                object detections. Defaults to the constructor's
+                ``nms_iou_threshold``.
             **kwargs: Extra keyword arguments (currently unused).
 
         Returns:
@@ -1371,6 +1521,7 @@ class ONNXGeoModel:
             threshold,
             return_probabilities,
             box_threshold=box_threshold,
+            model_input_size=(int(input_tensor.shape[2]), int(input_tensor.shape[3])),
         )
         result["metadata"] = metadata
         return result
@@ -1405,6 +1556,18 @@ class ONNXGeoModel:
         total = n_x * n_y
 
         if self.task == "object-detection":
+            effective_nms_iou = (
+                float(nms_iou_threshold)
+                if nms_iou_threshold is not None
+                else float(getattr(self, "nms_iou_threshold", 0.5))
+            )
+            if not np.isfinite(effective_nms_iou) or not (
+                0.0 <= effective_nms_iou <= 1.0
+            ):
+                raise ValueError(
+                    "nms_iou_threshold must be a finite number in [0.0, 1.0], "
+                    f"got {effective_nms_iou!r}."
+                )
             all_boxes: List[np.ndarray] = []
             all_scores: List[np.ndarray] = []
             all_labels: List[np.ndarray] = []
@@ -1477,11 +1640,6 @@ class ONNXGeoModel:
                     ) * np.maximum(0.0, cat_boxes[rest, 3] - cat_boxes[rest, 1])
                     union = area_cur + area_rest - inter
                     iou = np.where(union > 0, inter / union, 0.0)
-                    effective_nms_iou = (
-                        float(nms_iou_threshold)
-                        if nms_iou_threshold is not None
-                        else float(getattr(self, "nms_iou_threshold", 0.5))
-                    )
                     order = rest[iou <= effective_nms_iou]
             keep_arr = np.array(keep_indices, dtype=np.int64)
             return {
@@ -1835,6 +1993,7 @@ class ONNXGeoModel:
         threshold: float = 0.5,
         return_probabilities: bool = False,
         box_threshold: float = 0.3,
+        model_input_size: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         """Map raw ONNX outputs to a result dict.
 
@@ -1910,11 +2069,18 @@ class ONNXGeoModel:
                 if logits_2d.ndim == 1:
                     logits_2d = logits_2d[np.newaxis, :]
                 meta = getattr(self, "metadata", None) or {}
+                has_bg = meta.get("has_background_class")
                 num_labels = meta.get("num_labels")
-                if (
-                    num_labels is not None
-                    and logits_2d.shape[-1] == int(num_labels) + 1
-                ):
+                if has_bg is True:
+                    use_softmax_bg = True
+                elif has_bg is False:
+                    use_softmax_bg = False
+                else:
+                    use_softmax_bg = (
+                        num_labels is not None
+                        and logits_2d.shape[-1] == int(num_labels) + 1
+                    )
+                if use_softmax_bg:
                     # DETR/YOLOS models output a trailing no-object background class
                     shifted = logits_2d - logits_2d.max(axis=-1, keepdims=True)
                     exp_l = np.exp(shifted)
@@ -1937,12 +2103,24 @@ class ONNXGeoModel:
                 box_fmt = str(raw_box_fmt).lower() if raw_box_fmt is not None else None
                 if boxes.size > 0:
                     if box_fmt == "xyxy_px":
+                        in_h = (
+                            model_input_size[0]
+                            if model_input_size is not None
+                            else (getattr(self, "_model_height", None) or oh)
+                        )
+                        in_w = (
+                            model_input_size[1]
+                            if model_input_size is not None
+                            else (getattr(self, "_model_width", None) or ow)
+                        )
+                        scale_x = float(ow) / float(in_w) if in_w else 1.0
+                        scale_y = float(oh) / float(in_h) if in_h else 1.0
                         boxes = np.stack(
                             [
-                                np.clip(boxes[:, 0], 0.0, float(ow)),
-                                np.clip(boxes[:, 1], 0.0, float(oh)),
-                                np.clip(boxes[:, 2], 0.0, float(ow)),
-                                np.clip(boxes[:, 3], 0.0, float(oh)),
+                                np.clip(boxes[:, 0] * scale_x, 0.0, float(ow)),
+                                np.clip(boxes[:, 1] * scale_y, 0.0, float(oh)),
+                                np.clip(boxes[:, 2] * scale_x, 0.0, float(ow)),
+                                np.clip(boxes[:, 3] * scale_y, 0.0, float(oh)),
                             ],
                             axis=-1,
                         )
