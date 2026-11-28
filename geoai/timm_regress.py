@@ -4,6 +4,7 @@ This module provides tools for remote sensing regression tasks like predicting N
 biomass, temperature, or other continuous values at the pixel level.
 """
 
+import inspect
 import logging
 import os
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -434,9 +435,26 @@ class PixelRegressionModel(_LightningBase):
             (nn.MSELoss, nn.L1Loss, nn.SmoothL1Loss, nn.HuberLoss),
         ):
             return self.loss_fn(preds[valid], targets[valid])
-        # Preserve spatial shape for custom loss functions (e.g., SSIM/gradient)
+
+        # Mask-aware custom loss interface: pass mask=valid when supported
         safe_targets = torch.where(valid, targets, preds.detach())
-        return self.loss_fn(preds, safe_targets)
+        try:
+            sig = inspect.signature(self.loss_fn)
+            accepts_mask = "mask" in sig.parameters
+        except (TypeError, ValueError):
+            accepts_mask = False
+        if accepts_mask:
+            loss = self.loss_fn(preds, safe_targets, mask=valid)
+            return loss[valid].mean() if loss.shape == valid.shape else loss
+
+        # Elementwise custom losses work directly on masked 1D tensors so the
+        # mean denominator excludes NoData pixels; spatial losses (e.g., SSIM)
+        # that require 2D/4D inputs fall back to the shape-preserving path.
+        try:
+            return self.loss_fn(preds[valid], targets[valid])
+        except (ValueError, RuntimeError, IndexError):
+            loss = self.loss_fn(preds, safe_targets)
+            return loss[valid].mean() if loss.shape == valid.shape else loss
 
     def _compute_metrics(
         self, preds: torch.Tensor, targets: torch.Tensor
@@ -613,9 +631,10 @@ class PixelRegressionDataset(Dataset):
             src_nodata = src.nodata
             src_dtype = str(image.dtype)
 
-        # Load target
+        # Load target (compute NoData mask in original dtype before float32 cast
+        # so large integers that round in float32 are not misclassified as NoData)
         with rasterio.open(self.target_paths[idx]) as src:
-            target = src.read(self.target_band).astype(np.float32)
+            raw_target = src.read(self.target_band)
             if self.target_nodata is not None:
                 tgt_nodata = self.target_nodata
             else:
@@ -627,11 +646,13 @@ class PixelRegressionDataset(Dataset):
                     tgt_nodata = nodatavals[band_index]
                 if tgt_nodata is None:
                     tgt_nodata = src.nodata
+        nodata_mask = None
         if tgt_nodata is not None:
-            if isinstance(tgt_nodata, float) and np.isnan(tgt_nodata):
-                pass  # NaN values are already preserved as np.nan
-            else:
-                target = np.where(target == tgt_nodata, np.nan, target)
+            if not (isinstance(tgt_nodata, float) and np.isnan(tgt_nodata)):
+                nodata_mask = raw_target == tgt_nodata
+        target = raw_target.astype(np.float32)
+        if nodata_mask is not None:
+            target = np.where(nodata_mask, np.nan, target)
 
         # Clean input NaN/NoData consistently with predict_raster before normalization
         image, _ = _clean_input_nodata(image, src_nodata)

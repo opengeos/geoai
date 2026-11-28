@@ -430,3 +430,54 @@ class TestAgentsFixes:
                     "eo:cloud_cover": {"lt": 10},
                     "is_valid": True,
                 }
+
+    def test_timm_regress_custom_loss_excludes_nodata_from_denominator(self):
+        import torch
+        from geoai.timm_regress import PixelRegressionModel
+
+        model = PixelRegressionModel.__new__(PixelRegressionModel)
+        model.loss_fn = lambda p, t: ((p - t) ** 2).mean()
+        preds = torch.tensor([[2.0, 100.0]])
+        targets = torch.tensor([[0.0, float("nan")]])
+        loss = model._compute_masked_loss(preds, targets)
+        assert float(loss.item()) == pytest.approx(4.0)
+
+    def test_timm_regress_uint32_nodata_mask_before_float32_cast(self, tmp_path):
+        import rasterio
+        from rasterio.transform import from_origin
+        from geoai.timm_regress import RegressionDataset
+
+        img_path = tmp_path / "img.tif"
+        tgt_path = tmp_path / "tgt.tif"
+        with rasterio.open(
+            img_path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=3,
+            dtype="uint8",
+            crs="EPSG:32617",
+            transform=from_origin(0, 2, 1, 1),
+        ) as dst:
+            dst.write(np.full((3, 2, 2), 100, dtype=np.uint8))
+
+        arr = np.array([[16777216, 16777217], [10, 20]], dtype=np.uint32)
+        with rasterio.open(
+            tgt_path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="uint32",
+            nodata=16777216,
+            crs="EPSG:32617",
+            transform=from_origin(0, 2, 1, 1),
+        ) as dst:
+            dst.write(arr, 1)
+
+        ds = RegressionDataset([str(img_path)], [str(tgt_path)])
+        _, tgt = ds[0]
+        assert np.isnan(tgt[0, 0].item())
+        assert not np.isnan(tgt[0, 1].item())

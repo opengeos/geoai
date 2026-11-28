@@ -1004,7 +1004,9 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             The agent's response as a string (JSON format for search queries).
         """
         # Use strands' built-in __call__ method which now supports multiple calls
-        prev_ids = {id(m) for m in getattr(self, "messages", [])}
+        # Hold references so snapshotted ids cannot be reused if messages are trimmed.
+        prev_messages = list(getattr(self, "messages", []))
+        prev_ids = {id(m) for m in prev_messages}
         result = self(prompt)
 
         search_payload = self._extract_search_items_payload(
@@ -1056,7 +1058,9 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             >>> print(item['assets'][0]['key'])    # or 'title'
         """
         # Use strands' built-in __call__ method which now supports multiple calls
-        prev_ids = {id(m) for m in getattr(self, "messages", [])}
+        # Hold references so snapshotted ids cannot be reused if messages are trimmed.
+        prev_messages = list(getattr(self, "messages", []))
+        prev_ids = {id(m) for m in prev_messages}
         result = self(prompt)
 
         search_payload = self._extract_search_items_payload(

@@ -2724,6 +2724,8 @@ async def clean_segmentation_results(
                     result_gdf = result_gdf.to_crs(metric_crs)
                     reprojected = True
 
+            modified_indices: set = set()
+
             if operation in ("all", "remove_noise") and len(result_gdf) > 0:
                 result_gdf = result_gdf[result_gdf.geometry.area >= min_size].copy()
                 objects_removed = original_count - len(result_gdf)
@@ -2731,6 +2733,15 @@ async def clean_segmentation_results(
             if operation in ("all", "fill_holes") and len(result_gdf) > 0:
                 from shapely.geometry import MultiPolygon, Polygon
                 from shapely.ops import unary_union
+
+                def _has_holes(geom) -> bool:
+                    if geom is None or geom.is_empty:
+                        return False
+                    if isinstance(geom, Polygon):
+                        return len(geom.interiors) > 0
+                    if isinstance(geom, MultiPolygon):
+                        return any(len(p.interiors) > 0 for p in geom.geoms)
+                    return False
 
                 def _fill_polygon_holes(geom):
                     if geom is None or geom.is_empty:
@@ -2742,12 +2753,24 @@ async def clean_segmentation_results(
                         return unary_union(filled)
                     return geom.buffer(0)
 
+                hole_mask = result_gdf.geometry.apply(_has_holes)
+                modified_indices.update(result_gdf.index[hole_mask].tolist())
                 result_gdf["geometry"] = result_gdf.geometry.apply(_fill_polygon_holes)
-                objects_modified += len(result_gdf)
 
             if operation in ("all", "smooth") and len(result_gdf) > 0:
-                result_gdf["geometry"] = result_gdf.geometry.simplify(1.0)
-                objects_modified += len(result_gdf)
+                prev_geoms = result_gdf.geometry.copy()
+                smoothed = result_gdf.geometry.simplify(1.0)
+                changed = [
+                    idx
+                    for idx, old_g, new_g in zip(result_gdf.index, prev_geoms, smoothed)
+                    if old_g is not None
+                    and new_g is not None
+                    and not old_g.equals_exact(new_g, 0)
+                ]
+                modified_indices.update(changed)
+                result_gdf["geometry"] = smoothed
+
+            objects_modified = len(modified_indices)
 
             with _get_path_lock(output_path):
                 with tempfile.TemporaryDirectory(
@@ -2768,7 +2791,7 @@ async def clean_segmentation_results(
                         )
                         if reg_gdf is not None:
                             result_gdf = reg_gdf
-                            objects_modified += len(result_gdf)
+                            objects_modified = max(objects_modified, len(result_gdf))
                         saved_by_regularize = staged_out.exists()
 
                     if reprojected and original_crs is not None:
