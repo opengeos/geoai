@@ -1912,24 +1912,18 @@ def train_MaskRCNN_model(
             f"Epoch {epoch+1}/{num_epochs}: Train Loss: {train_loss:.4f}, Val Loss: {eval_metrics['loss']:.4f}, Val IoU: {eval_metrics['IoU']:.4f}"
         )
 
-        # Save resumable checkpoint for every epoch so resume_training=True works
-        torch.save(
-            {
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "scheduler_state_dict": lr_scheduler.state_dict(),
-                "best_iou": best_iou,
-            },
-            os.path.join(output_dir, "last_checkpoint.pth"),
-        )
-
         # Checking IoU improvement for earlystop and prevent overfitting
+        model_to_save = (
+            model.module if isinstance(model, torch.nn.DataParallel) else model
+        )
+        should_stop = False
         if current_iou > best_iou + early_stopping_min_delta:
             best_iou = current_iou
             epochs_without_improvement = 0
             logger.info("Saving best model with IoU: %.4f", best_iou)
-            torch.save(model.state_dict(), os.path.join(output_dir, "best_model.pth"))
+            torch.save(
+                model_to_save.state_dict(), os.path.join(output_dir, "best_model.pth")
+            )
             torch.save(
                 training_history, os.path.join(output_dir, "training_history.pth")
             )
@@ -1939,7 +1933,22 @@ def train_MaskRCNN_model(
                 early_stopping_patience is not None
                 and epochs_without_improvement >= early_stopping_patience
             ):
-                break
+                should_stop = True
+
+        # Save resumable checkpoint after updating best_iou (and before any break)
+        torch.save(
+            {
+                "epoch": epoch,
+                "model_state_dict": model_to_save.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": lr_scheduler.state_dict(),
+                "best_iou": best_iou,
+            },
+            os.path.join(output_dir, "last_checkpoint.pth"),
+        )
+
+        if should_stop:
+            break
 
     # Save final model
     torch.save(model.state_dict(), os.path.join(output_dir, "final_model.pth"))

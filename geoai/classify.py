@@ -1,5 +1,6 @@
 """The module for training semantic segmentation models for classifying remote sensing imagery."""
 
+import inspect
 import logging
 import os
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -250,16 +251,28 @@ def train_classifier(
     )
 
     # Separate dataset kwargs from Lightning Trainer kwargs to avoid collisions
-    import inspect
+    trainer_sig = inspect.signature(pl.Trainer.__init__)
+    trainer_params = set(trainer_sig.parameters.keys())
+    dataset_sig_params = {}
+    dataset_accepts_var_kw = False
+    for ds_cls in (ImageDatasetClass, LabelDatasetClass):
+        sig = inspect.signature(ds_cls.__init__)
+        dataset_sig_params.update(sig.parameters)
+        if any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            dataset_accepts_var_kw = True
 
-    trainer_params = set(inspect.signature(pl.Trainer.__init__).parameters.keys())
-    dataset_params = set(inspect.signature(RasterDataset.__init__).parameters.keys())
+    dataset_params = set(dataset_sig_params.keys()) - {"self", "args", "kwargs"}
     trainer_kwargs = {k: v for k, v in kwargs.items() if k in trainer_params}
-    dataset_kwargs = {
-        k: v
-        for k, v in kwargs.items()
-        if k in dataset_params and k not in trainer_params
-    }
+    if dataset_accepts_var_kw:
+        dataset_kwargs = {k: v for k, v in kwargs.items() if k not in trainer_params}
+    else:
+        dataset_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k in dataset_params and k not in trainer_params
+        }
     unknown_kwargs = (
         set(kwargs.keys()) - set(trainer_kwargs.keys()) - set(dataset_kwargs.keys())
     )

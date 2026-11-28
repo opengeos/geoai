@@ -226,3 +226,30 @@ class TestVisionAndFoundationModelFixes:
         assert combined.crs == gdf1.crs
         # Second geometry must have been reprojected from degrees (~0.001) to meters (~111m)
         assert combined.geometry.iloc[1].bounds[2] > 50.0
+
+
+def test_sam_save_prediction_handles_hf_list_and_4d_masks(tmp_path):
+    from unittest.mock import patch
+    import torch
+    from geoai.sam import SamGeo
+
+    sam = SamGeo.__new__(SamGeo)
+    sam.source = str(tmp_path / "src.tif")
+    # HF post_process_masks returns list of (num_prompts, num_candidates, H, W)
+    m = torch.zeros((1, 3, 6, 6), dtype=torch.bool)
+    m[0, 1, 1:4, 1:4] = True
+    sam.masks = [m]
+    sam.scores = torch.tensor([[[0.2, 0.95, 0.5]]])
+
+    captured = {}
+
+    def _fake_array_to_image(array, output, source, dtype=None, **kwargs):
+        captured["array"] = array
+        captured["output"] = output
+
+    with patch("geoai.sam.array_to_image", side_effect=_fake_array_to_image):
+        sam.save_prediction(str(tmp_path / "out.tif"), mask_multiplier=255)
+
+    assert captured["array"].shape == (6, 6)
+    assert int(captured["array"][2, 2]) == 255
+    assert int(captured["array"][0, 0]) == 0

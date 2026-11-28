@@ -843,8 +843,16 @@ def rfdetr_detect_batch(
         target_crs = next((g.crs for g in all_gdfs if g.crs is not None), None)
         aligned_gdfs = []
         for g in all_gdfs:
-            if target_crs is not None and g.crs is not None and g.crs != target_crs:
-                aligned_gdfs.append(g.to_crs(target_crs))
+            if target_crs is not None:
+                if g.crs is None and len(g) > 0:
+                    raise ValueError(
+                        "Cannot combine unreferenced (crs=None) detections with "
+                        f"georeferenced detections in CRS {target_crs}."
+                    )
+                if g.crs is not None and g.crs != target_crs:
+                    aligned_gdfs.append(g.to_crs(target_crs))
+                else:
+                    aligned_gdfs.append(g)
             else:
                 aligned_gdfs.append(g)
         combined = gpd.GeoDataFrame(

@@ -1007,8 +1007,8 @@ def dinov3_segment_geotiff(
     input_scaling: Optional[str] = None,
     input_scale: Optional[float] = None,
     use_lora: bool = False,
-    lora_rank: int = 8,
-    lora_alpha: float = 16.0,
+    lora_rank: Optional[int] = None,
+    lora_alpha: Optional[float] = None,
 ) -> None:
     """Run sliding-window segmentation inference on a GeoTIFF.
 
@@ -1068,16 +1068,23 @@ def dinov3_segment_geotiff(
     else:
         raw_state = _load_torch_checkpoint_safe(checkpoint_path, map_location=dev)
         state, ckpt_scaling = _unwrap_state_dict(raw_state)
-        detected_lora = use_lora or any(
-            k.endswith(".lora_A") or k.endswith(".lora_B") for k in state.keys()
-        )
+        lora_a_tensors = [
+            v for k, v in state.items() if k.endswith(".lora_A") and hasattr(v, "shape")
+        ]
+        detected_lora = use_lora or bool(lora_a_tensors)
+        resolved_lora_rank = lora_rank
+        if resolved_lora_rank is None:
+            if lora_a_tensors and len(lora_a_tensors[0].shape) >= 1:
+                resolved_lora_rank = int(lora_a_tensors[0].shape[0])
+            else:
+                resolved_lora_rank = 4
         model_module = DINOv3Segmenter(
             model_name=model_name,
             weights_path=weights_path,
             num_classes=num_classes,
             decoder_features=decoder_features,
             use_lora=detected_lora,
-            lora_rank=lora_rank,
+            lora_rank=resolved_lora_rank,
             lora_alpha=lora_alpha,
         )
         model_module.load_state_dict(state, strict=False)
@@ -1152,8 +1159,6 @@ def dinov3_segment_geotiff(
             """Normalise, channel-select, and pad a raw window."""
             if img.shape[0] > num_channels:
                 img = img[:num_channels]
-            elif img.shape[0] == 1:
-                img = np.repeat(img, num_channels, axis=0)
             elif img.shape[0] < num_channels:
                 pad_arr = np.zeros(
                     (num_channels, img.shape[1], img.shape[2]), dtype=np.float32
@@ -1199,12 +1204,13 @@ def dinov3_segment_geotiff(
 
         meta.pop("photometric", None)
         if meta.get("nodata") is not None:
-            nd = meta["nodata"]
-            if (
-                isinstance(nd, float)
-                and (np.isnan(nd) or nd < 0 or nd > 255 or nd != int(nd))
-            ) or (isinstance(nd, int) and (nd < 0 or nd > 255)):
+            try:
+                nd_f = float(meta["nodata"])
+            except (TypeError, ValueError):
                 meta["nodata"] = None
+            else:
+                if not np.isfinite(nd_f) or nd_f < 0 or nd_f > 255 or nd_f != int(nd_f):
+                    meta["nodata"] = None
         meta.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
         out_dir = os.path.dirname(os.path.abspath(output_path))
         if out_dir:

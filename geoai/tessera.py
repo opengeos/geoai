@@ -623,24 +623,28 @@ def tessera_sample_points(
         tile_lon = round(math.floor((point_lon + 1e-9) / 0.1) * 0.1 + 0.05, 2)
         tile_lat = round(math.floor((point_lat + 1e-9) / 0.1) * 0.1 + 0.05, 2)
 
-        candidate_tiles = []
+        # Try the exact tile first to avoid scanning all tiles on every point
+        sampled = None
         exact_tile = tile_data.get((tile_lon, tile_lat))
         if exact_tile is not None:
-            candidate_tiles.append(exact_tile)
-        for (tlon, tlat), tdata in tile_data.items():
-            if tdata is exact_tile:
-                continue
-            if abs(tlon - point_lon) <= 0.06 and abs(tlat - point_lat) <= 0.06:
-                candidate_tiles.append(tdata)
-
-        sampled = None
-        for tile in candidate_tiles:
             try:
-                sampled = _sample_from_tile(tile, point_lon, point_lat)
-                if sampled is not None:
-                    break
+                sampled = _sample_from_tile(exact_tile, point_lon, point_lat)
             except Exception:
                 logger.exception("Error sampling point (%s, %s)", point_lon, point_lat)
+
+        if sampled is None:
+            for (tlon, tlat), tdata in tile_data.items():
+                if tdata is exact_tile:
+                    continue
+                if abs(tlon - point_lon) <= 0.06 and abs(tlat - point_lat) <= 0.06:
+                    try:
+                        sampled = _sample_from_tile(tdata, point_lon, point_lat)
+                        if sampled is not None:
+                            break
+                    except Exception:
+                        logger.exception(
+                            "Error sampling point (%s, %s)", point_lon, point_lat
+                        )
 
         if sampled is not None:
             embedding_values.append(sampled)

@@ -912,6 +912,8 @@ def train_timm_segmentation_model(
         lightning_accelerator = "auto"
     elif isinstance(device, str) and device.lower().startswith("cuda"):
         lightning_accelerator = "gpu"
+        if ":" in device and "devices" not in kwargs:
+            kwargs["devices"] = [int(device.split(":", 1)[1])]
     else:
         lightning_accelerator = device
 

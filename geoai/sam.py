@@ -589,13 +589,59 @@ class SamGeo:
         Raises:
             ValueError: If no predictions are found.
         """
-        if self.scores is None:
+        if self.scores is None or self.masks is None:
             raise ValueError("No predictions found. Please run predict() first.")
 
-        if index is None:
-            index = self.scores.argmax(axis=0)
+        masks = self.masks
+        if isinstance(masks, (list, tuple)):
+            if not masks:
+                raise ValueError("No predictions found. Please run predict() first.")
+            masks = masks[0]
+        if isinstance(masks, torch.Tensor):
+            masks = masks.detach().cpu().numpy()
+        else:
+            masks = np.asarray(masks)
 
-        array = self.masks[index] * mask_multiplier
+        scores = self.scores
+        if isinstance(scores, torch.Tensor):
+            scores = scores.detach().cpu().numpy()
+        else:
+            scores = np.asarray(scores)
+
+        if masks.ndim == 4:
+            # HuggingFace post_process_masks shape: (num_prompts, num_candidates, H, W)
+            # scores shape: (batch=1, num_prompts, num_candidates) or (num_prompts, num_candidates)
+            scores_2d = (
+                scores[0] if scores.ndim == 3 and scores.shape[0] == 1 else scores
+            )
+            if masks.shape[0] == 1:
+                scores_1d = scores_2d[0] if scores_2d.ndim >= 2 else np.ravel(scores_2d)
+                cand_idx = int(np.argmax(scores_1d)) if index is None else int(index)
+                selected = masks[0, cand_idx]
+            else:
+                selected_masks = []
+                for p in range(masks.shape[0]):
+                    if index is None:
+                        p_scores = (
+                            scores_2d[p] if scores_2d.ndim >= 2 else np.ravel(scores_2d)
+                        )
+                        cand_idx = int(np.argmax(p_scores))
+                    else:
+                        cand_idx = int(index)
+                    selected_masks.append(masks[p, cand_idx])
+                selected = np.max(np.stack(selected_masks, axis=0), axis=0)
+        elif masks.ndim == 3:
+            scores_1d = np.ravel(scores)
+            cand_idx = int(np.argmax(scores_1d)) if index is None else int(index)
+            selected = masks[cand_idx]
+        elif masks.ndim == 2:
+            selected = masks
+        else:
+            raise ValueError(
+                f"Unsupported mask shape for save_prediction: {masks.shape}"
+            )
+
+        array = np.asarray(selected) * mask_multiplier
         self.prediction = array
         array_to_image(array, output, self.source, dtype=dtype, **kwargs)
 
@@ -672,9 +718,8 @@ class SamGeo:
 
         if point_coords is None and hasattr(self, "point_coords"):
             point_coords = self.point_coords
-
-        if point_labels is None and hasattr(self, "point_labels"):
-            point_labels = self.point_labels
+            if point_labels is None and hasattr(self, "point_labels"):
+                point_labels = self.point_labels
 
         if (point_crs is not None) and (point_coords is not None):
             point_coords, out_of_bounds = coords_to_xy(

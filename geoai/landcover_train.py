@@ -205,8 +205,11 @@ class LandcoverCrossEntropyLoss(nn.Module):
         Returns:
             Loss value
         """
-        if self.ignore_index >= 0 and not torch.any(target != self.ignore_index):
-            return input.sum() * 0.0
+        if not torch.any(target != self.ignore_index):
+            zero_scalar = input.reshape(-1)[:0].sum()
+            if self.reduction == "none":
+                return torch.zeros_like(target, dtype=input.dtype) + zero_scalar
+            return zero_scalar
         return F.cross_entropy(
             input,
             target,
