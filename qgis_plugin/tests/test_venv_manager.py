@@ -79,6 +79,25 @@ def test_version_satisfies_rejects_prerelease_for_minimum_version():
 
 def test_version_satisfies_fails_closed_for_unsupported_specifier():
     assert venv_manager._version_satisfies("0.39.0", "~=0.39.0") is False
+    assert venv_manager._version_satisfies("1.4.24", "<") is False
+    assert venv_manager._version_satisfies("1.4.24", ">=1.0,") is False
+    assert venv_manager._version_satisfies("1.4.24", "===1.4.24") is False
+
+
+def test_version_satisfies_supports_upper_bounds_and_compound_specifiers():
+    """Regression test for issue #1051: upper-bound and compound constraints work."""
+    assert venv_manager._version_satisfies("1.4.24", "<2.0") is True
+    assert venv_manager._version_satisfies("2.0.0", "<2.0") is False
+    assert venv_manager._version_satisfies("2.0.8", "<2.0") is False
+    assert venv_manager._version_satisfies("2.0.0", "<=2.0.0") is True
+    assert venv_manager._version_satisfies("2.0.1", "<=2.0.0") is False
+    assert venv_manager._version_satisfies("2.1.0", ">2.0.0") is True
+    assert venv_manager._version_satisfies("2.0.0", ">2.0.0") is False
+    assert venv_manager._version_satisfies("2.1.0", "!=2.0.0") is True
+    assert venv_manager._version_satisfies("2.0.0", "!=2.0.0") is False
+    assert venv_manager._version_satisfies("1.4.24", ">=1.0.0,<2.0.0") is True
+    assert venv_manager._version_satisfies("2.0.8", ">=1.0.0,<2.0.0") is False
+    assert venv_manager._version_satisfies("0.9.0", ">=1.0.0,<2.0.0") is False
 
 
 def test_normalize_dist_name_strips_extras_before_comparison():
@@ -325,6 +344,58 @@ def test_deepforest_verifier_rejects_stale_version(monkeypatch):
 def test_deepforest_verifier_accepts_minimum_version(monkeypatch):
     """Regression test for issue #951: version >= 2.1.0 passes verification."""
     _run_deepforest_verifier(monkeypatch, "2.1.0")
+
+
+def test_deepforest_verifier_reports_albumentations_functional_conflict(monkeypatch):
+    """Regression test for issue #1051: clear guidance if albumentations.functional fails."""
+    pytest.importorskip("packaging")
+    fake_torch = types.ModuleType("torch")
+    fake_pkg = types.ModuleType("deepforest")
+    fake_pkg.__version__ = "2.1.0"
+
+    def _raise_albu(name):
+        if name == "main":
+            raise ImportError("cannot import name 'functional' from 'albumentations'")
+        raise AttributeError(name)
+
+    fake_pkg.__getattr__ = _raise_albu
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "deepforest", fake_pkg)
+    monkeypatch.delitem(sys.modules, "deepforest.main", raising=False)
+    code = venv_manager._get_verification_code("deepforest")
+
+    with pytest.raises(RuntimeError, match=r"Albumentations 1\.x/2\.x conflict"):
+        exec(code, {"__name__": "__geoai_deepforest_verify__"})
+
+
+def test_deepforest_verifier_preserves_import_error_when_metadata_missing(monkeypatch):
+    """Do not mask the original import deepforest error with PackageNotFoundError."""
+    import importlib.metadata
+
+    fake_torch = types.ModuleType("torch")
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.delitem(sys.modules, "deepforest", raising=False)
+    monkeypatch.delitem(sys.modules, "deepforest.main", raising=False)
+
+    real_import = __import__
+
+    def _failing_import(name, *args, **kwargs):
+        if name == "deepforest":
+            raise ImportError("simulated deepforest load failure")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", _failing_import)
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda _name: (_ for _ in ()).throw(
+            importlib.metadata.PackageNotFoundError("deepforest")
+        ),
+    )
+    code = venv_manager._get_verification_code("deepforest")
+
+    with pytest.raises(ImportError, match="simulated deepforest load failure"):
+        exec(code, {"__name__": "__geoai_deepforest_verify__"})
 
 
 def test_write_constraints_file_writes_requested_constraints(tmp_path, monkeypatch):

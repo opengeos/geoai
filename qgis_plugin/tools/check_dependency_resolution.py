@@ -62,6 +62,15 @@ def main(argv: list[str] | None = None) -> int:
             "multi-index strategy, reproducing the real install (issue #829)."
         ),
     )
+    parser.add_argument(
+        "--local-geoai-requirements",
+        default=None,
+        help=(
+            "Optional path to a requirements.txt file whose entries replace "
+            "geoai-py in the dry-run resolve so in-repo dependency conflicts "
+            "with QGIS plugin packages (such as deepforest>=2.1.0) are caught."
+        ),
+    )
     args = parser.parse_args(argv)
 
     _install_qgis_stub()
@@ -81,11 +90,17 @@ def main(argv: list[str] | None = None) -> int:
     sys.modules[spec.name] = venv_manager
     spec.loader.exec_module(venv_manager)
 
+    geoai_requirements = None
+    if args.local_geoai_requirements:
+        req_path = pathlib.Path(args.local_geoai_requirements)
+        geoai_requirements = req_path.read_text(encoding="utf-8").splitlines()
+
     success, message = venv_manager.resolve_qgis_dependencies(
         python_version=args.python_version,
         platform_name=args.platform,
         timeout=args.timeout,
         cuda_index=args.cuda_index,
+        geoai_requirements=geoai_requirements,
     )
     print(message)
     return 0 if success else 1

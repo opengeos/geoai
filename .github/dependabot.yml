@@ -13,6 +13,37 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # Keep transformers>=4.56.2 compatible with deepforest>=2.1.0
+      # (safetensors<0.6.0) and torch>=2.10.0 compatible with PyTorch CUDA
+      # wheel indexes and macOS (#1051). Prevent routine Dependabot version
+      # bumps on these coupled ML/vision dependencies while still allowing
+      # security advisories.
+      - dependency-name: "transformers"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "torch"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "albumentations"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "albucore"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
+      - dependency-name: "safetensors"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
   - package-ecosystem: "pip"
     directory: "/geoai-mcp-server"
     schedule:

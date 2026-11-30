@@ -391,7 +391,14 @@ def standalone_has_installed_packages() -> bool:
     site_packages = _get_standalone_site_packages()
     return any(
         os.path.isdir(os.path.join(site_packages, name))
-        for name in ("torch", "torchvision", "geoai")
+        for name in (
+            "torch",
+            "torchvision",
+            "geoai",
+            "deepforest",
+            "albumentations",
+            "transformers",
+        )
     )
 
 

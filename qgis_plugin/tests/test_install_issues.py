@@ -320,8 +320,12 @@ def test_standalone_with_installed_packages_is_detected(tmp_path, monkeypatch):
     site_packages.mkdir(parents=True)
     assert python_manager.standalone_has_installed_packages() is False
 
-    (site_packages / "torch").mkdir()
-    assert python_manager.standalone_has_installed_packages() is True
+    for pkg in ("torch", "deepforest", "albumentations"):
+        pkg_dir = site_packages / pkg
+        pkg_dir.mkdir()
+        assert python_manager.standalone_has_installed_packages() is True
+        pkg_dir.rmdir()
+        assert python_manager.standalone_has_installed_packages() is False
 
 
 def test_installer_replaces_stale_standalone_and_its_venv(tmp_path, monkeypatch):

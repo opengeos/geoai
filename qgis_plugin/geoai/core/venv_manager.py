@@ -252,6 +252,7 @@ def resolve_qgis_dependencies(
     resolver: str = "uv",
     timeout: int = 600,
     cuda_index: Optional[str] = None,
+    geoai_requirements: Optional[List[str]] = None,
 ) -> Tuple[bool, str]:
     """Dry-run dependency resolution for the QGIS plugin install environment.
 
@@ -268,6 +269,13 @@ def resolve_qgis_dependencies(
             PyTorch ``--extra-index-url`` and the multi-index strategy so CI
             reproduces the index configuration users actually hit. See
             https://github.com/opengeos/geoai/issues/829.
+        geoai_requirements: Optional list of requirement specifiers representing
+            the local ``geoai-py`` package's dependencies (e.g., parsed from
+            ``requirements.txt``). When provided, ``geoai-py...`` is replaced
+            by these specifiers so CI catches conflicts between the in-repo
+            ``geoai-py`` requirements and QGIS plugin dependencies such as
+            ``deepforest>=2.1.0`` instead of silently downgrading to an older
+            PyPI release of ``geoai-py``.
 
     Returns:
         Tuple of success flag and diagnostic message.
@@ -280,6 +288,20 @@ def resolve_qgis_dependencies(
         python_version=python_version,
         include_python=False,
     )
+    if geoai_requirements is not None:
+        cleaned_reqs = [
+            line.strip()
+            for line in geoai_requirements
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        expanded_specs: List[str] = []
+        for spec in package_specs:
+            base = re.split(r"[><=!~;\[]", spec, maxsplit=1)[0].strip()
+            if _normalize_dist_name(base) == "geoai-py":
+                expanded_specs.extend(cleaned_reqs)
+            else:
+                expanded_specs.append(spec)
+        package_specs = expanded_specs
     cmd = [
         "uv",
         "pip",
@@ -3558,18 +3580,31 @@ def _get_verification_code(package_name: str) -> str:
                 "        from importlib.metadata import version as _dist_version",
                 "        v = _dist_version('deepforest')",
                 "    except Exception:",
-                "        raise",
+                "        raise e",
                 "    from packaging.version import parse as _v",
                 "    if _v(v) < _v('2.1.0'):",
                 "        raise RuntimeError(f'Expected >=2.1.0, got {v}') from e",
                 "    raise",
                 "from packaging.version import parse as _v",
-                "v = getattr(deepforest, '__version__', '0')",
+                "v = getattr(deepforest, '__version__', None)",
+                "if not v:",
+                "    try:",
+                "        from importlib.metadata import version as _dist_version",
+                "        v = _dist_version('deepforest')",
+                "    except Exception:",
+                "        v = '0'",
                 "if _v(v) < _v('2.1.0'):",
                 "    raise RuntimeError(f'Expected >=2.1.0, got {v}')",
                 "try:",
                 "    from deepforest import main",
                 "except Exception as e:",
+                "    msg = str(e)",
+                "    if 'albumentations' in msg and 'functional' in msg:",
+                "        raise RuntimeError(",
+                "            f'DeepForest {v} hit an Albumentations 1.x/2.x conflict ({e}). '",
+                "            'DeepForest >=2.1.0 no longer requires Albumentations; '",
+                "            'please reinstall the GeoAI managed environment.'",
+                "        ) from e",
                 "    raise RuntimeError(f'DeepForest {v} import failed: {e}') from e",
                 "print(v)",
             ]
