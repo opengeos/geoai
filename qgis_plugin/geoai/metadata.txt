@@ -3,7 +3,7 @@ name=GeoAI
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=GeoAI plugin for QGIS providing AI-powered geospatial analysis including tree segmentation (DeepForest), water segmentation (OmniWaterMask), Moondream vision-language model, Segment Anything (SAM1/SAM2/SAM3), semantic segmentation, instance segmentation (Mask R-CNN), and change detection (AnyChange).
-version=1.9.2
+version=1.9.3
 author=Qiusheng Wu
 email=giswqs@gmail.com
 
@@ -63,6 +63,10 @@ experimental=False
 deprecated=False
 
 changelog=
+    1.9.3
+        - Fix DeepForest and Albumentations dependency conflict (#1051, #1052): restore transformers>=4.56.2 and torch>=2.10.0 compatibility with deepforest>=2.1.0, support upper-bound and compound version specifiers, detect polluted standalone Python environments, and improve DeepForest verification diagnostics
+        - Add native QGIS Processing Provider and unified task monitor with worker VRAM telemetry (#1049)
+        - Modularize venv_manager helpers and harden plugin security, TLS/proxy handling, QGIS 4.0/PyQt6 compatibility, dock lifecycle, and subprocess IPC (#1010, #1017, #1042, #1048)
     1.9.2
         - Stop importing PyTorch into the QGIS process: panels no longer import it when they open, Clear GPU memory only uses it if already loaded, DeepForest runs in the managed environment's subprocess on every platform (not only Windows), and training-tile export from the Segment Anything and Moondream panels runs in the subprocess. Fixes QGIS aborting with "OMP: Error #15" when loading a DeepForest model or exporting training data in conda-forge QGIS on macOS (#1006)
     1.9.1
