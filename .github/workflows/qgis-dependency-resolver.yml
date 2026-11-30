@@ -6,12 +6,16 @@ on:
             - main
         paths:
             - "qgis_plugin/**"
+            - "requirements.txt"
+            - "pyproject.toml"
             - ".github/workflows/qgis-dependency-resolver.yml"
     pull_request:
         branches:
             - main
         paths:
             - "qgis_plugin/**"
+            - "requirements.txt"
+            - "pyproject.toml"
             - ".github/workflows/qgis-dependency-resolver.yml"
 
 permissions:
@@ -38,9 +42,16 @@ jobs:
               run: |
                   python qgis_plugin/tools/check_dependency_resolution.py --platform win32 --python-version 3.12 --timeout 900
 
+            - name: Resolve with in-repo geoai-py requirements across platforms (issue #1051)
+              run: |
+                  python qgis_plugin/tools/check_dependency_resolution.py --platform win32 --python-version 3.12 --local-geoai-requirements requirements.txt --timeout 900
+                  python qgis_plugin/tools/check_dependency_resolution.py --platform linux --python-version 3.12 --local-geoai-requirements requirements.txt --timeout 900
+                  python qgis_plugin/tools/check_dependency_resolution.py --platform darwin --python-version 3.12 --local-geoai-requirements requirements.txt --timeout 900
+
             - name: Resolve with PyTorch CUDA index (mirrors GPU install, issue #829)
               run: |
                   python qgis_plugin/tools/check_dependency_resolution.py --platform win32 --python-version 3.12 --cuda-index cu126 --timeout 900
+                  python qgis_plugin/tools/check_dependency_resolution.py --platform win32 --python-version 3.12 --cuda-index cu126 --local-geoai-requirements requirements.txt --timeout 900
 
     diagnostics-unit-tests:
         name: Resolver diagnostics tests

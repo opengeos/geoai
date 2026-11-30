@@ -38,7 +38,7 @@ dependencies = {file = ["requirements.txt"]}
 extra = ["torchange", "lightly-train", "multiclean", "omnicloudmask", "omniwatermask", "quackosm"]
 viz = ["localtileserver", "contextily", "maplibre", "mapclassify", "jupyter-server-proxy", "leafmap>=0.64.7"]
 download = ["pystac-client", "planetary-computer", "overturemaps", "leafmap>=0.64.7"]
-caption = ["spacy>=3.8.18", "transformers>=5.24.1", "einops>=0.8.2", "pyvips"]
+caption = ["spacy>=3.8.18", "transformers>=4.56.2", "einops>=0.8.2", "pyvips"]
 osd = ["opticallyshallowdeep"]
 building = ["buildingregulariser"]
 agents = ["strands-agents", "strands-agents-tools", "strands-agents[ollama]", "strands-agents[anthropic]", "strands-agents[openai]"]

@@ -33,7 +33,7 @@ DEPS_HASH_FILE = os.path.join(VENV_DIR, "deps_hash.txt")
 CUDA_FLAG_FILE = os.path.join(VENV_DIR, "cuda_installed.txt")
 
 # Bump when install logic changes significantly to force re-install.
-_INSTALL_LOGIC_VERSION = "15"
+_INSTALL_LOGIC_VERSION = "16"
 
 # Bump independently for CUDA-specific install logic changes.
 _CUDA_LOGIC_VERSION = "1"
@@ -394,23 +394,46 @@ def _compare_versions(version: str, other: str) -> int:
 
 
 def _version_satisfies(version: str, spec: str) -> bool:
-    """Check whether a version satisfies a simple requirement specifier.
+    """Check whether a version satisfies a requirement specifier.
+
+    Supports comma-separated comparison clauses using ``>=``, ``<=``, ``==``,
+    ``!=``, ``>``, and ``<``. Unsupported operators fail closed (return False).
 
     Args:
         version: Installed version string.
-        spec: Requirement specifier. Supports ``>=`` and ``==``.
+        spec: Requirement specifier (e.g. ``>=2.1.0``, ``<2.0``,
+            ``>=1.0.0,<2.0.0``).
 
     Returns:
-        True if the version satisfies the specifier.
+        True if the version satisfies every clause in the specifier.
     """
     spec = (spec or "").strip()
     if not spec:
         return True
-    if spec.startswith(">="):
-        return _compare_versions(version, spec[2:].strip()) >= 0
-    if spec.startswith("=="):
-        return _compare_versions(version, spec[2:].strip()) == 0
-    return False
+    for raw_clause in spec.split(","):
+        clause = raw_clause.strip()
+        if not clause:
+            return False
+        matched = False
+        for op, predicate in (
+            (">=", lambda c: c >= 0),
+            ("<=", lambda c: c <= 0),
+            ("==", lambda c: c == 0),
+            ("!=", lambda c: c != 0),
+            (">", lambda c: c > 0),
+            ("<", lambda c: c < 0),
+        ):
+            if clause.startswith(op):
+                target = clause[len(op) :].strip()
+                if not target or target[0] in "=<>!~":
+                    return False
+                if not predicate(_compare_versions(version, target)):
+                    return False
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
 
 
 def _package_dir_name(package_name: str) -> str:

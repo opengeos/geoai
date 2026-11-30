@@ -70,7 +70,7 @@ GeoAI defines 14 optional dependency groups in `pyproject.toml` so you only inst
 | `extra` | `torchange`, `lightly-train`, `multiclean`, `omnicloudmask`, `omniwatermask`, `quackosm` | Change detection, self-supervised pretraining, mask cleaning, cloud/water masking, and OSM downloads |
 | `viz` | `localtileserver`, `contextily`, `maplibre`, `mapclassify`, `jupyter-server-proxy`, `leafmap>=0.64.7` | Interactive map visualization, tile serving, and Jupyter mapping widgets |
 | `download` | `pystac-client`, `planetary-computer`, `overturemaps`, `leafmap>=0.64.7` | STAC catalog search, Planetary Computer and AOI-clipped downloads, and Overture Maps retrieval |
-| `caption` | `spacy>=3.8.18`, `transformers>=5.24.1`, `einops>=0.8.2`, `pyvips` | Image captioning, vision-language models (Moondream), and text-guided processing |
+| `caption` | `spacy>=3.8.18`, `transformers>=4.56.2`, `einops>=0.8.2`, `pyvips` | Image captioning, vision-language models (Moondream), and text-guided processing |
 | `osd` | `opticallyshallowdeep` | Optically shallow and deep water classification (`geoai.osd`) |
 | `building` | `buildingregulariser` | Building footprint regularization and orthogonalization (`geoai.orthogonalization`) |
 | `agents` | `strands-agents`, `strands-agents-tools`, `strands-agents[ollama]`, `strands-agents[anthropic]`, `strands-agents[openai]` | AI geospatial agents (`GeoAgent`, `STACAgent`, `CatalogAgent`, `GeoAIWorkflowAgent`, `DataTools`, `PipelineTools`) |

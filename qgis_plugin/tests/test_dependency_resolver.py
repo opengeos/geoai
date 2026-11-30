@@ -140,3 +140,60 @@ def test_dependency_resolver_omits_pytorch_index_without_cuda(monkeypatch):
     cmd = calls[0]["cmd"]
     assert "--extra-index-url" not in cmd
     assert "--index-strategy" not in cmd
+
+
+def test_dependency_resolver_substitutes_local_geoai_requirements(monkeypatch):
+    """Regression test for issue #1051: dry-run can validate local requirements.txt."""
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="Resolved 10 packages", stderr=""
+        )
+
+    monkeypatch.setattr(venv_manager.subprocess, "run", fake_run)
+
+    ok, _ = venv_manager.resolve_qgis_dependencies(
+        python_version="3.12",
+        platform_name="win32",
+        resolver="uv",
+        timeout=5,
+        geoai_requirements=["# comment", "albumentations", "transformers>=4.56.2"],
+    )
+
+    assert ok is True
+    requirements = calls[0]["input"]
+    assert requirements is not None
+    assert "geoai-py" not in requirements
+    assert "albumentations" in requirements
+    assert "transformers>=4.56.2" in requirements
+    assert "deepforest>=2.1.0" in requirements
+
+
+def test_repo_requirements_compatible_with_deepforest_2_1():
+    """Regression guard for issue #1051: geoai-py requirements must not force
+    transformers>=5.13.0 (which needs safetensors>=0.8.0 and conflicts with
+    deepforest>=2.1.0's safetensors<0.6.0, causing downgrades to deepforest
+    1.5.2 and albumentations.functional ImportError).
+    """
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    req_lines = [
+        line.strip()
+        for line in (repo_root / "requirements.txt")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    transformers_specs = [
+        line for line in req_lines if line.lower().startswith("transformers")
+    ]
+    assert transformers_specs, "transformers must be listed in requirements.txt"
+    for spec in transformers_specs:
+        constraint = spec[len("transformers") :].strip()
+        assert venv_manager._version_satisfies("5.12.1", constraint), (
+            f"requirements.txt entry {spec!r} excludes transformers 5.12.1, "
+            "breaking deepforest>=2.1.0 compatibility (safetensors<0.6.0)"
+        )
