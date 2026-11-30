@@ -82,6 +82,24 @@ def test_all_workflows_and_dependabot_parse_and_declare_permissions():
     }
     assert {"/", "/geoai-mcp-server", "/agent-harness"}.issubset(pip_dirs)
 
+    root_pip = next(
+        entry
+        for entry in dependabot["updates"]
+        if entry.get("package-ecosystem") == "pip" and entry.get("directory") == "/"
+    )
+    ignored = {
+        rule["dependency-name"]: set(rule.get("update-types", []))
+        for rule in root_pip.get("ignore", [])
+    }
+    expected_types = {
+        "version-update:semver-major",
+        "version-update:semver-minor",
+        "version-update:semver-patch",
+    }
+    for pkg in ("transformers", "torch", "albumentations", "albucore", "safetensors"):
+        assert pkg in ignored, f"{pkg} must be ignored in .github/dependabot.yml"
+        assert expected_types.issubset(ignored[pkg])
+
 
 def test_publish_workflow_checkout_ref_and_qgis_gate():
     publish = yaml.safe_load(
