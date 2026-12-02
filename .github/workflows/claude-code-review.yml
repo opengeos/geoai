@@ -317,6 +317,17 @@ jobs:
           # and posts comments with the minimal-scope GITHUB_TOKEN, never runs the
           # PR's code, and restricts tools via claude_args below.
           allowed_non_write_users: "*"
+          # The pinned action version defaults allow_fork_prs to "false" and
+          # silently SKIPS every PR whose head lives in a fork: it logs a
+          # warning, never starts Claude, and the step still reports success
+          # (so the run looks green with no review posted). That is required in
+          # addition to allowed_non_write_users above. Opting in is safe here
+          # for the same reasons as allow-unsafe-pr-checkout on the checkout
+          # step: this runs in prompt (agent) mode, the agent has no Bash and no
+          # push/commit tools, and nothing in this job executes the checkout,
+          # so the action's tag-mode `pr-N` push path never comes into play.
+          # See "Pull requests from forks" in the action's docs/security.md.
+          allow_fork_prs: "true"
           prompt: |
             Perform a thorough code review of pull request ${{ github.repository }}/pull/${{ steps.pr.outputs.number }}.
 
