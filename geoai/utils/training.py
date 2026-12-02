@@ -4207,6 +4207,33 @@ def _dominant_mask_class(mask_path: Union[str, os.PathLike]) -> int:
     return int(unique_vals[int(np.argmax(counts))])
 
 
+def _quadrant_train_count(n_total: int, r_train: float, r_eval: float) -> int:
+    """Number of tiles in the train band for ``method="quadrant"``.
+
+    Keeps at least one train tile when ``r_train > 0`` and leaves at least one
+    tile for val/test when ``r_eval > 0`` and there are two or more tiles.
+    """
+    n_train = int(round(n_total * r_train)) if r_train > 0 else 0
+    if r_train > 0 and n_train == 0 and n_total > 0:
+        n_train = 1
+    if r_eval > 0 and n_train >= n_total and n_total > 1:
+        n_train = n_total - 1
+    return n_train
+
+
+def _quadrant_val_count(n_rest: int, val_frac: float) -> int:
+    """Number of the remaining tiles that go to val when both val and test are used.
+
+    Gives each of val and test at least one tile when two or more remain.
+    """
+    n_val = int(round(n_rest * val_frac))
+    if n_val == 0 and n_rest > 1:
+        n_val = 1
+    elif n_val >= n_rest and n_rest > 1:
+        n_val = n_rest - 1
+    return n_val
+
+
 def _assign_groups_by_quota(
     groups: List[Tuple[Any, List[int]]],
     split_ratios: Tuple[float, float, float],
@@ -4557,11 +4584,7 @@ def spatial_train_val_test_split(
         if np.ptp(xs) >= np.ptp(ys) and np.ptp(xs) > 0:
             # West-to-East for train, then split East South-to-North for val/test
             order_x = sorted(range(n_total), key=lambda i: (xs[i], ys[i]))
-            n_train = int(round(n_total * r_train)) if r_train > 0 else 0
-            if r_train > 0 and n_train == 0 and n_total > 0:
-                n_train = 1
-            if (r_val + r_test) > 0 and n_train >= n_total and n_total > 1:
-                n_train = n_total - 1
+            n_train = _quadrant_train_count(n_total, r_train, r_val + r_test)
             split_indices["train"] = order_x[:n_train]
             east = order_x[n_train:]
             if r_val > 0 and r_test > 0 and east:
@@ -4570,12 +4593,7 @@ def spatial_train_val_test_split(
                     if np.ptp(ys[east]) > 0
                     else east
                 )
-                val_frac = r_val / (r_val + r_test)
-                n_val = int(round(len(east_sorted) * val_frac))
-                if n_val == 0 and len(east_sorted) > 1:
-                    n_val = 1
-                elif n_val >= len(east_sorted) and len(east_sorted) > 1:
-                    n_val = len(east_sorted) - 1
+                n_val = _quadrant_val_count(len(east_sorted), r_val / (r_val + r_test))
                 split_indices["val"] = east_sorted[:n_val]
                 split_indices["test"] = east_sorted[n_val:]
             elif r_val > 0:
@@ -4585,11 +4603,11 @@ def spatial_train_val_test_split(
         else:
             # South-to-North bands
             order_y = sorted(range(n_total), key=lambda i: (ys[i], xs[i]))
-            n_train = int(round(n_total * r_train)) if r_train > 0 else 0
+            n_train = _quadrant_train_count(n_total, r_train, r_val + r_test)
             split_indices["train"] = order_y[:n_train]
             rest = order_y[n_train:]
             if r_val > 0 and r_test > 0 and rest:
-                n_val = int(round(len(rest) * (r_val / (r_val + r_test))))
+                n_val = _quadrant_val_count(len(rest), r_val / (r_val + r_test))
                 split_indices["val"] = rest[:n_val]
                 split_indices["test"] = rest[n_val:]
             elif r_val > 0:
