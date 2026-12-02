@@ -2159,7 +2159,7 @@ def evaluate_sparse_iou(
         model: Trained segmentation model
         images_dir: Directory containing validation images
         labels_dir: Directory containing validation labels
-        num_classes: Number of classes
+        num_classes: Number of classes, matching the model output channels
         num_channels: Number of input channels (default: 3)
         batch_size: Batch size for evaluation (default: 8)
         background_class: Class ID for background/unlabeled pixels (default: 0)
@@ -2316,6 +2316,11 @@ def evaluate_sparse_iou(
             for images, targets in chunks:
                 images = images.to(device)
                 outputs = model(images)
+                if outputs.shape[1] != num_classes:
+                    raise ValueError(
+                        f"Model output channels ({outputs.shape[1]}) do not match "
+                        f"num_classes ({num_classes})."
+                    )
                 preds = torch.argmax(outputs, dim=1)
                 targets = targets.to(preds.device)
                 if tp.device != preds.device:
