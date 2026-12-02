@@ -58,7 +58,9 @@ def test_interrupted_geotiff_can_be_retried(tmp_path, monkeypatch, failure):
     cache = tmp_path / ".cache" / "geoai"
     cache.mkdir(parents=True)
     (cache / "aef_index.parquet").touch()
+    # expanduser("~") reads HOME on POSIX and USERPROFILE on Windows.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
 
     bbox = (1, 1, 3, 3)
     tile_url = "https://example.com/tile.tif"
