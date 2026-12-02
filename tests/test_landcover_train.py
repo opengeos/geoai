@@ -4,7 +4,9 @@
 
 import unittest
 
+import pytest
 import torch
+from PIL import Image
 
 from geoai.landcover_train import (
     DiceLoss,
@@ -12,6 +14,7 @@ from geoai.landcover_train import (
     LandcoverCrossEntropyLoss,
     TverskyLoss,
     UnifiedFocalLoss,
+    evaluate_sparse_iou,
     get_landcover_loss_function,
     landcover_iou,
 )
@@ -408,6 +411,43 @@ class TestLandcoverIou(unittest.TestCase):
         # Both should be valid floats
         self.assertIsInstance(iou_all, float)
         self.assertIsInstance(iou_ignore, float)
+
+
+@pytest.mark.parametrize("num_classes", [2, 3, 4])
+def test_evaluate_sparse_iou_output_channels(tmp_path, num_classes):
+    """Reject mismatched class counts and preserve IoU for matching logits."""
+
+    class FixedLogits(torch.nn.Module):
+        def forward(self, images):
+            return images.new_tensor([[[[0, 1]], [[1, 0]], [[0, 0]]]])
+
+    images_dir = tmp_path / "images"
+    labels_dir = tmp_path / "labels"
+    images_dir.mkdir()
+    labels_dir.mkdir()
+    Image.new("RGB", (2, 1)).save(images_dir / "tile.png")
+    labels = Image.new("L", (2, 1))
+    labels.putdata([1, 2])
+    labels.save(labels_dir / "tile.png")
+
+    def evaluate():
+        return evaluate_sparse_iou(
+            FixedLogits(),
+            str(images_dir),
+            str(labels_dir),
+            num_classes=num_classes,
+            device=torch.device("cpu"),
+            verbose=False,
+        )
+
+    if num_classes == 3:
+        assert evaluate()["mean_sparse_iou"] == pytest.approx(0.5000005)
+    else:
+        with pytest.raises(
+            ValueError,
+            match=rf"Model output channels \(3\) do not match num_classes \({num_classes}\)",
+        ):
+            evaluate()
 
 
 if __name__ == "__main__":
