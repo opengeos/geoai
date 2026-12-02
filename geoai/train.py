@@ -2001,6 +2001,7 @@ def train_MaskRCNN_model(
     # Initialize training variables
     start_epoch = 0
     best_iou = 0
+    epochs_without_improvement = 0
 
     # Initialize training history
     training_history = {
@@ -2031,6 +2032,9 @@ def train_MaskRCNN_model(
                     # Resume from checkpoint
                     start_epoch = checkpoint.get("epoch", 0) + 1
                     best_iou = checkpoint.get("best_iou", 0)
+                    epochs_without_improvement = checkpoint.get(
+                        "epochs_without_improvement", 0
+                    )
 
                     if "optimizer_state_dict" in checkpoint:
                         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
@@ -2055,8 +2059,6 @@ def train_MaskRCNN_model(
             raise RuntimeError(f"Failed to load pretrained model: {str(e)}")
 
     # Training loop
-    epochs_without_improvement = 0
-
     for epoch in range(start_epoch, num_epochs):
         # Train one epoch
         train_loss = train_one_epoch(
@@ -2127,6 +2129,7 @@ def train_MaskRCNN_model(
                     scaler.state_dict() if scaler is not None else None
                 ),
                 "best_iou": best_iou,
+                "epochs_without_improvement": epochs_without_improvement,
             },
             os.path.join(output_dir, "last_checkpoint.pth"),
         )
@@ -5341,6 +5344,7 @@ def train_segmentation_model(
                 "best_score", best_val_loss if monitor == "val_loss" else best_iou
             )
             best_epoch = checkpoint.get("best_epoch")
+            epochs_without_improvement = checkpoint.get("epochs_without_improvement", 0)
             if checkpoint.get("val_iou_version") != _VAL_IOU_VERSION:
                 # Older checkpoints stored a per-image mean IoU, which is not
                 # comparable with the pooled IoU used now.
@@ -5352,6 +5356,8 @@ def train_segmentation_model(
                 if monitor == "val_iou":
                     best_score = float("-inf")
                     best_epoch = None
+                    # The saved counter was measured against the old IoU too.
+                    epochs_without_improvement = 0
 
             # Load optimizer state if available
             if "optimizer_state_dict" in checkpoint:
@@ -5507,6 +5513,7 @@ def train_segmentation_model(
             "val_iou_version": _VAL_IOU_VERSION,
             "best_score": best_score,
             "best_epoch": best_epoch,
+            "epochs_without_improvement": epochs_without_improvement,
             "architecture": architecture,
             "encoder_name": encoder_name,
             "num_channels": num_channels,
