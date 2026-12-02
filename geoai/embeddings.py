@@ -1538,11 +1538,19 @@ def download_google_satellite_embedding(
         else:
             out_profile["nodata"] = -128
 
-        with rasterio.open(output_path, "w", **out_profile) as dst:
-            dst.write(mosaic)
-            out_band_names = [all_band_names[i - 1] for i in band_indices]
-            for i, name in enumerate(out_band_names, start=1):
-                dst.set_band_description(i, name)
+        # Publish only after GDAL has finished writing and closed the dataset.
+        tmp_path = f"{output_path}.{uuid.uuid4().hex}.part"
+        try:
+            with rasterio.open(tmp_path, "w", **out_profile) as dst:
+                dst.write(mosaic)
+                out_band_names = [all_band_names[i - 1] for i in band_indices]
+                for i, name in enumerate(out_band_names, start=1):
+                    dst.set_band_description(i, name)
+            os.replace(tmp_path, output_path)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
 
         logger.info(f"Saved {output_path} ({mosaic.shape})")
         output_files.append(output_path)
