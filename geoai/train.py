@@ -5356,6 +5356,8 @@ def train_segmentation_model(
                 if monitor == "val_iou":
                     best_score = float("-inf")
                     best_epoch = None
+                    # The saved counter was measured against the old IoU too.
+                    epochs_without_improvement = 0
 
             # Load optimizer state if available
             if "optimizer_state_dict" in checkpoint:
