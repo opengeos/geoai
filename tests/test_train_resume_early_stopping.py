@@ -142,8 +142,10 @@ class TestResumeKeepsEarlyStoppingCounter(unittest.TestCase):
         self.assertEqual(run.epochs, 3 + PATIENCE)
 
     # ---------------------------------------------------------------- detection
-    def _detection(self, out_dir, num_epochs, run, **kwargs):
+    def _detection(self, out_dir, num_epochs, run, *, data_parallel=False, **kwargs):
         model = torch.nn.Conv2d(3, 1, 1)  # never run: the epoch functions are stubs
+        if data_parallel:
+            model = torch.nn.DataParallel(model)
         with (
             mock.patch.object(T, "train_one_epoch", side_effect=run.train_epoch),
             mock.patch.object(T, "evaluate", side_effect=run.validate),
@@ -177,6 +179,47 @@ class TestResumeKeepsEarlyStoppingCounter(unittest.TestCase):
             out, 10, run, resume_from=os.path.join(out, "last_checkpoint.pth")
         )
         self.assertEqual(run.epochs, EXPECTED_EPOCHS)
+
+    def test_detection_data_parallel_reloads_best_weights(self):
+        out = os.path.join(self.tmp.name, "parallel")
+        self._detection(out, 1, _ScriptedRun(), data_parallel=True)
+        self.assertTrue(os.path.isfile(os.path.join(out, "best_model.pth")))
+
+    def test_detection_data_parallel_resumes_from_checkpoint(self):
+        out = os.path.join(self.tmp.name, "checkpoint")
+        run = _ScriptedRun()
+        self._detection(out, 1, run)
+        self._detection(
+            out,
+            2,
+            run,
+            data_parallel=True,
+            resume_from=os.path.join(out, "last_checkpoint.pth"),
+        )
+        self.assertEqual(run.epochs, 2)
+
+    def test_detection_data_parallel_loads_raw_weights(self):
+        source = os.path.join(self.tmp.name, "source")
+        self._detection(source, 1, _ScriptedRun())
+        self._detection(
+            os.path.join(self.tmp.name, "target"),
+            1,
+            _ScriptedRun(),
+            data_parallel=True,
+            pretrained_model_path=os.path.join(source, "best_model.pth"),
+        )
+
+    def test_detection_data_parallel_loads_prefixed_weights(self):
+        weights = os.path.join(self.tmp.name, "wrapped.pth")
+        model = torch.nn.DataParallel(torch.nn.Conv2d(3, 1, 1))
+        torch.save(model.state_dict(), weights)
+        self._detection(
+            os.path.join(self.tmp.name, "target"),
+            0,
+            _ScriptedRun(),
+            data_parallel=True,
+            pretrained_model_path=weights,
+        )
 
 
 if __name__ == "__main__":

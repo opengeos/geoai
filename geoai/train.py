@@ -1640,6 +1640,17 @@ def visualize_predictions(
             plt.show()
 
 
+def _load_detection_state_dict(model: torch.nn.Module, state_dict: dict) -> None:
+    """Load weights saved from the base model or the DataParallel wrapper."""
+    if isinstance(model, torch.nn.DataParallel):
+        # Best and resumable checkpoints store the underlying module's keys.
+        # Files such as final_model.pth may store the wrapper's prefixed keys.
+        prefixed = all(key.startswith("module.") for key in state_dict)
+        if not prefixed or state_dict.keys() == model.module.state_dict().keys():
+            model = model.module
+    model.load_state_dict(state_dict)
+
+
 def train_MaskRCNN_model(
     images_dir: str,
     labels_dir: str,
@@ -2026,7 +2037,7 @@ def train_MaskRCNN_model(
 
             if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
                 # It's a checkpoint with extra information
-                model.load_state_dict(checkpoint["model_state_dict"])
+                _load_detection_state_dict(model, checkpoint["model_state_dict"])
 
                 if resume_training:
                     # Resume from checkpoint
@@ -2052,7 +2063,7 @@ def train_MaskRCNN_model(
                     logger.info(f"Previous best IoU: {best_iou:.4f}")
             else:
                 # Assume it's just the model weights
-                model.load_state_dict(checkpoint)
+                _load_detection_state_dict(model, checkpoint)
 
             logger.info("Pretrained model loaded successfully")
         except Exception as e:
@@ -2146,7 +2157,9 @@ def train_MaskRCNN_model(
     # Load best model for evaluation and visualization if saved
     best_model_path = os.path.join(output_dir, "best_model.pth")
     if os.path.exists(best_model_path):
-        model.load_state_dict(_safe_torch_load(best_model_path, map_location=device))
+        _load_detection_state_dict(
+            model, _safe_torch_load(best_model_path, map_location=device)
+        )
     else:
         logger.warning(
             "best_model.pth not found in %s; evaluating with final epoch weights.",
