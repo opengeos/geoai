@@ -1640,6 +1640,29 @@ def visualize_predictions(
             plt.show()
 
 
+def _load_detection_state_dict(model: torch.nn.Module, state_dict: dict) -> None:
+    """Load weights saved from the base model or the DataParallel wrapper.
+
+    Best and resumable checkpoints store the underlying module's keys, while
+    files such as ``final_model.pth`` store the wrapper's ``module.``-prefixed
+    keys when the model was wrapped. Either form loads into either a wrapped
+    or an unwrapped model.
+
+    Args:
+        model: The model to load into, optionally wrapped in DataParallel.
+        state_dict: Weights saved from a wrapped or an unwrapped model.
+    """
+    prefixed = bool(state_dict) and all(key.startswith("module.") for key in state_dict)
+    if isinstance(model, torch.nn.DataParallel):
+        # The key comparison covers a module whose own keys start with
+        # "module.", which must not be treated as wrapper keys.
+        if not prefixed or state_dict.keys() == model.module.state_dict().keys():
+            model = model.module
+    elif prefixed and state_dict.keys() != model.state_dict().keys():
+        state_dict = {key[len("module.") :]: value for key, value in state_dict.items()}
+    model.load_state_dict(state_dict)
+
+
 def train_MaskRCNN_model(
     images_dir: str,
     labels_dir: str,
@@ -2026,7 +2049,7 @@ def train_MaskRCNN_model(
 
             if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
                 # It's a checkpoint with extra information
-                model.load_state_dict(checkpoint["model_state_dict"])
+                _load_detection_state_dict(model, checkpoint["model_state_dict"])
 
                 if resume_training:
                     # Resume from checkpoint
@@ -2052,7 +2075,7 @@ def train_MaskRCNN_model(
                     logger.info(f"Previous best IoU: {best_iou:.4f}")
             else:
                 # Assume it's just the model weights
-                model.load_state_dict(checkpoint)
+                _load_detection_state_dict(model, checkpoint)
 
             logger.info("Pretrained model loaded successfully")
         except Exception as e:
@@ -2146,7 +2169,9 @@ def train_MaskRCNN_model(
     # Load best model for evaluation and visualization if saved
     best_model_path = os.path.join(output_dir, "best_model.pth")
     if os.path.exists(best_model_path):
-        model.load_state_dict(_safe_torch_load(best_model_path, map_location=device))
+        _load_detection_state_dict(
+            model, _safe_torch_load(best_model_path, map_location=device)
+        )
     else:
         logger.warning(
             "best_model.pth not found in %s; evaluating with final epoch weights.",
