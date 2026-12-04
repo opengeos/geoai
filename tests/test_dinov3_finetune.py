@@ -623,6 +623,43 @@ class TestDINOv3Segmenter(unittest.TestCase):
         self.assertEqual(iou.item(), 0.0)
 
     @patch("geoai.dinov3_finetune.DINOv3Segmenter._load_backbone")
+    def test_evaluation_iou_is_pooled(self, mock_load):
+        """Validation and test mIoU should be independent of batching."""
+        from lightning.pytorch import Trainer
+        from torch.utils.data import DataLoader, TensorDataset
+
+        from geoai.dinov3_finetune import DINOv3Segmenter
+
+        mock_load.return_value = self._make_mock_backbone(embed_dim=64)
+        model = DINOv3Segmenter(num_classes=3, decoder_features=32)
+        target = torch.zeros((2, 4, 4), dtype=torch.long)
+        target[1, 0, 0] = 1
+        target[1, 0, 1] = 255
+        logits = torch.zeros((2, 3, 4, 4))
+        logits[:, 0] = 1
+        logits[1, 2, 0, 1] = 2
+        dataset = TensorDataset(logits, target)
+        # Class 0 has IoU 30/31, class 1 has IoU 0/1, and class 2
+        # appears only on an ignored pixel.
+        expected = (30 / 31) / 2
+        with patch.object(model, "forward", side_effect=lambda x: x):
+            for batch_size in (1, 2):
+                loader = DataLoader(dataset, batch_size=batch_size)
+                trainer = Trainer(
+                    accelerator="cpu",
+                    logger=False,
+                    enable_checkpointing=False,
+                    enable_progress_bar=False,
+                )
+                for evaluate, key in (
+                    (trainer.validate, "val_iou"),
+                    (trainer.test, "test_iou"),
+                ):
+                    with self.subTest(batch_size=batch_size, metric=key):
+                        result = evaluate(model, loader, verbose=False)
+                        self.assertAlmostEqual(result[0][key], expected, delta=1e-6)
+
+    @patch("geoai.dinov3_finetune.DINOv3Segmenter._load_backbone")
     def test_unpack_batch_supports_torchgeo_dict(self, mock_load):
         """TorchGeo-style dict batches should convert to DINOv3 tensors."""
         from geoai.dinov3_finetune import DINOv3Segmenter
