@@ -1641,13 +1641,25 @@ def visualize_predictions(
 
 
 def _load_detection_state_dict(model: torch.nn.Module, state_dict: dict) -> None:
-    """Load weights saved from the base model or the DataParallel wrapper."""
+    """Load weights saved from the base model or the DataParallel wrapper.
+
+    Best and resumable checkpoints store the underlying module's keys, while
+    files such as ``final_model.pth`` store the wrapper's ``module.``-prefixed
+    keys when the model was wrapped. Either form loads into either a wrapped
+    or an unwrapped model.
+
+    Args:
+        model: The model to load into, optionally wrapped in DataParallel.
+        state_dict: Weights saved from a wrapped or an unwrapped model.
+    """
+    prefixed = all(key.startswith("module.") for key in state_dict)
     if isinstance(model, torch.nn.DataParallel):
-        # Best and resumable checkpoints store the underlying module's keys.
-        # Files such as final_model.pth may store the wrapper's prefixed keys.
-        prefixed = all(key.startswith("module.") for key in state_dict)
+        # The key comparison covers a module whose own keys start with
+        # "module.", which must not be treated as wrapper keys.
         if not prefixed or state_dict.keys() == model.module.state_dict().keys():
             model = model.module
+    elif prefixed and state_dict.keys() != model.state_dict().keys():
+        state_dict = {key[len("module.") :]: value for key, value in state_dict.items()}
     model.load_state_dict(state_dict)
 
 

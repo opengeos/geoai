@@ -181,9 +181,41 @@ class TestResumeKeepsEarlyStoppingCounter(unittest.TestCase):
         self.assertEqual(run.epochs, EXPECTED_EPOCHS)
 
     def test_detection_data_parallel_reloads_best_weights(self):
+        """Final evaluation must see epoch 1's weights, not the last epoch's."""
+        run = _ScriptedRun()
+        train_epoch, validate = run.train_epoch, run.validate
+        evaluated = []
+
+        def stamp_weights(model, *args, **kwargs):
+            # Give each epoch distinct weights: epoch N fills them with N.
+            loss = train_epoch()
+            with torch.no_grad():
+                for param in model.parameters():
+                    param.fill_(float(run.epochs))
+            return loss
+
+        def record_weights(model, *args, **kwargs):
+            evaluated.append(next(model.parameters()).flatten()[0].item())
+            return validate()
+
+        run.train_epoch, run.validate = stamp_weights, record_weights
         out = os.path.join(self.tmp.name, "parallel")
-        self._detection(out, 1, _ScriptedRun(), data_parallel=True)
+        # IOUS peaks in epoch 1, so best_model.pth holds the epoch-1 weights.
+        self._detection(out, 2, run, data_parallel=True)
         self.assertTrue(os.path.isfile(os.path.join(out, "best_model.pth")))
+        self.assertEqual(evaluated, [1.0, 2.0, 1.0])
+
+    def test_detection_plain_model_loads_prefixed_weights(self):
+        weights = os.path.join(self.tmp.name, "wrapped.pth")
+        torch.save(
+            torch.nn.DataParallel(torch.nn.Conv2d(3, 1, 1)).state_dict(), weights
+        )
+        self._detection(
+            os.path.join(self.tmp.name, "target"),
+            0,
+            _ScriptedRun(),
+            pretrained_model_path=weights,
+        )
 
     def test_detection_data_parallel_resumes_from_checkpoint(self):
         out = os.path.join(self.tmp.name, "checkpoint")
