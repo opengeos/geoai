@@ -142,8 +142,11 @@ class TestResumeKeepsEarlyStoppingCounter(unittest.TestCase):
         self.assertEqual(run.epochs, 3 + PATIENCE)
 
     # ---------------------------------------------------------------- detection
-    def _detection(self, out_dir, num_epochs, run, *, data_parallel=False, **kwargs):
-        model = torch.nn.Conv2d(3, 1, 1)  # never run: the epoch functions are stubs
+    def _detection(
+        self, out_dir, num_epochs, run, *, data_parallel=False, model=None, **kwargs
+    ):
+        if model is None:
+            model = torch.nn.Conv2d(3, 1, 1)  # never run: the epoch functions are stubs
         if data_parallel:
             model = torch.nn.DataParallel(model)
         with (
@@ -165,6 +168,21 @@ class TestResumeKeepsEarlyStoppingCounter(unittest.TestCase):
                 verbose=False,
                 **kwargs,
             )
+        return model
+
+    @staticmethod
+    def _filled_conv(value):
+        """Return a 1x1 conv whose parameters all equal ``value``."""
+        conv = torch.nn.Conv2d(3, 1, 1)
+        with torch.no_grad():
+            for param in conv.parameters():
+                param.fill_(value)
+        return conv
+
+    def _assert_weights(self, model, value):
+        """Assert every parameter of ``model`` equals ``value``."""
+        for param in model.parameters():
+            self.assertTrue(torch.all(param == value), msg=f"expected {value}")
 
     def test_detection_resume_keeps_patience(self):
         straight = _ScriptedRun()
@@ -207,51 +225,56 @@ class TestResumeKeepsEarlyStoppingCounter(unittest.TestCase):
 
     def test_detection_plain_model_loads_prefixed_weights(self):
         weights = os.path.join(self.tmp.name, "wrapped.pth")
-        torch.save(
-            torch.nn.DataParallel(torch.nn.Conv2d(3, 1, 1)).state_dict(), weights
-        )
-        self._detection(
+        torch.save(torch.nn.DataParallel(self._filled_conv(7.0)).state_dict(), weights)
+        model = self._detection(
             os.path.join(self.tmp.name, "target"),
             0,
             _ScriptedRun(),
+            model=self._filled_conv(0.0),
             pretrained_model_path=weights,
         )
+        self._assert_weights(model, 7.0)
 
     def test_detection_data_parallel_resumes_from_checkpoint(self):
         out = os.path.join(self.tmp.name, "checkpoint")
         run = _ScriptedRun()
-        self._detection(out, 1, run)
-        self._detection(
+        self._detection(out, 1, run, model=self._filled_conv(7.0))
+        model = self._detection(
             out,
             2,
             run,
             data_parallel=True,
+            model=self._filled_conv(0.0),
             resume_from=os.path.join(out, "last_checkpoint.pth"),
         )
         self.assertEqual(run.epochs, 2)
+        self._assert_weights(model, 7.0)
 
     def test_detection_data_parallel_loads_raw_weights(self):
         source = os.path.join(self.tmp.name, "source")
-        self._detection(source, 1, _ScriptedRun())
-        self._detection(
-            os.path.join(self.tmp.name, "target"),
-            1,
-            _ScriptedRun(),
-            data_parallel=True,
-            pretrained_model_path=os.path.join(source, "best_model.pth"),
-        )
-
-    def test_detection_data_parallel_loads_prefixed_weights(self):
-        weights = os.path.join(self.tmp.name, "wrapped.pth")
-        model = torch.nn.DataParallel(torch.nn.Conv2d(3, 1, 1))
-        torch.save(model.state_dict(), weights)
-        self._detection(
+        self._detection(source, 1, _ScriptedRun(), model=self._filled_conv(7.0))
+        model = self._detection(
             os.path.join(self.tmp.name, "target"),
             0,
             _ScriptedRun(),
             data_parallel=True,
+            model=self._filled_conv(0.0),
+            pretrained_model_path=os.path.join(source, "best_model.pth"),
+        )
+        self._assert_weights(model, 7.0)
+
+    def test_detection_data_parallel_loads_prefixed_weights(self):
+        weights = os.path.join(self.tmp.name, "wrapped.pth")
+        torch.save(torch.nn.DataParallel(self._filled_conv(7.0)).state_dict(), weights)
+        model = self._detection(
+            os.path.join(self.tmp.name, "target"),
+            0,
+            _ScriptedRun(),
+            data_parallel=True,
+            model=self._filled_conv(0.0),
             pretrained_model_path=weights,
         )
+        self._assert_weights(model, 7.0)
 
 
 if __name__ == "__main__":

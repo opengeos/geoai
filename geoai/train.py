@@ -1652,7 +1652,7 @@ def _load_detection_state_dict(model: torch.nn.Module, state_dict: dict) -> None
         model: The model to load into, optionally wrapped in DataParallel.
         state_dict: Weights saved from a wrapped or an unwrapped model.
     """
-    prefixed = all(key.startswith("module.") for key in state_dict)
+    prefixed = bool(state_dict) and all(key.startswith("module.") for key in state_dict)
     if isinstance(model, torch.nn.DataParallel):
         # The key comparison covers a module whose own keys start with
         # "module.", which must not be treated as wrapper keys.
