@@ -215,10 +215,11 @@ def coords_to_xy(
         else:
             out_of_bounds.append(i)
 
-    # Convert the output back to the original shape if input was 3D
+    # Convert the output back to the input layout if input was 3D. Points outside
+    # the image were dropped above, so the leading dimension can be shorter.
     output = np.array(output)
     if input_is_3d:
-        output = output.reshape(original_shape)
+        output = output.reshape(-1, *original_shape[1:])
 
     # Handle cases where no valid pixel coordinates are found
     if len(output) == 0:
