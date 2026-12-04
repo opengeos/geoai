@@ -414,6 +414,11 @@ class DINOv3Segmenter(_LightningBase):
         if num_classes < 2:
             raise ValueError(f"num_classes must be >= 2, got {num_classes}")
 
+        from .timm_segment import _PooledIoU
+
+        self.val_iou = _PooledIoU(num_classes, ignore_index)
+        self.test_iou = _PooledIoU(num_classes, ignore_index)
+
         # --- backbone ---
         self.backbone = self._load_backbone(model_name, weights_path)
         self.patch_size: int = self.backbone.patch_size
@@ -576,9 +581,9 @@ class DINOv3Segmenter(_LightningBase):
         logits = self(x)
         loss = self.loss_fn(logits, y)
         pred = torch.argmax(logits, dim=1)
-        iou = self._compute_miou(pred, y)
+        self.val_iou.update(pred, y)
         self.log("val_loss", loss, on_epoch=True, prog_bar=True)
-        self.log("val_iou", iou, on_epoch=True, prog_bar=True)
+        self.log("val_iou", self.val_iou, on_step=False, on_epoch=True, prog_bar=True)
         return loss
 
     def test_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
@@ -587,9 +592,9 @@ class DINOv3Segmenter(_LightningBase):
         logits = self(x)
         loss = self.loss_fn(logits, y)
         pred = torch.argmax(logits, dim=1)
-        iou = self._compute_miou(pred, y)
+        self.test_iou.update(pred, y)
         self.log("test_loss", loss, on_epoch=True)
-        self.log("test_iou", iou, on_epoch=True)
+        self.log("test_iou", self.test_iou, on_step=False, on_epoch=True)
         return loss
 
     def _compute_miou(
