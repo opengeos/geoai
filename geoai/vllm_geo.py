@@ -616,6 +616,16 @@ class VLLMGeo:
 
         return result
 
+    @staticmethod
+    def _strip_think_blocks(text: str) -> str:
+        """Strip ``<think>...</think>`` reasoning blocks from model output."""
+        cleaned = re.sub(
+            r"<think>[\s\S]*?(?:</think>|$)", "", text, flags=re.IGNORECASE
+        )
+        # Also handle templates that prefill <think> so only </think> appears.
+        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
+        return parts[-1].strip()
+
     def _parse_detections(self, text: str) -> List[Dict[str, float]]:
         """Parse bounding boxes from a model's JSON response.
 
@@ -626,7 +636,8 @@ class VLLMGeo:
         Returns:
             List of valid detection dictionaries (invalid entries dropped).
         """
-        match = re.search(r"\[.*\]", text, re.DOTALL)
+        cleaned = self._strip_think_blocks(text)
+        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
         if not match:
             logger.warning("No JSON array found in detection response")
             return []
@@ -1145,8 +1156,8 @@ class VLLMGeo:
 
     @staticmethod
     def _parse_compare_json(text: str) -> Optional[Dict[str, Any]]:
-        """Parse a JSON object from VLM output, stripping optional markdown fences."""
-        cleaned = text.strip()
+        """Parse a JSON object from VLM output, stripping think blocks and fences."""
+        cleaned = VLLMGeo._strip_think_blocks(text)
         fence_match = re.search(
             r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE
         )
