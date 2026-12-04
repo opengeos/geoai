@@ -280,6 +280,96 @@ class TestDetection(unittest.TestCase):
         self.assertEqual(det["x_min"], 0.0)
         self.assertEqual(det["x_max"], 1.0)
 
+    def test_parse_detections_ignores_think_block_with_brackets(self):
+        proc = _make_processor()
+        text = (
+            "<think>I see a building around [0.1, 0.2, 0.3, 0.4] in the image.</think>\n"
+            '[{"x_min": 0.1, "y_min": 0.2, "x_max": 0.3, "y_max": 0.4}]'
+        )
+        detections = proc._parse_detections(text)
+        self.assertEqual(len(detections), 1)
+        self.assertAlmostEqual(detections[0]["x_min"], 0.1)
+        self.assertAlmostEqual(detections[0]["y_max"], 0.4)
+
+    def test_parse_detections_ignores_multiple_and_uppercase_think_blocks(self):
+        proc = _make_processor()
+        text = (
+            "<THINK>Candidate [0, 1]</THINK>\n"
+            "<think>Refined [0.2, 0.3]</think>\n"
+            '```json\n[{"x_min": 0.2, "y_min": 0.3, "x_max": 0.5, "y_max": 0.6}]\n```'
+        )
+        detections = proc._parse_detections(text)
+        self.assertEqual(len(detections), 1)
+        self.assertAlmostEqual(detections[0]["x_min"], 0.2)
+
+    def test_parse_detections_ignores_prefilled_think_close_tag(self):
+        proc = _make_processor()
+        text = (
+            "Checking coordinates [0.0, 1.0].</think>\n"
+            '[{"x_min": 0.1, "y_min": 0.2, "x_max": 0.3, "y_max": 0.4}]'
+        )
+        detections = proc._parse_detections(text)
+        self.assertEqual(len(detections), 1)
+
+    def test_parse_detections_unclosed_think_block_returns_empty(self):
+        proc = _make_processor()
+        text = (
+            "<think>Draft box "
+            '[{"x_min": 0.1, "y_min": 0.2, "x_max": 0.3, "y_max": 0.4}]'
+        )
+        self.assertEqual(proc._parse_detections(text), [])
+
+    def test_parse_compare_json_ignores_think_block_with_braces(self):
+        proc = _make_processor()
+        text = (
+            '<think>Format should match {"summary": "..."} with changes.</think>\n'
+            '{"summary": "New road built", "changes_detected": true}'
+        )
+        parsed = proc._parse_compare_json(text)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["summary"], "New road built")
+        self.assertTrue(parsed["changes_detected"])
+
+    def test_parse_compare_json_ignores_fenced_json_inside_think_block(self):
+        proc = _make_processor()
+        text = (
+            '<think>Example:\n```json\n{"summary": "draft"}\n```\n</think>\n'
+            '```json\n{"summary": "Final answer", "changes_detected": false}\n```'
+        )
+        parsed = proc._parse_compare_json(text)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["summary"], "Final answer")
+        self.assertFalse(parsed["changes_detected"])
+
+    def test_parse_compare_json_ignores_prefilled_think_close_tag(self):
+        proc = _make_processor()
+        text = (
+            'Considering {"summary": "draft"} before answering.</think>\n'
+            '{"summary": "Forest cleared", "changes_detected": true}'
+        )
+        parsed = proc._parse_compare_json(text)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["summary"], "Forest cleared")
+
+    def test_parse_compare_json_unclosed_think_block_returns_none(self):
+        proc = _make_processor()
+        text = '<think>Still thinking about {"summary": "partial"}'
+        self.assertIsNone(proc._parse_compare_json(text))
+
+    @patch("geoai.vllm_geo.requests.post")
+    def test_compare_json_with_think_block(self, mock_post):
+        mock_post.return_value = _mock_server_response(
+            '<think>Expected schema: {"summary": "..."}</think>\n'
+            '{"summary": "Urban expansion", "changes_detected": true}'
+        )
+        proc = _make_processor()
+        img1 = Image.new("RGB", (32, 32))
+        img2 = Image.new("RGB", (32, 32))
+        result = proc.compare(img1, img2, output_format="json")
+        self.assertTrue(result["parsed"])
+        self.assertEqual(result["summary"], "Urban expansion")
+        self.assertTrue(result["changes_detected"])
+
     @patch("geoai.vllm_geo.requests.post")
     def test_detect_geotiff_returns_gdf(self, mock_post):
         mock_post.return_value = _mock_server_response(
