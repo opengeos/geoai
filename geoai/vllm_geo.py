@@ -623,7 +623,8 @@ class VLLMGeo:
             return text.strip()
 
         token = re.compile(r"[\[{]|</?think>", re.IGNORECASE)
-        decoder = json.JSONDecoder()
+        # Only the end position matters, so numeric conversion is unnecessary.
+        decoder = json.JSONDecoder(parse_int=str, parse_float=str)
         parts = []
         start = position = 0
         in_reasoning = False

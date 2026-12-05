@@ -371,6 +371,11 @@ class TestDetection(unittest.TestCase):
         text = "<think>" + "[" * 2048 + '</think>\n{"summary": "No changes"}'
         self.assertEqual(proc._parse_compare_json(text), {"summary": "No changes"})
 
+    def test_parse_compare_json_ignores_large_integer_in_reasoning(self):
+        proc = _make_processor()
+        text = '<think>{"draft": ' + "9" * 5000 + '}</think>\n{"summary": "Done"}'
+        self.assertEqual(proc._parse_compare_json(text), {"summary": "Done"})
+
     def test_parse_compare_json_unclosed_think_block_returns_none(self):
         proc = _make_processor()
         text = '<think>Still thinking about {"summary": "partial"}'
