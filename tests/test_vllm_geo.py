@@ -366,6 +366,11 @@ class TestDetection(unittest.TestCase):
                     {"summary": "Label is <think>forest</think> and </think>."},
                 )
 
+    def test_parse_compare_json_ignores_deep_brackets_in_reasoning(self):
+        proc = _make_processor()
+        text = "<think>" + "[" * 2048 + '</think>\n{"summary": "No changes"}'
+        self.assertEqual(proc._parse_compare_json(text), {"summary": "No changes"})
+
     def test_parse_compare_json_unclosed_think_block_returns_none(self):
         proc = _make_processor()
         text = '<think>Still thinking about {"summary": "partial"}'
