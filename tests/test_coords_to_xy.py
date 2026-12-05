@@ -1,0 +1,81 @@
+"""Tests for geoai.utils.conversion.coords_to_xy."""
+
+import numpy as np
+import pytest
+import rasterio
+from rasterio.transform import from_origin
+
+from geoai.utils.conversion import coords_to_xy
+
+
+@pytest.fixture
+def raster(tmp_path):
+    # 30 x 20 pixels, 10 m resolution, upper-left corner at (500000, 4000000).
+    path = tmp_path / "grid.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=20,
+        width=30,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32633",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(np.zeros((1, 20, 30), dtype="uint8"))
+    return str(path)
+
+
+def test_2d_out_of_bounds_points_are_dropped(raster):
+    coords = np.array([[500005, 3999995], [500025, 3999975], [999999, 3999995]])
+    out, oob = coords_to_xy(
+        raster, coords, coord_crs="EPSG:32633", return_out_of_bounds=True
+    )
+    assert out.tolist() == [[0, 0], [2, 2]]
+    assert oob == [2]
+
+
+def test_3d_input_with_out_of_bounds_point(raster):
+    coords = np.array([[500005, 3999995], [500025, 3999975], [999999, 3999995]])
+    out, oob = coords_to_xy(
+        raster,
+        coords.reshape(-1, 1, 2),
+        coord_crs="EPSG:32633",
+        return_out_of_bounds=True,
+    )
+    assert out.tolist() == [[[0, 0]], [[2, 2]]]
+    assert oob == [2]
+
+
+def test_3d_input_all_in_bounds_keeps_shape(raster):
+    coords = np.array([[500005, 3999995], [500025, 3999975]]).reshape(-1, 1, 2)
+    out = coords_to_xy(raster, coords, coord_crs="EPSG:32633")
+    assert out.shape == (2, 1, 2)
+    assert out.tolist() == [[[0, 0]], [[2, 2]]]
+
+
+def test_3d_input_all_out_of_bounds(raster):
+    coords = np.array([[999999, 3999995]]).reshape(-1, 1, 2)
+    out, oob = coords_to_xy(
+        raster, coords, coord_crs="EPSG:32633", return_out_of_bounds=True
+    )
+    assert out.shape == (0, 1, 2)
+    assert oob == [0]
+
+
+def test_3d_grouped_input_with_out_of_bounds_point(raster):
+    coords = np.array(
+        [
+            [[500005, 3999995], [999999, 3999995]],
+            [[500025, 3999975], [500035, 3999975]],
+        ]
+    )
+    out, oob = coords_to_xy(
+        raster, coords, coord_crs="EPSG:32633", return_out_of_bounds=True
+    )
+    assert out.tolist() == [[0, 0], [2, 2], [3, 2]]
+    assert oob == [1]
+
+    out = coords_to_xy(raster, coords[1:], coord_crs="EPSG:32633")
+    assert out.tolist() == [[[2, 2], [3, 2]]]
