@@ -619,29 +619,35 @@ class VLLMGeo:
     @staticmethod
     def _strip_think_blocks(text: str) -> str:
         """Strip ``<think>...</think>`` reasoning blocks from model output."""
-        # Match quoted JSON strings first so tags inside them stay literal.
-        token = re.compile(r'"(?:[^"\\]|\\.)*"|</?think>', re.IGNORECASE | re.DOTALL)
-        close_tag = re.compile(r"</think>", re.IGNORECASE)
+        token = re.compile(r"[\[{]|</?think>", re.IGNORECASE)
+        decoder = json.JSONDecoder()
         parts = []
-        start = 0
-        position = 0
+        start = position = 0
+        in_reasoning = False
         saw_reasoning = False
         while match := token.search(text, position):
             position = match.end()
-            tag = match.group().lower()
-            if tag == "<think>":
+            value = match.group().lower()
+            if value in ("[", "{"):
+                # Skip complete JSON values, including any literal tags inside.
+                try:
+                    _, position = decoder.raw_decode(text, match.start())
+                except json.JSONDecodeError:
+                    pass
+            elif value == "<think>" and not in_reasoning:
                 parts.append(text[start : match.start()])
-                end = close_tag.search(text, position)
-                if end is None:
-                    logger.warning("Model response contains an unclosed <think> block")
-                    return "".join(parts).strip()
-                start = position = end.end()
+                in_reasoning = True
                 saw_reasoning = True
-            elif tag == "</think>" and not saw_reasoning:
-                # The chat template may have prefilled the opening tag.
+            elif value == "</think>" and (in_reasoning or not saw_reasoning):
+                # A template may prefill the opening tag.
                 start = position
+                in_reasoning = False
                 saw_reasoning = True
-        parts.append(text[start:])
+
+        if in_reasoning:
+            logger.warning("Model response contains an unclosed <think> block")
+        else:
+            parts.append(text[start:])
         return "".join(parts).strip()
 
     def _parse_detections(self, text: str) -> List[Dict[str, float]]:

@@ -305,7 +305,7 @@ class TestDetection(unittest.TestCase):
     def test_parse_detections_ignores_prefilled_think_close_tag(self):
         proc = _make_processor()
         text = (
-            "Checking coordinates [0.0, 1.0].</think>\n"
+            'Checking a 5" box at [0.0, 1.0].</think>\n'
             '[{"x_min": 0.1, "y_min": 0.2, "x_max": 0.3, "y_max": 0.4}]'
         )
         detections = proc._parse_detections(text)
