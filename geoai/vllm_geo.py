@@ -619,8 +619,9 @@ class VLLMGeo:
     @staticmethod
     def _strip_think_blocks(text: str) -> str:
         """Strip ``<think>...</think>`` reasoning blocks from model output."""
+        text = text.strip()
         if not re.search(r"</?think>", text, re.IGNORECASE):
-            return text.strip()
+            return text
 
         token = re.compile(r"[\[{]|</?think>", re.IGNORECASE)
         # Only the end position matters, so numeric conversion is unnecessary.
@@ -637,7 +638,10 @@ class VLLMGeo:
                 try:
                     _, position = decoder.raw_decode(text, match.start())
                 except (json.JSONDecodeError, RecursionError):
-                    pass
+                    continue
+                if match.start() == 0 and text[position:].strip().lower() == "</think>":
+                    # A complete answer followed only by a stray delimiter.
+                    return text[:position]
             elif value == "<think>" and not in_reasoning:
                 parts.append(text[start : match.start()])
                 in_reasoning = True

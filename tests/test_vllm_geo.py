@@ -351,6 +351,19 @@ class TestDetection(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["summary"], "Forest cleared")
 
+    def test_parse_compare_json_recovers_answer_before_stray_closing_tag(self):
+        proc = _make_processor()
+        self.assertEqual(
+            proc._parse_compare_json('{"summary": "Done"}</think>'),
+            {"summary": "Done"},
+        )
+        self.assertEqual(
+            proc._parse_compare_json(
+                '{"summary": "Draft"}</think>{"summary": "Final"}'
+            ),
+            {"summary": "Final"},
+        )
+
     def test_parse_compare_json_preserves_literal_think_tags(self):
         proc = _make_processor()
         answer = '{"summary": "Label is <think>forest</think> and </think>."}'
