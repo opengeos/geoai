@@ -616,6 +616,48 @@ class VLLMGeo:
 
         return result
 
+    @staticmethod
+    def _strip_think_blocks(text: str) -> str:
+        """Strip ``<think>...</think>`` reasoning blocks from model output."""
+        text = text.strip()
+        if not re.search(r"</?think>", text, re.IGNORECASE):
+            return text
+
+        token = re.compile(r"[\[{]|</?think>", re.IGNORECASE)
+        # Only the end position matters, so numeric conversion is unnecessary.
+        decoder = json.JSONDecoder(parse_int=str, parse_float=str)
+        parts = []
+        start = position = 0
+        in_reasoning = False
+        saw_reasoning = False
+        while match := token.search(text, position):
+            position = match.end()
+            value = match.group().lower()
+            if value in ("[", "{"):
+                # Skip complete JSON values, including any literal tags inside.
+                try:
+                    _, position = decoder.raw_decode(text, match.start())
+                except (json.JSONDecodeError, RecursionError):
+                    continue
+                if match.start() == 0 and text[position:].strip().lower() == "</think>":
+                    # A complete answer followed only by a stray delimiter.
+                    return text[:position]
+            elif value == "<think>" and not in_reasoning:
+                parts.append(text[start : match.start()])
+                in_reasoning = True
+                saw_reasoning = True
+            elif value == "</think>" and (in_reasoning or not saw_reasoning):
+                # A template may prefill the opening tag.
+                start = position
+                in_reasoning = False
+                saw_reasoning = True
+
+        if in_reasoning:
+            logger.warning("Model response contains an unclosed <think> block")
+        else:
+            parts.append(text[start:])
+        return "".join(parts).strip()
+
     def _parse_detections(self, text: str) -> List[Dict[str, float]]:
         """Parse bounding boxes from a model's JSON response.
 
@@ -626,7 +668,8 @@ class VLLMGeo:
         Returns:
             List of valid detection dictionaries (invalid entries dropped).
         """
-        match = re.search(r"\[.*\]", text, re.DOTALL)
+        cleaned = self._strip_think_blocks(text)
+        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
         if not match:
             logger.warning("No JSON array found in detection response")
             return []
@@ -1145,8 +1188,8 @@ class VLLMGeo:
 
     @staticmethod
     def _parse_compare_json(text: str) -> Optional[Dict[str, Any]]:
-        """Parse a JSON object from VLM output, stripping optional markdown fences."""
-        cleaned = text.strip()
+        """Parse a JSON object from VLM output, stripping think blocks and fences."""
+        cleaned = VLLMGeo._strip_think_blocks(text)
         fence_match = re.search(
             r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, flags=re.IGNORECASE
         )
