@@ -619,12 +619,30 @@ class VLLMGeo:
     @staticmethod
     def _strip_think_blocks(text: str) -> str:
         """Strip ``<think>...</think>`` reasoning blocks from model output."""
-        cleaned = re.sub(
-            r"<think>[\s\S]*?(?:</think>|$)", "", text, flags=re.IGNORECASE
-        )
-        # Also handle templates that prefill <think> so only </think> appears.
-        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
-        return parts[-1].strip()
+        # Match quoted JSON strings first so tags inside them stay literal.
+        token = re.compile(r'"(?:[^"\\]|\\.)*"|</?think>', re.IGNORECASE | re.DOTALL)
+        close_tag = re.compile(r"</think>", re.IGNORECASE)
+        parts = []
+        start = 0
+        position = 0
+        saw_reasoning = False
+        while match := token.search(text, position):
+            position = match.end()
+            tag = match.group().lower()
+            if tag == "<think>":
+                parts.append(text[start : match.start()])
+                end = close_tag.search(text, position)
+                if end is None:
+                    logger.warning("Model response contains an unclosed <think> block")
+                    return "".join(parts).strip()
+                start = position = end.end()
+                saw_reasoning = True
+            elif tag == "</think>" and not saw_reasoning:
+                # The chat template may have prefilled the opening tag.
+                start = position
+                saw_reasoning = True
+        parts.append(text[start:])
+        return "".join(parts).strip()
 
     def _parse_detections(self, text: str) -> List[Dict[str, float]]:
         """Parse bounding boxes from a model's JSON response.

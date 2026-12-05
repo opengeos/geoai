@@ -351,6 +351,21 @@ class TestDetection(unittest.TestCase):
         self.assertIsNotNone(parsed)
         self.assertEqual(parsed["summary"], "Forest cleared")
 
+    def test_parse_compare_json_preserves_literal_think_tags(self):
+        proc = _make_processor()
+        answer = '{"summary": "Label is <think>forest</think> and </think>."}'
+        for text in (
+            answer,
+            f"```json\n{answer}\n```",
+            f'<think>Draft {{"summary": "trees"}}</think>\n{answer}',
+            f"Draft text</think>\n{answer}",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    proc._parse_compare_json(text),
+                    {"summary": "Label is <think>forest</think> and </think>."},
+                )
+
     def test_parse_compare_json_unclosed_think_block_returns_none(self):
         proc = _make_processor()
         text = '<think>Still thinking about {"summary": "partial"}'
