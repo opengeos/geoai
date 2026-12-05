@@ -236,7 +236,7 @@ def test_pyproject_uv_constraints_in_sync_with_requirements_and_no_flake8():
         .splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    for pinned in ("aiohttp>=3.14.5", "requests>=2.34.2", "cryptography>=50.0.2"):
+    for pinned in ("aiohttp>=3.14.5", "requests>=2.34.2", "cryptography>=51.0.1"):
         assert pinned in constraints
         assert pinned in req_lines
 
