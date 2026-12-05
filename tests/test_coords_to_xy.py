@@ -62,3 +62,20 @@ def test_3d_input_all_out_of_bounds(raster):
     )
     assert out.shape == (0, 1, 2)
     assert oob == [0]
+
+
+def test_3d_grouped_input_with_out_of_bounds_point(raster):
+    coords = np.array(
+        [
+            [[500005, 3999995], [999999, 3999995]],
+            [[500025, 3999975], [500035, 3999975]],
+        ]
+    )
+    out, oob = coords_to_xy(
+        raster, coords, coord_crs="EPSG:32633", return_out_of_bounds=True
+    )
+    assert out.tolist() == [[0, 0], [2, 2], [3, 2]]
+    assert oob == [1]
+
+    out = coords_to_xy(raster, coords[1:], coord_crs="EPSG:32633")
+    assert out.tolist() == [[[2, 2], [3, 2]]]

@@ -178,7 +178,10 @@ def coords_to_xy(
         **kwargs: Additional keyword arguments to pass to rasterio.transform.rowcol.
 
     Returns:
-        A 2D or 3D array of pixel coordinates in the same format as the input.
+        Pixel coordinates with out-of-bounds points removed. For 3D input with
+        one point per group, the result keeps its 3D layout. When a group can
+        contain multiple points and any point is removed, the result is flat.
+        If requested, also returns the indices of removed points in flattened order.
     """
     from rasterio.warp import transform as transform_coords
 
@@ -215,16 +218,20 @@ def coords_to_xy(
         else:
             out_of_bounds.append(i)
 
-    # Convert the output back to the input layout if input was 3D. Points outside
-    # the image were dropped above, so the leading dimension can be shorter.
     output = np.array(output)
     if input_is_3d:
-        output = output.reshape(-1, *original_shape[1:])
+        if not out_of_bounds:
+            output = output.reshape(original_shape)
+        elif original_shape[1] == 1:
+            output = output.reshape(-1, 1, 2)
+        else:
+            # Removing individual points can break the original group boundaries.
+            output = output.reshape(-1, 2)
 
     # Handle cases where no valid pixel coordinates are found
     if len(output) == 0:
         logger.warning("No valid pixel coordinates found.")
-    elif len(output) < len(coords):
+    elif out_of_bounds:
         logger.warning("Some coordinates are out of the image boundary.")
 
     if return_out_of_bounds:
