@@ -911,16 +911,20 @@ def _prepare_segmentation_batch(
 
 def _segmentation_iou_counts(
     logits: Any, masks: Any, num_classes: int
-) -> Tuple[Any, Any]:
+) -> Tuple[List[int], List[int]]:
     """Return per-class intersection and union pixel counts for one batch."""
+    import torch
+
     preds = logits.argmax(dim=1)
-    intersection = []
-    union = []
+    counts = []
     for cls in range(num_classes):
         pred_cls = preds == cls
         mask_cls = masks == cls
-        union.append((pred_cls | mask_cls).sum().item())
-        intersection.append((pred_cls & mask_cls).sum().item())
+        counts.extend(((pred_cls & mask_cls).sum(), (pred_cls | mask_cls).sum()))
+    if not counts:
+        return [], []
+
+    intersection, union = torch.stack(counts).reshape(-1, 2).T.tolist()
     return intersection, union
 
 
