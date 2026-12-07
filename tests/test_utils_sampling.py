@@ -328,5 +328,42 @@ class TestTorchGeoSegmentationTraining(unittest.TestCase):
             self.assertEqual(pred["predictions"].shape[1:], (16, 16))
 
 
+class TestSegmentationEpochIoU(unittest.TestCase):
+    """The epoch IoU must not depend on how the data is split into batches."""
+
+    def test_epoch_iou_is_pooled_over_batches(self):
+        from geoai.utils.sampling import train_torchgeo_segmentation_model
+
+        model = torch.nn.Conv2d(1, 2, kernel_size=1)
+        with torch.no_grad():
+            model.weight.zero_()
+            model.bias.copy_(torch.tensor([0.0, 10.0]))  # always predicts class 1
+
+        def batch(value, n):
+            return {
+                "image": torch.zeros(n, 1, 4, 4),
+                "mask": torch.full((n, 1, 4, 4), value, dtype=torch.long),
+            }
+
+        loader = [batch(1, 1), batch(0, 3)]
+        result = train_torchgeo_segmentation_model(
+            train_dataloader=loader,
+            val_dataloader=loader,
+            model=model,
+            num_channels=1,
+            num_classes=2,
+            num_epochs=1,
+            learning_rate=0.0,
+            weight_decay=0.0,
+            device="cpu",
+            normalize=False,
+            binary=False,
+            verbose=False,
+        )
+        # class 0: 0 / 48; class 1: 16 / 64 -> mean 0.125 (not (1.0 + 0.0) / 2)
+        self.assertAlmostEqual(result["history"][0]["val_iou"], 0.125, places=5)
+        self.assertAlmostEqual(result["history"][0]["train_iou"], 0.125, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()
