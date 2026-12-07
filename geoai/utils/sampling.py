@@ -909,19 +909,30 @@ def _prepare_segmentation_batch(
     return images.to(device), masks.to(device)
 
 
-def _segmentation_mean_iou(logits: Any, masks: Any, num_classes: int) -> float:
-    """Compute mean IoU for segmentation logits."""
+def _segmentation_iou_counts(
+    logits: Any, masks: Any, num_classes: int
+) -> Tuple[Any, Any]:
+    """Return per-class intersection and union pixel counts for one batch."""
     preds = logits.argmax(dim=1)
-    scores = []
+    intersection = []
+    union = []
     for cls in range(num_classes):
         pred_cls = preds == cls
         mask_cls = masks == cls
-        union = (pred_cls | mask_cls).sum()
-        if union == 0:
-            continue
-        intersection = (pred_cls & mask_cls).sum()
-        scores.append((intersection.float() / union.float()).item())
+        union.append((pred_cls | mask_cls).sum().item())
+        intersection.append((pred_cls & mask_cls).sum().item())
+    return intersection, union
+
+
+def _mean_iou_from_counts(intersection: Any, union: Any) -> float:
+    """Mean IoU from pooled counts; classes absent everywhere are skipped."""
+    scores = [i / u for i, u in zip(intersection, union) if u > 0]
     return sum(scores) / len(scores) if scores else 0.0
+
+
+def _segmentation_mean_iou(logits: Any, masks: Any, num_classes: int) -> float:
+    """Compute mean IoU for segmentation logits."""
+    return _mean_iou_from_counts(*_segmentation_iou_counts(logits, masks, num_classes))
 
 
 def train_torchgeo_segmentation_model(
@@ -1015,7 +1026,8 @@ def train_torchgeo_segmentation_model(
     def run_epoch(loader: Any, training: bool) -> Tuple[float, float]:
         model.train(training)
         total_loss = 0.0
-        total_iou = 0.0
+        total_intersection = [0] * num_classes
+        total_union = [0] * num_classes
         count = 0
 
         for batch in loader:
@@ -1037,7 +1049,9 @@ def train_torchgeo_segmentation_model(
                     optimizer.step()
 
             total_loss += loss.item()
-            total_iou += _segmentation_mean_iou(logits.detach(), masks, num_classes)
+            inter, union = _segmentation_iou_counts(logits.detach(), masks, num_classes)
+            total_intersection = [a + b for a, b in zip(total_intersection, inter)]
+            total_union = [a + b for a, b in zip(total_union, union)]
             count += 1
 
         if count == 0:
@@ -1045,7 +1059,9 @@ def train_torchgeo_segmentation_model(
                 "Dataloader yielded no batches; cannot compute epoch metrics. "
                 "Check that the dataset and sampler produce at least one sample."
             )
-        return total_loss / count, total_iou / count
+        return total_loss / count, _mean_iou_from_counts(
+            total_intersection, total_union
+        )
 
     for epoch in range(num_epochs):
         train_loss, train_iou = run_epoch(train_dataloader, training=True)
