@@ -3,10 +3,17 @@
 """Tests for `geoai.water` module."""
 
 import inspect
+import json
+import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, mock_open, patch
 
-from geoai.water import BAND_ORDER_PRESETS
+import numpy as np
+import rasterio
+from rasterio.transform import Affine, from_origin
+
+from geoai.water import BAND_ORDER_PRESETS, _vectorize_mask
 
 
 class TestBandOrderPresets(unittest.TestCase):
@@ -77,6 +84,69 @@ class TestExtractWaterBand(unittest.TestCase):
         sig = inspect.signature(_extract_water_band)
         self.assertIn("src_path", sig.parameters)
         self.assertIn("dst_path", sig.parameters)
+
+
+class TestVectorizeMaskMinSize(unittest.TestCase):
+    """Tests for the ``min_size`` filter of ``_vectorize_mask``."""
+
+    def _vectorize(self, crs, transform, min_size):
+        mask = np.zeros((64, 64), dtype=np.uint8)
+        mask[2, 2] = 1  # 1 pixel
+        mask[10:20, 10:15] = 1  # 50 pixels
+        with tempfile.TemporaryDirectory() as tmp:
+            raster = os.path.join(tmp, "mask.tif")
+            with rasterio.open(
+                raster,
+                "w",
+                driver="GTiff",
+                height=64,
+                width=64,
+                count=1,
+                dtype="uint8",
+                crs=crs,
+                transform=transform,
+            ) as dst:
+                dst.write(mask, 1)
+            output = os.path.join(tmp, "water.geojson")
+            gdf = _vectorize_mask(
+                raster,
+                output,
+                min_size=min_size,
+                smooth=False,
+                smooth_iterations=0,
+                overwrite=True,
+                verbose=False,
+            )
+            with open(output) as vector_file:
+                self.assertEqual(len(json.load(vector_file)["features"]), len(gdf))
+            return gdf
+
+    def test_min_size_is_in_pixels_for_geographic_crs(self):
+        """A 1-pixel blob is dropped and a ``min_size``-pixel blob is kept."""
+        gdf = self._vectorize(
+            "EPSG:4326", from_origin(-84.0, 36.0, 0.0001, 0.0001), min_size=50
+        )
+        self.assertEqual(len(gdf), 1)
+
+    def test_all_blobs_below_min_size_returns_empty(self):
+        """Filtering out every blob returns an empty GeoDataFrame."""
+        gdf = self._vectorize(
+            "EPSG:4326", from_origin(-84.0, 36.0, 0.0001, 0.0001), min_size=51
+        )
+        self.assertEqual(len(gdf), 0)
+
+    def test_min_size_is_in_pixels_for_projected_crs(self):
+        """Projected rasters keep the same pixel-count behaviour."""
+        gdf = self._vectorize(
+            "EPSG:32617", from_origin(500000.0, 4000000.0, 10.0, 10.0), min_size=50
+        )
+        self.assertEqual(len(gdf), 1)
+
+    def test_min_size_is_in_pixels_for_rotated_raster(self):
+        """Rotation preserves pixel area and the size filter."""
+        transform = from_origin(-84.0, 36.0, 0.0001, 0.0001) * Affine.rotation(45)
+        gdf = self._vectorize("EPSG:4326", transform, min_size=51)
+        self.assertTrue(gdf.empty)
 
 
 if __name__ == "__main__":
