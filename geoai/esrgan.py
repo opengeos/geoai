@@ -1022,8 +1022,8 @@ class ESRGAN:
         self.model_path = os.path.join(model_path, f"band_{self.band}")
         if not os.path.exists(self.model_path):
             os.makedirs(self.model_path, exist_ok=True)
+        self.manual_seed = manual_seed
         if manual_seed is not None:
-            self.manual_seed = manual_seed
             torch.manual_seed(manual_seed)
         self.metrics = {}
         self.losses = {}

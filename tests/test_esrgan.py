@@ -197,11 +197,15 @@ class TestEsrganManualSeedZero(unittest.TestCase):
     def test_esrgan_init_applies_seed_zero(self):
         from geoai.esrgan import ESRGAN
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):
             torch.manual_seed(123)
-            ESRGAN(manual_seed=0, model_path=tmp)
+            unseeded = ESRGAN(model_path=tmp)
+            self.assertIsNone(unseeded.manual_seed)
+            self.assertEqual(torch.initial_seed(), 123)
 
-        self.assertEqual(torch.initial_seed(), 0)
+            seeded = ESRGAN(manual_seed=0, model_path=tmp)
+            self.assertEqual(seeded.manual_seed, 0)
+            self.assertEqual(torch.initial_seed(), 0)
 
 
 class TestPredictGeotiffSuperres(unittest.TestCase):
