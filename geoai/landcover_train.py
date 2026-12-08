@@ -1064,7 +1064,11 @@ def train_segmentation_landcover(
         checkpoint_path: Path to checkpoint for resuming training.
         resume_training: Whether to resume from checkpoint (default: False).
         target_size: Target size for resizing images ``(H, W)`` or ``None``.
-        resize_mode: How to resize (``"resize"``, ``"crop"``, or ``"pad"``).
+        resize_mode: How to match ``target_size``. ``"resize"`` interpolates.
+            ``"crop"`` center-crops oversized dimensions. ``"pad"`` keeps the
+            top-left portion of oversized dimensions, matching the semantic
+            segmentation dataset. Both modes symmetrically pad undersized
+            dimensions.
         num_workers: Number of dataloader workers (default: auto).
         loss_function: Loss function name. One of ``"crossentropy"``,
             ``"focal"``, ``"dice"``, ``"tversky"``, ``"unified_focal"``

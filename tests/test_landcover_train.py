@@ -540,8 +540,11 @@ def test_train_segmentation_landcover_resize_mode_pad(
     assert all(torch.equal(labels, expected_labels) for labels in seen_labels)
 
 
-def test_train_segmentation_landcover_resize_mode_crop(tmp_path, monkeypatch):
-    """resize_mode='crop' should center-crop tiles larger than target_size."""
+@pytest.mark.parametrize(("resize_mode", "top"), [("crop", 48), ("pad", 0)])
+def test_train_segmentation_landcover_mixed_tile_dimensions(
+    tmp_path, monkeypatch, resize_mode, top
+):
+    """Crop or truncate oversized height and pad undersized width."""
     import numpy as np
     import segmentation_models_pytorch as smp
     from geoai.landcover_train import train_segmentation_landcover
@@ -559,13 +562,13 @@ def test_train_segmentation_landcover_resize_mode_crop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(smp, "Unet", RecordingModel)
 
-    def centered_box(h, w):
+    def centered_band(h, w):
         arr = np.zeros((h, w, 3), dtype=np.uint8)
-        arr[48:112, 48:112, :] = 255
+        arr[48:112, :, :] = 255
         return arr
 
     images_dir, labels_dir = _make_dummy_tiles(
-        tmp_path, size_wh=(160, 160), fill_img=centered_box
+        tmp_path, size_wh=(50, 160), fill_img=centered_band
     )
     out_dir = tmp_path / "out"
 
@@ -579,7 +582,7 @@ def test_train_segmentation_landcover_resize_mode_crop(tmp_path, monkeypatch):
         num_epochs=1,
         val_split=0.5,
         target_size=(64, 64),
-        resize_mode="crop",
+        resize_mode=resize_mode,
         num_workers=0,
         encoder_weights=None,
         device=torch.device("cpu"),
@@ -589,7 +592,9 @@ def test_train_segmentation_landcover_resize_mode_crop(tmp_path, monkeypatch):
     assert len(seen_inputs) >= 1
     batch = seen_inputs[0]
     assert batch.shape == (1, 3, 64, 64)
-    assert torch.allclose(batch, torch.ones(1, 3, 64, 64))
+    expected = torch.zeros(1, 3, 64, 64)
+    expected[:, :, 48 - top :, 7:57] = 1
+    assert torch.equal(batch, expected)
 
 
 def test_train_segmentation_landcover_invalid_resize_mode(tmp_path):
