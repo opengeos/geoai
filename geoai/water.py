@@ -95,16 +95,23 @@ def _vectorize_mask(
     # Convert pixel count to area in map units
     with rasterio.open(raster_path) as src:
         pixel_area = abs(src.transform.a * src.transform.e)
+        is_geographic = src.crs is not None and src.crs.is_geographic
     min_area = min_size * pixel_area
 
     if verbose:
         logger.info("Converting water mask to vector polygons...")
 
+    # For a geographic CRS raster_to_vector reads min_area as square meters,
+    # while min_area here is in square degrees, so filter below instead.
     gdf = raster_to_vector(
         raster_path=raster_path,
         output_path=None,
-        min_area=min_area,
+        min_area=0 if is_geographic else min_area,
     )
+    if is_geographic and len(gdf) > 0:
+        # The tolerance keeps blobs of exactly min_size pixels despite rounding
+        areas = gdf.geometry.apply(lambda geom: geom.area)
+        gdf = gdf[areas >= min_area * (1 - 1e-6)].reset_index(drop=True)
 
     if smooth and len(gdf) > 0:
         if verbose:
@@ -114,7 +121,9 @@ def _vectorize_mask(
             smooth_iterations=smooth_iterations,
         )
 
-    gdf = add_geometric_properties(gdf, area_unit="m2", length_unit="m")
+    # add_geometric_properties fails on an empty GeoDataFrame
+    if len(gdf) > 0:
+        gdf = add_geometric_properties(gdf, area_unit="m2", length_unit="m")
 
     # Save to file
     output_vector = str(output_vector)
