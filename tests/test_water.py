@@ -3,6 +3,7 @@
 """Tests for `geoai.water` module."""
 
 import inspect
+import json
 import os
 import tempfile
 import unittest
@@ -10,7 +11,7 @@ from unittest.mock import MagicMock, mock_open, patch
 
 import numpy as np
 import rasterio
-from rasterio.transform import from_origin
+from rasterio.transform import Affine, from_origin
 
 from geoai.water import BAND_ORDER_PRESETS, _vectorize_mask
 
@@ -106,15 +107,19 @@ class TestVectorizeMaskMinSize(unittest.TestCase):
                 transform=transform,
             ) as dst:
                 dst.write(mask, 1)
-            return _vectorize_mask(
+            output = os.path.join(tmp, "water.geojson")
+            gdf = _vectorize_mask(
                 raster,
-                os.path.join(tmp, "water.geojson"),
+                output,
                 min_size=min_size,
                 smooth=False,
                 smooth_iterations=0,
                 overwrite=True,
                 verbose=False,
             )
+            with open(output) as vector_file:
+                self.assertEqual(len(json.load(vector_file)["features"]), len(gdf))
+            return gdf
 
     def test_min_size_is_in_pixels_for_geographic_crs(self):
         """A 1-pixel blob is dropped and a ``min_size``-pixel blob is kept."""
@@ -136,6 +141,12 @@ class TestVectorizeMaskMinSize(unittest.TestCase):
             "EPSG:32617", from_origin(500000.0, 4000000.0, 10.0, 10.0), min_size=50
         )
         self.assertEqual(len(gdf), 1)
+
+    def test_min_size_is_in_pixels_for_rotated_raster(self):
+        """Rotation preserves pixel area and the size filter."""
+        transform = from_origin(-84.0, 36.0, 0.0001, 0.0001) * Affine.rotation(45)
+        gdf = self._vectorize("EPSG:4326", transform, min_size=51)
+        self.assertTrue(gdf.empty)
 
 
 if __name__ == "__main__":

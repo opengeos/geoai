@@ -80,7 +80,8 @@ def _vectorize_mask(
         verbose: Whether to print progress messages.
 
     Returns:
-        GeoDataFrame with vectorized water body polygons.
+        GeoDataFrame with vectorized water body polygons. Empty results omit
+        geometric measurement columns.
     """
     import rasterio
 
@@ -94,24 +95,24 @@ def _vectorize_mask(
 
     # Convert pixel count to area in map units
     with rasterio.open(raster_path) as src:
-        pixel_area = abs(src.transform.a * src.transform.e)
+        pixel_area = abs(src.transform.determinant)
         is_geographic = src.crs is not None and src.crs.is_geographic
-    min_area = min_size * pixel_area
+    # Polygon areas represent whole pixels. Compare halfway between counts
+    # so rounding cannot drop polygons of exactly min_size pixels.
+    min_area = (min_size - 0.5) * pixel_area
 
     if verbose:
         logger.info("Converting water mask to vector polygons...")
 
-    # For a geographic CRS raster_to_vector reads min_area as square meters,
-    # while min_area here is in square degrees, so filter below instead.
+    # Compare areas in the raster's native units, including for geographic CRS.
     gdf = raster_to_vector(
         raster_path=raster_path,
         output_path=None,
         min_area=0 if is_geographic else min_area,
     )
-    if is_geographic and len(gdf) > 0:
-        # The tolerance keeps blobs of exactly min_size pixels despite rounding
+    if is_geographic and min_area > 0 and not gdf.empty:
         areas = gdf.geometry.apply(lambda geom: geom.area)
-        gdf = gdf[areas >= min_area * (1 - 1e-6)].reset_index(drop=True)
+        gdf = gdf[areas >= min_area].reset_index(drop=True)
 
     if smooth and len(gdf) > 0:
         if verbose:
@@ -121,8 +122,7 @@ def _vectorize_mask(
             smooth_iterations=smooth_iterations,
         )
 
-    # add_geometric_properties fails on an empty GeoDataFrame
-    if len(gdf) > 0:
+    if not gdf.empty:
         gdf = add_geometric_properties(gdf, area_unit="m2", length_unit="m")
 
     # Save to file
