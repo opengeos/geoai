@@ -1044,7 +1044,7 @@ def train_segmentation_landcover(
         images_dir: Directory containing training images.
         labels_dir: Directory containing training labels.
         output_dir: Directory to save model checkpoints and training history.
-        input_format: Data format (``"directory"``, ``"COCO"``, ``"YOLO"``).
+        input_format: Data format (only ``"directory"`` is supported).
         architecture: Model architecture (default: ``"unet"``).
         encoder_name: Encoder backbone (default: ``"resnet34"``).
         encoder_weights: Pretrained weights (``"imagenet"`` or ``None``).
@@ -1230,6 +1230,19 @@ def train_segmentation_landcover(
         )
         logger.info("=" * 60)
 
+    if input_format.lower() != "directory":
+        raise ValueError(
+            f"Unsupported input_format '{input_format}'. "
+            "train_segmentation_landcover currently only supports 'directory'."
+        )
+
+    valid_resize_modes = ("resize", "pad", "crop")
+    if resize_mode not in valid_resize_modes:
+        raise ValueError(
+            f"Invalid resize_mode '{resize_mode}'. "
+            f"Expected one of {valid_resize_modes}."
+        )
+
     model = _train_with_custom_iou(
         images_dir=images_dir,
         labels_dir=labels_dir,
@@ -1253,6 +1266,7 @@ def train_segmentation_landcover(
         checkpoint_path=checkpoint_path,
         resume_training=resume_training,
         target_size=target_size,
+        resize_mode=resize_mode,
         num_workers=num_workers,
         criterion=criterion,
         validation_iou_mode=validation_iou_mode,
@@ -1358,6 +1372,7 @@ def _train_with_custom_iou(
     training_callback: Optional[callable],
     normalization_stats: Optional[Union[Dict[str, Any], str]] = None,
     save_normalization: bool = True,
+    resize_mode: str = "resize",
     **kwargs,
 ) -> torch.nn.Module:
     """
@@ -1565,12 +1580,58 @@ def _train_with_custom_iou(
             num_channels,
             target_size=None,
             norm_stats=None,
+            resize_mode="resize",
+            label_pad_value=0,
         ):
             self.image_files = image_files
             self.label_files = label_files
             self.num_channels = num_channels
             self.target_size = target_size
             self.norm_stats = norm_stats
+            self.resize_mode = resize_mode
+            self.label_pad_value = label_pad_value
+
+        @staticmethod
+        def _pad_or_crop(tensor, target_h, target_w, mode, pad_value=0):
+            if tensor.dim() == 3:
+                _, h, w = tensor.shape
+            elif tensor.dim() == 2:
+                h, w = tensor.shape
+            else:
+                raise ValueError(f"Unexpected tensor dimensions: {tensor.shape}")
+
+            if mode == "crop":
+                if h > target_h:
+                    top = (h - target_h) // 2
+                    tensor = (
+                        tensor[:, top : top + target_h, :]
+                        if tensor.dim() == 3
+                        else tensor[top : top + target_h, :]
+                    )
+                    h = target_h
+                if w > target_w:
+                    left = (w - target_w) // 2
+                    tensor = (
+                        tensor[:, :, left : left + target_w]
+                        if tensor.dim() == 3
+                        else tensor[:, left : left + target_w]
+                    )
+                    w = target_w
+
+            pad_h = max(0, target_h - h)
+            pad_w = max(0, target_w - w)
+            if pad_h > 0 or pad_w > 0:
+                pad_top = pad_h // 2
+                pad_bottom = pad_h - pad_top
+                pad_left = pad_w // 2
+                pad_right = pad_w - pad_left
+                tensor = F.pad(
+                    tensor, (pad_left, pad_right, pad_top, pad_bottom), value=pad_value
+                )
+
+            if tensor.dim() == 3:
+                return tensor[:, :target_h, :target_w]
+            return tensor[:target_h, :target_w]
 
         def __len__(self):
             return len(self.image_files)
@@ -1645,54 +1706,70 @@ def _train_with_custom_iou(
 
             if self.target_size is not None:
                 target_h, target_w = self.target_size
-                if src_nodata_mask is not None and self.norm_stats is not None:
-                    # Validity-weighted bilinear resize prevents zeroed NoData pixels
-                    # from diluting adjacent valid normalized values.
-                    valid_w = torch.from_numpy((~src_nodata_mask).astype(np.float32))
-                    resized_num = F.interpolate(
-                        image_tensor.unsqueeze(0),
-                        size=(target_h, target_w),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).squeeze(0)
-                    resized_w = F.interpolate(
-                        valid_w.unsqueeze(0),
-                        size=(target_h, target_w),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).squeeze(0)
-                    image_tensor = torch.where(
-                        resized_w > 1e-6,
-                        resized_num / resized_w.clamp_min(1e-6),
-                        torch.zeros_like(resized_num),
+                if self.resize_mode == "resize":
+                    if src_nodata_mask is not None and self.norm_stats is not None:
+                        # Validity-weighted bilinear resize prevents zeroed NoData pixels
+                        # from diluting adjacent valid normalized values.
+                        valid_w = torch.from_numpy((~src_nodata_mask).astype(np.float32))
+                        resized_num = F.interpolate(
+                            image_tensor.unsqueeze(0),
+                            size=(target_h, target_w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).squeeze(0)
+                        resized_w = F.interpolate(
+                            valid_w.unsqueeze(0),
+                            size=(target_h, target_w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).squeeze(0)
+                        image_tensor = torch.where(
+                            resized_w > 1e-6,
+                            resized_num / resized_w.clamp_min(1e-6),
+                            torch.zeros_like(resized_num),
+                        )
+                    else:
+                        image_tensor = F.interpolate(
+                            image_tensor.unsqueeze(0),
+                            size=(target_h, target_w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).squeeze(0)
+                    label_tensor = (
+                        F.interpolate(
+                            label_tensor.unsqueeze(0).unsqueeze(0).float(),
+                            size=(target_h, target_w),
+                            mode="nearest",
+                        )
+                        .squeeze(0)
+                        .squeeze(0)
+                        .long()
                     )
                 else:
-                    image_tensor = F.interpolate(
-                        image_tensor.unsqueeze(0),
-                        size=(target_h, target_w),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).squeeze(0)
-                label_tensor = (
-                    F.interpolate(
-                        label_tensor.unsqueeze(0).unsqueeze(0).float(),
-                        size=(target_h, target_w),
-                        mode="nearest",
+                    image_tensor = self._pad_or_crop(
+                        image_tensor, target_h, target_w, self.resize_mode, pad_value=0.0
                     )
-                    .squeeze(0)
-                    .squeeze(0)
-                    .long()
-                )
+                    label_tensor = self._pad_or_crop(
+                        label_tensor,
+                        target_h,
+                        target_w,
+                        self.resize_mode,
+                        pad_value=self.label_pad_value,
+                    )
 
             return image_tensor, label_tensor
 
     # Create datasets
+    resolved_ignore = _resolve_ignore_index(ignore_index)
+    label_pad_value = resolved_ignore if resolved_ignore is not None else 0
     train_dataset = SparseLabelsDataset(
         train_imgs,
         train_labels,
         num_channels,
         target_size,
         norm_stats=resolved_norm_stats,
+        resize_mode=resize_mode,
+        label_pad_value=label_pad_value,
     )
     val_dataset = SparseLabelsDataset(
         val_imgs,
@@ -1700,6 +1777,8 @@ def _train_with_custom_iou(
         num_channels,
         target_size,
         norm_stats=resolved_norm_stats,
+        resize_mode=resize_mode,
+        label_pad_value=label_pad_value,
     )
 
     # Create data loaders
