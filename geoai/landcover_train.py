@@ -1128,6 +1128,19 @@ def train_segmentation_landcover(
         ... )
     """
 
+    if input_format.lower() != "directory":
+        raise ValueError(
+            f"Unsupported input_format '{input_format}'. "
+            "train_segmentation_landcover currently only supports 'directory'."
+        )
+
+    valid_resize_modes = ("resize", "pad", "crop")
+    if resize_mode not in valid_resize_modes:
+        raise ValueError(
+            f"Invalid resize_mode '{resize_mode}'. "
+            f"Expected one of {valid_resize_modes}."
+        )
+
     # Convert ignore_index to format expected by PyTorch loss functions
     resolved_ignore = _resolve_ignore_index(ignore_index)
     ignore_idx_for_loss = resolved_ignore if resolved_ignore is not None else -100
@@ -1230,19 +1243,6 @@ def train_segmentation_landcover(
         )
         logger.info("=" * 60)
 
-    if input_format.lower() != "directory":
-        raise ValueError(
-            f"Unsupported input_format '{input_format}'. "
-            "train_segmentation_landcover currently only supports 'directory'."
-        )
-
-    valid_resize_modes = ("resize", "pad", "crop")
-    if resize_mode not in valid_resize_modes:
-        raise ValueError(
-            f"Invalid resize_mode '{resize_mode}'. "
-            f"Expected one of {valid_resize_modes}."
-        )
-
     model = _train_with_custom_iou(
         images_dir=images_dir,
         labels_dir=labels_dir,
@@ -1272,11 +1272,7 @@ def train_segmentation_landcover(
         validation_iou_mode=validation_iou_mode,
         boundary_alpha=boundary_alpha,
         background_class=background_class,
-        ignore_index=(
-            ignore_idx_for_loss
-            if isinstance(ignore_idx_for_loss, int) and ignore_idx_for_loss != -100
-            else False
-        ),
+        ignore_index=ignore_index,
         training_callback=training_callback,
         normalization_stats=normalization_stats,
         save_normalization=save_normalization,

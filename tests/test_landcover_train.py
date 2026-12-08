@@ -474,12 +474,23 @@ def _make_dummy_tiles(tmp_path, size_wh, fill_img=255, fill_lbl=1, count=2):
     return str(images_dir), str(labels_dir)
 
 
-def test_train_segmentation_landcover_resize_mode_pad(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("ignore_index", "pad_value"), [(0, 0), (-100, -100), (False, 0)]
+)
+def test_train_segmentation_landcover_resize_mode_pad(
+    tmp_path, monkeypatch, ignore_index, pad_value
+):
     """resize_mode='pad' should pad tiles to target_size instead of stretching."""
     import segmentation_models_pytorch as smp
-    from geoai.landcover_train import train_segmentation_landcover
+    from geoai import landcover_train
 
     seen_inputs = []
+    seen_labels = []
+
+    class RecordingLoss(LandcoverCrossEntropyLoss):
+        def forward(self, inputs, target):
+            seen_labels.append(target.detach().cpu().clone())
+            return super().forward(inputs, target)
 
     class RecordingModel(torch.nn.Module):
         def __init__(self, in_channels=3, classes=2, **_kwargs):
@@ -491,11 +502,12 @@ def test_train_segmentation_landcover_resize_mode_pad(tmp_path, monkeypatch):
             return self.conv(x)
 
     monkeypatch.setattr(smp, "Unet", RecordingModel)
+    monkeypatch.setattr(landcover_train, "LandcoverCrossEntropyLoss", RecordingLoss)
 
     images_dir, labels_dir = _make_dummy_tiles(tmp_path, size_wh=(50, 100))
     out_dir = tmp_path / "out"
 
-    train_segmentation_landcover(
+    landcover_train.train_segmentation_landcover(
         images_dir=images_dir,
         labels_dir=labels_dir,
         output_dir=str(out_dir),
@@ -506,6 +518,7 @@ def test_train_segmentation_landcover_resize_mode_pad(tmp_path, monkeypatch):
         val_split=0.5,
         target_size=(128, 128),
         resize_mode="pad",
+        ignore_index=ignore_index,
         num_workers=0,
         encoder_weights=None,
         device=torch.device("cpu"),
@@ -521,6 +534,10 @@ def test_train_segmentation_landcover_resize_mode_pad(tmp_path, monkeypatch):
     assert torch.all(batch[:, :, :, :39] == 0.0)
     assert torch.all(batch[:, :, :, 89:] == 0.0)
     assert torch.allclose(batch[:, :, 14:114, 39:89], torch.ones(1, 3, 100, 50))
+    expected_labels = torch.full((1, 128, 128), pad_value)
+    expected_labels[:, 14:114, 39:89] = 1
+    assert len(seen_labels) == 2  # Training and validation
+    assert all(torch.equal(labels, expected_labels) for labels in seen_labels)
 
 
 def test_train_segmentation_landcover_resize_mode_crop(tmp_path, monkeypatch):
