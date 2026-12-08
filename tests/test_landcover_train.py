@@ -613,7 +613,8 @@ def test_train_segmentation_landcover_invalid_resize_mode(tmp_path):
         )
 
 
-def test_train_segmentation_landcover_unsupported_input_format(tmp_path):
+@pytest.mark.parametrize("input_format", ["COCO", None])
+def test_train_segmentation_landcover_unsupported_input_format(tmp_path, input_format):
     """Unsupported input_format should raise ValueError instead of being ignored."""
     from geoai.landcover_train import train_segmentation_landcover
 
@@ -623,7 +624,7 @@ def test_train_segmentation_landcover_unsupported_input_format(tmp_path):
             images_dir=images_dir,
             labels_dir=labels_dir,
             output_dir=str(tmp_path / "out"),
-            input_format="COCO",
+            input_format=input_format,
             verbose=False,
         )
 

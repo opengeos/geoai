@@ -1068,7 +1068,8 @@ def train_segmentation_landcover(
             ``"crop"`` center-crops oversized dimensions. ``"pad"`` keeps the
             top-left portion of oversized dimensions, matching the semantic
             segmentation dataset. Both modes symmetrically pad undersized
-            dimensions.
+            dimensions. Padded labels use ``ignore_index`` when set, or class
+            0 when no ignore index is configured.
         num_workers: Number of dataloader workers (default: auto).
         loss_function: Loss function name. One of ``"crossentropy"``,
             ``"focal"``, ``"dice"``, ``"tversky"``, ``"unified_focal"``
@@ -1132,7 +1133,7 @@ def train_segmentation_landcover(
         ... )
     """
 
-    if input_format.lower() != "directory":
+    if not isinstance(input_format, str) or input_format.lower() != "directory":
         raise ValueError(
             f"Unsupported input_format '{input_format}'. "
             "train_segmentation_landcover currently only supports 'directory'."
