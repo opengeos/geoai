@@ -3,10 +3,13 @@
 """Tests for `geoai.esrgan` module."""
 
 import inspect
+import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import torch
 
 
 class TestEsrganImport(unittest.TestCase):
@@ -153,6 +156,52 @@ class TestEsrganDataPreprocessHelpers(unittest.TestCase):
         self.assertEqual(out1.shape, (8, 8))
         self.assertEqual(out2.shape, (16, 16))
         self.assertTrue(np.any(out1 == 0))
+
+
+class TestEsrganManualSeedZero(unittest.TestCase):
+    """``manual_seed=0`` is a valid seed and must not be treated as unset."""
+
+    def _to_tensor_with_seed_zero(self, out_dir):
+        from geoai.esrgan import ESRGANDataPreprocess
+
+        pre = ESRGANDataPreprocess.__new__(ESRGANDataPreprocess)
+        pre.output_dir = out_dir
+        pre.tile_size = 8
+        pre.scale_factor = 2
+
+        def fake_array(path, resolution, band):
+            size = resolution[0] * resolution[1]
+            return np.arange(1, size + 1, dtype=np.float32).reshape(resolution)
+
+        # The augmentation noise draws from the global NumPy state, so skip it
+        # to compare only the order chosen by the seeded generator.
+        with (
+            patch.object(pre, "_get_as_array", side_effect=fake_array),
+            patch.object(pre, "_noise", side_effect=lambda arr: arr),
+        ):
+            return pre.to_tensor(save_tensor=False, manual_seed=0, verbose=False)
+
+    def test_to_tensor_seed_zero_is_reproducible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("target", "input"):
+                os.makedirs(os.path.join(tmp, sub, "1"))
+                for name in ("a.tif", "b.tif"):
+                    open(os.path.join(tmp, sub, "1", name), "w").close()
+
+            x1, y1 = self._to_tensor_with_seed_zero(tmp)
+            x2, y2 = self._to_tensor_with_seed_zero(tmp)
+
+        self.assertTrue(torch.equal(x1, x2))
+        self.assertTrue(torch.equal(y1, y2))
+
+    def test_esrgan_init_applies_seed_zero(self):
+        from geoai.esrgan import ESRGAN
+
+        with tempfile.TemporaryDirectory() as tmp:
+            torch.manual_seed(123)
+            ESRGAN(manual_seed=0, model_path=tmp)
+
+        self.assertEqual(torch.initial_seed(), 0)
 
 
 class TestPredictGeotiffSuperres(unittest.TestCase):

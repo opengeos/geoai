@@ -875,7 +875,7 @@ class ESRGANDataPreprocess:
             os.makedirs(save_dir, exist_ok=True)
         shards_index: list[tuple[str, str, int]] = []
 
-        if manual_seed:
+        if manual_seed is not None:
             rng = np.random.default_rng(manual_seed)
         else:
             rng = np.random.default_rng()
@@ -1022,7 +1022,7 @@ class ESRGAN:
         self.model_path = os.path.join(model_path, f"band_{self.band}")
         if not os.path.exists(self.model_path):
             os.makedirs(self.model_path, exist_ok=True)
-        if manual_seed:
+        if manual_seed is not None:
             self.manual_seed = manual_seed
             torch.manual_seed(manual_seed)
         self.metrics = {}
