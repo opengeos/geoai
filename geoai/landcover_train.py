@@ -1710,7 +1710,9 @@ def _train_with_custom_iou(
                     if src_nodata_mask is not None and self.norm_stats is not None:
                         # Validity-weighted bilinear resize prevents zeroed NoData pixels
                         # from diluting adjacent valid normalized values.
-                        valid_w = torch.from_numpy((~src_nodata_mask).astype(np.float32))
+                        valid_w = torch.from_numpy(
+                            (~src_nodata_mask).astype(np.float32)
+                        )
                         resized_num = F.interpolate(
                             image_tensor.unsqueeze(0),
                             size=(target_h, target_w),
@@ -1747,7 +1749,11 @@ def _train_with_custom_iou(
                     )
                 else:
                     image_tensor = self._pad_or_crop(
-                        image_tensor, target_h, target_w, self.resize_mode, pad_value=0.0
+                        image_tensor,
+                        target_h,
+                        target_w,
+                        self.resize_mode,
+                        pad_value=0.0,
                     )
                     label_tensor = self._pad_or_crop(
                         label_tensor,
