@@ -450,5 +450,184 @@ def test_evaluate_sparse_iou_output_channels(tmp_path, num_classes):
             evaluate()
 
 
+def _make_dummy_tiles(tmp_path, size_wh, fill_img=255, fill_lbl=1, count=2):
+    """Create minimal PNG image/label pairs for landcover training tests."""
+    import numpy as np
+
+    images_dir = tmp_path / "images"
+    labels_dir = tmp_path / "labels"
+    images_dir.mkdir(exist_ok=True)
+    labels_dir.mkdir(exist_ok=True)
+    w, h = size_wh
+    for i in range(count):
+        if callable(fill_img):
+            arr = fill_img(h, w)
+        else:
+            arr = np.full((h, w, 3), fill_img, dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(images_dir / f"tile_{i}.png")
+
+        if callable(fill_lbl):
+            lbl_arr = fill_lbl(h, w)
+        else:
+            lbl_arr = np.full((h, w), fill_lbl, dtype=np.uint8)
+        Image.fromarray(lbl_arr, mode="L").save(labels_dir / f"tile_{i}.png")
+    return str(images_dir), str(labels_dir)
+
+
+@pytest.mark.parametrize(
+    ("ignore_index", "pad_value"), [(0, 0), (-100, -100), (False, 0)]
+)
+def test_train_segmentation_landcover_resize_mode_pad(
+    tmp_path, monkeypatch, ignore_index, pad_value
+):
+    """resize_mode='pad' should pad tiles to target_size instead of stretching."""
+    import segmentation_models_pytorch as smp
+    from geoai import landcover_train
+
+    seen_inputs = []
+    seen_labels = []
+
+    class RecordingLoss(LandcoverCrossEntropyLoss):
+        def forward(self, inputs, target):
+            seen_labels.append(target.detach().cpu().clone())
+            return super().forward(inputs, target)
+
+    class RecordingModel(torch.nn.Module):
+        def __init__(self, in_channels=3, classes=2, **_kwargs):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(in_channels, classes, kernel_size=1)
+
+        def forward(self, x):
+            seen_inputs.append(x.detach().cpu().clone())
+            return self.conv(x)
+
+    monkeypatch.setattr(smp, "Unet", RecordingModel)
+    monkeypatch.setattr(landcover_train, "LandcoverCrossEntropyLoss", RecordingLoss)
+
+    images_dir, labels_dir = _make_dummy_tiles(tmp_path, size_wh=(50, 100))
+    out_dir = tmp_path / "out"
+
+    landcover_train.train_segmentation_landcover(
+        images_dir=images_dir,
+        labels_dir=labels_dir,
+        output_dir=str(out_dir),
+        num_channels=3,
+        num_classes=2,
+        batch_size=1,
+        num_epochs=1,
+        val_split=0.5,
+        target_size=(128, 128),
+        resize_mode="pad",
+        ignore_index=ignore_index,
+        num_workers=0,
+        encoder_weights=None,
+        device=torch.device("cpu"),
+        verbose=False,
+    )
+
+    assert len(seen_inputs) >= 1
+    batch = seen_inputs[0]
+    assert batch.shape == (1, 3, 128, 128)
+    # 100x50 padded symmetrically into 128x128: top=14, bottom=14, left=39, right=39
+    assert torch.all(batch[:, :, :14, :] == 0.0)
+    assert torch.all(batch[:, :, 114:, :] == 0.0)
+    assert torch.all(batch[:, :, :, :39] == 0.0)
+    assert torch.all(batch[:, :, :, 89:] == 0.0)
+    assert torch.allclose(batch[:, :, 14:114, 39:89], torch.ones(1, 3, 100, 50))
+    expected_labels = torch.full((1, 128, 128), pad_value)
+    expected_labels[:, 14:114, 39:89] = 1
+    assert len(seen_labels) == 2  # Training and validation
+    assert all(torch.equal(labels, expected_labels) for labels in seen_labels)
+
+
+@pytest.mark.parametrize(("resize_mode", "top"), [("crop", 48), ("pad", 0)])
+def test_train_segmentation_landcover_mixed_tile_dimensions(
+    tmp_path, monkeypatch, resize_mode, top
+):
+    """Crop or truncate oversized height and pad undersized width."""
+    import numpy as np
+    import segmentation_models_pytorch as smp
+    from geoai.landcover_train import train_segmentation_landcover
+
+    seen_inputs = []
+
+    class RecordingModel(torch.nn.Module):
+        def __init__(self, in_channels=3, classes=2, **_kwargs):
+            super().__init__()
+            self.conv = torch.nn.Conv2d(in_channels, classes, kernel_size=1)
+
+        def forward(self, x):
+            seen_inputs.append(x.detach().cpu().clone())
+            return self.conv(x)
+
+    monkeypatch.setattr(smp, "Unet", RecordingModel)
+
+    def centered_band(h, w):
+        arr = np.zeros((h, w, 3), dtype=np.uint8)
+        arr[48:112, :, :] = 255
+        return arr
+
+    images_dir, labels_dir = _make_dummy_tiles(
+        tmp_path, size_wh=(50, 160), fill_img=centered_band
+    )
+    out_dir = tmp_path / "out"
+
+    train_segmentation_landcover(
+        images_dir=images_dir,
+        labels_dir=labels_dir,
+        output_dir=str(out_dir),
+        num_channels=3,
+        num_classes=2,
+        batch_size=1,
+        num_epochs=1,
+        val_split=0.5,
+        target_size=(64, 64),
+        resize_mode=resize_mode,
+        num_workers=0,
+        encoder_weights=None,
+        device=torch.device("cpu"),
+        verbose=False,
+    )
+
+    assert len(seen_inputs) >= 1
+    batch = seen_inputs[0]
+    assert batch.shape == (1, 3, 64, 64)
+    expected = torch.zeros(1, 3, 64, 64)
+    expected[:, :, 48 - top :, 7:57] = 1
+    assert torch.equal(batch, expected)
+
+
+def test_train_segmentation_landcover_invalid_resize_mode(tmp_path):
+    """Invalid resize_mode should raise ValueError."""
+    from geoai.landcover_train import train_segmentation_landcover
+
+    images_dir, labels_dir = _make_dummy_tiles(tmp_path, size_wh=(16, 16))
+    with pytest.raises(ValueError, match="resize_mode"):
+        train_segmentation_landcover(
+            images_dir=images_dir,
+            labels_dir=labels_dir,
+            output_dir=str(tmp_path / "out"),
+            target_size=(32, 32),
+            resize_mode="invalid",
+            verbose=False,
+        )
+
+
+@pytest.mark.parametrize("input_format", ["COCO", None])
+def test_train_segmentation_landcover_unsupported_input_format(tmp_path, input_format):
+    """Unsupported input_format should raise ValueError instead of being ignored."""
+    from geoai.landcover_train import train_segmentation_landcover
+
+    images_dir, labels_dir = _make_dummy_tiles(tmp_path, size_wh=(16, 16))
+    with pytest.raises(ValueError, match="input_format"):
+        train_segmentation_landcover(
+            images_dir=images_dir,
+            labels_dir=labels_dir,
+            output_dir=str(tmp_path / "out"),
+            input_format=input_format,
+            verbose=False,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
