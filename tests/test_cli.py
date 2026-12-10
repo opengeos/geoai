@@ -3,6 +3,7 @@
 """Tests for `geoai.cli` module."""
 
 import unittest
+from unittest.mock import patch
 
 from click.testing import CliRunner
 
@@ -64,6 +65,24 @@ class TestCLI(unittest.TestCase):
         )
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("Error", result.output)
+
+    def test_download_naip_nothing_downloaded(self):
+        """Test download naip fails when no imagery is downloaded."""
+        with patch("geoai.download.download_naip", return_value=[]):
+            result = self.runner.invoke(
+                main,
+                [
+                    "download",
+                    "naip",
+                    "--bbox",
+                    "-117.6,47.6,-117.5,47.7",
+                    "--output",
+                    "naip_out",
+                ],
+            )
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("No NAIP imagery was downloaded", result.output)
+        self.assertNotIn("Downloaded:", result.output)
 
 
 if __name__ == "__main__":
