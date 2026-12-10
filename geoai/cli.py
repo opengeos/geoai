@@ -646,6 +646,9 @@ def download(
         click.echo(f"Downloading NAIP imagery for bbox={coords}...")
         try:
             result = download_naip(bbox=coords, output_dir=output, **kwargs)
+            if not result:
+                click.echo("Error: No NAIP imagery was downloaded.", err=True)
+                sys.exit(1)
             click.echo(f"Downloaded: {result}")
         except Exception as e:
             click.echo(f"Error downloading NAIP data: {e}", err=True)
