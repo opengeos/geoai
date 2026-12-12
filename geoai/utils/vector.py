@@ -466,6 +466,10 @@ def add_geometric_properties(
         length_unit: String specifying the unit for length calculation ('m', 'km').
             Defaults to 'm'.
 
+    Area, length, axis and diameter columns are always in these metric units,
+    including for projected CRSs measured in feet. Coordinate columns
+    ('centroid_x', 'centroid_y', 'bounds') stay in the units of the input CRS.
+
     Returns:
         geopandas.GeoDataFrame: A copy of the input GeoDataFrame with added
         geometric property columns.
@@ -519,12 +523,24 @@ def add_geometric_properties(
         result = result.to_crs(result.estimate_utm_crs())
         was_reprojected = True
 
+    # Projected coordinates may use linear units other than metres.
+    axis_info = getattr(result.crs, "axis_info", None) or ()
+    linear_unit_factor = (
+        getattr(axis_info[0], "unit_conversion_factor", 1.0) or 1.0
+        if axis_info
+        else 1.0
+    )
+    convert_linear_units = linear_unit_factor != 1.0
+    area_unit_factor = linear_unit_factor**2
+
     # Basic area calculation with unit conversion
     if "area" in properties:
         # Calculate area (only for polygons)
         area = result.geometry.apply(
             lambda geom: geom.area if isinstance(geom, (Polygon, MultiPolygon)) else 0
         )
+        if convert_linear_units:
+            area = area.astype(float) * area_unit_factor
 
         # Convert to requested units
         if area_unit == "km2":
@@ -541,6 +557,8 @@ def add_geometric_properties(
     if "length" in properties:
         # Calculate length (works for lines and polygon boundaries)
         length = result.geometry.length
+        if convert_linear_units:
+            length = length * linear_unit_factor
 
         # Convert to requested units
         if length_unit == "km":
@@ -557,6 +575,8 @@ def add_geometric_properties(
                 geom.boundary.length if isinstance(geom, (Polygon, MultiPolygon)) else 0
             )
         )
+        if convert_linear_units:
+            perimeter = perimeter.astype(float) * linear_unit_factor
 
         # Convert to requested units
         if length_unit == "km":
@@ -576,6 +596,8 @@ def add_geometric_properties(
     if "area_bbox" in properties:
         bounds = result.geometry.bounds
         bbox_area = (bounds.maxx - bounds.minx) * (bounds.maxy - bounds.miny)
+        if convert_linear_units:
+            bbox_area = bbox_area * area_unit_factor
 
         # Convert to requested units
         if area_unit == "km2":
@@ -591,6 +613,8 @@ def add_geometric_properties(
     # Area of convex hull
     if "area_convex" in properties or "convex_hull_area" in properties:
         convex_area = result.geometry.convex_hull.area
+        if convert_linear_units:
+            convex_area = convex_area * area_unit_factor
 
         # Convert to requested units
         if area_unit == "km2":
@@ -623,6 +647,8 @@ def add_geometric_properties(
                 return Polygon(geom.exterior).area
 
         filled_area = result.geometry.apply(get_filled_area)
+        if convert_linear_units:
+            filled_area = filled_area.astype(float) * area_unit_factor
 
         # Convert to requested units
         if area_unit == "km2":
@@ -745,6 +771,8 @@ def add_geometric_properties(
 
         if "major_length" in properties:
             major_length = axes_data.apply(lambda x: x[0] if x else None)
+            if convert_linear_units:
+                major_length = major_length.astype(float) * linear_unit_factor
             # Convert to requested units
             if length_unit == "km":
                 major_length = major_length / 1_000
@@ -755,6 +783,8 @@ def add_geometric_properties(
 
         if "minor_length" in properties:
             minor_length = axes_data.apply(lambda x: x[1] if x else None)
+            if convert_linear_units:
+                minor_length = minor_length.astype(float) * linear_unit_factor
             # Convert to requested units
             if length_unit == "km":
                 minor_length = minor_length / 1_000
@@ -782,6 +812,8 @@ def add_geometric_properties(
             return 2 * np.sqrt(geom.area / np.pi)
 
         diameter_area = result.geometry.apply(get_equivalent_diameter)
+        if convert_linear_units:
+            diameter_area = diameter_area.astype(float) * linear_unit_factor
 
         # Convert to requested units
         if length_unit == "km":
