@@ -10,11 +10,16 @@ from geoai.cross_validation import (
     _write_json,
     add_counts,
     compute_fold_indices,
+    detection_counts_from_boxes,
     instance_counts_from_labels,
     metrics_from_counts,
     run_kfold,
+    spatial_kfold_split,
     summarize_oof,
+    update_confusion_matrix,
     update_counts,
+    update_detection_counts,
+    update_regression_counts,
     validate_paired_files,
 )
 
@@ -23,6 +28,11 @@ def test_public_api():
     """Expose the same runner and fold splitter through lazy public imports."""
     assert geoai.run_kfold is run_kfold
     assert geoai.compute_fold_indices is compute_fold_indices
+    assert geoai.spatial_kfold_split is spatial_kfold_split
+    assert geoai.update_confusion_matrix is update_confusion_matrix
+    assert geoai.update_regression_counts is update_regression_counts
+    assert geoai.update_detection_counts is update_detection_counts
+    assert geoai.detection_counts_from_boxes is detection_counts_from_boxes
     assert geoai.cross_validation.run_kfold is run_kfold
 
 
@@ -444,3 +454,198 @@ def test_invalid_run_arguments_do_not_create_outputs(tmp_path, kwargs):
     with pytest.raises(ValueError):
         run_kfold(**{**settings, **kwargs})
     assert not output.exists()
+
+
+def test_multiclass_confusion_matrix_kfold_pooling(tmp_path):
+    """Pool multi-class confusion matrices across folds without NaN JSON errors."""
+    gt_samples = [
+        np.array([[0, 0], [1, 1]], dtype=np.int64),
+        np.array([[0, 1], [1, 2]], dtype=np.int64),
+        np.array([[2, 2], [0, 0]], dtype=np.int64),
+        np.array([[0, 0], [2, 2]], dtype=np.int64),
+    ]
+    pred_samples = [
+        np.array([[0, 0], [1, 0]], dtype=np.int64),
+        np.array([[0, 1], [1, 2]], dtype=np.int64),
+        np.array([[2, 1], [0, 0]], dtype=np.int64),
+        np.array([[0, 0], [2, 2]], dtype=np.int64),
+    ]
+
+    def train_fold(fold_idx, train_idx, val_idx, fold_dir):
+        cm_counts = {}
+        for i in val_idx:
+            update_confusion_matrix(cm_counts, pred_samples[i], gt_samples[i], num_classes=3)
+        return {"oof": {"landcover": cm_counts}}
+
+    summary = run_kfold(4, 2, 42, tmp_path, train_fold)
+    assert summary["complete"]
+    micro = summary["oof"]["micro"]["landcover"]
+    # 14 out of 16 pixels match (one class-1 missed in sample 0, one class-2->1 in sample 2)
+    assert micro["overall_accuracy"] == pytest.approx(14.0 / 16.0)
+    assert micro["cohen_kappa"] > 0.7
+    assert len(micro["iou"]) == 3
+    assert "mean_iou" in summary["oof"]["macro"]["landcover"]
+
+
+def test_regression_kfold_exact_welford_pooling(tmp_path):
+    """Pool regression RMSE, MAE, and R2 exactly across unequal folds."""
+    rng = np.random.default_rng(7)
+    targets = [rng.normal(loc=10.0 + i * 2.0, scale=1.5, size=(4, 4)) for i in range(5)]
+    preds = [t + rng.normal(loc=0.0, scale=0.3, size=(4, 4)) for t in targets]
+
+    def train_fold(fold_idx, train_idx, val_idx, fold_dir):
+        reg_counts = {}
+        for i in val_idx:
+            update_regression_counts(reg_counts, preds[i], targets[i])
+        return {"oof": {"height": reg_counts}}
+
+    summary = run_kfold(5, 2, 42, tmp_path, train_fold)
+    micro = summary["oof"]["micro"]["height"]
+
+    all_t = np.concatenate([t.ravel() for t in targets])
+    all_p = np.concatenate([p.ravel() for p in preds])
+    expected_rmse = float(np.sqrt(np.mean((all_p - all_t) ** 2)))
+    expected_mae = float(np.mean(np.abs(all_p - all_t)))
+    expected_r2 = float(1.0 - np.sum((all_p - all_t) ** 2) / np.sum((all_t - np.mean(all_t)) ** 2))
+
+    assert micro["rmse"] == pytest.approx(expected_rmse, rel=1e-6)
+    assert micro["mae"] == pytest.approx(expected_mae, rel=1e-6)
+    assert micro["r2"] == pytest.approx(expected_r2, rel=1e-6)
+
+
+def test_detection_map_kfold_pooling(tmp_path):
+    """Pool object-detection precision/recall/AP/mAP across folds."""
+    samples = [
+        # (gt_boxes, gt_labels, pred_boxes, pred_labels, pred_scores)
+        ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [1], [0.95]),
+        ([[0, 0, 10, 10], [20, 20, 30, 30]], [1, 2], [[0, 0, 10, 10], [50, 50, 60, 60]], [1, 2], [0.9, 0.4]),
+        ([[0, 0, 10, 10]], [2], [[0, 0, 10, 10]], [2], [0.85]),
+        ([[0, 0, 10, 10]], [1], [[0, 0, 9, 10]], [1], [0.8]),
+    ]
+
+    def train_fold(fold_idx, train_idx, val_idx, fold_dir):
+        det_counts = {}
+        for i in val_idx:
+            update_detection_counts(det_counts, *samples[i], iou_threshold=0.5)
+        return {"oof": {"objects": det_counts}}
+
+    summary = run_kfold(4, 2, 42, tmp_path, train_fold)
+    micro = summary["oof"]["micro"]["objects"]
+    assert micro["ap_per_class"]["1"] == pytest.approx(1.0)
+    assert micro["ap_per_class"]["2"] == pytest.approx(0.5)
+    assert micro["map"] == pytest.approx(0.75)
+    assert micro["tp"] == 4
+    assert micro["fp"] == 1
+    assert micro["fn"] == 1
+
+
+@pytest.mark.parametrize(
+    "bad_oof",
+    [
+        {"cm": {"confusion_matrix": [[1, 0]], "num_classes": 2}},
+        {"cm": {"confusion_matrix": [[1, -1], [0, 1]], "num_classes": 2}},
+        {"reg": {"count": 4, "sum_sq_err": -1.0, "sum_abs_err": 1.0, "mean_y": 0.0, "m2_y": 1.0}},
+        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [2]}}}},
+    ],
+)
+def test_validate_oof_rejects_malformed_extended_schemas(tmp_path, bad_oof):
+    """Reject malformed confusion matrix, regression, and detection OOF dicts."""
+    with pytest.raises(ValueError):
+        run_kfold(4, 2, 42, tmp_path, lambda *args: {"oof": bad_oof})
+
+
+def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
+    """Group neighboring tiles into spatial folds, enforce buffer halo, and run K-fold CV."""
+    # 4x2 grid of 100m tiles: blocks group adjacent tiles cleanly
+    tiles = []
+    for row in range(2):
+        for col in range(4):
+            x0, y0 = col * 100.0, row * 100.0
+            tiles.append(
+                {
+                    "path": f"tile_{row}_{col}.tif",
+                    "bounds": (x0, y0, x0 + 100.0, y0 + 100.0),
+                    "crs": "EPSG:32610",
+                }
+            )
+
+    split_block = spatial_kfold_split(
+        tiles, k=2, seed=42, method="block", block_size=(200.0, 100.0)
+    )
+    assert len(split_block["groups"]) == 8
+    assert split_block["metadata"]["n_groups"] == 4
+    for fold in split_block["folds"]:
+        val_groups = {split_block["groups"][i] for i in fold["val"]}
+        train_groups = {split_block["groups"][i] for i in fold["train"]}
+        assert not (val_groups & train_groups)
+
+    split_quad = spatial_kfold_split(tiles, k=4, seed=42, method="quadrant")
+    assert split_quad["metadata"]["n_groups"] == 4
+    # Each column pair (row 0 & row 1 at same x) should stay in the same spatial band
+    assert split_quad["groups"][0] == split_quad["groups"][4]
+
+    # Buffer distance > 0 must exclude adjacent training tiles bordering validation tiles
+    split_buf = spatial_kfold_split(
+        tiles, k=2, seed=42, method="quadrant", buffer_distance=10.0
+    )
+    for fold in split_buf["folds"]:
+        assert len(fold["excluded"]) > 0
+        assert not (set(fold["excluded"]) & set(fold["train"]))
+        assert not (set(fold["excluded"]) & set(fold["val"]))
+
+    summary = run_kfold(
+        len(tiles),
+        2,
+        42,
+        tmp_path,
+        lambda f, tr, va, d: {"oof": {"mask": {"tp": len(va), "fp": 0, "fn": 0}}},
+        groups=split_buf["groups"],
+        folds=split_buf["folds"],
+    )
+    assert summary["complete"]
+    assert summary["oof"]["micro"]["mask"]["tp"] == len(tiles)
+
+
+def test_spatial_kfold_split_reads_geotiffs_and_stratifies(tmp_path):
+    """Read footprints directly from GeoTIFFs and support mask stratification."""
+    import rasterio
+    from rasterio.transform import from_origin
+
+    img_paths = []
+    mask_paths = []
+    for i in range(6):
+        x0 = float(i * 100)
+        img_p = tmp_path / f"img_{i}.tif"
+        msk_p = tmp_path / f"msk_{i}.tif"
+        profile = {
+            "driver": "GTiff",
+            "height": 8,
+            "width": 8,
+            "count": 1,
+            "dtype": "uint8",
+            "crs": "EPSG:32610",
+            "transform": from_origin(x0, 100.0, 12.5, 12.5),
+        }
+        with rasterio.open(img_p, "w", **profile) as dst:
+            dst.write(np.ones((1, 8, 8), dtype=np.uint8))
+        cls_val = 1 if i < 3 else 2
+        with rasterio.open(msk_p, "w", **profile) as dst:
+            dst.write(np.full((1, 8, 8), cls_val, dtype=np.uint8))
+        img_paths.append(str(img_p))
+        mask_paths.append(str(msk_p))
+
+    split = spatial_kfold_split(
+        img_paths,
+        k=3,
+        seed=42,
+        method="block",
+        block_size=100.0,
+        stratify_masks=mask_paths,
+    )
+    assert split["metadata"]["stratified"] is True
+    assert len(split["folds"]) == 3
+    # Every fold should contain one tile from class 1 (idx < 3) and one from class 2 (idx >= 3)
+    for fold in split["folds"]:
+        val_classes = {1 if idx < 3 else 2 for idx in fold["val"]}
+        assert val_classes == {1, 2}
+

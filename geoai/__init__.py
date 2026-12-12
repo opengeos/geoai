@@ -129,7 +129,12 @@ def set_proj_lib_path(verbose=False):
 _LAZY_SYMBOL_MAP = {
     # --- geoai.cross_validation ---
     "compute_fold_indices": ("cross_validation", None),
+    "detection_counts_from_boxes": ("cross_validation", None),
     "run_kfold": ("cross_validation", None),
+    "spatial_kfold_split": ("cross_validation", None),
+    "update_confusion_matrix": ("cross_validation", None),
+    "update_detection_counts": ("cross_validation", None),
+    "update_regression_counts": ("cross_validation", None),
     # --- geoai.pipeline ---
     "Pipeline": ("pipeline", None),
     "PipelineStep": ("pipeline", None),
@@ -247,6 +252,8 @@ _LAZY_SYMBOL_MAP = {
     "calc_stats": ("utils", None),
     "calc_iou": ("utils", None),
     "calc_segmentation_metrics": ("utils", None),
+    "compute_confusion_matrix_report": ("utils", None),
+    "evaluate_vector_predictions": ("utils", None),
     "dict_to_rioxarray": ("utils", None),
     "dict_to_image": ("utils", None),
     "view_vector": ("utils", None),

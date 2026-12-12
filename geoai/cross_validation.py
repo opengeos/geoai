@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from numbers import Integral
 import os
 import tempfile
@@ -53,10 +54,15 @@ import numpy as np
 
 __all__ = [
     "compute_fold_indices",
+    "spatial_kfold_split",
     "sample_index",
     "validate_paired_files",
     "validate_threshold",
     "update_counts",
+    "update_confusion_matrix",
+    "update_regression_counts",
+    "update_detection_counts",
+    "detection_counts_from_boxes",
     "instance_counts_from_labels",
     "add_counts",
     "metrics_from_counts",
@@ -322,14 +328,455 @@ def instance_counts_from_labels(
 
 
 def add_counts(total: dict, counts: dict) -> dict:
-    """Add every count in ``counts`` into ``total`` (start with {})."""
+    """Add every count in ``counts`` into ``total`` (start with {}).
+
+    Supports binary/instance confusion counts, multi-class confusion matrices,
+    Chan/Welford regression statistics, and per-class detection PR lists.
+    """
+    if "confusion_matrix" in counts:
+        cm_new = counts["confusion_matrix"]
+        num_classes = int(counts["num_classes"])
+        if "confusion_matrix" not in total:
+            total["confusion_matrix"] = [
+                [int(v) for v in row] for row in cm_new
+            ]
+            total["num_classes"] = num_classes
+        else:
+            if int(total["num_classes"]) != num_classes:
+                raise ValueError(
+                    f"Cannot pool confusion matrices with different num_classes: "
+                    f"{total['num_classes']} vs {num_classes}."
+                )
+            cm_tot = total["confusion_matrix"]
+            for i in range(num_classes):
+                for j in range(num_classes):
+                    cm_tot[i][j] += int(cm_new[i][j])
+        return total
+
+    if "mean_y" in counts and "m2_y" in counts and "count" in counts:
+        n_a = int(total.get("count", 0))
+        n_b = int(counts["count"])
+        if n_b == 0 and n_a == 0:
+            total.setdefault("count", 0)
+            total.setdefault("sum_sq_err", 0.0)
+            total.setdefault("sum_abs_err", 0.0)
+            total.setdefault("mean_y", 0.0)
+            total.setdefault("m2_y", 0.0)
+            return total
+        mean_a = float(total.get("mean_y", 0.0))
+        m2_a = float(total.get("m2_y", 0.0))
+        mean_b = float(counts["mean_y"])
+        m2_b = float(counts["m2_y"])
+        n_total = n_a + n_b
+        if n_total > 0:
+            delta = mean_b - mean_a
+            total["mean_y"] = mean_a + delta * (n_b / n_total)
+            total["m2_y"] = m2_a + m2_b + (delta * delta) * (n_a * n_b / n_total)
+        else:
+            total["mean_y"] = 0.0
+            total["m2_y"] = 0.0
+        total["count"] = n_total
+        total["sum_sq_err"] = float(total.get("sum_sq_err", 0.0)) + float(
+            counts["sum_sq_err"]
+        )
+        total["sum_abs_err"] = float(total.get("sum_abs_err", 0.0)) + float(
+            counts["sum_abs_err"]
+        )
+        return total
+
+    if "detections" in counts:
+        det_tot = total.setdefault("detections", {})
+        if "iou_threshold" in counts:
+            if (
+                "iou_threshold" in total
+                and total["iou_threshold"] != counts["iou_threshold"]
+            ):
+                raise ValueError(
+                    "Cannot pool detection counts with different iou_threshold values."
+                )
+            total["iou_threshold"] = float(counts["iou_threshold"])
+        for cls_key, cls_data in counts["detections"].items():
+            entry = det_tot.setdefault(
+                cls_key,
+                {"n_gt": 0, "scores": [], "tp_flags": [], "matched_iou_sum": 0.0},
+            )
+            entry["n_gt"] += int(cls_data["n_gt"])
+            entry["scores"].extend(float(s) for s in cls_data["scores"])
+            entry["tp_flags"].extend(int(f) for f in cls_data["tp_flags"])
+            entry["matched_iou_sum"] += float(cls_data.get("matched_iou_sum", 0.0))
+        return total
+
     for name, value in counts.items():
         total[name] = total.get(name, 0) + value
     return total
 
 
+def update_confusion_matrix(
+    counts: dict,
+    predictions,
+    targets,
+    num_classes: int,
+    ignore_index: int | None = None,
+    valid=None,
+) -> dict:
+    """Accumulate multi-class pixel confusion matrix into ``counts`` (start with {})."""
+    if isinstance(num_classes, bool) or not isinstance(num_classes, Integral) or num_classes < 2:
+        raise ValueError("num_classes must be an integer >= 2.")
+    num_classes = int(num_classes)
+
+    pred = np.asarray(predictions)
+    targ = np.asarray(targets)
+    if pred.shape != targ.shape:
+        raise ValueError(
+            f"Prediction and target shapes differ: {pred.shape} != {targ.shape}."
+        )
+
+    mask = np.ones(targ.shape, dtype=bool)
+    if ignore_index is not None:
+        mask &= targ != ignore_index
+    if valid is not None:
+        valid_arr = np.asarray(valid)
+        if valid_arr.shape != targ.shape:
+            raise ValueError(
+                f"Valid-area and target shapes differ: {valid_arr.shape} != {targ.shape}."
+            )
+        mask &= np.isfinite(valid_arr) & (valid_arr > 0.5)
+
+    t_valid = targ[mask]
+    p_valid = pred[mask]
+    if t_valid.size > 0:
+        if not np.all(np.isfinite(t_valid)) or not np.all(np.isfinite(p_valid)):
+            raise ValueError("Predictions and targets must be finite on valid pixels.")
+        if not np.issubdtype(t_valid.dtype, np.integer):
+            if not np.all(t_valid == np.floor(t_valid)):
+                raise ValueError("Targets must contain integer class indices.")
+            t_valid = t_valid.astype(np.int64)
+        else:
+            t_valid = t_valid.astype(np.int64, copy=False)
+        if not np.issubdtype(p_valid.dtype, np.integer):
+            if not np.all(p_valid == np.floor(p_valid)):
+                raise ValueError("Predictions must contain integer class indices.")
+            p_valid = p_valid.astype(np.int64)
+        else:
+            p_valid = p_valid.astype(np.int64, copy=False)
+
+        if (
+            t_valid.min() < 0
+            or t_valid.max() >= num_classes
+            or p_valid.min() < 0
+            or p_valid.max() >= num_classes
+        ):
+            raise ValueError(
+                f"Class indices must lie in [0, {num_classes - 1}] on valid pixels."
+            )
+        cm = np.bincount(
+            t_valid * num_classes + p_valid,
+            minlength=num_classes * num_classes,
+        ).reshape(num_classes, num_classes)
+    else:
+        cm = np.zeros((num_classes, num_classes), dtype=np.int64)
+
+    if "confusion_matrix" not in counts:
+        counts["num_classes"] = num_classes
+        counts["confusion_matrix"] = [[int(v) for v in row] for row in cm.tolist()]
+    else:
+        if int(counts["num_classes"]) != num_classes:
+            raise ValueError("num_classes does not match existing confusion_matrix.")
+        existing = counts["confusion_matrix"]
+        for i in range(num_classes):
+            for j in range(num_classes):
+                existing[i][j] += int(cm[i, j])
+    return counts
+
+
+def update_regression_counts(
+    counts: dict, predictions, targets, valid=None
+) -> dict:
+    """Accumulate exact pooled regression statistics (RMSE, MAE, R2) into ``counts``."""
+    pred = np.asarray(predictions, dtype=np.float64)
+    targ = np.asarray(targets, dtype=np.float64)
+    if pred.shape != targ.shape:
+        raise ValueError(
+            f"Prediction and target shapes differ: {pred.shape} != {targ.shape}."
+        )
+    mask = np.isfinite(targ)
+    if valid is not None:
+        valid_arr = np.asarray(valid)
+        if valid_arr.shape != targ.shape:
+            raise ValueError(
+                f"Valid-area and target shapes differ: {valid_arr.shape} != {targ.shape}."
+            )
+        mask &= np.isfinite(valid_arr) & (valid_arr > 0.5)
+
+    p_valid = pred[mask]
+    t_valid = targ[mask]
+    if p_valid.size > 0 and not np.all(np.isfinite(p_valid)):
+        raise ValueError("Predictions must be finite on valid pixels.")
+
+    n_b = int(t_valid.size)
+    if n_b == 0:
+        counts.setdefault("count", 0)
+        counts.setdefault("sum_sq_err", 0.0)
+        counts.setdefault("sum_abs_err", 0.0)
+        counts.setdefault("mean_y", 0.0)
+        counts.setdefault("m2_y", 0.0)
+        return counts
+
+    err = p_valid - t_valid
+    mean_b = float(np.mean(t_valid))
+    m2_b = float(np.sum((t_valid - mean_b) ** 2))
+    batch_stats = {
+        "count": n_b,
+        "sum_sq_err": float(np.sum(err * err)),
+        "sum_abs_err": float(np.sum(np.abs(err))),
+        "mean_y": mean_b,
+        "m2_y": m2_b,
+    }
+    return add_counts(counts, batch_stats)
+
+
+def detection_counts_from_boxes(
+    gt_boxes,
+    gt_labels,
+    pred_boxes,
+    pred_labels,
+    pred_scores,
+    iou_threshold: float = 0.5,
+) -> dict:
+    """Compute per-class detection match statistics for one image (COCO-style AP pooling)."""
+    if not np.isfinite(iou_threshold) or not 0.0 < iou_threshold <= 1.0:
+        raise ValueError("iou_threshold must be in (0, 1].")
+
+    gb = np.asarray(gt_boxes, dtype=np.float64).reshape(-1, 4)
+    gl = np.asarray(gt_labels, dtype=np.int64).ravel()
+    pb = np.asarray(pred_boxes, dtype=np.float64).reshape(-1, 4)
+    pl = np.asarray(pred_labels, dtype=np.int64).ravel()
+    ps = np.asarray(pred_scores, dtype=np.float64).ravel()
+
+    if len(gb) != len(gl):
+        raise ValueError("gt_boxes and gt_labels must have the same length.")
+    if not (len(pb) == len(pl) == len(ps)):
+        raise ValueError("pred_boxes, pred_labels, and pred_scores must have the same length.")
+    if ps.size > 0 and not np.all(np.isfinite(ps)):
+        raise ValueError("pred_scores must be finite.")
+
+    all_classes = sorted(set(gl.tolist()) | set(pl.tolist()))
+    detections: dict[str, dict[str, Any]] = {}
+
+    for cls_id in all_classes:
+        g_idx = np.flatnonzero(gl == cls_id)
+        p_idx = np.flatnonzero(pl == cls_id)
+        n_gt = int(len(g_idx))
+        if len(p_idx) == 0:
+            detections[str(cls_id)] = {
+                "n_gt": n_gt,
+                "scores": [],
+                "tp_flags": [],
+                "matched_iou_sum": 0.0,
+            }
+            continue
+
+        cls_pb = pb[p_idx]
+        cls_ps = ps[p_idx]
+        order = np.argsort(-cls_ps, kind="stable")
+        cls_pb = cls_pb[order]
+        cls_ps = cls_ps[order]
+
+        tp_flags: list[int] = []
+        matched_iou_sum = 0.0
+        if n_gt == 0:
+            tp_flags = [0] * len(cls_pb)
+        else:
+            cls_gb = gb[g_idx]
+            used_gt: set[int] = set()
+            g_areas = np.maximum(0.0, cls_gb[:, 2] - cls_gb[:, 0]) * np.maximum(
+                0.0, cls_gb[:, 3] - cls_gb[:, 1]
+            )
+            for box in cls_pb:
+                p_area = max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+                ix1 = np.maximum(box[0], cls_gb[:, 0])
+                iy1 = np.maximum(box[1], cls_gb[:, 1])
+                ix2 = np.minimum(box[2], cls_gb[:, 2])
+                iy2 = np.minimum(box[3], cls_gb[:, 3])
+                inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+                union = p_area + g_areas - inter
+                ious = np.where(union > 0, inter / union, 0.0)
+
+                best_g = -1
+                best_iou = iou_threshold - 1e-12
+                for gi in range(n_gt):
+                    if gi not in used_gt and ious[gi] >= iou_threshold and ious[gi] > best_iou:
+                        best_iou = float(ious[gi])
+                        best_g = gi
+                if best_g >= 0:
+                    used_gt.add(best_g)
+                    tp_flags.append(1)
+                    matched_iou_sum += best_iou
+                else:
+                    tp_flags.append(0)
+
+        detections[str(cls_id)] = {
+            "n_gt": n_gt,
+            "scores": [float(s) for s in cls_ps.tolist()],
+            "tp_flags": tp_flags,
+            "matched_iou_sum": float(matched_iou_sum),
+        }
+
+    return {"detections": detections, "iou_threshold": float(iou_threshold)}
+
+
+def update_detection_counts(
+    counts: dict,
+    gt_boxes,
+    gt_labels,
+    pred_boxes,
+    pred_labels,
+    pred_scores,
+    iou_threshold: float = 0.5,
+) -> dict:
+    """Accumulate detection match statistics from one image into ``counts``."""
+    image_counts = detection_counts_from_boxes(
+        gt_boxes,
+        gt_labels,
+        pred_boxes,
+        pred_labels,
+        pred_scores,
+        iou_threshold=iou_threshold,
+    )
+    return add_counts(counts, image_counts)
+
+
+def _compute_average_precision(
+    n_gt: int, scores: list[float], tp_flags: list[int]
+) -> float | None:
+    """Compute all-point interpolated Average Precision (COCO/VOC-2010 standard)."""
+    if n_gt <= 0:
+        return None
+    if not scores:
+        return 0.0
+    order = np.argsort(-np.asarray(scores, dtype=np.float64), kind="stable")
+    tp = np.asarray(tp_flags, dtype=np.float64)[order]
+    fp = 1.0 - tp
+    tp_cum = np.cumsum(tp)
+    fp_cum = np.cumsum(fp)
+    recalls = tp_cum / float(n_gt)
+    precisions = tp_cum / np.maximum(tp_cum + fp_cum, 1e-12)
+
+    mrec = np.concatenate(([0.0], recalls, [1.0]))
+    mpre = np.concatenate(([0.0], precisions, [0.0]))
+    for i in range(len(mpre) - 2, -1, -1):
+        mpre[i] = max(mpre[i], mpre[i + 1])
+    idx = np.flatnonzero(mrec[1:] != mrec[:-1])
+    return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
+
+
 def metrics_from_counts(counts: dict) -> dict:
-    """Score a counts dict: IoU, precision, recall, F1 (and mean matched IoU for instances)."""
+    """Score a counts dict (binary/instance, multi-class CM, regression, or detection)."""
+    if "confusion_matrix" in counts:
+        cm = np.asarray(counts["confusion_matrix"], dtype=np.float64)
+        total = float(cm.sum())
+        tp = np.diag(cm)
+        row_sum = cm.sum(axis=1)
+        col_sum = cm.sum(axis=0)
+        fp = col_sum - tp
+        fn = row_sum - tp
+        union = tp + fp + fn
+
+        oa = float(tp.sum() / total) if total > 0 else 0.0
+        if total > 0:
+            pe = float(np.sum(row_sum * col_sum) / (total * total))
+            denom = 1.0 - pe
+            kappa = (
+                (1.0 if oa == 1.0 else 0.0)
+                if abs(denom) < 1e-12
+                else float((oa - pe) / denom)
+            )
+        else:
+            kappa = 0.0
+
+        ious = [
+            float(tp[i] / union[i]) if union[i] > 0 else None
+            for i in range(len(tp))
+        ]
+        f1s = [
+            float(2 * tp[i] / (2 * tp[i] + fp[i] + fn[i]))
+            if (2 * tp[i] + fp[i] + fn[i]) > 0
+            else None
+            for i in range(len(tp))
+        ]
+        prod_acc = [
+            float(tp[i] / row_sum[i]) if row_sum[i] > 0 else None
+            for i in range(len(tp))
+        ]
+        user_acc = [
+            float(tp[i] / col_sum[i]) if col_sum[i] > 0 else None
+            for i in range(len(tp))
+        ]
+        valid_ious = [v for v in ious if v is not None]
+        valid_f1s = [v for v in f1s if v is not None]
+        return {
+            **counts,
+            "overall_accuracy": oa,
+            "cohen_kappa": kappa,
+            "iou": ious,
+            "f1": f1s,
+            "producers_accuracy": prod_acc,
+            "users_accuracy": user_acc,
+            "mean_iou": float(np.mean(valid_ious)) if valid_ious else 0.0,
+            "mean_f1": float(np.mean(valid_f1s)) if valid_f1s else 0.0,
+        }
+
+    if "mean_y" in counts and "m2_y" in counts and "count" in counts:
+        n = int(counts.get("count", 0))
+        sum_sq = float(counts.get("sum_sq_err", 0.0))
+        sum_abs = float(counts.get("sum_abs_err", 0.0))
+        m2_y = float(counts.get("m2_y", 0.0))
+        rmse = float(math.sqrt(sum_sq / n)) if n > 0 else 0.0
+        mae = float(sum_abs / n) if n > 0 else 0.0
+        if m2_y > 0:
+            r2 = float(1.0 - sum_sq / m2_y)
+        else:
+            r2 = 1.0 if (n > 0 and sum_sq == 0.0) else 0.0
+        return {**counts, "rmse": rmse, "mae": mae, "r2": r2}
+
+    if "detections" in counts:
+        ap_per_class: dict[str, float | None] = {}
+        total_tp = total_fp = total_fn = 0
+        matched_iou_sum = 0.0
+        for cls_key, cls_data in counts["detections"].items():
+            n_gt = int(cls_data["n_gt"])
+            tp_c = int(sum(cls_data["tp_flags"]))
+            fp_c = int(len(cls_data["tp_flags"]) - tp_c)
+            fn_c = max(0, n_gt - tp_c)
+            total_tp += tp_c
+            total_fp += fp_c
+            total_fn += fn_c
+            matched_iou_sum += float(cls_data.get("matched_iou_sum", 0.0))
+            ap_per_class[cls_key] = _compute_average_precision(
+                n_gt, cls_data["scores"], cls_data["tp_flags"]
+            )
+        valid_aps = [v for v in ap_per_class.values() if v is not None]
+        map_val = float(np.mean(valid_aps)) if valid_aps else 0.0
+        precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) else 0.0
+        recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) else 0.0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if (precision + recall)
+            else 0.0
+        )
+        return {
+            **counts,
+            "tp": total_tp,
+            "fp": total_fp,
+            "fn": total_fn,
+            "precision": float(precision),
+            "recall": float(recall),
+            "f1": float(f1),
+            "mean_matched_iou": (matched_iou_sum / total_tp) if total_tp else 0.0,
+            "ap_per_class": ap_per_class,
+            "map": map_val,
+        }
+
     tp = counts.get("tp", 0)
     fp = counts.get("fp", 0)
     fn = counts.get("fn", 0)
@@ -347,6 +794,24 @@ def metrics_from_counts(counts: dict) -> dict:
     return out
 
 
+_RAW_STATE_KEYS = {
+    "tp",
+    "fp",
+    "fn",
+    "tn",
+    "matched_iou_sum",
+    "confusion_matrix",
+    "num_classes",
+    "count",
+    "sum_sq_err",
+    "sum_abs_err",
+    "mean_y",
+    "m2_y",
+    "detections",
+    "iou_threshold",
+}
+
+
 def summarize_oof(fold_oofs: list[dict[str, dict]]) -> dict:
     """Pool per-fold OOF counts ({target: counts}) into micro and macro metrics."""
     targets = list(dict.fromkeys(t for oof in fold_oofs for t in oof))
@@ -359,12 +824,26 @@ def summarize_oof(fold_oofs: list[dict[str, dict]]) -> dict:
             add_counts(pooled, counts)
         micro[target] = metrics_from_counts(pooled)
         scored = [metrics_from_counts(c) for c in per_fold]
-        names = ["iou", "precision", "recall", "f1"]
-        if "mean_matched_iou" in micro[target]:
-            names.append("mean_matched_iou")
+        metric_names = [
+            name
+            for name, val in micro[target].items()
+            if name not in _RAW_STATE_KEYS
+            and isinstance(val, (int, float))
+            and not isinstance(val, bool)
+        ]
         macro[target] = {
-            name: float(np.mean([m[name] for m in scored if name in m]))
-            for name in names
+            name: float(
+                np.mean(
+                    [
+                        m[name]
+                        for m in scored
+                        if name in m
+                        and isinstance(m[name], (int, float))
+                        and not isinstance(m[name], bool)
+                    ]
+                )
+            )
+            for name in metric_names
         }
     return {"micro": micro, "macro": macro}
 
@@ -429,6 +908,98 @@ def _validate_oof(oof: Any) -> None:
     for target, counts in oof.items():
         if not isinstance(target, str) or not isinstance(counts, dict):
             raise ValueError("Each oof target must map a string name to a counts dict.")
+
+        if "confusion_matrix" in counts:
+            if set(counts) != {"confusion_matrix", "num_classes"}:
+                raise ValueError(
+                    f"OOF confusion matrix target {target!r} must have exact keys "
+                    "'confusion_matrix' and 'num_classes'."
+                )
+            num_classes = counts["num_classes"]
+            if (
+                isinstance(num_classes, bool)
+                or not isinstance(num_classes, int)
+                or num_classes < 2
+            ):
+                raise ValueError(f"Invalid num_classes in {target!r}: {num_classes!r}.")
+            cm = counts["confusion_matrix"]
+            if not isinstance(cm, list) or len(cm) != num_classes:
+                raise ValueError(
+                    f"confusion_matrix in {target!r} must have {num_classes} rows."
+                )
+            for row in cm:
+                if not isinstance(row, list) or len(row) != num_classes:
+                    raise ValueError(
+                        f"Every confusion_matrix row in {target!r} must have length {num_classes}."
+                    )
+                for val in row:
+                    if (
+                        isinstance(val, bool)
+                        or not isinstance(val, int)
+                        or val < 0
+                    ):
+                        raise ValueError(
+                            f"Invalid confusion_matrix entry in {target!r}: {val!r}."
+                        )
+            continue
+
+        if any(k in counts for k in ("count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y")):
+            expected = {"count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y"}
+            if set(counts) != expected:
+                raise ValueError(
+                    f"OOF regression target {target!r} must have exact keys {sorted(expected)}."
+                )
+            n = counts["count"]
+            if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+                raise ValueError(f"Invalid regression count in {target!r}: {n!r}.")
+            for fname in ("sum_sq_err", "sum_abs_err", "mean_y", "m2_y"):
+                val = counts[fname]
+                if (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or not np.isfinite(val)
+                ):
+                    raise ValueError(f"Invalid regression {fname} in {target!r}: {val!r}.")
+                if fname != "mean_y" and val < 0:
+                    raise ValueError(f"Regression {fname} in {target!r} must be >= 0.")
+            continue
+
+        if "detections" in counts:
+            if set(counts) - {"detections", "iou_threshold"}:
+                raise ValueError(
+                    f"OOF detection target {target!r} contains unsupported keys."
+                )
+            dets = counts["detections"]
+            if not isinstance(dets, dict):
+                raise ValueError(f"detections in {target!r} must be a dict.")
+            for cls_key, entry in dets.items():
+                if not isinstance(cls_key, str) or not isinstance(entry, dict):
+                    raise ValueError(f"Invalid detection class entry in {target!r}.")
+                if not {"n_gt", "scores", "tp_flags"}.issubset(entry):
+                    raise ValueError(
+                        f"Detection entry {target}.{cls_key} missing required fields."
+                    )
+                n_gt = entry["n_gt"]
+                if isinstance(n_gt, bool) or not isinstance(n_gt, int) or n_gt < 0:
+                    raise ValueError(f"Invalid n_gt in {target}.{cls_key}: {n_gt!r}.")
+                scores = entry["scores"]
+                tp_flags = entry["tp_flags"]
+                if (
+                    not isinstance(scores, list)
+                    or not isinstance(tp_flags, list)
+                    or len(scores) != len(tp_flags)
+                ):
+                    raise ValueError(
+                        f"scores and tp_flags in {target}.{cls_key} must be equal-length lists."
+                    )
+                for s in scores:
+                    if isinstance(s, bool) or not isinstance(s, (int, float)) or not np.isfinite(s):
+                        raise ValueError(f"Invalid score in {target}.{cls_key}: {s!r}.")
+                for f_val in tp_flags:
+                    if isinstance(f_val, bool) or f_val not in (0, 1):
+                        raise ValueError(f"Invalid tp_flag in {target}.{cls_key}: {f_val!r}.")
+            continue
+
         if not {"tp", "fp", "fn"}.issubset(counts):
             raise ValueError(f"OOF target {target!r} must include tp, fp, and fn.")
         if set(counts) - {"tp", "fp", "fn", "tn", "matched_iou_sum"}:
@@ -463,6 +1034,320 @@ def _numpy_scalar_to_python(value: Any) -> Any:
     )
 
 
+def spatial_kfold_split(
+    tile_paths: Any,
+    k: int = 5,
+    seed: int = 42,
+    method: str = "block",
+    block_size: float | tuple[float, float] | None = None,
+    buffer_distance: float = 0.0,
+    bounds: Any = None,
+    crs: Any = None,
+    stratify_masks: Any = None,
+) -> dict[str, Any]:
+    """Partition geospatial tiles into spatial k-fold groups with optional exclusion buffers.
+
+    Extracts each tile's spatial footprint (from GeoTIFF metadata via
+    ``rasterio``, explicit ``bounds`` dicts/sequences, or a ``GeoDataFrame``),
+    groups neighboring tiles into spatial blocks or bands so adjacent tiles stay
+    in the same fold, and optionally removes training tiles within
+    ``buffer_distance`` of any held-out validation tile per fold.
+
+    Args:
+        tile_paths: Sequence of tile file paths, sequence of dicts containing
+            ``{"path": ..., "bounds": (minx, miny, maxx, maxy), "crs": ...}``,
+            or a ``geopandas.GeoDataFrame`` of tile footprints.
+        k: Number of folds (>= 2). Defaults to 5.
+        seed: Random seed for deterministic group-to-fold assignment.
+        method: Spatial grouping method: ``"block"`` (regular 2D grid blocks)
+            or ``"quadrant"`` (contiguous spatial bands along the dominant axis).
+        block_size: Block width (scalar) or ``(bx, by)`` in CRS units for
+            ``method="block"``. When ``None``, automatically sized to produce at
+            least ``k`` distinct non-empty spatial blocks when possible.
+        buffer_distance: Exclusion buffer halo in CRS units. When ``> 0``, any
+            training tile in a fold whose footprint lies within
+            ``buffer_distance`` of any validation tile in that fold is removed
+            from ``fold["train"]`` and listed in ``fold["excluded"]``.
+        bounds: Optional explicit spatial bounds overriding raster metadata.
+        crs: Optional target CRS for unifying mixed-CRS tiles.
+        stratify_masks: Optional mask paths aligned with ``tile_paths`` for
+            class-stratified block-to-fold assignment (``method="block"``).
+
+    Returns:
+        Dictionary with:
+            - ``"groups"``: List of group ID strings aligned with ``tile_paths``,
+              ready to pass directly to ``run_kfold(..., groups=split["groups"])``.
+            - ``"folds"``: List of ``k`` dicts with ``"train"``, ``"val"``, and
+              ``"excluded"`` index lists (pass ``folds=split["folds"]`` to
+              ``run_kfold`` when ``buffer_distance > 0``).
+            - ``"tile_paths"``: List of resolved tile path strings.
+            - ``"metadata"``: Dict recording method, k, seed, block_size,
+              buffer_distance, crs, n_samples, n_groups, and stratified flag.
+    """
+    if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+        raise ValueError("k must be an integer >= 2.")
+    if buffer_distance < 0 or not np.isfinite(buffer_distance):
+        raise ValueError(f"buffer_distance must be finite and >= 0, got {buffer_distance!r}.")
+    method_norm = method.lower()
+    if method_norm not in {"block", "quadrant"}:
+        raise ValueError(f"method must be 'block' or 'quadrant', got {method!r}.")
+
+    from shapely.geometry import box
+
+    records: list[dict[str, Any]] = []
+    if hasattr(tile_paths, "geometry") and hasattr(tile_paths, "iterrows"):
+        for idx, row in tile_paths.iterrows():
+            path_val = str(row["path"]) if "path" in tile_paths.columns else str(idx)
+            records.append(
+                {"path": path_val, "geom": row.geometry, "crs": tile_paths.crs}
+            )
+    else:
+        tile_list = list(tile_paths)
+        for i, entry in enumerate(tile_list):
+            tile_crs = None
+            tile_geom = None
+            if isinstance(entry, dict):
+                path_val = str(entry["path"])
+                tile_crs = entry.get("crs")
+                if "geometry" in entry and entry["geometry"] is not None:
+                    tile_geom = entry["geometry"]
+                elif "bounds" in entry and entry["bounds"] is not None:
+                    tile_geom = box(*entry["bounds"])
+            else:
+                path_val = os.fspath(entry)
+
+            if tile_geom is None and bounds is not None:
+                if hasattr(bounds, "geometry"):
+                    tile_geom = bounds.geometry.iloc[i]
+                    tile_crs = bounds.crs
+                elif isinstance(bounds, dict):
+                    b_val = bounds.get(path_val, bounds.get(os.path.basename(path_val)))
+                    if b_val is not None:
+                        tile_geom = box(*b_val) if len(b_val) == 4 else b_val
+                else:
+                    b_val = bounds[i]
+                    tile_geom = box(*b_val) if len(b_val) == 4 else b_val
+
+            if tile_geom is None:
+                import rasterio
+
+                with rasterio.open(path_val) as src:
+                    b = src.bounds
+                    tile_geom = box(b.left, b.bottom, b.right, b.top)
+                    tile_crs = src.crs
+
+            records.append(
+                {"path": str(path_val), "geom": tile_geom, "crs": tile_crs}
+            )
+
+    n_samples = len(records)
+    if n_samples < k:
+        raise ValueError(
+            f"k ({k}) cannot exceed number of tiles ({n_samples})."
+        )
+
+    common_crs = crs
+    if common_crs is None:
+        for rec in records:
+            if rec["crs"] is not None:
+                common_crs = rec["crs"]
+                break
+
+    for rec in records:
+        if (
+            common_crs is not None
+            and rec["crs"] is not None
+            and str(rec["crs"]) != str(common_crs)
+        ):
+            from rasterio.warp import transform_bounds
+
+            minx, miny, maxx, maxy = transform_bounds(
+                rec["crs"], common_crs, *rec["geom"].bounds
+            )
+            rec["geom"] = box(minx, miny, maxx, maxy)
+            rec["crs"] = common_crs
+
+    resolved_block_size: tuple[float, float] | None = None
+    groups: list[str]
+
+    if method_norm == "block":
+        all_bounds = np.array([rec["geom"].bounds for rec in records], dtype=float)
+        minx = float(all_bounds[:, 0].min())
+        miny = float(all_bounds[:, 1].min())
+        maxx = float(all_bounds[:, 2].max())
+        maxy = float(all_bounds[:, 3].max())
+        extent_x = maxx - minx
+        extent_y = maxy - miny
+
+        def _grid_groups(bx_val: float, by_val: float) -> list[str]:
+            out_g: list[str] = []
+            for rec in records:
+                c = rec["geom"].centroid
+                cx = int(math.floor((c.x - minx) / bx_val)) if bx_val > 0 else 0
+                cy = int(math.floor((c.y - miny) / by_val)) if by_val > 0 else 0
+                out_g.append(f"block_{cx}_{cy}")
+            return out_g
+
+        if block_size is not None:
+            if isinstance(block_size, (tuple, list)):
+                if len(block_size) != 2:
+                    raise ValueError("block_size tuple must have length 2.")
+                bx, by = float(block_size[0]), float(block_size[1])
+            else:
+                bx = by = float(block_size)
+            if bx <= 0 or by <= 0:
+                raise ValueError(f"block_size must be positive, got {block_size!r}.")
+            resolved_block_size = (bx, by)
+            groups = _grid_groups(bx, by)
+        else:
+            start_axis = max(2, math.ceil(math.sqrt(float(k))))
+            groups = []
+            bx = by = 1.0
+            for n_axis in range(start_axis, max(start_axis + 1, n_samples + 1)):
+                bx = (extent_x / n_axis) if extent_x > 0 else 1.0
+                by = (extent_y / n_axis) if extent_y > 0 else 1.0
+                candidate = _grid_groups(bx, by)
+                groups = candidate
+                if len(set(candidate)) >= k:
+                    break
+            resolved_block_size = (bx, by)
+
+        if len(set(groups)) < k:
+            raise ValueError(
+                f"Only {len(set(groups))} distinct spatial blocks formed, which is "
+                f"fewer than k={k}. Reduce k or specify a smaller block_size."
+            )
+    else:
+        centroids = [(rec["geom"].centroid.x, rec["geom"].centroid.y) for rec in records]
+        xs = np.array([c[0] for c in centroids], dtype=float)
+        ys = np.array([c[1] for c in centroids], dtype=float)
+        if np.ptp(xs) >= np.ptp(ys) and np.ptp(xs) > 0:
+            order = sorted(range(n_samples), key=lambda i: (xs[i], ys[i]))
+        else:
+            order = sorted(range(n_samples), key=lambda i: (ys[i], xs[i]))
+        groups = [""] * n_samples
+        for band_idx, chunk in enumerate(np.array_split(np.array(order), k)):
+            for idx in chunk:
+                groups[int(idx)] = f"band_{band_idx}"
+
+    if stratify_masks is not None and method_norm == "block":
+        def _dominant_mask_class(mask_path: str | Path) -> int:
+            try:
+                import rasterio
+
+                with rasterio.open(mask_path) as src:
+                    arr = src.read(1)
+                    nodata = src.nodata
+            except Exception:
+                from PIL import Image
+
+                arr = np.asarray(Image.open(mask_path))
+                if arr.ndim == 3:
+                    arr = arr[:, :, 0]
+                nodata = None
+
+            valid = np.ones(arr.shape, dtype=bool)
+            if nodata is not None:
+                if isinstance(nodata, (float, np.floating)) and math.isnan(float(nodata)):
+                    valid &= ~np.isnan(arr)
+                else:
+                    valid &= arr != nodata
+            if np.issubdtype(arr.dtype, np.floating):
+                valid &= np.isfinite(arr)
+
+            vals = arr[valid]
+            if vals.size == 0:
+                return 0
+            nonzero = vals[vals != 0]
+            target_vals = nonzero if nonzero.size > 0 else vals
+            unique_vals, counts = np.unique(target_vals, return_counts=True)
+            return int(unique_vals[int(np.argmax(counts))])
+
+        if isinstance(stratify_masks, dict):
+            tile_classes = []
+            for rec in records:
+                p = rec["path"]
+                mask_p = stratify_masks.get(p, stratify_masks.get(os.path.basename(p)))
+                if mask_p is None:
+                    raise ValueError(f"No stratification mask found for tile {p!r}.")
+                tile_classes.append(_dominant_mask_class(mask_p))
+        else:
+            mask_list = list(stratify_masks)
+            if len(mask_list) != n_samples:
+                raise ValueError(
+                    f"stratify_masks length ({len(mask_list)}) must match tile_paths ({n_samples})."
+                )
+            tile_classes = [_dominant_mask_class(m) for m in mask_list]
+
+        from collections import Counter
+
+        rng = np.random.default_rng(seed)
+        blocks_map: dict[str, list[int]] = {}
+        for idx, grp in enumerate(groups):
+            blocks_map.setdefault(grp, []).append(idx)
+
+        strata: dict[int, list[str]] = {}
+        for grp in sorted(blocks_map):
+            dom_cls = Counter(tile_classes[i] for i in blocks_map[grp]).most_common(1)[0][0]
+            strata.setdefault(dom_cls, []).append(grp)
+
+        ordered_blocks: list[str] = []
+        for dom_cls in sorted(strata):
+            grp_list = list(strata[dom_cls])
+            perm = rng.permutation(len(grp_list))
+            ordered_blocks.extend(grp_list[int(i)] for i in perm)
+
+        fold_val_sets: list[list[int]] = [[] for _ in range(k)]
+        for pos, grp in enumerate(ordered_blocks):
+            fold_val_sets[pos % k].extend(blocks_map[grp])
+
+        folds = []
+        for i in range(k):
+            val_idx = sorted(fold_val_sets[i])
+            val_set = set(val_idx)
+            train_idx = [j for j in range(n_samples) if j not in val_set]
+            folds.append({"train": train_idx, "val": val_idx, "excluded": []})
+    else:
+        base_folds = compute_fold_indices(n_samples, k, seed, groups=groups)
+        folds = [{**f, "excluded": []} for f in base_folds]
+
+    if buffer_distance > 0:
+        from shapely.ops import unary_union
+
+        for fold_idx, fold in enumerate(folds):
+            val_union = unary_union([records[i]["geom"] for i in fold["val"]])
+            kept_train: list[int] = []
+            excluded: list[int] = []
+            for idx in fold["train"]:
+                if records[idx]["geom"].distance(val_union) < buffer_distance:
+                    excluded.append(idx)
+                else:
+                    kept_train.append(idx)
+            if not kept_train:
+                raise ValueError(
+                    f"buffer_distance={buffer_distance} excluded all training tiles in fold {fold_idx}."
+                )
+            fold["train"] = kept_train
+            fold["excluded"] = excluded
+
+    return {
+        "groups": groups,
+        "folds": folds,
+        "tile_paths": [rec["path"] for rec in records],
+        "metadata": {
+            "method": method_norm,
+            "k": k,
+            "seed": seed,
+            "block_size": resolved_block_size,
+            "buffer_distance": float(buffer_distance),
+            "crs": str(common_crs) if common_crs is not None else None,
+            "n_samples": n_samples,
+            "n_groups": len(set(groups)),
+            "stratified": stratify_masks is not None,
+        },
+    }
+
+
 def run_kfold(
     n_samples: int,
     k: int,
@@ -475,6 +1360,7 @@ def run_kfold(
     metadata: dict | None = None,
     overwrite: bool = False,
     groups: list[str] | None = None,
+    folds: list[dict[str, list[int]]] | None = None,
 ) -> dict:
     """Train and evaluate every fold, then write and return the CV summary.
 
@@ -498,7 +1384,28 @@ def run_kfold(
     This utility does not control model training or verify callback predictions.
     Calls sharing an experiment directory must run sequentially.
     """
-    folds = compute_fold_indices(n_samples, k, seed, groups=groups)
+    if folds is not None:
+        if len(folds) != k:
+            raise ValueError(f"folds length ({len(folds)}) must match k ({k}).")
+        validated_folds: list[dict[str, list[int]]] = []
+        seen_val: set[int] = set()
+        for f_idx, fold_entry in enumerate(folds):
+            if not isinstance(fold_entry, dict) or not {"train", "val"}.issubset(
+                fold_entry
+            ):
+                raise ValueError(
+                    f"Fold {f_idx} must be a dict containing 'train' and 'val' indices."
+                )
+            tr, va = _validate_split_indices(
+                n_samples, fold_entry["train"], fold_entry["val"]
+            )
+            if seen_val & set(va):
+                raise ValueError("Validation folds must be pairwise disjoint.")
+            seen_val.update(va)
+            validated_folds.append({"train": tr, "val": va})
+        folds = validated_folds
+    else:
+        folds = compute_fold_indices(n_samples, k, seed, groups=groups)
     if sample_names is not None and (
         len(sample_names) != n_samples
         or any(not isinstance(name, str) for name in sample_names)
@@ -671,9 +1578,26 @@ def run_kfold(
 
     logger.info("Folds completed: %s of %s", summary["folds_completed"], k)
     for target, metrics in summary["oof"]["micro"].items():
-        logger.info(
-            f"OOF micro {target}: P={metrics['precision']:.6f}, R={metrics['recall']:.6f}, "
-            f"IoU={metrics['iou']:.6f}, F1={metrics['f1']:.6f}"
-        )
+        if "rmse" in metrics:
+            logger.info(
+                f"OOF micro {target}: RMSE={metrics['rmse']:.6f}, MAE={metrics['mae']:.6f}, "
+                f"R2={metrics['r2']:.6f}"
+            )
+        elif "overall_accuracy" in metrics:
+            logger.info(
+                f"OOF micro {target}: OA={metrics['overall_accuracy']:.6f}, "
+                f"Kappa={metrics['cohen_kappa']:.6f}, mIoU={metrics['mean_iou']:.6f}, "
+                f"mF1={metrics['mean_f1']:.6f}"
+            )
+        elif "map" in metrics:
+            logger.info(
+                f"OOF micro {target}: mAP={metrics['map']:.6f}, P={metrics['precision']:.6f}, "
+                f"R={metrics['recall']:.6f}, F1={metrics['f1']:.6f}"
+            )
+        else:
+            logger.info(
+                f"OOF micro {target}: P={metrics['precision']:.6f}, R={metrics['recall']:.6f}, "
+                f"IoU={metrics['iou']:.6f}, F1={metrics['f1']:.6f}"
+            )
     logger.info("Summary: %s", summary_path)
     return summary

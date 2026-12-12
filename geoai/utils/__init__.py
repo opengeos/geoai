@@ -113,6 +113,8 @@ _LAZY_IMPORTS: dict = {
     "calc_f1_score": "metrics",
     "calc_iou": "metrics",
     "calc_segmentation_metrics": "metrics",
+    "compute_confusion_matrix_report": "metrics",
+    "evaluate_vector_predictions": "metrics",
     # .models
     "inspect_pth_file": "models",
     "try_common_architectures": "models",
@@ -182,6 +184,8 @@ __all__ = [
     "calc_stats",
     "calc_iou",
     "calc_segmentation_metrics",
+    "compute_confusion_matrix_report",
+    "evaluate_vector_predictions",
     "dict_to_rioxarray",
     "dict_to_image",
     "view_vector",
