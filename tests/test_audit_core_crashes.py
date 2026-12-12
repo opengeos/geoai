@@ -274,6 +274,65 @@ class TestGeoAgentsTyping(unittest.TestCase):
 class TestVectorFixes(unittest.TestCase):
     """Regression tests for geoai.utils.vector."""
 
+    def test_add_geometric_properties_preserves_existing_attributes(self):
+        """Geometric calculations must not overwrite similarly named attributes."""
+        from geoai.utils.vector import add_geometric_properties
+
+        poly = Polygon([(0, 0), (10, 0), (10, 10), (0, 10)])
+        sentinels = {
+            "area": 11.0,
+            "length": 22.0,
+            "perimeter": 33.0,
+            "area_bbox": 44.0,
+            "area_filled": 55.0,
+            "major_length": 66.0,
+            "minor_length": 77.0,
+            "diameter_area": 88.0,
+        }
+        gdf = gpd.GeoDataFrame(
+            {name: [value] for name, value in sentinels.items()},
+            geometry=[poly],
+            crs="EPSG:32610",
+        )
+        original = gdf.copy()
+        properties = list(sentinels)
+
+        result_m = add_geometric_properties(gdf, properties=properties)
+        result_km = add_geometric_properties(
+            gdf, properties=properties, area_unit="km2", length_unit="km"
+        )
+
+        for name, value in sentinels.items():
+            self.assertEqual(float(result_m[name].iloc[0]), value)
+            self.assertEqual(float(result_km[name].iloc[0]), value)
+
+        expected_m = {
+            "area_m2": 100.0,
+            "length_m": 40.0,
+            "perimeter_m": 40.0,
+            "area_bbox_m2": 100.0,
+            "area_filled_m2": 100.0,
+            "equivalent_diameter_area_m": 2 * np.sqrt(100.0 / np.pi),
+            "major_length_m": 10.0,
+            "minor_length_m": 10.0,
+        }
+        expected_km = {
+            "area_km2": 0.0001,
+            "length_km": 0.04,
+            "perimeter_km": 0.04,
+            "area_bbox_km2": 0.0001,
+            "area_filled_km2": 0.0001,
+            "equivalent_diameter_area_km": 2 * np.sqrt(100.0 / np.pi) / 1_000,
+            "major_length_km": 0.01,
+            "minor_length_km": 0.01,
+        }
+        for name, value in expected_m.items():
+            self.assertAlmostEqual(float(result_m[name].iloc[0]), value)
+        for name, value in expected_km.items():
+            self.assertAlmostEqual(float(result_km[name].iloc[0]), value)
+
+        self.assertTrue(gdf.equals(original))
+
     def test_add_geometric_properties_convex_hull_area_only(self):
         """Requesting only convex_hull_area must not raise KeyError or add area_convex."""
         from geoai.utils.vector import add_geometric_properties

@@ -522,35 +522,37 @@ def add_geometric_properties(
     # Basic area calculation with unit conversion
     if "area" in properties:
         # Calculate area (only for polygons)
-        result["area"] = result.geometry.apply(
+        area = result.geometry.apply(
             lambda geom: geom.area if isinstance(geom, (Polygon, MultiPolygon)) else 0
         )
 
         # Convert to requested units
         if area_unit == "km2":
-            result["area"] = result["area"] / 1_000_000  # m² to km²
-            result.rename(columns={"area": "area_km2"}, inplace=True)
+            area = area / 1_000_000  # m² to km²
+            unit_suffix = "km2"
         elif area_unit == "ha":
-            result["area"] = result["area"] / 10_000  # m² to hectares
-            result.rename(columns={"area": "area_ha"}, inplace=True)
+            area = area / 10_000  # m² to hectares
+            unit_suffix = "ha"
         else:  # Default is m²
-            result.rename(columns={"area": "area_m2"}, inplace=True)
+            unit_suffix = "m2"
+        result[f"area_{unit_suffix}"] = area
 
     # Length calculation with unit conversion
     if "length" in properties:
         # Calculate length (works for lines and polygon boundaries)
-        result["length"] = result.geometry.length
+        length = result.geometry.length
 
         # Convert to requested units
         if length_unit == "km":
-            result["length"] = result["length"] / 1_000  # m to km
-            result.rename(columns={"length": "length_km"}, inplace=True)
+            length = length / 1_000  # m to km
+            unit_suffix = "km"
         else:  # Default is m
-            result.rename(columns={"length": "length_m"}, inplace=True)
+            unit_suffix = "m"
+        result[f"length_{unit_suffix}"] = length
 
     # Perimeter calculation (for polygons)
     if "perimeter" in properties:
-        result["perimeter"] = result.geometry.apply(
+        perimeter = result.geometry.apply(
             lambda geom: (
                 geom.boundary.length if isinstance(geom, (Polygon, MultiPolygon)) else 0
             )
@@ -558,10 +560,11 @@ def add_geometric_properties(
 
         # Convert to requested units
         if length_unit == "km":
-            result["perimeter"] = result["perimeter"] / 1_000  # m to km
-            result.rename(columns={"perimeter": "perimeter_km"}, inplace=True)
+            perimeter = perimeter / 1_000  # m to km
+            unit_suffix = "km"
         else:  # Default is m
-            result.rename(columns={"perimeter": "perimeter_m"}, inplace=True)
+            unit_suffix = "m"
+        result[f"perimeter_{unit_suffix}"] = perimeter
 
     # Precompute projected centroids while in projected CRS (avoids geographic
     # centroid distortion and warnings), then transform back to original_crs.
@@ -572,17 +575,18 @@ def add_geometric_properties(
     # Area of bounding box
     if "area_bbox" in properties:
         bounds = result.geometry.bounds
-        result["area_bbox"] = (bounds.maxx - bounds.minx) * (bounds.maxy - bounds.miny)
+        bbox_area = (bounds.maxx - bounds.minx) * (bounds.maxy - bounds.miny)
 
         # Convert to requested units
         if area_unit == "km2":
-            result["area_bbox"] = result["area_bbox"] / 1_000_000
-            result.rename(columns={"area_bbox": "area_bbox_km2"}, inplace=True)
+            bbox_area = bbox_area / 1_000_000
+            unit_suffix = "km2"
         elif area_unit == "ha":
-            result["area_bbox"] = result["area_bbox"] / 10_000
-            result.rename(columns={"area_bbox": "area_bbox_ha"}, inplace=True)
+            bbox_area = bbox_area / 10_000
+            unit_suffix = "ha"
         else:  # Default is m²
-            result.rename(columns={"area_bbox": "area_bbox_m2"}, inplace=True)
+            unit_suffix = "m2"
+        result[f"area_bbox_{unit_suffix}"] = bbox_area
 
     # Area of convex hull
     if "area_convex" in properties or "convex_hull_area" in properties:
@@ -618,17 +622,18 @@ def add_geometric_properties(
                 # For single Polygon, create a new one with just the exterior ring
                 return Polygon(geom.exterior).area
 
-        result["area_filled"] = result.geometry.apply(get_filled_area)
+        filled_area = result.geometry.apply(get_filled_area)
 
         # Convert to requested units
         if area_unit == "km2":
-            result["area_filled"] = result["area_filled"] / 1_000_000
-            result.rename(columns={"area_filled": "area_filled_km2"}, inplace=True)
+            filled_area = filled_area / 1_000_000
+            unit_suffix = "km2"
         elif area_unit == "ha":
-            result["area_filled"] = result["area_filled"] / 10_000
-            result.rename(columns={"area_filled": "area_filled_ha"}, inplace=True)
+            filled_area = filled_area / 10_000
+            unit_suffix = "ha"
         else:  # Default is m²
-            result.rename(columns={"area_filled": "area_filled_m2"}, inplace=True)
+            unit_suffix = "m2"
+        result[f"area_filled_{unit_suffix}"] = filled_area
 
     # Axes lengths, eccentricity, orientation, and elongation
     if any(
@@ -739,22 +744,24 @@ def add_geometric_properties(
         axes_data = result.geometry.apply(get_axes_properties)
 
         if "major_length" in properties:
-            result["major_length"] = axes_data.apply(lambda x: x[0] if x else None)
+            major_length = axes_data.apply(lambda x: x[0] if x else None)
             # Convert to requested units
             if length_unit == "km":
-                result["major_length"] = result["major_length"] / 1_000
-                result.rename(columns={"major_length": "major_length_km"}, inplace=True)
+                major_length = major_length / 1_000
+                unit_suffix = "km"
             else:
-                result.rename(columns={"major_length": "major_length_m"}, inplace=True)
+                unit_suffix = "m"
+            result[f"major_length_{unit_suffix}"] = major_length
 
         if "minor_length" in properties:
-            result["minor_length"] = axes_data.apply(lambda x: x[1] if x else None)
+            minor_length = axes_data.apply(lambda x: x[1] if x else None)
             # Convert to requested units
             if length_unit == "km":
-                result["minor_length"] = result["minor_length"] / 1_000
-                result.rename(columns={"minor_length": "minor_length_km"}, inplace=True)
+                minor_length = minor_length / 1_000
+                unit_suffix = "km"
             else:
-                result.rename(columns={"minor_length": "minor_length_m"}, inplace=True)
+                unit_suffix = "m"
+            result[f"minor_length_{unit_suffix}"] = minor_length
 
         if "eccentricity" in properties:
             result["eccentricity"] = axes_data.apply(lambda x: x[2] if x else None)
@@ -774,20 +781,15 @@ def add_geometric_properties(
             # Diameter of a circle with the same area: d = 2 * sqrt(A / π)
             return 2 * np.sqrt(geom.area / np.pi)
 
-        result["diameter_area"] = result.geometry.apply(get_equivalent_diameter)
+        diameter_area = result.geometry.apply(get_equivalent_diameter)
 
         # Convert to requested units
         if length_unit == "km":
-            result["diameter_area"] = result["diameter_area"] / 1_000
-            result.rename(
-                columns={"diameter_area": "equivalent_diameter_area_km"},
-                inplace=True,
-            )
+            diameter_area = diameter_area / 1_000
+            unit_suffix = "km"
         else:
-            result.rename(
-                columns={"diameter_area": "equivalent_diameter_area_m"},
-                inplace=True,
-            )
+            unit_suffix = "m"
+        result[f"equivalent_diameter_area_{unit_suffix}"] = diameter_area
 
     # Extent (ratio of shape area to bounding box area)
     if "extent" in properties:
