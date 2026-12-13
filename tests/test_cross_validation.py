@@ -820,3 +820,86 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
         bounds={"a.tif": box(0, 0, 10, 10), "b.tif": box(20, 0, 30, 10)},
     )
     assert len(sp_geom_bounds["folds"]) == 2
+
+
+def test_centered_residuals_and_sequential_large_offset_merges():
+    """Preserve offset precision across large-origin batches and sequential singleton merges."""
+    # [1e16, 1e16 + 2] has mean=1e16+1, m2=2; [1e16, 1e16] preds => sse=4, m2=2, r2=-1
+    c_single = update_regression_counts(
+        {}, np.array([1e16, 1e16]), np.array([1e16, 1e16 + 2])
+    )
+    m_single = metrics_from_counts(c_single)
+    assert m_single["m2_y"] == pytest.approx(2.0)
+    assert m_single["r2"] == pytest.approx(-1.0)
+
+    # Sequential singleton merges: 1e16, 1e16+2, 1e16+4 => exact m2_y = 8.0
+    s1 = update_regression_counts({}, np.array([1e16]), np.array([1e16]))
+    s2 = update_regression_counts({}, np.array([1e16 + 2]), np.array([1e16 + 2]))
+    s3 = update_regression_counts({}, np.array([1e16 + 4]), np.array([1e16 + 4]))
+    pooled = add_counts(add_counts(add_counts({}, s1), s2), s3)
+    assert pooled["m2_y"] == pytest.approx(8.0)
+
+
+def test_detection_self_add_mixed_schema_missing_iou_and_empty_map():
+    """Handle self-addition, mixed schemas, missing matched_iou_sum, and empty-GT macro mAP."""
+    det = detection_counts_from_boxes([[0, 0, 2, 2]], [1], [[0, 0, 2, 2]], [1], [0.9])
+    # Self-addition must terminate cleanly and double counts
+    add_counts(det, det)
+    assert det["detections"]["1"]["n_gt"] == 2
+    assert len(det["detections"]["1"]["scores"]) == 2
+
+    # Mixed schema in summarize_oof must raise
+    with pytest.raises(ValueError, match="mixed OOF count schemas"):
+        summarize_oof(
+            [
+                {"obj": {"tp": 1, "fp": 0, "fn": 0}},
+                {"obj": detection_counts_from_boxes([[0, 0, 1, 1]], [1], [[0, 0, 1, 1]], [1], [0.9])},
+            ]
+        )
+
+    # Missing matched_iou_sum when tp > 0 marks mean_matched_iou as None rather than 0.0
+    no_iou_sum = {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [1]}}, "iou_threshold": 0.5}
+    assert metrics_from_counts(no_iou_sum)["mean_matched_iou"] is None
+
+    # Empty GT fold has undefined map (None); macro averages only folds with GT
+    empty_gt = detection_counts_from_boxes(np.zeros((0, 4)), [], [[0, 0, 1, 1]], [1], [0.95])
+    has_gt = detection_counts_from_boxes([[0, 0, 1, 1]], [1], [[0, 0, 1, 1]], [1], [0.9])
+    oof_res = summarize_oof([{"obj": empty_gt}, {"obj": has_gt}])
+    assert oof_res["micro"]["obj"]["map"] == pytest.approx(0.5)
+    assert oof_res["macro"]["obj"]["map"] == pytest.approx(1.0)
+
+
+def test_spatial_kfold_active_geometry_column_and_band_mask(tmp_path):
+    """Read active non-'geometry' GeoDataFrame column and respect raster band masks."""
+    import geopandas as gpd
+    import rasterio
+    from rasterio.transform import from_origin
+    from shapely.geometry import box
+
+    gdf = gpd.GeoDataFrame(
+        {"path": ["a.tif", "b.tif"], "footprint": [box(0, 0, 10, 10), box(20, 0, 30, 10)]},
+        geometry="footprint",
+        crs="EPSG:32610",
+    )
+    sp = spatial_kfold_split(gdf, k=2, method="quadrant")
+    assert len(sp["folds"]) == 2
+
+    # Write 2 tiles where tile 0 has class 1 valid and class 2 masked via dataset mask
+    imgs, masks = [], []
+    for idx in range(2):
+        img_p = tmp_path / f"img_{idx}.tif"
+        msk_p = tmp_path / f"msk_{idx}.tif"
+        profile = {
+            "driver": "GTiff", "height": 2, "width": 2, "count": 1,
+            "dtype": "uint8", "crs": "EPSG:32610", "transform": from_origin(idx * 20, 10, 5, 5),
+        }
+        with rasterio.open(img_p, "w", **profile) as dst:
+            dst.write(np.ones((1, 2, 2), dtype=np.uint8))
+        with rasterio.open(msk_p, "w", **profile) as dst:
+            dst.write(np.array([[[1, 2], [2, 2]]], dtype=np.uint8))
+            if idx == 0:
+                dst.write_mask(np.array([[255, 0], [0, 0]], dtype=np.uint8))
+        imgs.append(str(img_p))
+        masks.append(str(msk_p))
+    sp_masked = spatial_kfold_split(imgs, k=2, method="block", block_size=10.0, stratify_masks=masks)
+    assert len(sp_masked["folds"]) == 2

@@ -644,5 +644,43 @@ class TestEvaluateVectorPredictions(unittest.TestCase):
         self.assertEqual(res["matches"][0]["gt_index"], 1)
 
 
+class TestLegacyMaskedArrayAndReportGuards(unittest.TestCase):
+    """Tests for MaskedArray support, ignored prediction pixels, non-2D ECE, and sparse class limits."""
+
+    def test_masked_array_iou_and_f1(self):
+        """Masked pixels in NumPy MaskedArrays should be excluded in calc_iou and calc_f1_score."""
+        gt = np.ma.masked_array([[0, 1], [1, 0]], mask=[[0, 0], [0, 1]])
+        pred = np.ma.masked_array([[0, 1], [1, 1]], mask=[[0, 0], [0, 1]])
+        self.assertAlmostEqual(utils.calc_iou(gt, pred), 1.0)
+        self.assertAlmostEqual(utils.calc_f1_score(gt, pred), 1.0)
+
+    def test_ignored_pred_nan_non2d_ece_and_sparse_limit(self):
+        """Skip validation on ignored prediction pixels, reject non-2D ECE, and guard dense CM size."""
+        gt = np.array([[255, 0], [1, 1]], dtype=np.int64)
+        pred = np.array([[np.nan, 0.0], [1.0, 1.0]], dtype=np.float32)
+        rep = utils.compute_confusion_matrix_report(
+            gt, pred, num_classes=2, ignore_index=255, boundary_tolerance=None
+        )
+        self.assertAlmostEqual(rep["overall_accuracy"], 1.0)
+
+        # Non-2D masks with explicit prob_channel_axis must raise ValueError (not IndexError)
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                np.array([0, 1], dtype=np.int64),
+                np.array([0, 1], dtype=np.int64),
+                num_classes=2,
+                probabilities=np.zeros((2, 2, 1), dtype=np.float64),
+                prob_channel_axis=0,
+                boundary_tolerance=None,
+            )
+
+        # Sparse class ID exceeding MAX_CONFUSION_MATRIX_CLASSES must raise clear ValueError
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                np.array([[0, 100000]], dtype=np.int64),
+                np.array([[0, 100000]], dtype=np.int64),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

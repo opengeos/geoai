@@ -367,17 +367,26 @@ def add_counts(total: dict, counts: dict) -> dict:
             total["sum_abs_err"] = float(counts["sum_abs_err"])
             total["mean_y"] = float(counts["mean_y"])
             total["m2_y"] = float(counts["m2_y"])
+            if "mean_origin" in counts:
+                total["mean_origin"] = float(counts["mean_origin"])
+            if "mean_offset" in counts:
+                total["mean_offset"] = float(counts["mean_offset"])
             return total
         if n_b == 0:
             return total
-        mean_a = float(total["mean_y"])
+        orig_a = float(total.get("mean_origin", total["mean_y"]))
+        off_a = float(total.get("mean_offset", 0.0))
+        orig_b = float(counts.get("mean_origin", counts["mean_y"]))
+        off_b = float(counts.get("mean_offset", 0.0))
         m2_a = float(total["m2_y"])
-        mean_b = float(counts["mean_y"])
         m2_b = float(counts["m2_y"])
         n_total = n_a + n_b
-        delta = mean_b - mean_a
+        delta = (orig_b - orig_a) + (off_b - off_a)
+        new_offset = off_a + delta * (n_b / n_total)
         weight = (n_a / n_total) * n_b
-        total["mean_y"] = mean_a + delta * (n_b / n_total)
+        total["mean_origin"] = orig_a
+        total["mean_offset"] = new_offset
+        total["mean_y"] = orig_a + new_offset
         total["m2_y"] = m2_a + m2_b + (delta * weight) * delta
         total["count"] = n_total
         total["sum_sq_err"] = float(total["sum_sq_err"]) + float(counts["sum_sq_err"])
@@ -398,15 +407,24 @@ def add_counts(total: dict, counts: dict) -> dict:
                 "Cannot pool detection counts with different iou_threshold values."
             )
         total["iou_threshold"] = thr
-        for cls_key, cls_data in counts["detections"].items():
+        for cls_key, cls_data in list(counts["detections"].items()):
             entry = det_tot.setdefault(
                 cls_key,
                 {"n_gt": 0, "scores": [], "tp_flags": [], "matched_iou_sum": 0.0},
             )
-            entry["n_gt"] += int(cls_data["n_gt"])
-            entry["scores"].extend(float(s) for s in cls_data["scores"])
-            entry["tp_flags"].extend(int(f) for f in cls_data["tp_flags"])
-            entry["matched_iou_sum"] += float(cls_data.get("matched_iou_sum", 0.0))
+            scores_snap = [float(s) for s in cls_data["scores"]]
+            flags_snap = [int(f) for f in cls_data["tp_flags"]]
+            n_gt_snap = int(cls_data["n_gt"])
+            has_mis = "matched_iou_sum" in cls_data
+            mis_snap = float(cls_data["matched_iou_sum"]) if has_mis else None
+            tp_snap = sum(flags_snap)
+            entry["n_gt"] += n_gt_snap
+            entry["scores"].extend(scores_snap)
+            entry["tp_flags"].extend(flags_snap)
+            if tp_snap > 0 and not has_mis:
+                entry["matched_iou_sum"] = None
+            elif entry.get("matched_iou_sum") is not None and mis_snap is not None:
+                entry["matched_iou_sum"] += mis_snap
         return total
 
     for name, value in counts.items():
@@ -534,13 +552,16 @@ def update_regression_counts(counts: dict, predictions, targets, valid=None) -> 
 
     err = p_valid - t_valid
     t0 = float(t_valid[0])
-    mean_b = t0 + float(np.mean(t_valid - t0))
-    m2_b = float(np.sum((t_valid - mean_b) ** 2))
+    centered = t_valid - t0
+    mean_offset = float(np.mean(centered))
+    m2_b = float(np.sum((centered - mean_offset) ** 2))
     batch_stats = {
         "count": n_b,
         "sum_sq_err": float(np.sum(err * err)),
         "sum_abs_err": float(np.sum(np.abs(err))),
-        "mean_y": mean_b,
+        "mean_y": t0 + mean_offset,
+        "mean_origin": t0,
+        "mean_offset": mean_offset,
         "m2_y": m2_b,
     }
     return add_counts(counts, batch_stats)
@@ -770,6 +791,7 @@ def metrics_from_counts(counts: dict) -> dict:
         ap_per_class: dict[str, float | None] = {}
         total_tp = total_fp = total_fn = 0
         matched_iou_sum = 0.0
+        matched_iou_available = True
         for cls_key, cls_data in counts["detections"].items():
             n_gt = int(cls_data["n_gt"])
             tp_c = int(sum(cls_data["tp_flags"]))
@@ -778,18 +800,27 @@ def metrics_from_counts(counts: dict) -> dict:
             total_tp += tp_c
             total_fp += fp_c
             total_fn += fn_c
-            matched_iou_sum += float(cls_data.get("matched_iou_sum", 0.0))
+            mis = cls_data.get("matched_iou_sum")
+            if tp_c > 0 and mis is None:
+                matched_iou_available = False
+            elif mis is not None:
+                matched_iou_sum += float(mis)
             ap_per_class[cls_key] = _compute_average_precision(
                 n_gt, cls_data["scores"], cls_data["tp_flags"]
             )
         valid_aps = [v for v in ap_per_class.values() if v is not None]
-        map_val = float(np.mean(valid_aps)) if valid_aps else 0.0
+        map_val = float(np.mean(valid_aps)) if valid_aps else None
         precision = total_tp / (total_tp + total_fp) if (total_tp + total_fp) else 0.0
         recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) else 0.0
         f1 = (
             2 * precision * recall / (precision + recall)
             if (precision + recall)
             else 0.0
+        )
+        mean_matched_iou = (
+            (0.0 if total_tp == 0 else matched_iou_sum / total_tp)
+            if matched_iou_available
+            else None
         )
         return {
             **counts,
@@ -799,7 +830,7 @@ def metrics_from_counts(counts: dict) -> dict:
             "precision": float(precision),
             "recall": float(recall),
             "f1": float(f1),
-            "mean_matched_iou": (matched_iou_sum / total_tp) if total_tp else 0.0,
+            "mean_matched_iou": mean_matched_iou,
             "ap_per_class": ap_per_class,
             "map": map_val,
         }
@@ -833,10 +864,23 @@ _RAW_STATE_KEYS = {
     "sum_sq_err",
     "sum_abs_err",
     "mean_y",
+    "mean_origin",
+    "mean_offset",
     "m2_y",
     "detections",
     "iou_threshold",
 }
+
+
+def _counts_schema_kind(counts: dict) -> str:
+    """Identify the OOF counts schema family for homogeneous pooling checks."""
+    if "confusion_matrix" in counts:
+        return "confusion_matrix"
+    if "mean_y" in counts and "m2_y" in counts and "count" in counts:
+        return "regression"
+    if "detections" in counts:
+        return "detections"
+    return "binary"
 
 
 def summarize_oof(fold_oofs: list[dict[str, dict]]) -> dict:
@@ -846,6 +890,11 @@ def summarize_oof(fold_oofs: list[dict[str, dict]]) -> dict:
     macro = {}
     for target in targets:
         per_fold = [oof[target] for oof in fold_oofs if target in oof]
+        kinds = {_counts_schema_kind(c) for c in per_fold}
+        if len(kinds) > 1:
+            raise ValueError(
+                f"Cannot pool mixed OOF count schemas for {target!r}: {sorted(kinds)}."
+            )
         pooled: dict = {}
         for counts in per_fold:
             add_counts(pooled, counts)
@@ -855,23 +904,24 @@ def summarize_oof(fold_oofs: list[dict[str, dict]]) -> dict:
             name
             for name, val in micro[target].items()
             if name not in _RAW_STATE_KEYS
-            and isinstance(val, (int, float))
-            and not isinstance(val, bool)
-        ]
-        macro[target] = {
-            name: float(
-                np.mean(
-                    [
-                        m[name]
-                        for m in scored
-                        if name in m
-                        and isinstance(m[name], (int, float))
-                        and not isinstance(m[name], bool)
-                    ]
-                )
+            and (
+                (isinstance(val, (int, float)) and not isinstance(val, bool))
+                or val is None
             )
-            for name in metric_names
-        }
+        ]
+        macro[target] = {}
+        for name in metric_names:
+            vals = [
+                m[name]
+                for m in scored
+                if name in m
+                and isinstance(m[name], (int, float))
+                and not isinstance(m[name], bool)
+            ]
+            if vals:
+                macro[target][name] = float(np.mean(vals))
+            elif micro[target][name] is None:
+                macro[target][name] = None
     return {"micro": micro, "macro": macro}
 
 
@@ -968,17 +1018,28 @@ def _validate_oof(oof: Any) -> None:
 
         if any(
             k in counts
-            for k in ("count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y")
+            for k in (
+                "count",
+                "sum_sq_err",
+                "sum_abs_err",
+                "mean_y",
+                "mean_origin",
+                "mean_offset",
+                "m2_y",
+            )
         ):
-            expected = {"count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y"}
-            if set(counts) != expected:
+            required = {"count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y"}
+            allowed = required | {"mean_origin", "mean_offset"}
+            if not required.issubset(counts) or set(counts) - allowed:
                 raise ValueError(
-                    f"OOF regression target {target!r} must have exact keys {sorted(expected)}."
+                    f"OOF regression target {target!r} has invalid keys: {sorted(counts)}."
                 )
             n = counts["count"]
             if isinstance(n, bool) or not isinstance(n, int) or n < 0:
                 raise ValueError(f"Invalid regression count in {target!r}: {n!r}.")
-            for fname in ("sum_sq_err", "sum_abs_err", "mean_y", "m2_y"):
+            for fname in ("sum_sq_err", "sum_abs_err", "mean_y", "m2_y", "mean_origin", "mean_offset"):
+                if fname not in counts:
+                    continue
                 val = counts[fname]
                 if (
                     isinstance(val, bool)
@@ -988,7 +1049,7 @@ def _validate_oof(oof: Any) -> None:
                     raise ValueError(
                         f"Invalid regression {fname} in {target!r}: {val!r}."
                     )
-                if fname != "mean_y" and val < 0:
+                if fname in ("sum_sq_err", "sum_abs_err", "m2_y") and val < 0:
                     raise ValueError(f"Regression {fname} in {target!r} must be >= 0.")
             continue
 
@@ -1055,11 +1116,12 @@ def _validate_oof(oof: Any) -> None:
                     )
                 if "matched_iou_sum" in entry:
                     mis = entry["matched_iou_sum"]
+                    min_expected = float(tp_sum) * float(thr) - 1e-9 if tp_sum > 0 else 0.0
                     if (
                         isinstance(mis, bool)
                         or not isinstance(mis, (int, float))
                         or not np.isfinite(mis)
-                        or mis < 0
+                        or mis < min_expected
                         or mis > tp_sum
                     ):
                         raise ValueError(
@@ -1172,10 +1234,15 @@ def spatial_kfold_split(
 
     records: list[dict[str, Any]] = []
     if hasattr(tile_paths, "geometry") and hasattr(tile_paths, "iterrows"):
-        for idx, row in tile_paths.iterrows():
+        geom_col = tile_paths.geometry
+        for pos, (idx, row) in enumerate(tile_paths.iterrows()):
             path_val = str(row["path"]) if "path" in tile_paths.columns else str(idx)
             records.append(
-                {"path": path_val, "geom": row.geometry, "crs": tile_paths.crs}
+                {
+                    "path": path_val,
+                    "geom": geom_col.iloc[pos],
+                    "crs": tile_paths.crs,
+                }
             )
     else:
         tile_list = list(tile_paths)
@@ -1208,10 +1275,18 @@ def spatial_kfold_split(
 
             if tile_geom is None:
                 import rasterio
+                from shapely.geometry import Polygon
 
                 with rasterio.open(path_val) as src:
-                    b = src.bounds
-                    tile_geom = box(b.left, b.bottom, b.right, b.top)
+                    w, h = src.width, src.height
+                    t = src.transform
+                    corners = [
+                        t @ (0, 0),
+                        t @ (w, 0),
+                        t @ (w, h),
+                        t @ (0, h),
+                    ]
+                    tile_geom = Polygon(corners)
                     tile_crs = src.crs
 
             records.append({"path": str(path_val), "geom": tile_geom, "crs": tile_crs})
@@ -1352,11 +1427,13 @@ def spatial_kfold_split(
     if stratify_masks is not None and method_norm == "block":
 
         def _dominant_mask_class(mask_path: str | Path) -> int:
+            band_mask = None
             try:
                 import rasterio
 
                 with rasterio.open(mask_path) as src:
                     arr = src.read(1)
+                    band_mask = src.read_masks(1)
                     nodata = src.nodata
             except Exception:
                 from PIL import Image
@@ -1367,6 +1444,8 @@ def spatial_kfold_split(
                 nodata = None
 
             valid = np.ones(arr.shape, dtype=bool)
+            if band_mask is not None:
+                valid &= band_mask > 0
             if nodata is not None:
                 if isinstance(nodata, (float, np.floating)) and math.isnan(
                     float(nodata)
@@ -1756,8 +1835,9 @@ def run_kfold(
                 f"mF1={metrics['mean_f1']:.6f}"
             )
         elif "map" in metrics:
+            map_str = f"{metrics['map']:.6f}" if metrics["map"] is not None else "n/a"
             logger.info(
-                f"OOF micro {target}: mAP={metrics['map']:.6f}, P={metrics['precision']:.6f}, "
+                f"OOF micro {target}: mAP={map_str}, P={metrics['precision']:.6f}, "
                 f"R={metrics['recall']:.6f}, F1={metrics['f1']:.6f}"
             )
         else:

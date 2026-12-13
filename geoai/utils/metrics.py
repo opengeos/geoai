@@ -8,6 +8,7 @@ import rasterio
 import torch
 
 __all__ = [
+    "MAX_CONFUSION_MATRIX_CLASSES",
     "calc_iou",
     "calc_f1_score",
     "calc_segmentation_metrics",
@@ -15,17 +16,42 @@ __all__ = [
     "evaluate_vector_predictions",
 ]
 
+MAX_CONFUSION_MATRIX_CLASSES = 4096
+
 
 def _load_mask_array(
     mask: Union[str, os.PathLike, np.ndarray, torch.Tensor], band: int = 1
 ) -> np.ndarray:
-    """Load a mask from a raster path, NumPy array, or PyTorch tensor."""
+    """Load a mask from a raster path, NumPy array (preserving MaskedArray), or PyTorch tensor."""
     if isinstance(mask, (str, os.PathLike)):
         with rasterio.open(mask) as src:
             return src.read(band)
     if isinstance(mask, torch.Tensor):
         return mask.detach().cpu().numpy()
-    return np.asarray(mask)
+    return np.asanyarray(mask)
+
+
+def _extract_unmasked_pair(
+    ground_truth: np.ndarray,
+    prediction: np.ndarray,
+    ignore_index: Optional[int],
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Return raw data arrays and combined valid-pixel mask (handling MaskedArrays)."""
+    gt_masked = np.ma.isMaskedArray(ground_truth)
+    pred_masked = np.ma.isMaskedArray(prediction)
+    gt_data = np.ma.getdata(ground_truth)
+    pred_data = np.ma.getdata(prediction)
+
+    valid_mask: Optional[np.ndarray] = None
+    if ignore_index is not None:
+        valid_mask = gt_data != ignore_index
+    if gt_masked:
+        m_gt = ~np.ma.getmaskarray(ground_truth)
+        valid_mask = m_gt if valid_mask is None else (valid_mask & m_gt)
+    if pred_masked:
+        m_pred = ~np.ma.getmaskarray(prediction)
+        valid_mask = m_pred if valid_mask is None else (valid_mask & m_pred)
+    return gt_data, pred_data, valid_mask
 
 
 def calc_iou(
@@ -101,7 +127,9 @@ def calc_iou(
             f"Shape mismatch: ground_truth {ground_truth.shape} vs prediction {prediction.shape}"
         )
 
-    valid_mask = ground_truth != ignore_index if ignore_index is not None else None
+    ground_truth, prediction, valid_mask = _extract_unmasked_pair(
+        ground_truth, prediction, ignore_index
+    )
 
     # Binary segmentation
     if num_classes is None:
@@ -226,7 +254,9 @@ def calc_f1_score(
             f"Shape mismatch: ground_truth {ground_truth.shape} vs prediction {prediction.shape}"
         )
 
-    valid_mask = ground_truth != ignore_index if ignore_index is not None else None
+    ground_truth, prediction, valid_mask = _extract_unmasked_pair(
+        ground_truth, prediction, ignore_index
+    )
 
     # Binary segmentation
     if num_classes is None:
@@ -467,6 +497,11 @@ def _compute_ece(
     if n_bins < 1:
         raise ValueError(f"n_bins must be >= 1, got {n_bins}")
 
+    if gt.ndim != 2:
+        raise ValueError(
+            f"ECE computation requires 2D spatial masks (H, W), got shape {gt.shape}."
+        )
+
     if channel_axis is not None and channel_axis not in (0, 2, -1):
         raise ValueError(
             f"prob_channel_axis must be 0, 2, -1, or None, got {channel_axis!r}."
@@ -690,22 +725,27 @@ def compute_confusion_matrix_report(
     if boundary_tolerance is not None and boundary_tolerance < 0:
         raise ValueError(f"boundary_tolerance must be >= 0, got {boundary_tolerance}")
 
-    if not np.issubdtype(gt.dtype, np.integer):
-        if not np.all(np.isfinite(gt)) or not np.all(gt == np.floor(gt)):
-            raise ValueError("ground_truth must contain integer class indices.")
-        gt = gt.astype(np.int64)
-    if not np.issubdtype(pred.dtype, np.integer):
-        if not np.all(np.isfinite(pred)) or not np.all(pred == np.floor(pred)):
-            raise ValueError("prediction must contain integer class indices.")
-        pred = pred.astype(np.int64)
+    gt, pred, pre_valid = _extract_unmasked_pair(gt, pred, ignore_index)
+    valid_mask = pre_valid if pre_valid is not None else np.ones(gt.shape, dtype=bool)
 
-    valid_mask = (
-        gt != ignore_index
-        if ignore_index is not None
-        else np.ones(gt.shape, dtype=bool)
-    )
-    gt_valid = gt[valid_mask].astype(np.int64)
-    pred_valid = pred[valid_mask].astype(np.int64)
+    gt_raw_valid = gt[valid_mask]
+    pred_raw_valid = pred[valid_mask]
+
+    if not np.issubdtype(gt.dtype, np.integer):
+        if gt_raw_valid.size > 0 and (
+            not np.all(np.isfinite(gt_raw_valid))
+            or not np.all(gt_raw_valid == np.floor(gt_raw_valid))
+        ):
+            raise ValueError("ground_truth must contain integer class indices.")
+    if not np.issubdtype(pred.dtype, np.integer):
+        if pred_raw_valid.size > 0 and (
+            not np.all(np.isfinite(pred_raw_valid))
+            or not np.all(pred_raw_valid == np.floor(pred_raw_valid))
+        ):
+            raise ValueError("prediction must contain integer class indices.")
+
+    gt_valid = gt_raw_valid.astype(np.int64)
+    pred_valid = pred_raw_valid.astype(np.int64)
 
     if gt_valid.size > 0 and (gt_valid.min() < 0 or pred_valid.min() < 0):
         raise ValueError("Class indices on valid pixels must be non-negative.")
@@ -717,6 +757,14 @@ def compute_confusion_matrix_report(
         num_classes = max(2, max_val + 1)
     elif num_classes < 1:
         raise ValueError(f"num_classes must be >= 1, got {num_classes}")
+
+    if num_classes > MAX_CONFUSION_MATRIX_CLASSES:
+        raise ValueError(
+            f"num_classes ({num_classes}) exceeds MAX_CONFUSION_MATRIX_CLASSES "
+            f"({MAX_CONFUSION_MATRIX_CLASSES}) for dense confusion-matrix allocation; "
+            "remap sparse class IDs to contiguous indices [0, C-1] before calling "
+            "compute_confusion_matrix_report."
+        )
 
     if class_names is not None:
         if len(class_names) != num_classes:
@@ -749,6 +797,12 @@ def compute_confusion_matrix_report(
     else:
         cm = np.zeros((num_classes, num_classes), dtype=np.int64)
 
+    # Build safe integer arrays for boundary and ECE helpers (ignored pixels set to -1)
+    gt_int = np.full(gt.shape, -1, dtype=np.int64)
+    pred_int = np.full(pred.shape, -1, dtype=np.int64)
+    gt_int[valid_mask] = gt_valid
+    pred_int[valid_mask] = pred_valid
+
     from ..cross_validation import _confusion_matrix_summary
 
     cm_stats = _confusion_matrix_summary(cm, ignore_index=ignore_index)
@@ -774,9 +828,9 @@ def compute_confusion_matrix_report(
             if ignore_index is not None and c == ignore_index:
                 continue
             bf1_c, biou_c = _compute_boundary_metrics(
-                gt == c,
-                pred == c,
-                valid_mask if ignore_index is not None else None,
+                gt_int == c,
+                pred_int == c,
+                valid_mask if pre_valid is not None else None,
                 boundary_tolerance,
             )
             boundary_f1[c] = bf1_c
@@ -790,12 +844,12 @@ def compute_confusion_matrix_report(
     if probabilities is not None:
         prob_arr = _load_mask_array(probabilities)
         ece = _compute_ece(
-            gt,
+            gt_int,
             prob_arr,
             valid_mask,
             n_bins=n_bins,
             num_classes=num_classes,
-            pred=pred,
+            pred=pred_int,
             channel_axis=prob_channel_axis,
         )
 
