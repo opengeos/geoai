@@ -779,7 +779,11 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
 
     # Auto grid refinement picks intermediate n_axis=3 rather than jumping from 2 to 4
     tiles_3 = [
-        {"path": f"t_{i}.tif", "bounds": (i * 10.0, 0.0, (i + 1) * 10.0, 10.0), "crs": "EPSG:32610"}
+        {
+            "path": f"t_{i}.tif",
+            "bounds": (i * 10.0, 0.0, (i + 1) * 10.0, 10.0),
+            "crs": "EPSG:32610",
+        }
         for i in range(6)
     ]
     sp_3 = spatial_kfold_split(tiles_3, k=3, method="block")
