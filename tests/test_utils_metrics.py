@@ -403,13 +403,27 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
             p1 = os.path.join(tmpdir, "a.tif")
             p2 = os.path.join(tmpdir, "b.tif")
             with rasterio.open(
-                p1, "w", driver="GTiff", height=2, width=2, count=1, dtype="uint8",
-                crs="EPSG:32610", transform=from_origin(0, 2, 1, 1),
+                p1,
+                "w",
+                driver="GTiff",
+                height=2,
+                width=2,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:32610",
+                transform=from_origin(0, 2, 1, 1),
             ) as dst:
                 dst.write(arr, 1)
             with rasterio.open(
-                p2, "w", driver="GTiff", height=2, width=2, count=1, dtype="uint8",
-                crs="EPSG:32610", transform=from_origin(100, 2, 1, 1),
+                p2,
+                "w",
+                driver="GTiff",
+                height=2,
+                width=2,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:32610",
+                transform=from_origin(100, 2, 1, 1),
             ) as dst:
                 dst.write(arr, 1)
             with self.assertRaises(ValueError):
@@ -427,7 +441,11 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
                 gt_tie, pred_tie, num_classes=2, probabilities=probs_tie
             )
         rep_hwc = utils.compute_confusion_matrix_report(
-            gt_tie, pred_tie, num_classes=2, probabilities=probs_tie, prob_channel_axis=-1
+            gt_tie,
+            pred_tie,
+            num_classes=2,
+            probabilities=probs_tie,
+            prob_channel_axis=-1,
         )
         self.assertAlmostEqual(rep_hwc["ece"], 0.25, places=6)
 

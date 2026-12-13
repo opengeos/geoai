@@ -483,7 +483,9 @@ def _compute_ece(
             )
         p = probs[valid_mask].astype(np.float64)
         if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
-            raise ValueError("probabilities must be finite and in [0, 1] on valid pixels.")
+            raise ValueError(
+                "probabilities must be finite and in [0, 1] on valid pixels."
+            )
         confidences = np.where(p >= 0.5, p, 1.0 - p)
         pred_cls = (p >= 0.5).astype(np.int64)
     elif probs.ndim == 3:
@@ -513,8 +515,12 @@ def _compute_ece(
             if abs(err_hwc - err_chw) > 1e-3:
                 use_chw = err_chw <= err_hwc
             elif pred is not None:
-                agree_chw = float(np.mean(np.argmax(p_chw_valid, axis=-1) == pred[valid_mask]))
-                agree_hwc = float(np.mean(np.argmax(p_hwc_valid, axis=-1) == pred[valid_mask]))
+                agree_chw = float(
+                    np.mean(np.argmax(p_chw_valid, axis=-1) == pred[valid_mask])
+                )
+                agree_hwc = float(
+                    np.mean(np.argmax(p_hwc_valid, axis=-1) == pred[valid_mask])
+                )
                 if abs(agree_chw - agree_hwc) > 1e-12:
                     use_chw = agree_chw > agree_hwc
                 else:
@@ -541,7 +547,9 @@ def _compute_ece(
             else probs[valid_mask].astype(np.float64)
         )
         if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
-            raise ValueError("probabilities must be finite and in [0, 1] on valid pixels.")
+            raise ValueError(
+                "probabilities must be finite and in [0, 1] on valid pixels."
+            )
         if not np.allclose(p.sum(axis=-1), 1.0, atol=1e-3):
             raise ValueError(
                 "Multi-class probabilities must sum to 1.0 per valid pixel (within 1e-3)."
@@ -624,7 +632,10 @@ def compute_confusion_matrix_report(
     if isinstance(ground_truth, (str, os.PathLike)) and isinstance(
         prediction, (str, os.PathLike)
     ):
-        with rasterio.open(ground_truth) as gt_src, rasterio.open(prediction) as pred_src:
+        with (
+            rasterio.open(ground_truth) as gt_src,
+            rasterio.open(prediction) as pred_src,
+        ):
             if gt_src.crs != pred_src.crs:
                 raise ValueError(
                     f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
@@ -647,9 +658,7 @@ def compute_confusion_matrix_report(
         )
 
     if boundary_tolerance is not None and boundary_tolerance < 0:
-        raise ValueError(
-            f"boundary_tolerance must be >= 0, got {boundary_tolerance}"
-        )
+        raise ValueError(f"boundary_tolerance must be >= 0, got {boundary_tolerance}")
 
     if not np.issubdtype(gt.dtype, np.integer):
         if not np.all(np.isfinite(gt)) or not np.all(gt == np.floor(gt)):
@@ -784,9 +793,7 @@ def compute_confusion_matrix_report(
             "producers_accuracy": (
                 None if np.isnan(producers_acc[c]) else float(producers_acc[c])
             ),
-            "users_accuracy": (
-                None if np.isnan(users_acc[c]) else float(users_acc[c])
-            ),
+            "users_accuracy": (None if np.isnan(users_acc[c]) else float(users_acc[c])),
             "boundary_f1": (
                 None if np.isnan(boundary_f1[c]) else float(boundary_f1[c])
             ),
@@ -1031,9 +1038,7 @@ def evaluate_vector_predictions(
     import geopandas as gpd
 
     if not np.isfinite(iou_threshold) or not (0.0 < iou_threshold <= 1.0):
-        raise ValueError(
-            f"iou_threshold must be in (0, 1], got {iou_threshold!r}."
-        )
+        raise ValueError(f"iou_threshold must be in (0, 1], got {iou_threshold!r}.")
 
     if isinstance(pred_gdf, (str, os.PathLike)):
         pred = gpd.read_file(pred_gdf)
@@ -1152,8 +1157,12 @@ def evaluate_vector_predictions(
             sub_res.pop("matches", None)
         per_class[cls_val] = sub_res
 
-    precision = float(total_tp / (total_tp + total_fp)) if (total_tp + total_fp) > 0 else 0.0
-    recall = float(total_tp / (total_tp + total_fn)) if (total_tp + total_fn) > 0 else 0.0
+    precision = (
+        float(total_tp / (total_tp + total_fp)) if (total_tp + total_fp) > 0 else 0.0
+    )
+    recall = (
+        float(total_tp / (total_tp + total_fn)) if (total_tp + total_fn) > 0 else 0.0
+    )
     f1 = (
         float(2.0 * precision * recall / (precision + recall))
         if (precision + recall) > 0

@@ -474,7 +474,9 @@ def test_multiclass_confusion_matrix_kfold_pooling(tmp_path):
     def train_fold(fold_idx, train_idx, val_idx, fold_dir):
         cm_counts = {}
         for i in val_idx:
-            update_confusion_matrix(cm_counts, pred_samples[i], gt_samples[i], num_classes=3)
+            update_confusion_matrix(
+                cm_counts, pred_samples[i], gt_samples[i], num_classes=3
+            )
         return {"oof": {"landcover": cm_counts}}
 
     summary = run_kfold(4, 2, 42, tmp_path, train_fold)
@@ -506,7 +508,9 @@ def test_regression_kfold_exact_welford_pooling(tmp_path):
     all_p = np.concatenate([p.ravel() for p in preds])
     expected_rmse = float(np.sqrt(np.mean((all_p - all_t) ** 2)))
     expected_mae = float(np.mean(np.abs(all_p - all_t)))
-    expected_r2 = float(1.0 - np.sum((all_p - all_t) ** 2) / np.sum((all_t - np.mean(all_t)) ** 2))
+    expected_r2 = float(
+        1.0 - np.sum((all_p - all_t) ** 2) / np.sum((all_t - np.mean(all_t)) ** 2)
+    )
 
     assert micro["rmse"] == pytest.approx(expected_rmse, rel=1e-6)
     assert micro["mae"] == pytest.approx(expected_mae, rel=1e-6)
@@ -524,7 +528,13 @@ def test_detection_map_kfold_pooling(tmp_path):
     samples = [
         # (gt_boxes, gt_labels, pred_boxes, pred_labels, pred_scores)
         ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [1], [0.95]),
-        ([[0, 0, 10, 10], [20, 20, 30, 30]], [1, 2], [[0, 0, 10, 10], [50, 50, 60, 60]], [1, 2], [0.9, 0.4]),
+        (
+            [[0, 0, 10, 10], [20, 20, 30, 30]],
+            [1, 2],
+            [[0, 0, 10, 10], [50, 50, 60, 60]],
+            [1, 2],
+            [0.9, 0.4],
+        ),
         ([[0, 0, 10, 10]], [2], [[0, 0, 10, 10]], [2], [0.85]),
         ([[0, 0, 10, 10]], [1], [[0, 0, 9, 10]], [1], [0.8]),
     ]
@@ -550,11 +560,43 @@ def test_detection_map_kfold_pooling(tmp_path):
     [
         {"cm": {"confusion_matrix": [[1, 0]], "num_classes": 2}},
         {"cm": {"confusion_matrix": [[1, -1], [0, 1]], "num_classes": 2}},
-        {"reg": {"count": 4, "sum_sq_err": -1.0, "sum_abs_err": 1.0, "mean_y": 0.0, "m2_y": 1.0}},
-        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [2]}}, "iou_threshold": 0.5}},
+        {
+            "reg": {
+                "count": 4,
+                "sum_sq_err": -1.0,
+                "sum_abs_err": 1.0,
+                "mean_y": 0.0,
+                "m2_y": 1.0,
+            }
+        },
+        {
+            "det": {
+                "detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [2]}},
+                "iou_threshold": 0.5,
+            }
+        },
         {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [1]}}}},
-        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9, 0.8], "tp_flags": [1, 1]}}, "iou_threshold": 0.5}},
-        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [1], "matched_iou_sum": 2.0}}, "iou_threshold": 0.5}},
+        {
+            "det": {
+                "detections": {
+                    "1": {"n_gt": 1, "scores": [0.9, 0.8], "tp_flags": [1, 1]}
+                },
+                "iou_threshold": 0.5,
+            }
+        },
+        {
+            "det": {
+                "detections": {
+                    "1": {
+                        "n_gt": 1,
+                        "scores": [0.9],
+                        "tp_flags": [1],
+                        "matched_iou_sum": 2.0,
+                    }
+                },
+                "iou_threshold": 0.5,
+            }
+        },
     ],
 )
 def test_validate_oof_rejects_malformed_extended_schemas(tmp_path, bad_oof):
@@ -565,6 +607,7 @@ def test_validate_oof_rejects_malformed_extended_schemas(tmp_path, bad_oof):
 
 def test_run_kfold_rejects_mismatched_num_classes_or_threshold_before_saving(tmp_path):
     """Reject incompatible num_classes or iou_threshold across folds before persisting."""
+
     def bad_cm_fold(fold_idx, tr, va, d):
         nc = 2 if fold_idx == 0 else 3
         cm = [[1, 0], [0, 1]] if nc == 2 else [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
@@ -576,7 +619,13 @@ def test_run_kfold_rejects_mismatched_num_classes_or_threshold_before_saving(tmp
 
     def bad_det_fold(fold_idx, tr, va, d):
         thr = 0.5 if fold_idx == 0 else 0.75
-        return {"oof": {"det": detection_counts_from_boxes([[0, 0, 1, 1]], [1], [[0, 0, 1, 1]], [1], [0.9], iou_threshold=thr)}}
+        return {
+            "oof": {
+                "det": detection_counts_from_boxes(
+                    [[0, 0, 1, 1]], [1], [[0, 0, 1, 1]], [1], [0.9], iou_threshold=thr
+                )
+            }
+        }
 
     with pytest.raises(ValueError, match="iou_threshold"):
         run_kfold(4, 2, 42, tmp_path / "det_mismatch", bad_det_fold)
@@ -641,7 +690,14 @@ def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
 
     # Reject explicit folds that leak groups or pass k=0 with empty folds=[]
     with pytest.raises(ValueError):
-        run_kfold(2, 0, 42, tmp_path / "k0", lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}}, folds=[])
+        run_kfold(
+            2,
+            0,
+            42,
+            tmp_path / "k0",
+            lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}},
+            folds=[],
+        )
     with pytest.raises(ValueError, match="leaks groups"):
         run_kfold(
             4,
@@ -704,4 +760,3 @@ def test_spatial_kfold_split_reads_geotiffs_and_stratifies(tmp_path):
     for fold in split["folds"]:
         val_classes = {1 if idx < 3 else 2 for idx in fold["val"]}
         assert val_classes == {1, 2}
-
