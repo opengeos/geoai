@@ -468,7 +468,12 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
             gt_bin, pred_bin, num_classes=2, probabilities=p2d, n_bins=1
         )
         r3d = utils.compute_confusion_matrix_report(
-            gt_bin, pred_bin, num_classes=2, probabilities=p3d, n_bins=1, prob_channel_axis=-1
+            gt_bin,
+            pred_bin,
+            num_classes=2,
+            probabilities=p3d,
+            n_bins=1,
+            prob_channel_axis=-1,
         )
         self.assertAlmostEqual(r2d["ece"], r3d["ece"], places=6)
 

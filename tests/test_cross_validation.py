@@ -774,9 +774,14 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
 
     # Non-rectangular triangle far from box in geometry space, closer in bbox space
     tiles = [
-        {"path": "tri.tif", "geometry": Polygon([(0, 0), (100, 0), (0, 100)]), "crs": "EPSG:3857"},
+        {
+            "path": "tri.tif",
+            "geometry": Polygon([(0, 0), (100, 0), (0, 100)]),
+            "crs": "EPSG:3857",
+        },
         {"path": "sq.tif", "geometry": box(105, 105, 110, 110), "crs": "EPSG:3857"},
     ]
-    sp = spatial_kfold_split(tiles, k=2, method="quadrant", buffer_distance=10.0, crs="EPSG:3395")
+    sp = spatial_kfold_split(
+        tiles, k=2, method="quadrant", buffer_distance=10.0, crs="EPSG:3395"
+    )
     assert all(len(f["excluded"]) == 0 for f in sp["folds"])
-
