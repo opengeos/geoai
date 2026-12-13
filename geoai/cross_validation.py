@@ -1165,9 +1165,7 @@ def spatial_kfold_split(
     if method_norm not in {"block", "quadrant"}:
         raise ValueError(f"method must be 'block' or 'quadrant', got {method!r}.")
     if stratify_masks is not None and method_norm != "block":
-        raise ValueError(
-            "stratify_masks is only supported with method='block'."
-        )
+        raise ValueError("stratify_masks is only supported with method='block'.")
 
     from shapely.geometry import box
 
@@ -1201,17 +1199,11 @@ def spatial_kfold_split(
                     b_val = bounds.get(path_val, bounds.get(os.path.basename(path_val)))
                     if b_val is not None:
                         tile_geom = (
-                            b_val
-                            if hasattr(b_val, "geom_type")
-                            else box(*b_val)
+                            b_val if hasattr(b_val, "geom_type") else box(*b_val)
                         )
                 else:
                     b_val = bounds[i]
-                    tile_geom = (
-                        b_val
-                        if hasattr(b_val, "geom_type")
-                        else box(*b_val)
-                    )
+                    tile_geom = b_val if hasattr(b_val, "geom_type") else box(*b_val)
 
             if tile_geom is None:
                 import rasterio
@@ -1333,7 +1325,9 @@ def spatial_kfold_split(
                 key=lambda fk: (footprint_centroids[fk][1], footprint_centroids[fk][0]),
             )
         groups = [""] * n_samples
-        for band_idx, pos_chunk in enumerate(np.array_split(np.arange(len(fp_order)), k)):
+        for band_idx, pos_chunk in enumerate(
+            np.array_split(np.arange(len(fp_order)), k)
+        ):
             for pos in pos_chunk:
                 fk = fp_order[int(pos)]
                 for idx in footprint_groups[fk]:
