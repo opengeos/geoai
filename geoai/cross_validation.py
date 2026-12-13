@@ -1037,7 +1037,14 @@ def _validate_oof(oof: Any) -> None:
             n = counts["count"]
             if isinstance(n, bool) or not isinstance(n, int) or n < 0:
                 raise ValueError(f"Invalid regression count in {target!r}: {n!r}.")
-            for fname in ("sum_sq_err", "sum_abs_err", "mean_y", "m2_y", "mean_origin", "mean_offset"):
+            for fname in (
+                "sum_sq_err",
+                "sum_abs_err",
+                "mean_y",
+                "m2_y",
+                "mean_origin",
+                "mean_offset",
+            ):
                 if fname not in counts:
                     continue
                 val = counts[fname]
@@ -1116,7 +1123,9 @@ def _validate_oof(oof: Any) -> None:
                     )
                 if "matched_iou_sum" in entry:
                     mis = entry["matched_iou_sum"]
-                    min_expected = float(tp_sum) * float(thr) - 1e-9 if tp_sum > 0 else 0.0
+                    min_expected = (
+                        float(tp_sum) * float(thr) - 1e-9 if tp_sum > 0 else 0.0
+                    )
                     if (
                         isinstance(mis, bool)
                         or not isinstance(mis, (int, float))
