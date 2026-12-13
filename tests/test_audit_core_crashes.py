@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import geopandas as gpd
 import numpy as np
+import pytest
 import rasterio
 import torch
 from click.testing import CliRunner
@@ -273,6 +274,99 @@ class TestGeoAgentsTyping(unittest.TestCase):
 
 class TestVectorFixes(unittest.TestCase):
     """Regression tests for geoai.utils.vector."""
+
+    def test_add_geometric_properties_converts_foot_crs_to_metric_units(self):
+        """Projected non-metre coordinates must still produce metric values."""
+        from geoai.utils.vector import add_geometric_properties
+
+        foot_to_metre = 0.30480060960121924
+        square = Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+        rectangle = Polygon([(0, 0), (2, 0), (2, 1), (0, 1)])
+        gdf = gpd.GeoDataFrame(geometry=[square, rectangle], crs="EPSG:2263")
+
+        result_m = add_geometric_properties(gdf)
+        result_km = add_geometric_properties(gdf, area_unit="km2", length_unit="km")
+        result_ha = add_geometric_properties(gdf, area_unit="ha")
+        result_coordinates = add_geometric_properties(
+            gdf,
+            properties=["centroid_x", "centroid_y", "bounds"],
+        )
+
+        expected_area_m2 = foot_to_metre**2
+        expected_perimeter_m = 4 * foot_to_metre
+        area_columns = [
+            "area_m2",
+            "area_bbox_m2",
+            "area_convex_m2",
+            "convex_hull_area_m2",
+            "area_filled_m2",
+        ]
+        for column in area_columns:
+            assert result_m.loc[0, column] == pytest.approx(expected_area_m2)
+        assert result_m.loc[0, "length_m"] == pytest.approx(expected_perimeter_m)
+        assert result_m.loc[0, "perimeter_m"] == pytest.approx(expected_perimeter_m)
+        assert result_m.loc[0, "major_length_m"] == pytest.approx(foot_to_metre)
+        assert result_m.loc[0, "minor_length_m"] == pytest.approx(foot_to_metre)
+        assert result_m.loc[1, "major_length_m"] == pytest.approx(2 * foot_to_metre)
+        assert result_m.loc[1, "minor_length_m"] == pytest.approx(foot_to_metre)
+        assert result_m.loc[0, "equivalent_diameter_area_m"] == pytest.approx(
+            2 * np.sqrt(expected_area_m2 / np.pi)
+        )
+
+        for column in [name.replace("_m2", "_km2") for name in area_columns]:
+            assert result_km.loc[0, column] == pytest.approx(
+                expected_area_m2 / 1_000_000
+            )
+        for column in ["length_km", "perimeter_km"]:
+            assert result_km.loc[0, column] == pytest.approx(
+                expected_perimeter_m / 1_000
+            )
+        assert result_km.loc[1, "major_length_km"] == pytest.approx(
+            2 * foot_to_metre / 1_000
+        )
+        assert result_km.loc[1, "minor_length_km"] == pytest.approx(
+            foot_to_metre / 1_000
+        )
+        assert result_km.loc[0, "equivalent_diameter_area_km"] == pytest.approx(
+            2 * np.sqrt(expected_area_m2 / np.pi) / 1_000
+        )
+        for column in [name.replace("_m2", "_ha") for name in area_columns]:
+            assert result_ha.loc[0, column] == pytest.approx(expected_area_m2 / 10_000)
+
+        orientation = result_m.loc[1, "orientation"]
+        assert min(orientation, 180 - orientation) == pytest.approx(0.0, abs=1e-9)
+        assert result_m.loc[1, "eccentricity"] == pytest.approx(np.sqrt(0.75))
+        assert result_m.loc[1, "extent"] == pytest.approx(1.0)
+        assert result_m.loc[1, "solidity"] == pytest.approx(1.0)
+        assert result_m.loc[1, "elongation"] == pytest.approx(2.0)
+        assert result_m.loc[1, "complexity"] == pytest.approx(
+            6 / (2 * np.sqrt(2 * np.pi))
+        )
+        assert result_coordinates.loc[0, "centroid_x"] == pytest.approx(0.5)
+        assert result_coordinates.loc[0, "centroid_y"] == pytest.approx(0.5)
+        assert tuple(
+            result_coordinates.loc[0, ["minx", "miny", "maxx", "maxy"]]
+        ) == pytest.approx((0.0, 0.0, 1.0, 1.0))
+
+    def test_add_geometric_properties_keeps_metre_crs_values_unchanged(self):
+        """Projected metre coordinates must retain their existing measurements."""
+        from geoai.utils.vector import add_geometric_properties
+
+        square = Polygon([(0, 0), (1, 0), (1, 1), (0, 1)])
+        gdf = gpd.GeoDataFrame(geometry=[square], crs="EPSG:32610")
+
+        result = add_geometric_properties(gdf)
+
+        assert result.loc[0, "area_m2"] == pytest.approx(1.0)
+        assert result.loc[0, "length_m"] == pytest.approx(4.0)
+        assert result.loc[0, "perimeter_m"] == pytest.approx(4.0)
+        assert result.loc[0, "major_length_m"] == pytest.approx(1.0)
+        assert result.loc[0, "minor_length_m"] == pytest.approx(1.0)
+        assert result.loc[0, "equivalent_diameter_area_m"] == pytest.approx(
+            2 / np.sqrt(np.pi)
+        )
+        self.assertEqual(result.crs, gdf.crs)
+        self.assertTrue(result.geometry.equals(gdf.geometry))
 
     def test_add_geometric_properties_preserves_existing_attributes(self):
         """Geometric calculations must not overwrite similarly named attributes."""
