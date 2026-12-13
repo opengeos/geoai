@@ -525,11 +525,11 @@ def add_geometric_properties(
 
     # Projected coordinates may use linear units other than metres.
     axis_info = getattr(result.crs, "axis_info", None) or ()
-    linear_unit_factor = (
-        getattr(axis_info[0], "unit_conversion_factor", 1.0) or 1.0
-        if axis_info
-        else 1.0
-    )
+    linear_unit_factor = 1.0
+    if axis_info:
+        linear_unit_factor = (
+            getattr(axis_info[0], "unit_conversion_factor", None) or 1.0
+        )
     convert_linear_units = linear_unit_factor != 1.0
     area_unit_factor = linear_unit_factor**2
 
