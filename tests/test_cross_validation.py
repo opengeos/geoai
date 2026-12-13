@@ -785,3 +785,21 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
         tiles, k=2, method="quadrant", buffer_distance=10.0, crs="EPSG:3395"
     )
     assert all(len(f["excluded"]) == 0 for f in sp["folds"])
+
+    # Reject stratify_masks when method != "block" and accept Shapely geometry in bounds
+    with pytest.raises(ValueError, match="method='block'"):
+        spatial_kfold_split(
+            ["a.tif", "b.tif"],
+            k=2,
+            method="quadrant",
+            bounds=[box(0, 0, 10, 10), box(20, 0, 30, 10)],
+            stratify_masks=["m1.tif", "m2.tif"],
+        )
+
+    sp_geom_bounds = spatial_kfold_split(
+        ["a.tif", "b.tif"],
+        k=2,
+        method="quadrant",
+        bounds={"a.tif": box(0, 0, 10, 10), "b.tif": box(20, 0, 30, 10)},
+    )
+    assert len(sp_geom_bounds["folds"]) == 2

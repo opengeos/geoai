@@ -749,46 +749,30 @@ def compute_confusion_matrix_report(
     else:
         cm = np.zeros((num_classes, num_classes), dtype=np.int64)
 
-    total = int(cm.sum())
-    tp = np.diag(cm).astype(np.float64)
-    row_sum = cm.sum(axis=1).astype(np.float64)
-    col_sum = cm.sum(axis=0).astype(np.float64)
-    fp = col_sum - tp
-    fn = row_sum - tp
-    union = tp + fp + fn
+    from ..cross_validation import _confusion_matrix_summary
 
-    overall_accuracy = float(tp.sum() / total) if total > 0 else 0.0
-    if total > 0:
-        expected_acc = float(np.sum(row_sum * col_sum) / (total * total))
-        denom = 1.0 - expected_acc
-        if abs(denom) < 1e-12:
-            cohen_kappa = 1.0 if overall_accuracy == 1.0 else 0.0
-        else:
-            cohen_kappa = float((overall_accuracy - expected_acc) / denom)
-    else:
-        cohen_kappa = 0.0
+    cm_stats = _confusion_matrix_summary(cm, ignore_index=ignore_index)
+    overall_accuracy = cm_stats["overall_accuracy"]
+    cohen_kappa = cm_stats["cohen_kappa"]
+    row_sum = cm_stats["support"]
 
-    producers_acc = np.full(num_classes, np.nan, dtype=np.float64)
-    users_acc = np.full(num_classes, np.nan, dtype=np.float64)
-    iou = np.full(num_classes, np.nan, dtype=np.float64)
-    f1 = np.full(num_classes, np.nan, dtype=np.float64)
+    def _to_nan_array(vals: List[Optional[float]]) -> np.ndarray:
+        return np.array(
+            [np.nan if v is None else float(v) for v in vals], dtype=np.float64
+        )
+
+    producers_acc = _to_nan_array(cm_stats["producers_accuracy"])
+    users_acc = _to_nan_array(cm_stats["users_accuracy"])
+    iou = _to_nan_array(cm_stats["iou"])
+    f1 = _to_nan_array(cm_stats["f1"])
     boundary_f1 = np.full(num_classes, np.nan, dtype=np.float64)
     boundary_iou = np.full(num_classes, np.nan, dtype=np.float64)
 
     can_compute_boundary = gt.ndim == 2 and boundary_tolerance is not None
-    for c in range(num_classes):
-        if ignore_index is not None and c == ignore_index:
-            continue
-        if row_sum[c] > 0:
-            producers_acc[c] = tp[c] / row_sum[c]
-        if col_sum[c] > 0:
-            users_acc[c] = tp[c] / col_sum[c]
-        if union[c] > 0:
-            iou[c] = tp[c] / union[c]
-        f1_denom = 2.0 * tp[c] + fp[c] + fn[c]
-        if f1_denom > 0:
-            f1[c] = (2.0 * tp[c]) / f1_denom
-        if can_compute_boundary:
+    if can_compute_boundary:
+        for c in range(num_classes):
+            if ignore_index is not None and c == ignore_index:
+                continue
             bf1_c, biou_c = _compute_boundary_metrics(
                 gt == c,
                 pred == c,

@@ -497,7 +497,12 @@ def update_confusion_matrix(
 
 
 def update_regression_counts(counts: dict, predictions, targets, valid=None) -> dict:
-    """Accumulate exact pooled regression statistics (RMSE, MAE, R2) into ``counts``."""
+    """Accumulate exact pooled regression statistics (RMSE, MAE, R2) into ``counts``.
+
+    Pixels where ``targets`` is non-finite (e.g. NoData) or ``valid`` is
+    non-finite / ``<= 0.5`` are ignored; non-finite ``predictions`` on valid
+    pixels raise ``ValueError``.
+    """
     pred = np.asarray(predictions, dtype=np.float64)
     targ = np.asarray(targets, dtype=np.float64)
     if pred.shape != targ.shape:
@@ -681,62 +686,71 @@ def _compute_average_precision(
     return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
 
 
+def _confusion_matrix_summary(
+    cm: np.ndarray, ignore_index: int | None = None
+) -> dict[str, Any]:
+    """Compute OA, Cohen's Kappa, and per-class PA/UA/IoU/F1 from a confusion matrix."""
+    cm_f = np.asarray(cm, dtype=np.float64)
+    num_classes = cm_f.shape[0]
+    total = float(cm_f.sum())
+    tp = np.diag(cm_f)
+    row_sum = cm_f.sum(axis=1)
+    col_sum = cm_f.sum(axis=0)
+    fp = col_sum - tp
+    fn = row_sum - tp
+    union = tp + fp + fn
+
+    oa = float(tp.sum() / total) if total > 0 else 0.0
+    if total > 0:
+        pe = float(np.sum(row_sum * col_sum) / (total * total))
+        denom = 1.0 - pe
+        kappa = (
+            (1.0 if oa == 1.0 else 0.0)
+            if abs(denom) < 1e-12
+            else float((oa - pe) / denom)
+        )
+    else:
+        kappa = 0.0
+
+    ious = []
+    f1s = []
+    prod_acc = []
+    user_acc = []
+    for i in range(num_classes):
+        if ignore_index is not None and i == ignore_index:
+            ious.append(None)
+            f1s.append(None)
+            prod_acc.append(None)
+            user_acc.append(None)
+            continue
+        ious.append(float(tp[i] / union[i]) if union[i] > 0 else None)
+        f1_denom = 2.0 * tp[i] + fp[i] + fn[i]
+        f1s.append(float(2.0 * tp[i] / f1_denom) if f1_denom > 0 else None)
+        prod_acc.append(float(tp[i] / row_sum[i]) if row_sum[i] > 0 else None)
+        user_acc.append(float(tp[i] / col_sum[i]) if col_sum[i] > 0 else None)
+
+    valid_ious = [v for v in ious if v is not None]
+    valid_f1s = [v for v in f1s if v is not None]
+    return {
+        "overall_accuracy": oa,
+        "cohen_kappa": kappa,
+        "iou": ious,
+        "f1": f1s,
+        "producers_accuracy": prod_acc,
+        "users_accuracy": user_acc,
+        "support": row_sum.astype(np.int64),
+        "mean_iou": float(np.mean(valid_ious)) if valid_ious else 0.0,
+        "mean_f1": float(np.mean(valid_f1s)) if valid_f1s else 0.0,
+    }
+
+
 def metrics_from_counts(counts: dict) -> dict:
     """Score a counts dict (binary/instance, multi-class CM, regression, or detection)."""
     if "confusion_matrix" in counts:
         cm = np.asarray(counts["confusion_matrix"], dtype=np.float64)
-        total = float(cm.sum())
-        tp = np.diag(cm)
-        row_sum = cm.sum(axis=1)
-        col_sum = cm.sum(axis=0)
-        fp = col_sum - tp
-        fn = row_sum - tp
-        union = tp + fp + fn
-
-        oa = float(tp.sum() / total) if total > 0 else 0.0
-        if total > 0:
-            pe = float(np.sum(row_sum * col_sum) / (total * total))
-            denom = 1.0 - pe
-            kappa = (
-                (1.0 if oa == 1.0 else 0.0)
-                if abs(denom) < 1e-12
-                else float((oa - pe) / denom)
-            )
-        else:
-            kappa = 0.0
-
-        ious = [
-            float(tp[i] / union[i]) if union[i] > 0 else None for i in range(len(tp))
-        ]
-        f1s = [
-            (
-                float(2 * tp[i] / (2 * tp[i] + fp[i] + fn[i]))
-                if (2 * tp[i] + fp[i] + fn[i]) > 0
-                else None
-            )
-            for i in range(len(tp))
-        ]
-        prod_acc = [
-            float(tp[i] / row_sum[i]) if row_sum[i] > 0 else None
-            for i in range(len(tp))
-        ]
-        user_acc = [
-            float(tp[i] / col_sum[i]) if col_sum[i] > 0 else None
-            for i in range(len(tp))
-        ]
-        valid_ious = [v for v in ious if v is not None]
-        valid_f1s = [v for v in f1s if v is not None]
-        return {
-            **counts,
-            "overall_accuracy": oa,
-            "cohen_kappa": kappa,
-            "iou": ious,
-            "f1": f1s,
-            "producers_accuracy": prod_acc,
-            "users_accuracy": user_acc,
-            "mean_iou": float(np.mean(valid_ious)) if valid_ious else 0.0,
-            "mean_f1": float(np.mean(valid_f1s)) if valid_f1s else 0.0,
-        }
+        summary = _confusion_matrix_summary(cm)
+        summary.pop("support", None)
+        return {**counts, **summary}
 
     if "mean_y" in counts and "m2_y" in counts and "count" in counts:
         n = int(counts.get("count", 0))
@@ -1113,17 +1127,20 @@ def spatial_kfold_split(
         seed: Random seed for deterministic group-to-fold assignment.
         method: Spatial grouping method: ``"block"`` (regular 2D grid blocks)
             or ``"quadrant"`` (contiguous spatial bands along the dominant axis).
-        block_size: Block width (scalar) or ``(bx, by)`` in CRS units for
+        block_size: Block width (scalar) or ``(bx, by)`` in CRS units (meters for
+            projected CRSs; degrees for geographic CRSs such as EPSG:4326) for
             ``method="block"``. When ``None``, automatically sized to produce at
             least ``k`` distinct non-empty spatial blocks when possible.
-        buffer_distance: Exclusion buffer halo in CRS units. When ``> 0``, any
-            training tile in a fold whose footprint lies within
+        buffer_distance: Exclusion buffer halo in CRS units (meters for
+            projected CRSs; degrees for geographic CRSs such as EPSG:4326).
+            When ``> 0``, any training tile in a fold whose footprint lies within
             ``buffer_distance`` of any validation tile in that fold is removed
             from ``fold["train"]`` and listed in ``fold["excluded"]``.
         bounds: Optional explicit spatial bounds overriding raster metadata.
         crs: Optional target CRS for unifying mixed-CRS tiles.
         stratify_masks: Optional mask paths aligned with ``tile_paths`` for
-            class-stratified block-to-fold assignment (``method="block"``).
+            class-stratified block-to-fold assignment (only supported with
+            ``method="block"``).
 
     Returns:
         Dictionary with:
@@ -1147,6 +1164,10 @@ def spatial_kfold_split(
     method_norm = method.lower()
     if method_norm not in {"block", "quadrant"}:
         raise ValueError(f"method must be 'block' or 'quadrant', got {method!r}.")
+    if stratify_masks is not None and method_norm != "block":
+        raise ValueError(
+            "stratify_masks is only supported with method='block'."
+        )
 
     from shapely.geometry import box
 
@@ -1179,10 +1200,18 @@ def spatial_kfold_split(
                 elif isinstance(bounds, dict):
                     b_val = bounds.get(path_val, bounds.get(os.path.basename(path_val)))
                     if b_val is not None:
-                        tile_geom = box(*b_val) if len(b_val) == 4 else b_val
+                        tile_geom = (
+                            b_val
+                            if hasattr(b_val, "geom_type")
+                            else box(*b_val)
+                        )
                 else:
                     b_val = bounds[i]
-                    tile_geom = box(*b_val) if len(b_val) == 4 else b_val
+                    tile_geom = (
+                        b_val
+                        if hasattr(b_val, "geom_type")
+                        else box(*b_val)
+                    )
 
             if tile_geom is None:
                 import rasterio
@@ -1259,13 +1288,15 @@ def spatial_kfold_split(
             start_axis = max(2, math.ceil(math.sqrt(float(k))))
             groups = []
             bx = by = 1.0
-            for n_axis in range(start_axis, max(start_axis + 1, n_samples + 1)):
+            n_axis = start_axis
+            while True:
                 bx = (extent_x / n_axis) if extent_x > 0 else 1.0
                 by = (extent_y / n_axis) if extent_y > 0 else 1.0
                 candidate = _grid_groups(bx, by)
                 groups = candidate
-                if len(set(candidate)) >= k:
+                if len(set(candidate)) >= k or n_axis >= n_samples:
                     break
+                n_axis = min(n_samples, n_axis * 2)
             resolved_block_size = (bx, by)
 
         if len(set(groups)) < k:
@@ -1302,11 +1333,10 @@ def spatial_kfold_split(
                 key=lambda fk: (footprint_centroids[fk][1], footprint_centroids[fk][0]),
             )
         groups = [""] * n_samples
-        for band_idx, chunk in enumerate(
-            np.array_split(np.array(fp_order, dtype=object), k)
-        ):
-            for fk in chunk:
-                for idx in footprint_groups[tuple(fk)]:
+        for band_idx, pos_chunk in enumerate(np.array_split(np.arange(len(fp_order)), k)):
+            for pos in pos_chunk:
+                fk = fp_order[int(pos)]
+                for idx in footprint_groups[fk]:
                     groups[idx] = f"band_{band_idx}"
 
     if stratify_masks is not None and method_norm == "block":
