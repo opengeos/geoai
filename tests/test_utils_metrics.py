@@ -449,6 +449,42 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
         )
         self.assertAlmostEqual(rep_hwc["ece"], 0.25, places=6)
 
+        # Invalid probability shape must raise even when all pixels are ignored
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                np.array([[255]], dtype=np.int64),
+                np.array([[0]], dtype=np.int64),
+                num_classes=2,
+                ignore_index=255,
+                probabilities=np.array([0.5]),
+            )
+
+        # 2D binary tie rule at 0.5 selects class 0 (matching HWC [0.5, 0.5] argmax)
+        gt_bin = np.array([[0, 0]], dtype=np.int64)
+        pred_bin = np.array([[0, 0]], dtype=np.int64)
+        p2d = np.array([[0.5, 0.25]], dtype=np.float64)
+        p3d = np.array([[[0.5, 0.5], [0.75, 0.25]]], dtype=np.float64)
+        r2d = utils.compute_confusion_matrix_report(
+            gt_bin, pred_bin, num_classes=2, probabilities=p2d, n_bins=1
+        )
+        r3d = utils.compute_confusion_matrix_report(
+            gt_bin, pred_bin, num_classes=2, probabilities=p3d, n_bins=1, prob_channel_axis=-1
+        )
+        self.assertAlmostEqual(r2d["ece"], r3d["ece"], places=6)
+
+        # Candidate layout validation selects sole valid HWC layout before agreement tiebreak
+        hwc_only_valid = np.array(
+            [[[0.8008, 0.2], [0.8, 0.2]], [[0.2004, 0.7996], [0.2, 0.8]]],
+            dtype=np.float64,
+        )
+        r_sole = utils.compute_confusion_matrix_report(
+            np.array([[0, 1], [0, 1]], dtype=np.int64),
+            np.array([[0, 1], [0, 1]], dtype=np.int64),
+            num_classes=2,
+            probabilities=hwc_only_valid,
+        )
+        self.assertIsNotNone(r_sole["ece"])
+
 
 class TestEvaluateVectorPredictions(unittest.TestCase):
     """Tests for evaluate_vector_predictions."""

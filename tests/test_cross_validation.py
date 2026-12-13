@@ -760,3 +760,23 @@ def test_spatial_kfold_split_reads_geotiffs_and_stratifies(tmp_path):
     for fold in split["folds"]:
         val_classes = {1 if idx < 3 else 2 for idx in fold["val"]}
         assert val_classes == {1, 2}
+
+
+def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
+    """Avoid overflow at 1e153 and preserve non-rectangular polygons on mixed-CRS reprojection."""
+    from shapely.geometry import Polygon, box
+
+    c1 = update_regression_counts({}, np.array([-7e153]), np.array([-7e153]))
+    c2 = update_regression_counts({}, np.array([7e153]), np.array([7e153]))
+    pooled = add_counts(add_counts({}, c1), c2)
+    assert np.isfinite(pooled["m2_y"])
+    assert pooled["m2_y"] == pytest.approx(9.8e307, rel=1e-6)
+
+    # Non-rectangular triangle far from box in geometry space, closer in bbox space
+    tiles = [
+        {"path": "tri.tif", "geometry": Polygon([(0, 0), (100, 0), (0, 100)]), "crs": "EPSG:3857"},
+        {"path": "sq.tif", "geometry": box(105, 105, 110, 110), "crs": "EPSG:3857"},
+    ]
+    sp = spatial_kfold_split(tiles, k=2, method="quadrant", buffer_distance=10.0, crs="EPSG:3395")
+    assert all(len(f["excluded"]) == 0 for f in sp["folds"])
+

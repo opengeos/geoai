@@ -376,8 +376,9 @@ def add_counts(total: dict, counts: dict) -> dict:
         m2_b = float(counts["m2_y"])
         n_total = n_a + n_b
         delta = mean_b - mean_a
+        weight = (n_a / n_total) * n_b
         total["mean_y"] = mean_a + delta * (n_b / n_total)
-        total["m2_y"] = m2_a + m2_b + (delta * delta) * (n_a * n_b / n_total)
+        total["m2_y"] = m2_a + m2_b + (delta * weight) * delta
         total["count"] = n_total
         total["sum_sq_err"] = float(total["sum_sq_err"]) + float(counts["sum_sq_err"])
         total["sum_abs_err"] = float(total["sum_abs_err"]) + float(
@@ -1210,12 +1211,12 @@ def spatial_kfold_split(
             and rec["crs"] is not None
             and str(rec["crs"]) != str(common_crs)
         ):
-            from rasterio.warp import transform_bounds
+            from rasterio.warp import transform_geom
+            from shapely.geometry import mapping, shape
 
-            minx, miny, maxx, maxy = transform_bounds(
-                rec["crs"], common_crs, *rec["geom"].bounds
+            rec["geom"] = shape(
+                transform_geom(rec["crs"], common_crs, mapping(rec["geom"]))
             )
-            rec["geom"] = box(minx, miny, maxx, maxy)
             rec["crs"] = common_crs
 
     resolved_block_size: tuple[float, float] | None = None

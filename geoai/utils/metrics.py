@@ -467,13 +467,12 @@ def _compute_ece(
     if n_bins < 1:
         raise ValueError(f"n_bins must be >= 1, got {n_bins}")
 
-    if not np.any(valid_mask):
-        return 0.0
-
     if channel_axis is not None and channel_axis not in (0, 2, -1):
         raise ValueError(
             f"prob_channel_axis must be 0, 2, -1, or None, got {channel_axis!r}."
         )
+
+    has_valid = bool(np.any(valid_mask))
 
     if probs.ndim == 2 and probs.shape == gt.shape:
         if num_classes != 2:
@@ -481,13 +480,15 @@ def _compute_ece(
                 f"2D probability maps are only supported for binary (num_classes=2) reports, "
                 f"got num_classes={num_classes}."
             )
+        if not has_valid:
+            return 0.0
         p = probs[valid_mask].astype(np.float64)
         if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
             raise ValueError(
                 "probabilities must be finite and in [0, 1] on valid pixels."
             )
-        confidences = np.where(p >= 0.5, p, 1.0 - p)
-        pred_cls = (p >= 0.5).astype(np.int64)
+        confidences = np.where(p > 0.5, p, 1.0 - p)
+        pred_cls = (p > 0.5).astype(np.int64)
     elif probs.ndim == 3:
         is_chw = probs.shape[1:] == gt.shape and probs.shape[0] == num_classes
         is_hwc = probs.shape[:2] == gt.shape and probs.shape[2] == num_classes
@@ -498,6 +499,8 @@ def _compute_ece(
                     f"probabilities shape {probs.shape} is incompatible with CHW layout "
                     f"({num_classes}, {gt.shape[0]}, {gt.shape[1]})."
                 )
+            if not has_valid:
+                return 0.0
             use_chw = True
         elif channel_axis in (2, -1):
             if not is_hwc:
@@ -505,35 +508,62 @@ def _compute_ece(
                     f"probabilities shape {probs.shape} is incompatible with HWC layout "
                     f"({gt.shape[0]}, {gt.shape[1]}, {num_classes})."
                 )
+            if not has_valid:
+                return 0.0
             use_chw = False
         elif is_chw and is_hwc:
-            # Disambiguate rare C == H == W shape using valid pixels only
+            if not has_valid:
+                return 0.0
+            # Validate both candidate layouts before comparing prediction agreement
             p_chw_valid = np.moveaxis(probs, 0, -1)[valid_mask].astype(np.float64)
             p_hwc_valid = probs[valid_mask].astype(np.float64)
-            err_chw = float(np.max(np.abs(p_chw_valid.sum(axis=-1) - 1.0)))
-            err_hwc = float(np.max(np.abs(p_hwc_valid.sum(axis=-1) - 1.0)))
-            if abs(err_hwc - err_chw) > 1e-3:
-                use_chw = err_chw <= err_hwc
-            elif pred is not None:
-                agree_chw = float(
-                    np.mean(np.argmax(p_chw_valid, axis=-1) == pred[valid_mask])
+
+            def _valid_probs(arr: np.ndarray) -> bool:
+                return (
+                    bool(np.all(np.isfinite(arr)))
+                    and not bool(np.any((arr < 0.0) | (arr > 1.0)))
+                    and bool(np.allclose(arr.sum(axis=-1), 1.0, atol=1e-3))
                 )
-                agree_hwc = float(
-                    np.mean(np.argmax(p_hwc_valid, axis=-1) == pred[valid_mask])
+
+            chw_ok = _valid_probs(p_chw_valid)
+            hwc_ok = _valid_probs(p_hwc_valid)
+            if chw_ok and not hwc_ok:
+                use_chw = True
+            elif hwc_ok and not chw_ok:
+                use_chw = False
+            elif not chw_ok and not hwc_ok:
+                raise ValueError(
+                    "probabilities must be finite, in [0, 1], and sum to 1.0 per valid pixel."
                 )
-                if abs(agree_chw - agree_hwc) > 1e-12:
-                    use_chw = agree_chw > agree_hwc
+            else:
+                err_chw = float(np.max(np.abs(p_chw_valid.sum(axis=-1) - 1.0)))
+                err_hwc = float(np.max(np.abs(p_hwc_valid.sum(axis=-1) - 1.0)))
+                if abs(err_hwc - err_chw) > 1e-3:
+                    use_chw = err_chw <= err_hwc
+                elif pred is not None:
+                    agree_chw = float(
+                        np.mean(np.argmax(p_chw_valid, axis=-1) == pred[valid_mask])
+                    )
+                    agree_hwc = float(
+                        np.mean(np.argmax(p_hwc_valid, axis=-1) == pred[valid_mask])
+                    )
+                    if abs(agree_chw - agree_hwc) > 1e-12:
+                        use_chw = agree_chw > agree_hwc
+                    else:
+                        raise ValueError(
+                            "Ambiguous 3D probabilities shape (C == H == W); pass prob_channel_axis=0 or 2."
+                        )
                 else:
                     raise ValueError(
                         "Ambiguous 3D probabilities shape (C == H == W); pass prob_channel_axis=0 or 2."
                     )
-            else:
-                raise ValueError(
-                    "Ambiguous 3D probabilities shape (C == H == W); pass prob_channel_axis=0 or 2."
-                )
         elif is_chw:
+            if not has_valid:
+                return 0.0
             use_chw = True
         elif is_hwc:
+            if not has_valid:
+                return 0.0
             use_chw = False
         else:
             raise ValueError(
