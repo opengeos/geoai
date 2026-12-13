@@ -533,7 +533,8 @@ def update_regression_counts(counts: dict, predictions, targets, valid=None) -> 
         return counts
 
     err = p_valid - t_valid
-    mean_b = float(np.mean(t_valid))
+    t0 = float(t_valid[0])
+    mean_b = t0 + float(np.mean(t_valid - t0))
     m2_b = float(np.sum((t_valid - mean_b) ** 2))
     batch_stats = {
         "count": n_b,
@@ -1281,6 +1282,7 @@ def spatial_kfold_split(
             groups = []
             bx = by = 1.0
             n_axis = start_axis
+            prev_failed = start_axis - 1
             while True:
                 bx = (extent_x / n_axis) if extent_x > 0 else 1.0
                 by = (extent_y / n_axis) if extent_y > 0 else 1.0
@@ -1288,7 +1290,21 @@ def spatial_kfold_split(
                 groups = candidate
                 if len(set(candidate)) >= k or n_axis >= n_samples:
                     break
+                prev_failed = n_axis
                 n_axis = min(n_samples, n_axis * 2)
+            # Refine over (prev_failed, n_axis) so intermediate resolutions like 3 are not skipped
+            if len(set(groups)) >= k and n_axis - prev_failed > 1:
+                lo, hi = prev_failed + 1, n_axis - 1
+                while lo <= hi:
+                    mid = (lo + hi) // 2
+                    bx_m = (extent_x / mid) if extent_x > 0 else 1.0
+                    by_m = (extent_y / mid) if extent_y > 0 else 1.0
+                    cand_m = _grid_groups(bx_m, by_m)
+                    if len(set(cand_m)) >= k:
+                        bx, by, groups = bx_m, by_m, cand_m
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
             resolved_block_size = (bx, by)
 
         if len(set(groups)) < k:

@@ -772,6 +772,19 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
     assert np.isfinite(pooled["m2_y"])
     assert pooled["m2_y"] == pytest.approx(9.8e307, rel=1e-6)
 
+    c_huge = update_regression_counts(
+        {}, np.array([1e308, 1e308]), np.array([1e308, 1e308])
+    )
+    assert np.isfinite(c_huge["mean_y"]) and c_huge["m2_y"] == 0.0
+
+    # Auto grid refinement picks intermediate n_axis=3 rather than jumping from 2 to 4
+    tiles_3 = [
+        {"path": f"t_{i}.tif", "bounds": (i * 10.0, 0.0, (i + 1) * 10.0, 10.0), "crs": "EPSG:32610"}
+        for i in range(6)
+    ]
+    sp_3 = spatial_kfold_split(tiles_3, k=3, method="block")
+    assert sp_3["metadata"]["n_groups"] == 3
+
     # Non-rectangular triangle far from box in geometry space, closer in bbox space
     tiles = [
         {
