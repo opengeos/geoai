@@ -1763,6 +1763,7 @@ def run_kfold(
             json.dumps(result, allow_nan=False, default=_numpy_scalar_to_python)
         )
         _validate_oof(result["oof"])
+
         def _norm_keys(counts_dict: dict) -> set[str]:
             if _counts_schema_kind(counts_dict) == "regression":
                 return set(counts_dict) - {"mean_origin", "mean_offset"}

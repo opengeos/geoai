@@ -842,9 +842,20 @@ def test_centered_residuals_and_sequential_large_offset_merges():
 
 def test_run_kfold_regression_with_empty_and_legacy_folds(tmp_path):
     """Allow regression folds with zero valid pixels (or legacy dicts without optional keys)."""
+
     def train_fold(fold_idx, tr, va, d):
         if fold_idx == 0:
-            return {"oof": {"reg": {"count": 0, "sum_sq_err": 0.0, "sum_abs_err": 0.0, "mean_y": 0.0, "m2_y": 0.0}}}
+            return {
+                "oof": {
+                    "reg": {
+                        "count": 0,
+                        "sum_sq_err": 0.0,
+                        "sum_abs_err": 0.0,
+                        "mean_y": 0.0,
+                        "m2_y": 0.0,
+                    }
+                }
+            }
         return {"oof": {"reg": update_regression_counts({}, [1.0, 2.0], [1.0, 3.0])}}
 
     res = run_kfold(4, 2, 42, tmp_path / "reg_empty", train_fold)
