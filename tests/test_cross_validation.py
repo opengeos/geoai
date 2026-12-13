@@ -840,6 +840,18 @@ def test_centered_residuals_and_sequential_large_offset_merges():
     assert pooled["m2_y"] == pytest.approx(8.0)
 
 
+def test_run_kfold_regression_with_empty_and_legacy_folds(tmp_path):
+    """Allow regression folds with zero valid pixels (or legacy dicts without optional keys)."""
+    def train_fold(fold_idx, tr, va, d):
+        if fold_idx == 0:
+            return {"oof": {"reg": {"count": 0, "sum_sq_err": 0.0, "sum_abs_err": 0.0, "mean_y": 0.0, "m2_y": 0.0}}}
+        return {"oof": {"reg": update_regression_counts({}, [1.0, 2.0], [1.0, 3.0])}}
+
+    res = run_kfold(4, 2, 42, tmp_path / "reg_empty", train_fold)
+    assert res["complete"]
+    assert res["oof"]["micro"]["reg"]["count"] == 2
+
+
 def test_detection_self_add_mixed_schema_missing_iou_and_empty_map():
     """Handle self-addition, mixed schemas, missing matched_iou_sum, and empty-GT macro mAP."""
     det = detection_counts_from_boxes([[0, 0, 2, 2]], [1], [[0, 0, 2, 2]], [1], [0.9])
@@ -867,6 +879,10 @@ def test_detection_self_add_mixed_schema_missing_iou_and_empty_map():
         "iou_threshold": 0.5,
     }
     assert metrics_from_counts(no_iou_sum)["mean_matched_iou"] is None
+    # Re-pooling a dict that already propagated matched_iou_sum=None must succeed and stay None
+    pooled_none = add_counts(add_counts({}, no_iou_sum), det)
+    assert pooled_none["detections"]["1"]["matched_iou_sum"] is None
+    assert metrics_from_counts(pooled_none)["mean_matched_iou"] is None
 
     # Empty GT fold has undefined map (None); macro averages only folds with GT
     empty_gt = detection_counts_from_boxes(

@@ -416,12 +416,13 @@ def add_counts(total: dict, counts: dict) -> dict:
             flags_snap = [int(f) for f in cls_data["tp_flags"]]
             n_gt_snap = int(cls_data["n_gt"])
             has_mis = "matched_iou_sum" in cls_data
-            mis_snap = float(cls_data["matched_iou_sum"]) if has_mis else None
+            raw_mis = cls_data.get("matched_iou_sum")
+            mis_snap = float(raw_mis) if (has_mis and raw_mis is not None) else None
             tp_snap = sum(flags_snap)
             entry["n_gt"] += n_gt_snap
             entry["scores"].extend(scores_snap)
             entry["tp_flags"].extend(flags_snap)
-            if tp_snap > 0 and not has_mis:
+            if (tp_snap > 0 and not has_mis) or (has_mis and raw_mis is None):
                 entry["matched_iou_sum"] = None
             elif entry.get("matched_iou_sum") is not None and mis_snap is not None:
                 entry["matched_iou_sum"] += mis_snap
@@ -547,6 +548,8 @@ def update_regression_counts(counts: dict, predictions, targets, valid=None) -> 
         counts.setdefault("sum_sq_err", 0.0)
         counts.setdefault("sum_abs_err", 0.0)
         counts.setdefault("mean_y", 0.0)
+        counts.setdefault("mean_origin", 0.0)
+        counts.setdefault("mean_offset", 0.0)
         counts.setdefault("m2_y", 0.0)
         return counts
 
@@ -1121,7 +1124,7 @@ def _validate_oof(oof: Any) -> None:
                     raise ValueError(
                         f"Detection tp_flags sum ({tp_sum}) cannot exceed n_gt ({n_gt}) in {target}.{cls_key}."
                     )
-                if "matched_iou_sum" in entry:
+                if "matched_iou_sum" in entry and entry["matched_iou_sum"] is not None:
                     mis = entry["matched_iou_sum"]
                     min_expected = (
                         float(tp_sum) * float(thr) - 1e-9 if tp_sum > 0 else 0.0
@@ -1290,10 +1293,8 @@ def spatial_kfold_split(
                     w, h = src.width, src.height
                     t = src.transform
                     corners = [
-                        t @ (0, 0),
-                        t @ (w, 0),
-                        t @ (w, h),
-                        t @ (0, h),
+                        (t.a * col + t.b * row + t.c, t.d * col + t.e * row + t.f)
+                        for col, row in ((0, 0), (w, 0), (w, h), (0, h))
                     ]
                     tile_geom = Polygon(corners)
                     tile_crs = src.crs
@@ -1762,11 +1763,20 @@ def run_kfold(
             json.dumps(result, allow_nan=False, default=_numpy_scalar_to_python)
         )
         _validate_oof(result["oof"])
+        def _norm_keys(counts_dict: dict) -> set[str]:
+            if _counts_schema_kind(counts_dict) == "regression":
+                return set(counts_dict) - {"mean_origin", "mean_offset"}
+            return set(counts_dict)
+
         for entry in manifest["fold_assignment"].values():
             if "result" in entry:
                 previous = entry["result"]["oof"]
-                if {t: set(c) for t, c in previous.items()} != {
-                    t: set(c) for t, c in result["oof"].items()
+                if {
+                    t: (_counts_schema_kind(c), _norm_keys(c))
+                    for t, c in previous.items()
+                } != {
+                    t: (_counts_schema_kind(c), _norm_keys(c))
+                    for t, c in result["oof"].items()
                 }:
                     raise ValueError(
                         "All folds must report the same OOF targets and count names."
