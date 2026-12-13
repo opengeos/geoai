@@ -474,7 +474,9 @@ def test_multiclass_confusion_matrix_kfold_pooling(tmp_path):
     def train_fold(fold_idx, train_idx, val_idx, fold_dir):
         cm_counts = {}
         for i in val_idx:
-            update_confusion_matrix(cm_counts, pred_samples[i], gt_samples[i], num_classes=3)
+            update_confusion_matrix(
+                cm_counts, pred_samples[i], gt_samples[i], num_classes=3
+            )
         return {"oof": {"landcover": cm_counts}}
 
     summary = run_kfold(4, 2, 42, tmp_path, train_fold)
@@ -506,7 +508,9 @@ def test_regression_kfold_exact_welford_pooling(tmp_path):
     all_p = np.concatenate([p.ravel() for p in preds])
     expected_rmse = float(np.sqrt(np.mean((all_p - all_t) ** 2)))
     expected_mae = float(np.mean(np.abs(all_p - all_t)))
-    expected_r2 = float(1.0 - np.sum((all_p - all_t) ** 2) / np.sum((all_t - np.mean(all_t)) ** 2))
+    expected_r2 = float(
+        1.0 - np.sum((all_p - all_t) ** 2) / np.sum((all_t - np.mean(all_t)) ** 2)
+    )
 
     assert micro["rmse"] == pytest.approx(expected_rmse, rel=1e-6)
     assert micro["mae"] == pytest.approx(expected_mae, rel=1e-6)
@@ -518,7 +522,13 @@ def test_detection_map_kfold_pooling(tmp_path):
     samples = [
         # (gt_boxes, gt_labels, pred_boxes, pred_labels, pred_scores)
         ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [1], [0.95]),
-        ([[0, 0, 10, 10], [20, 20, 30, 30]], [1, 2], [[0, 0, 10, 10], [50, 50, 60, 60]], [1, 2], [0.9, 0.4]),
+        (
+            [[0, 0, 10, 10], [20, 20, 30, 30]],
+            [1, 2],
+            [[0, 0, 10, 10], [50, 50, 60, 60]],
+            [1, 2],
+            [0.9, 0.4],
+        ),
         ([[0, 0, 10, 10]], [2], [[0, 0, 10, 10]], [2], [0.85]),
         ([[0, 0, 10, 10]], [1], [[0, 0, 9, 10]], [1], [0.8]),
     ]
@@ -544,7 +554,15 @@ def test_detection_map_kfold_pooling(tmp_path):
     [
         {"cm": {"confusion_matrix": [[1, 0]], "num_classes": 2}},
         {"cm": {"confusion_matrix": [[1, -1], [0, 1]], "num_classes": 2}},
-        {"reg": {"count": 4, "sum_sq_err": -1.0, "sum_abs_err": 1.0, "mean_y": 0.0, "m2_y": 1.0}},
+        {
+            "reg": {
+                "count": 4,
+                "sum_sq_err": -1.0,
+                "sum_abs_err": 1.0,
+                "mean_y": 0.0,
+                "m2_y": 1.0,
+            }
+        },
         {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [2]}}}},
     ],
 )
@@ -648,4 +666,3 @@ def test_spatial_kfold_split_reads_geotiffs_and_stratifies(tmp_path):
     for fold in split["folds"]:
         val_classes = {1 if idx < 3 else 2 for idx in fold["val"]}
         assert val_classes == {1, 2}
-

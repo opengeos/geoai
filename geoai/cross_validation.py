@@ -337,9 +337,7 @@ def add_counts(total: dict, counts: dict) -> dict:
         cm_new = counts["confusion_matrix"]
         num_classes = int(counts["num_classes"])
         if "confusion_matrix" not in total:
-            total["confusion_matrix"] = [
-                [int(v) for v in row] for row in cm_new
-            ]
+            total["confusion_matrix"] = [[int(v) for v in row] for row in cm_new]
             total["num_classes"] = num_classes
         else:
             if int(total["num_classes"]) != num_classes:
@@ -420,7 +418,11 @@ def update_confusion_matrix(
     valid=None,
 ) -> dict:
     """Accumulate multi-class pixel confusion matrix into ``counts`` (start with {})."""
-    if isinstance(num_classes, bool) or not isinstance(num_classes, Integral) or num_classes < 2:
+    if (
+        isinstance(num_classes, bool)
+        or not isinstance(num_classes, Integral)
+        or num_classes < 2
+    ):
         raise ValueError("num_classes must be an integer >= 2.")
     num_classes = int(num_classes)
 
@@ -489,9 +491,7 @@ def update_confusion_matrix(
     return counts
 
 
-def update_regression_counts(
-    counts: dict, predictions, targets, valid=None
-) -> dict:
+def update_regression_counts(counts: dict, predictions, targets, valid=None) -> dict:
     """Accumulate exact pooled regression statistics (RMSE, MAE, R2) into ``counts``."""
     pred = np.asarray(predictions, dtype=np.float64)
     targ = np.asarray(targets, dtype=np.float64)
@@ -556,7 +556,9 @@ def detection_counts_from_boxes(
     if len(gb) != len(gl):
         raise ValueError("gt_boxes and gt_labels must have the same length.")
     if not (len(pb) == len(pl) == len(ps)):
-        raise ValueError("pred_boxes, pred_labels, and pred_scores must have the same length.")
+        raise ValueError(
+            "pred_boxes, pred_labels, and pred_scores must have the same length."
+        )
     if ps.size > 0 and not np.all(np.isfinite(ps)):
         raise ValueError("pred_scores must be finite.")
 
@@ -605,7 +607,11 @@ def detection_counts_from_boxes(
                 best_g = -1
                 best_iou = iou_threshold - 1e-12
                 for gi in range(n_gt):
-                    if gi not in used_gt and ious[gi] >= iou_threshold and ious[gi] > best_iou:
+                    if (
+                        gi not in used_gt
+                        and ious[gi] >= iou_threshold
+                        and ious[gi] > best_iou
+                    ):
                         best_iou = float(ious[gi])
                         best_g = gi
                 if best_g >= 0:
@@ -695,13 +701,14 @@ def metrics_from_counts(counts: dict) -> dict:
             kappa = 0.0
 
         ious = [
-            float(tp[i] / union[i]) if union[i] > 0 else None
-            for i in range(len(tp))
+            float(tp[i] / union[i]) if union[i] > 0 else None for i in range(len(tp))
         ]
         f1s = [
-            float(2 * tp[i] / (2 * tp[i] + fp[i] + fn[i]))
-            if (2 * tp[i] + fp[i] + fn[i]) > 0
-            else None
+            (
+                float(2 * tp[i] / (2 * tp[i] + fp[i] + fn[i]))
+                if (2 * tp[i] + fp[i] + fn[i]) > 0
+                else None
+            )
             for i in range(len(tp))
         ]
         prod_acc = [
@@ -933,17 +940,16 @@ def _validate_oof(oof: Any) -> None:
                         f"Every confusion_matrix row in {target!r} must have length {num_classes}."
                     )
                 for val in row:
-                    if (
-                        isinstance(val, bool)
-                        or not isinstance(val, int)
-                        or val < 0
-                    ):
+                    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
                         raise ValueError(
                             f"Invalid confusion_matrix entry in {target!r}: {val!r}."
                         )
             continue
 
-        if any(k in counts for k in ("count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y")):
+        if any(
+            k in counts
+            for k in ("count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y")
+        ):
             expected = {"count", "sum_sq_err", "sum_abs_err", "mean_y", "m2_y"}
             if set(counts) != expected:
                 raise ValueError(
@@ -959,7 +965,9 @@ def _validate_oof(oof: Any) -> None:
                     or not isinstance(val, (int, float))
                     or not np.isfinite(val)
                 ):
-                    raise ValueError(f"Invalid regression {fname} in {target!r}: {val!r}.")
+                    raise ValueError(
+                        f"Invalid regression {fname} in {target!r}: {val!r}."
+                    )
                 if fname != "mean_y" and val < 0:
                     raise ValueError(f"Regression {fname} in {target!r} must be >= 0.")
             continue
@@ -993,11 +1001,17 @@ def _validate_oof(oof: Any) -> None:
                         f"scores and tp_flags in {target}.{cls_key} must be equal-length lists."
                     )
                 for s in scores:
-                    if isinstance(s, bool) or not isinstance(s, (int, float)) or not np.isfinite(s):
+                    if (
+                        isinstance(s, bool)
+                        or not isinstance(s, (int, float))
+                        or not np.isfinite(s)
+                    ):
                         raise ValueError(f"Invalid score in {target}.{cls_key}: {s!r}.")
                 for f_val in tp_flags:
                     if isinstance(f_val, bool) or f_val not in (0, 1):
-                        raise ValueError(f"Invalid tp_flag in {target}.{cls_key}: {f_val!r}.")
+                        raise ValueError(
+                            f"Invalid tp_flag in {target}.{cls_key}: {f_val!r}."
+                        )
             continue
 
         if not {"tp", "fp", "fn"}.issubset(counts):
@@ -1087,7 +1101,9 @@ def spatial_kfold_split(
     if isinstance(k, bool) or not isinstance(k, int) or k < 2:
         raise ValueError("k must be an integer >= 2.")
     if buffer_distance < 0 or not np.isfinite(buffer_distance):
-        raise ValueError(f"buffer_distance must be finite and >= 0, got {buffer_distance!r}.")
+        raise ValueError(
+            f"buffer_distance must be finite and >= 0, got {buffer_distance!r}."
+        )
     method_norm = method.lower()
     if method_norm not in {"block", "quadrant"}:
         raise ValueError(f"method must be 'block' or 'quadrant', got {method!r}.")
@@ -1136,15 +1152,11 @@ def spatial_kfold_split(
                     tile_geom = box(b.left, b.bottom, b.right, b.top)
                     tile_crs = src.crs
 
-            records.append(
-                {"path": str(path_val), "geom": tile_geom, "crs": tile_crs}
-            )
+            records.append({"path": str(path_val), "geom": tile_geom, "crs": tile_crs})
 
     n_samples = len(records)
     if n_samples < k:
-        raise ValueError(
-            f"k ({k}) cannot exceed number of tiles ({n_samples})."
-        )
+        raise ValueError(f"k ({k}) cannot exceed number of tiles ({n_samples}).")
 
     common_crs = crs
     if common_crs is None:
@@ -1218,7 +1230,9 @@ def spatial_kfold_split(
                 f"fewer than k={k}. Reduce k or specify a smaller block_size."
             )
     else:
-        centroids = [(rec["geom"].centroid.x, rec["geom"].centroid.y) for rec in records]
+        centroids = [
+            (rec["geom"].centroid.x, rec["geom"].centroid.y) for rec in records
+        ]
         xs = np.array([c[0] for c in centroids], dtype=float)
         ys = np.array([c[1] for c in centroids], dtype=float)
         if np.ptp(xs) >= np.ptp(ys) and np.ptp(xs) > 0:
@@ -1231,6 +1245,7 @@ def spatial_kfold_split(
                 groups[int(idx)] = f"band_{band_idx}"
 
     if stratify_masks is not None and method_norm == "block":
+
         def _dominant_mask_class(mask_path: str | Path) -> int:
             try:
                 import rasterio
@@ -1248,7 +1263,9 @@ def spatial_kfold_split(
 
             valid = np.ones(arr.shape, dtype=bool)
             if nodata is not None:
-                if isinstance(nodata, (float, np.floating)) and math.isnan(float(nodata)):
+                if isinstance(nodata, (float, np.floating)) and math.isnan(
+                    float(nodata)
+                ):
                     valid &= ~np.isnan(arr)
                 else:
                     valid &= arr != nodata
@@ -1288,7 +1305,9 @@ def spatial_kfold_split(
 
         strata: dict[int, list[str]] = {}
         for grp in sorted(blocks_map):
-            dom_cls = Counter(tile_classes[i] for i in blocks_map[grp]).most_common(1)[0][0]
+            dom_cls = Counter(tile_classes[i] for i in blocks_map[grp]).most_common(1)[
+                0
+            ][0]
             strata.setdefault(dom_cls, []).append(grp)
 
         ordered_blocks: list[str] = []

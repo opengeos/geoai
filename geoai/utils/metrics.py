@@ -479,8 +479,12 @@ def _compute_ece(
             if abs(err_hwc - err_chw) > 1e-3:
                 is_chw = err_chw <= err_hwc
             elif pred is not None:
-                agree_chw = float(np.mean((np.argmax(probs, axis=0) == pred)[valid_mask]))
-                agree_hwc = float(np.mean((np.argmax(probs, axis=-1) == pred)[valid_mask]))
+                agree_chw = float(
+                    np.mean((np.argmax(probs, axis=0) == pred)[valid_mask])
+                )
+                agree_hwc = float(
+                    np.mean((np.argmax(probs, axis=-1) == pred)[valid_mask])
+                )
                 is_chw = agree_chw >= agree_hwc
         if is_chw:
             p = np.moveaxis(probs, 0, -1)[valid_mask].astype(np.float64)
@@ -571,9 +575,7 @@ def compute_confusion_matrix_report(
         )
 
     if boundary_tolerance is not None and boundary_tolerance < 0:
-        raise ValueError(
-            f"boundary_tolerance must be >= 0, got {boundary_tolerance}"
-        )
+        raise ValueError(f"boundary_tolerance must be >= 0, got {boundary_tolerance}")
 
     if not np.issubdtype(gt.dtype, np.integer):
         if not np.all(np.isfinite(gt)) or not np.all(gt == np.floor(gt)):
@@ -697,9 +699,7 @@ def compute_confusion_matrix_report(
             "producers_accuracy": (
                 None if np.isnan(producers_acc[c]) else float(producers_acc[c])
             ),
-            "users_accuracy": (
-                None if np.isnan(users_acc[c]) else float(users_acc[c])
-            ),
+            "users_accuracy": (None if np.isnan(users_acc[c]) else float(users_acc[c])),
             "boundary_f1": (
                 None if np.isnan(boundary_f1[c]) else float(boundary_f1[c])
             ),
@@ -912,9 +912,7 @@ def evaluate_vector_predictions(
     import geopandas as gpd
 
     if not np.isfinite(iou_threshold) or not (0.0 < iou_threshold <= 1.0):
-        raise ValueError(
-            f"iou_threshold must be in (0, 1], got {iou_threshold!r}."
-        )
+        raise ValueError(f"iou_threshold must be in (0, 1], got {iou_threshold!r}.")
 
     if isinstance(pred_gdf, (str, os.PathLike)):
         pred = gpd.read_file(pred_gdf)
@@ -936,7 +934,9 @@ def evaluate_vector_predictions(
             "Both prediction and ground-truth class columns must be specified together."
         )
 
-    def _clean_frame(df: "gpd.GeoDataFrame", col: Optional[str]) -> Tuple[List[Any], Optional[List[Any]]]:
+    def _clean_frame(
+        df: "gpd.GeoDataFrame", col: Optional[str]
+    ) -> Tuple[List[Any], Optional[List[Any]]]:
         if col is not None and col not in df.columns:
             raise ValueError(f"Class column {col!r} not found in GeoDataFrame.")
         from shapely import make_valid
@@ -1003,8 +1003,12 @@ def evaluate_vector_predictions(
             sub_res.pop("matches", None)
         per_class[cls_val] = sub_res
 
-    precision = float(total_tp / (total_tp + total_fp)) if (total_tp + total_fp) > 0 else 0.0
-    recall = float(total_tp / (total_tp + total_fn)) if (total_tp + total_fn) > 0 else 0.0
+    precision = (
+        float(total_tp / (total_tp + total_fp)) if (total_tp + total_fp) > 0 else 0.0
+    )
+    recall = (
+        float(total_tp / (total_tp + total_fn)) if (total_tp + total_fn) > 0 else 0.0
+    )
     f1 = (
         float(2.0 * precision * recall / (precision + recall))
         if (precision + recall) > 0
