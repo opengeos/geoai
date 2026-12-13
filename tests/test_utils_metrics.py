@@ -245,6 +245,12 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
         np.testing.assert_allclose(report["producers_accuracy"], [0.75, 1.0, 6.0 / 7.0])
         np.testing.assert_allclose(report["users_accuracy"], [1.0, 5.0 / 7.0, 1.0])
         np.testing.assert_allclose(report["iou"], [0.75, 5.0 / 7.0, 6.0 / 7.0])
+        np.testing.assert_allclose(report["f1"], [6.0 / 7.0, 5.0 / 6.0, 12.0 / 13.0])
+        self.assertAlmostEqual(
+            report["mean_f1"],
+            float(np.mean([6.0 / 7.0, 5.0 / 6.0, 12.0 / 13.0])),
+            places=6,
+        )
         self.assertIn("building", report["per_class"])
         self.assertEqual(report["per_class"]["building"]["support"], 5)
         self.assertGreater(report["mean_boundary_f1"], 0.5)
@@ -358,6 +364,72 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
             utils.compute_confusion_matrix_report(
                 gt, pred, probabilities=np.zeros((2, 4, 4))
             )
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                gt, pred, num_classes=2, class_names=["dup", "dup"]
+            )
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                gt, pred, num_classes=2, probabilities=np.full((3, 3), 1.2)
+            )
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                gt, pred, num_classes=3, probabilities=np.full((3, 3), 0.5)
+            )
+
+    def test_boundary_opt_out_and_ignored_center_pixel(self):
+        """Skip boundaries when boundary_tolerance=None and mask ignored pixels before erosion."""
+        gt = np.ones((5, 5), dtype=np.int64)
+        gt[2, 2] = 255
+        pred = np.ones((5, 5), dtype=np.int64)
+        rep = utils.compute_confusion_matrix_report(
+            gt, pred, num_classes=2, ignore_index=255, boundary_tolerance=0
+        )
+        self.assertAlmostEqual(rep["boundary_f1"][1], 1.0)
+
+        rep_no_b = utils.compute_confusion_matrix_report(
+            gt, pred, num_classes=2, ignore_index=255, boundary_tolerance=None
+        )
+        self.assertTrue(np.all(np.isnan(rep_no_b["boundary_f1"])))
+
+    def test_raster_grid_mismatch_rejected_and_prob_channel_axis(self):
+        """Reject mismatched raster CRS/transforms and support explicit prob_channel_axis."""
+        import tempfile
+        import rasterio
+        from rasterio.transform import from_origin
+
+        arr = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p1 = os.path.join(tmpdir, "a.tif")
+            p2 = os.path.join(tmpdir, "b.tif")
+            with rasterio.open(
+                p1, "w", driver="GTiff", height=2, width=2, count=1, dtype="uint8",
+                crs="EPSG:32610", transform=from_origin(0, 2, 1, 1),
+            ) as dst:
+                dst.write(arr, 1)
+            with rasterio.open(
+                p2, "w", driver="GTiff", height=2, width=2, count=1, dtype="uint8",
+                crs="EPSG:32610", transform=from_origin(100, 2, 1, 1),
+            ) as dst:
+                dst.write(arr, 1)
+            with self.assertRaises(ValueError):
+                utils.compute_confusion_matrix_report(p1, p2, num_classes=2)
+
+        # Tied (2, 2, 2) HWC probabilities should require or honor prob_channel_axis
+        gt_tie = np.array([[0, 1], [0, 1]], dtype=np.int64)
+        pred_tie = np.array([[0, 1], [1, 0]], dtype=np.int64)
+        probs_tie = np.array(
+            [[[0.9, 0.1], [0.4, 0.6]], [[0.1, 0.9], [0.6, 0.4]]],
+            dtype=np.float64,
+        )
+        with self.assertRaises(ValueError):
+            utils.compute_confusion_matrix_report(
+                gt_tie, pred_tie, num_classes=2, probabilities=probs_tie
+            )
+        rep_hwc = utils.compute_confusion_matrix_report(
+            gt_tie, pred_tie, num_classes=2, probabilities=probs_tie, prob_channel_axis=-1
+        )
+        self.assertAlmostEqual(rep_hwc["ece"], 0.25, places=6)
 
 
 class TestEvaluateVectorPredictions(unittest.TestCase):
@@ -472,6 +544,42 @@ class TestEvaluateVectorPredictions(unittest.TestCase):
             utils.evaluate_vector_predictions(gt, gt, iou_threshold=0.0)
         with self.assertRaises(ValueError):
             utils.evaluate_vector_predictions(gt, gt, iou_threshold=1.5)
+
+        # Reject single-CRS input (one has CRS, other is None)
+        no_crs = gpd.GeoDataFrame(geometry=[box(0, 0, 10, 10)])
+        with self.assertRaises(ValueError):
+            utils.evaluate_vector_predictions(no_crs, gt)
+
+        # Reject missing class values
+        gt_nan_cls = gpd.GeoDataFrame(
+            {"cls": [np.nan]}, geometry=[box(0, 0, 10, 10)], crs="EPSG:32610"
+        )
+        with self.assertRaises(ValueError):
+            utils.evaluate_vector_predictions(gt_nan_cls, gt_nan_cls, class_col="cls")
+
+    def test_positional_match_indices_and_make_valid_polygonal_filter(self):
+        """Preserve original input row indices in matches and drop dangling lines after make_valid."""
+        import geopandas as gpd
+        from shapely.geometry import Polygon, box
+
+        # Row 0 is empty, row 1 matches GT row 1
+        gt = gpd.GeoDataFrame(
+            {"cls": ["a", "b"]},
+            geometry=[box(100, 100, 110, 110), box(0, 0, 10, 10)],
+            crs="EPSG:32610",
+        )
+        # Bowtie/self-intersecting polygon with dangling edge -> make_valid produces GeometryCollection
+        pred = gpd.GeoDataFrame(
+            {"cls": ["b", "b"]},
+            geometry=[None, Polygon([(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)])],
+            crs="EPSG:32610",
+        )
+        res = utils.evaluate_vector_predictions(
+            pred, gt, iou_threshold=0.5, class_col="cls", return_matches=True
+        )
+        self.assertEqual(res["tp"], 1)
+        self.assertEqual(res["matches"][0]["pred_index"], 1)
+        self.assertEqual(res["matches"][0]["gt_index"], 1)
 
 
 if __name__ == "__main__":

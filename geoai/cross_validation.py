@@ -363,38 +363,40 @@ def add_counts(total: dict, counts: dict) -> dict:
             total.setdefault("mean_y", 0.0)
             total.setdefault("m2_y", 0.0)
             return total
-        mean_a = float(total.get("mean_y", 0.0))
-        m2_a = float(total.get("m2_y", 0.0))
+        if n_a == 0:
+            total["count"] = n_b
+            total["sum_sq_err"] = float(counts["sum_sq_err"])
+            total["sum_abs_err"] = float(counts["sum_abs_err"])
+            total["mean_y"] = float(counts["mean_y"])
+            total["m2_y"] = float(counts["m2_y"])
+            return total
+        if n_b == 0:
+            return total
+        mean_a = float(total["mean_y"])
+        m2_a = float(total["m2_y"])
         mean_b = float(counts["mean_y"])
         m2_b = float(counts["m2_y"])
         n_total = n_a + n_b
-        if n_total > 0:
-            delta = mean_b - mean_a
-            total["mean_y"] = mean_a + delta * (n_b / n_total)
-            total["m2_y"] = m2_a + m2_b + (delta * delta) * (n_a * n_b / n_total)
-        else:
-            total["mean_y"] = 0.0
-            total["m2_y"] = 0.0
+        delta = mean_b - mean_a
+        total["mean_y"] = mean_a + delta * (n_b / n_total)
+        total["m2_y"] = m2_a + m2_b + (delta * delta) * (n_a * n_b / n_total)
         total["count"] = n_total
-        total["sum_sq_err"] = float(total.get("sum_sq_err", 0.0)) + float(
-            counts["sum_sq_err"]
-        )
-        total["sum_abs_err"] = float(total.get("sum_abs_err", 0.0)) + float(
-            counts["sum_abs_err"]
-        )
+        total["sum_sq_err"] = float(total["sum_sq_err"]) + float(counts["sum_sq_err"])
+        total["sum_abs_err"] = float(total["sum_abs_err"]) + float(counts["sum_abs_err"])
         return total
 
     if "detections" in counts:
+        if "iou_threshold" not in counts:
+            raise ValueError("Detection counts must include 'iou_threshold'.")
+        thr = float(counts["iou_threshold"])
+        if not np.isfinite(thr) or not 0.0 < thr <= 1.0:
+            raise ValueError(f"Invalid detection iou_threshold: {thr!r}.")
         det_tot = total.setdefault("detections", {})
-        if "iou_threshold" in counts:
-            if (
-                "iou_threshold" in total
-                and total["iou_threshold"] != counts["iou_threshold"]
-            ):
-                raise ValueError(
-                    "Cannot pool detection counts with different iou_threshold values."
-                )
-            total["iou_threshold"] = float(counts["iou_threshold"])
+        if "iou_threshold" in total and total["iou_threshold"] != thr:
+            raise ValueError(
+                "Cannot pool detection counts with different iou_threshold values."
+            )
+        total["iou_threshold"] = thr
         for cls_key, cls_data in counts["detections"].items():
             entry = det_tot.setdefault(
                 cls_key,
@@ -969,6 +971,20 @@ def _validate_oof(oof: Any) -> None:
                 raise ValueError(
                     f"OOF detection target {target!r} contains unsupported keys."
                 )
+            if "iou_threshold" not in counts:
+                raise ValueError(
+                    f"OOF detection target {target!r} must include 'iou_threshold'."
+                )
+            thr = counts["iou_threshold"]
+            if (
+                isinstance(thr, bool)
+                or not isinstance(thr, (int, float))
+                or not np.isfinite(thr)
+                or not 0.0 < float(thr) <= 1.0
+            ):
+                raise ValueError(
+                    f"Invalid iou_threshold in {target!r}: {thr!r}."
+                )
             dets = counts["detections"]
             if not isinstance(dets, dict):
                 raise ValueError(f"detections in {target!r} must be a dict.")
@@ -978,6 +994,10 @@ def _validate_oof(oof: Any) -> None:
                 if not {"n_gt", "scores", "tp_flags"}.issubset(entry):
                     raise ValueError(
                         f"Detection entry {target}.{cls_key} missing required fields."
+                    )
+                if set(entry) - {"n_gt", "scores", "tp_flags", "matched_iou_sum"}:
+                    raise ValueError(
+                        f"Detection entry {target}.{cls_key} contains unsupported fields."
                     )
                 n_gt = entry["n_gt"]
                 if isinstance(n_gt, bool) or not isinstance(n_gt, int) or n_gt < 0:
@@ -998,6 +1018,23 @@ def _validate_oof(oof: Any) -> None:
                 for f_val in tp_flags:
                     if isinstance(f_val, bool) or f_val not in (0, 1):
                         raise ValueError(f"Invalid tp_flag in {target}.{cls_key}: {f_val!r}.")
+                tp_sum = sum(tp_flags)
+                if tp_sum > n_gt:
+                    raise ValueError(
+                        f"Detection tp_flags sum ({tp_sum}) cannot exceed n_gt ({n_gt}) in {target}.{cls_key}."
+                    )
+                if "matched_iou_sum" in entry:
+                    mis = entry["matched_iou_sum"]
+                    if (
+                        isinstance(mis, bool)
+                        or not isinstance(mis, (int, float))
+                        or not np.isfinite(mis)
+                        or mis < 0
+                        or mis > tp_sum
+                    ):
+                        raise ValueError(
+                            f"Invalid matched_iou_sum in {target}.{cls_key}: {mis!r}."
+                        )
             continue
 
         if not {"tp", "fp", "fn"}.issubset(counts):
@@ -1075,11 +1112,13 @@ def spatial_kfold_split(
 
     Returns:
         Dictionary with:
-            - ``"groups"``: List of group ID strings aligned with ``tile_paths``,
-              ready to pass directly to ``run_kfold(..., groups=split["groups"])``.
+            - ``"groups"``: List of group ID strings aligned with ``tile_paths``.
             - ``"folds"``: List of ``k`` dicts with ``"train"``, ``"val"``, and
-              ``"excluded"`` index lists (pass ``folds=split["folds"]`` to
-              ``run_kfold`` when ``buffer_distance > 0``).
+              ``"excluded"`` index lists. Pass ``folds=split["folds"]`` to
+              ``run_kfold`` whenever preserving the splitter's class-stratified
+              fold assignment or ``buffer_distance > 0`` exclusion halos;
+              passing only ``groups=split["groups"]`` re-shuffles groups without
+              stratification or buffer exclusions.
             - ``"tile_paths"``: List of resolved tile path strings.
             - ``"metadata"``: Dict recording method, k, seed, block_size,
               buffer_distance, crs, n_samples, n_groups, and stratified flag.
@@ -1169,8 +1208,14 @@ def spatial_kfold_split(
 
     resolved_block_size: tuple[float, float] | None = None
     groups: list[str]
+    centroids = [(rec["geom"].centroid.x, rec["geom"].centroid.y) for rec in records]
 
     if method_norm == "block":
+        if len(set(centroids)) < k:
+            raise ValueError(
+                f"Only {len(set(centroids))} distinct tile centroids exist, which is "
+                f"fewer than k={k}. Cannot form {k} distinct spatial blocks."
+            )
         all_bounds = np.array([rec["geom"].bounds for rec in records], dtype=float)
         minx = float(all_bounds[:, 0].min())
         miny = float(all_bounds[:, 1].min())
@@ -1180,13 +1225,11 @@ def spatial_kfold_split(
         extent_y = maxy - miny
 
         def _grid_groups(bx_val: float, by_val: float) -> list[str]:
-            out_g: list[str] = []
-            for rec in records:
-                c = rec["geom"].centroid
-                cx = int(math.floor((c.x - minx) / bx_val)) if bx_val > 0 else 0
-                cy = int(math.floor((c.y - miny) / by_val)) if by_val > 0 else 0
-                out_g.append(f"block_{cx}_{cy}")
-            return out_g
+            return [
+                f"block_{int(math.floor((cx_val - minx) / bx_val)) if bx_val > 0 else 0}"
+                f"_{int(math.floor((cy_val - miny) / by_val)) if by_val > 0 else 0}"
+                for cx_val, cy_val in centroids
+            ]
 
         if block_size is not None:
             if isinstance(block_size, (tuple, list)):
@@ -1218,17 +1261,30 @@ def spatial_kfold_split(
                 f"fewer than k={k}. Reduce k or specify a smaller block_size."
             )
     else:
-        centroids = [(rec["geom"].centroid.x, rec["geom"].centroid.y) for rec in records]
-        xs = np.array([c[0] for c in centroids], dtype=float)
-        ys = np.array([c[1] for c in centroids], dtype=float)
+        # Group identical footprints before forming bands so duplicates stay together
+        footprint_groups: dict[tuple[float, float, float, float], list[int]] = {}
+        footprint_centroids: dict[tuple[float, float, float, float], tuple[float, float]] = {}
+        for idx, rec in enumerate(records):
+            fp_key = tuple(round(float(v), 9) for v in rec["geom"].bounds)
+            footprint_groups.setdefault(fp_key, []).append(idx)
+            footprint_centroids.setdefault(fp_key, centroids[idx])
+        if len(footprint_groups) < k:
+            raise ValueError(
+                f"Only {len(footprint_groups)} distinct tile footprints exist, which is "
+                f"fewer than k={k}. Cannot form {k} distinct spatial bands."
+            )
+        fp_keys = list(footprint_groups.keys())
+        xs = np.array([footprint_centroids[fk][0] for fk in fp_keys], dtype=float)
+        ys = np.array([footprint_centroids[fk][1] for fk in fp_keys], dtype=float)
         if np.ptp(xs) >= np.ptp(ys) and np.ptp(xs) > 0:
-            order = sorted(range(n_samples), key=lambda i: (xs[i], ys[i]))
+            fp_order = sorted(fp_keys, key=lambda fk: (footprint_centroids[fk][0], footprint_centroids[fk][1]))
         else:
-            order = sorted(range(n_samples), key=lambda i: (ys[i], xs[i]))
+            fp_order = sorted(fp_keys, key=lambda fk: (footprint_centroids[fk][1], footprint_centroids[fk][0]))
         groups = [""] * n_samples
-        for band_idx, chunk in enumerate(np.array_split(np.array(order), k)):
-            for idx in chunk:
-                groups[int(idx)] = f"band_{band_idx}"
+        for band_idx, chunk in enumerate(np.array_split(np.array(fp_order, dtype=object), k)):
+            for fk in chunk:
+                for idx in footprint_groups[tuple(fk)]:
+                    groups[idx] = f"band_{band_idx}"
 
     if stratify_masks is not None and method_norm == "block":
         def _dominant_mask_class(mask_path: str | Path) -> int:
@@ -1384,11 +1440,23 @@ def run_kfold(
     This utility does not control model training or verify callback predictions.
     Calls sharing an experiment directory must run sequentially.
     """
+    if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 2:
+        raise ValueError("n_samples must be an integer >= 2.")
+    if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+        raise ValueError("k must be an integer >= 2.")
+    if k > n_samples:
+        raise ValueError(f"k ({k}) cannot exceed number of samples ({n_samples}).")
+
     if folds is not None:
         if len(folds) != k:
             raise ValueError(f"folds length ({len(folds)}) must match k ({k}).")
+        if groups is not None and (
+            len(groups) != n_samples or any(not isinstance(g, str) for g in groups)
+        ):
+            raise ValueError("groups must contain one string per sample.")
         validated_folds: list[dict[str, list[int]]] = []
         seen_val: set[int] = set()
+        seen_val_groups: set[str] = set()
         for f_idx, fold_entry in enumerate(folds):
             if not isinstance(fold_entry, dict) or not {"train", "val"}.issubset(
                 fold_entry
@@ -1401,6 +1469,20 @@ def run_kfold(
             )
             if seen_val & set(va):
                 raise ValueError("Validation folds must be pairwise disjoint.")
+            if groups is not None:
+                train_groups = {groups[i] for i in tr}
+                val_groups = {groups[i] for i in va}
+                if train_groups & val_groups:
+                    raise ValueError(
+                        f"Fold {f_idx} leaks groups between train and val: "
+                        f"{sorted(train_groups & val_groups)}."
+                    )
+                if seen_val_groups & val_groups:
+                    raise ValueError(
+                        f"Validation folds must be disjoint by group: "
+                        f"{sorted(seen_val_groups & val_groups)}."
+                    )
+                seen_val_groups.update(val_groups)
             seen_val.update(va)
             validated_folds.append({"train": tr, "val": va})
         folds = validated_folds
@@ -1533,6 +1615,24 @@ def run_kfold(
                     raise ValueError(
                         "All folds must report the same OOF targets and count names."
                     )
+                for target_name, prev_counts in previous.items():
+                    new_counts = result["oof"][target_name]
+                    if (
+                        "num_classes" in prev_counts
+                        and prev_counts["num_classes"] != new_counts.get("num_classes")
+                    ):
+                        raise ValueError(
+                            f"All folds must report the same num_classes for {target_name!r}: "
+                            f"{prev_counts['num_classes']} vs {new_counts.get('num_classes')}."
+                        )
+                    if (
+                        "iou_threshold" in prev_counts
+                        and prev_counts["iou_threshold"] != new_counts.get("iou_threshold")
+                    ):
+                        raise ValueError(
+                            f"All folds must report the same iou_threshold for {target_name!r}: "
+                            f"{prev_counts['iou_threshold']} vs {new_counts.get('iou_threshold')}."
+                        )
         result = {**result, "minutes": round((time.monotonic() - fold_start) / 60.0, 2)}
 
         _write_json(

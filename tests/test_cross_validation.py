@@ -512,6 +512,12 @@ def test_regression_kfold_exact_welford_pooling(tmp_path):
     assert micro["mae"] == pytest.approx(expected_mae, rel=1e-6)
     assert micro["r2"] == pytest.approx(expected_r2, rel=1e-6)
 
+    # Test empty-accumulator identity with extreme values (1e155)
+    extreme_counts = update_regression_counts({}, np.array([1e155]), np.array([1e155]))
+    pooled_extreme = add_counts({}, extreme_counts)
+    assert pooled_extreme["m2_y"] == 0.0
+    assert pooled_extreme["mean_y"] == 1e155
+
 
 def test_detection_map_kfold_pooling(tmp_path):
     """Pool object-detection precision/recall/AP/mAP across folds."""
@@ -545,13 +551,36 @@ def test_detection_map_kfold_pooling(tmp_path):
         {"cm": {"confusion_matrix": [[1, 0]], "num_classes": 2}},
         {"cm": {"confusion_matrix": [[1, -1], [0, 1]], "num_classes": 2}},
         {"reg": {"count": 4, "sum_sq_err": -1.0, "sum_abs_err": 1.0, "mean_y": 0.0, "m2_y": 1.0}},
-        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [2]}}}},
+        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [2]}}, "iou_threshold": 0.5}},
+        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [1]}}}},
+        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9, 0.8], "tp_flags": [1, 1]}}, "iou_threshold": 0.5}},
+        {"det": {"detections": {"1": {"n_gt": 1, "scores": [0.9], "tp_flags": [1], "matched_iou_sum": 2.0}}, "iou_threshold": 0.5}},
     ],
 )
 def test_validate_oof_rejects_malformed_extended_schemas(tmp_path, bad_oof):
     """Reject malformed confusion matrix, regression, and detection OOF dicts."""
     with pytest.raises(ValueError):
         run_kfold(4, 2, 42, tmp_path, lambda *args: {"oof": bad_oof})
+
+
+def test_run_kfold_rejects_mismatched_num_classes_or_threshold_before_saving(tmp_path):
+    """Reject incompatible num_classes or iou_threshold across folds before persisting."""
+    def bad_cm_fold(fold_idx, tr, va, d):
+        nc = 2 if fold_idx == 0 else 3
+        cm = [[1, 0], [0, 1]] if nc == 2 else [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        return {"oof": {"cm": {"confusion_matrix": cm, "num_classes": nc}}}
+
+    with pytest.raises(ValueError, match="num_classes"):
+        run_kfold(4, 2, 42, tmp_path / "cm_mismatch", bad_cm_fold)
+    assert not (tmp_path / "cm_mismatch" / "fold_1" / "oof_metrics.json").exists()
+
+    def bad_det_fold(fold_idx, tr, va, d):
+        thr = 0.5 if fold_idx == 0 else 0.75
+        return {"oof": {"det": detection_counts_from_boxes([[0, 0, 1, 1]], [1], [[0, 0, 1, 1]], [1], [0.9], iou_threshold=thr)}}
+
+    with pytest.raises(ValueError, match="iou_threshold"):
+        run_kfold(4, 2, 42, tmp_path / "det_mismatch", bad_det_fold)
+    assert not (tmp_path / "det_mismatch" / "fold_1" / "oof_metrics.json").exists()
 
 
 def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
@@ -593,17 +622,44 @@ def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
         assert not (set(fold["excluded"]) & set(fold["train"]))
         assert not (set(fold["excluded"]) & set(fold["val"]))
 
+    def _checked_buf_fold(f, tr, va, d):
+        assert tr == split_buf["folds"][f]["train"]
+        assert va == split_buf["folds"][f]["val"]
+        return {"oof": {"mask": {"tp": len(va), "fp": 0, "fn": 0}}}
+
     summary = run_kfold(
         len(tiles),
         2,
         42,
         tmp_path,
-        lambda f, tr, va, d: {"oof": {"mask": {"tp": len(va), "fp": 0, "fn": 0}}},
+        _checked_buf_fold,
         groups=split_buf["groups"],
         folds=split_buf["folds"],
     )
     assert summary["complete"]
     assert summary["oof"]["micro"]["mask"]["tp"] == len(tiles)
+
+    # Reject explicit folds that leak groups or pass k=0 with empty folds=[]
+    with pytest.raises(ValueError):
+        run_kfold(2, 0, 42, tmp_path / "k0", lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}}, folds=[])
+    with pytest.raises(ValueError, match="leaks groups"):
+        run_kfold(
+            4,
+            2,
+            42,
+            tmp_path / "leak",
+            lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}},
+            groups=["A", "A", "B", "B"],
+            folds=[{"train": [1, 3], "val": [0, 2]}, {"train": [0, 2], "val": [1, 3]}],
+        )
+
+    # Identical footprints under method="quadrant" must not split copies across bands
+    dup_tiles = [
+        {"path": f"dup_{i}.tif", "bounds": (0.0, 0.0, 10.0, 10.0), "crs": "EPSG:32610"}
+        for i in range(4)
+    ]
+    with pytest.raises(ValueError, match="distinct tile footprints"):
+        spatial_kfold_split(dup_tiles, k=2, method="quadrant")
 
 
 def test_spatial_kfold_split_reads_geotiffs_and_stratifies(tmp_path):
