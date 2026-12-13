@@ -510,7 +510,10 @@ class TestEvaluateVectorPredictions(unittest.TestCase):
 
         gt = gpd.GeoDataFrame(
             {"cls": ["building", "water"]},
-            geometry=[box(500000, 4000000, 500020, 4000020), box(500040, 4000000, 500060, 4000020)],
+            geometry=[
+                box(500000, 4000000, 500020, 4000020),
+                box(500040, 4000000, 500060, 4000020),
+            ],
             crs="EPSG:32610",
         )
         # Reproject predictions to EPSG:4326 and swap second polygon's class
