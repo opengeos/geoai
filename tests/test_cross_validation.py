@@ -803,6 +803,24 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
     )
     assert all(len(f["excluded"]) == 0 for f in sp["folds"])
 
+    # Empty batch must preserve existing legacy accumulator mean/m2 without inserting mean_origin=0
+    legacy_reg = {
+        "count": 1,
+        "sum_sq_err": 0.0,
+        "sum_abs_err": 0.0,
+        "mean_y": 10.0,
+        "m2_y": 0.0,
+    }
+    update_regression_counts(
+        legacy_reg, np.array([1.0]), np.array([1.0]), valid=np.array([0])
+    )
+    assert "mean_origin" not in legacy_reg
+    assert "mean_offset" not in legacy_reg
+    update_regression_counts(legacy_reg, np.array([10.0]), np.array([10.0]))
+    assert legacy_reg["count"] == 2
+    assert legacy_reg["mean_y"] == pytest.approx(10.0)
+    assert legacy_reg["m2_y"] == pytest.approx(0.0)
+
     # Reject stratify_masks when method != "block" and accept Shapely geometry in bounds
     with pytest.raises(ValueError, match="method='block'"):
         spatial_kfold_split(
@@ -890,10 +908,25 @@ def test_detection_self_add_mixed_schema_missing_iou_and_empty_map():
         "iou_threshold": 0.5,
     }
     assert metrics_from_counts(no_iou_sum)["mean_matched_iou"] is None
-    # Re-pooling a dict that already propagated matched_iou_sum=None must succeed and stay None
-    pooled_none = add_counts(add_counts({}, no_iou_sum), det)
+    # Passing unknown accumulator as incoming counts (empty total) and merging with numeric sum
+    unknown_acc = add_counts({}, no_iou_sum)
+    re_pooled_none = add_counts({}, unknown_acc)
+    assert re_pooled_none["detections"]["1"]["matched_iou_sum"] is None
+    pooled_none = add_counts(add_counts({}, det), unknown_acc)
     assert pooled_none["detections"]["1"]["matched_iou_sum"] is None
     assert metrics_from_counts(pooled_none)["mean_matched_iou"] is None
+
+    # Empty detection entry with matched_iou_sum=None (tp=0) must not discard real IoUs
+    empty_none_iou = {
+        "detections": {
+            "1": {"n_gt": 0, "scores": [], "tp_flags": [], "matched_iou_sum": None}
+        },
+        "iou_threshold": 0.5,
+    }
+    pooled_with_empty = add_counts(add_counts({}, det), empty_none_iou)
+    assert metrics_from_counts(pooled_with_empty)["mean_matched_iou"] == pytest.approx(
+        1.0
+    )
 
     # Empty GT fold has undefined map (None); macro averages only folds with GT
     empty_gt = detection_counts_from_boxes(

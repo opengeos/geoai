@@ -257,6 +257,27 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
         self.assertGreater(report["mean_boundary_iou"], 0.4)
         self.assertIsNone(report["ece"])
 
+    def test_boundary_skips_absent_classes(self):
+        """Boundary metrics skip classes absent from both masks instead of running EDT."""
+        from unittest.mock import patch
+
+        from geoai.utils import metrics as utils_metrics
+
+        gt = np.array([[0, 2], [2, 0]], dtype=np.int64)
+        pred = gt.copy()
+        with patch(
+            "geoai.utils.metrics._compute_boundary_metrics",
+            wraps=utils_metrics._compute_boundary_metrics,
+        ) as spy:
+            report = utils.compute_confusion_matrix_report(
+                gt, pred, num_classes=64, boundary_tolerance=1
+            )
+        self.assertEqual(spy.call_count, 2)
+        self.assertTrue(np.isnan(report["boundary_f1"][1]))
+        self.assertTrue(np.isnan(report["boundary_iou"][1]))
+        self.assertAlmostEqual(report["boundary_f1"][0], 1.0)
+        self.assertAlmostEqual(report["boundary_f1"][2], 1.0)
+
     def test_ignore_index_and_boundary_perfect_match(self):
         """Ignored pixels must not contribute to CM, OA, kappa, or per-class scores."""
         gt = np.array(

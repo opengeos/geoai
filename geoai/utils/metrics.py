@@ -803,9 +803,9 @@ def compute_confusion_matrix_report(
     gt_int[valid_mask] = gt_valid
     pred_int[valid_mask] = pred_valid
 
-    from ..cross_validation import _confusion_matrix_summary
+    from .._cm_utils import confusion_matrix_summary
 
-    cm_stats = _confusion_matrix_summary(cm, ignore_index=ignore_index)
+    cm_stats = confusion_matrix_summary(cm, ignore_index=ignore_index)
     overall_accuracy = cm_stats["overall_accuracy"]
     cohen_kappa = cm_stats["cohen_kappa"]
     row_sum = cm_stats["support"]
@@ -826,6 +826,8 @@ def compute_confusion_matrix_report(
     if can_compute_boundary:
         for c in range(num_classes):
             if ignore_index is not None and c == ignore_index:
+                continue
+            if cm[c].sum() + cm[:, c].sum() == 0:
                 continue
             bf1_c, biou_c = _compute_boundary_metrics(
                 gt_int == c,

@@ -52,6 +52,8 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ._cm_utils import confusion_matrix_summary as _confusion_matrix_summary
+
 __all__ = [
     "compute_fold_indices",
     "spatial_kfold_split",
@@ -415,17 +417,25 @@ def add_counts(total: dict, counts: dict) -> dict:
             scores_snap = [float(s) for s in cls_data["scores"]]
             flags_snap = [int(f) for f in cls_data["tp_flags"]]
             n_gt_snap = int(cls_data["n_gt"])
-            has_mis = "matched_iou_sum" in cls_data
-            raw_mis = cls_data.get("matched_iou_sum")
-            mis_snap = float(raw_mis) if (has_mis and raw_mis is not None) else None
+            has_iou_sum = "matched_iou_sum" in cls_data
+            raw_iou_sum = cls_data.get("matched_iou_sum")
+            iou_sum_snap = (
+                float(raw_iou_sum)
+                if (has_iou_sum and raw_iou_sum is not None)
+                else None
+            )
             tp_snap = sum(flags_snap)
             entry["n_gt"] += n_gt_snap
             entry["scores"].extend(scores_snap)
             entry["tp_flags"].extend(flags_snap)
-            if (tp_snap > 0 and not has_mis) or (has_mis and raw_mis is None):
+            if tp_snap > 0 and (not has_iou_sum or raw_iou_sum is None):
                 entry["matched_iou_sum"] = None
-            elif entry.get("matched_iou_sum") is not None and mis_snap is not None:
-                entry["matched_iou_sum"] += mis_snap
+            elif (
+                tp_snap > 0
+                and entry.get("matched_iou_sum") is not None
+                and iou_sum_snap is not None
+            ):
+                entry["matched_iou_sum"] += iou_sum_snap
         return total
 
     for name, value in counts.items():
@@ -548,8 +558,6 @@ def update_regression_counts(counts: dict, predictions, targets, valid=None) -> 
         counts.setdefault("sum_sq_err", 0.0)
         counts.setdefault("sum_abs_err", 0.0)
         counts.setdefault("mean_y", 0.0)
-        counts.setdefault("mean_origin", 0.0)
-        counts.setdefault("mean_offset", 0.0)
         counts.setdefault("m2_y", 0.0)
         return counts
 
@@ -711,64 +719,6 @@ def _compute_average_precision(
     return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
 
 
-def _confusion_matrix_summary(
-    cm: np.ndarray, ignore_index: int | None = None
-) -> dict[str, Any]:
-    """Compute OA, Cohen's Kappa, and per-class PA/UA/IoU/F1 from a confusion matrix."""
-    cm_f = np.asarray(cm, dtype=np.float64)
-    num_classes = cm_f.shape[0]
-    total = float(cm_f.sum())
-    tp = np.diag(cm_f)
-    row_sum = cm_f.sum(axis=1)
-    col_sum = cm_f.sum(axis=0)
-    fp = col_sum - tp
-    fn = row_sum - tp
-    union = tp + fp + fn
-
-    oa = float(tp.sum() / total) if total > 0 else 0.0
-    if total > 0:
-        pe = float(np.sum(row_sum * col_sum) / (total * total))
-        denom = 1.0 - pe
-        kappa = (
-            (1.0 if oa == 1.0 else 0.0)
-            if abs(denom) < 1e-12
-            else float((oa - pe) / denom)
-        )
-    else:
-        kappa = 0.0
-
-    ious = []
-    f1s = []
-    prod_acc = []
-    user_acc = []
-    for i in range(num_classes):
-        if ignore_index is not None and i == ignore_index:
-            ious.append(None)
-            f1s.append(None)
-            prod_acc.append(None)
-            user_acc.append(None)
-            continue
-        ious.append(float(tp[i] / union[i]) if union[i] > 0 else None)
-        f1_denom = 2.0 * tp[i] + fp[i] + fn[i]
-        f1s.append(float(2.0 * tp[i] / f1_denom) if f1_denom > 0 else None)
-        prod_acc.append(float(tp[i] / row_sum[i]) if row_sum[i] > 0 else None)
-        user_acc.append(float(tp[i] / col_sum[i]) if col_sum[i] > 0 else None)
-
-    valid_ious = [v for v in ious if v is not None]
-    valid_f1s = [v for v in f1s if v is not None]
-    return {
-        "overall_accuracy": oa,
-        "cohen_kappa": kappa,
-        "iou": ious,
-        "f1": f1s,
-        "producers_accuracy": prod_acc,
-        "users_accuracy": user_acc,
-        "support": row_sum.astype(np.int64),
-        "mean_iou": float(np.mean(valid_ious)) if valid_ious else 0.0,
-        "mean_f1": float(np.mean(valid_f1s)) if valid_f1s else 0.0,
-    }
-
-
 def metrics_from_counts(counts: dict) -> dict:
     """Score a counts dict (binary/instance, multi-class CM, regression, or detection)."""
     if "confusion_matrix" in counts:
@@ -803,11 +753,11 @@ def metrics_from_counts(counts: dict) -> dict:
             total_tp += tp_c
             total_fp += fp_c
             total_fn += fn_c
-            mis = cls_data.get("matched_iou_sum")
-            if tp_c > 0 and mis is None:
+            cls_matched_iou_sum = cls_data.get("matched_iou_sum")
+            if tp_c > 0 and cls_matched_iou_sum is None:
                 matched_iou_available = False
-            elif mis is not None:
-                matched_iou_sum += float(mis)
+            elif cls_matched_iou_sum is not None:
+                matched_iou_sum += float(cls_matched_iou_sum)
             ap_per_class[cls_key] = _compute_average_precision(
                 n_gt, cls_data["scores"], cls_data["tp_flags"]
             )
@@ -1125,19 +1075,19 @@ def _validate_oof(oof: Any) -> None:
                         f"Detection tp_flags sum ({tp_sum}) cannot exceed n_gt ({n_gt}) in {target}.{cls_key}."
                     )
                 if "matched_iou_sum" in entry and entry["matched_iou_sum"] is not None:
-                    mis = entry["matched_iou_sum"]
+                    iou_sum = entry["matched_iou_sum"]
                     min_expected = (
                         float(tp_sum) * float(thr) - 1e-9 if tp_sum > 0 else 0.0
                     )
                     if (
-                        isinstance(mis, bool)
-                        or not isinstance(mis, (int, float))
-                        or not np.isfinite(mis)
-                        or mis < min_expected
-                        or mis > tp_sum
+                        isinstance(iou_sum, bool)
+                        or not isinstance(iou_sum, (int, float))
+                        or not np.isfinite(iou_sum)
+                        or iou_sum < min_expected
+                        or iou_sum > tp_sum
                     ):
                         raise ValueError(
-                            f"Invalid matched_iou_sum in {target}.{cls_key}: {mis!r}."
+                            f"Invalid matched_iou_sum in {target}.{cls_key}: {iou_sum!r}."
                         )
             continue
 
