@@ -1,6 +1,7 @@
 """Segmentation, confusion-matrix, boundary, calibration, and vector evaluation utilities."""
 
 import os
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -1091,7 +1092,8 @@ def evaluate_vector_predictions(
         gt_class_col: Optional class column name in ``gt_gdf`` (overrides
             ``class_col``).
         compute_hausdorff: Whether to compute Hausdorff boundary distances over
-            matched pairs (in CRS units). Defaults to True.
+            matched pairs, in CRS units. When the two inputs differ in
+            CRS, the projected one is used. Defaults to True.
         return_matches: Whether to include per-match records in the returned
             dictionary under ``"matches"``. ``pred_index`` and ``gt_index``
             are 0-based positional row indices into the input ``pred_gdf`` and
@@ -1126,7 +1128,20 @@ def evaluate_vector_predictions(
             f"(got pred.crs={pred.crs!r}, gt.crs={gt.crs!r})."
         )
     if pred.crs is not None and gt.crs is not None and pred.crs != gt.crs:
-        pred = pred.to_crs(gt.crs)
+        # Prefer a projected CRS so Hausdorff distances are in linear units
+        # rather than degrees.
+        if gt.crs.is_geographic and not pred.crs.is_geographic:
+            gt = gt.to_crs(pred.crs)
+        else:
+            pred = pred.to_crs(gt.crs)
+    if compute_hausdorff and gt.crs is not None and gt.crs.is_geographic:
+        warnings.warn(
+            "pred_gdf and gt_gdf use a geographic CRS, so Hausdorff distances "
+            "are reported in degrees. Reproject both to a projected CRS for "
+            "distances in linear units such as meters.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     p_col = pred_class_col if pred_class_col is not None else class_col
     g_col = gt_class_col if gt_class_col is not None else class_col

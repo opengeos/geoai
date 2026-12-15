@@ -610,6 +610,32 @@ class TestEvaluateVectorPredictions(unittest.TestCase):
         self.assertEqual(res["per_class"]["building"]["fp"], 1)
         self.assertEqual(res["per_class"]["water"]["fn"], 1)
 
+    def test_hausdorff_prefers_projected_crs(self):
+        """Report Hausdorff distances in meters when only the GT is geographic."""
+        import warnings
+
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        pred = gpd.GeoDataFrame(
+            geometry=[box(500000, 4000000, 500020, 4000020)], crs="EPSG:32610"
+        )
+        shifted = gpd.GeoDataFrame(
+            geometry=[box(500002, 4000000, 500022, 4000020)], crs="EPSG:32610"
+        )
+        gt = shifted.to_crs("EPSG:4326")
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            res = utils.evaluate_vector_predictions(pred, gt, iou_threshold=0.5)
+        self.assertEqual(res["tp"], 1)
+        self.assertAlmostEqual(res["mean_hausdorff_distance"], 2.0, places=3)
+
+        with self.assertWarns(UserWarning):
+            utils.evaluate_vector_predictions(
+                pred.to_crs("EPSG:4326"), gt, iou_threshold=0.5
+            )
+
     def test_empty_and_invalid_inputs(self):
         """Handle empty GeoDataFrames and reject invalid thresholds."""
         import geopandas as gpd
