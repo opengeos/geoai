@@ -610,39 +610,43 @@ def detection_counts_from_boxes(
             raise ValueError(f"{name} must contain finite, positive-area XYXY boxes.")
 
     def _validate_labels(labels, name: str) -> np.ndarray:
-        raw = np.asarray(labels)
-        if raw.dtype.kind in {"U", "S", "T"}:
-            raise ValueError(f"{name} must contain non-negative integer class IDs.")
-        object_values = np.asarray(labels, dtype=object)
-        if any(
-            isinstance(value, (bool, np.bool_)) or not isinstance(value, Real)
-            for value in object_values.flat
-        ):
-            raise ValueError(f"{name} must contain non-negative integer class IDs.")
-        if np.issubdtype(raw.dtype, np.integer):
+        raw = (
+            np.asarray(labels)
+            if isinstance(labels, np.ndarray)
+            else np.asarray(labels, dtype=object)
+        )
+        error = f"{name} must contain non-negative integer class IDs."
+        if raw.dtype.kind in {"i", "u"}:
             if raw.size > 0 and (
                 np.any(raw < 0)
-                or (
-                    np.issubdtype(raw.dtype, np.unsignedinteger)
-                    and np.any(raw > np.iinfo(np.int64).max)
-                )
+                or (raw.dtype.kind == "u" and np.any(raw > np.iinfo(np.int64).max))
             ):
-                raise ValueError(f"{name} must contain non-negative integer class IDs.")
+                raise ValueError(error)
             return raw.astype(np.int64).ravel()
-        try:
-            values = np.asarray(labels, dtype=np.float64).ravel()
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"{name} must contain non-negative integer class IDs."
-            ) from exc
-        if values.size > 0 and (
-            not np.all(np.isfinite(values))
-            or np.any(values < 0)
-            or np.any(values != np.floor(values))
-            or np.any(values >= 2**63)
-        ):
-            raise ValueError(f"{name} must contain non-negative integer class IDs.")
-        return values.astype(np.int64)
+        if raw.dtype.kind == "f":
+            if raw.size > 0 and (
+                not np.all(np.isfinite(raw))
+                or np.any(raw < 0)
+                or np.any(raw != np.floor(raw))
+                or np.any(raw >= 2**63)
+            ):
+                raise ValueError(error)
+            return raw.astype(np.int64).ravel()
+        if raw.dtype.kind != "O":
+            raise ValueError(error)
+
+        values = []
+        for value in raw.flat:
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+                raise ValueError(error)
+            try:
+                integer = int(value)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise ValueError(error) from exc
+            if value != integer or not 0 <= integer <= np.iinfo(np.int64).max:
+                raise ValueError(error)
+            values.append(integer)
+        return np.asarray(values, dtype=np.int64)
 
     gl = _validate_labels(gt_labels, "gt_labels")
     pl = _validate_labels(pred_labels, "pred_labels")

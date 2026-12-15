@@ -638,6 +638,30 @@ def test_detection_counts_reject_malformed_boxes_and_labels(args, match):
         detection_counts_from_boxes(*args)
 
 
+def test_detection_counts_preserve_large_object_integer_labels():
+    """Keep exact object-array class IDs above float64's integer precision limit."""
+    label = 2**53 + 1
+    args = ([[0, 0, 10, 10]], [[0, 0, 10, 10]], [0.9])
+    from_object = detection_counts_from_boxes(
+        args[0], np.array([label], dtype=object), args[1], [label], args[2]
+    )
+    from_integer = detection_counts_from_boxes(
+        args[0], [label], args[1], [label], args[2]
+    )
+
+    assert from_object == from_integer
+    assert set(from_object["detections"]) == {str(label)}
+
+
+@pytest.mark.parametrize("score", [np.nan, np.inf, -np.inf])
+def test_detection_counts_reject_nonfinite_pred_scores(score):
+    """Reject non-finite confidence scores before detection aggregation."""
+    with pytest.raises(ValueError, match="pred_scores must be finite"):
+        detection_counts_from_boxes(
+            [[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [1], [score]
+        )
+
+
 @pytest.mark.parametrize(
     "bad_oof",
     [
