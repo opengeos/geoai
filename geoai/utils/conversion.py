@@ -339,6 +339,7 @@ def bbox_to_xy(
         coords = [coords]
 
     new_coords = []
+    far_edges = []
 
     with rasterio.open(src_fp) as src:
         width = src.width
@@ -366,12 +367,21 @@ def bbox_to_xy(
             rows2, cols2 = rasterio.transform.rowcol(
                 src.transform, maxx, maxy, **kwargs
             )
+            bottom_row, _ = rasterio.transform.rowcol(
+                src.transform, minx, miny, op=float
+            )
+            _, right_col = rasterio.transform.rowcol(
+                src.transform, maxx, maxy, op=float
+            )
 
             new_coords.append([cols1, rows1, cols2, rows2])
+            far_edges.append((bottom_row, right_col))
 
     result = []
+    # Allow float error (in pixels) when a far edge lies on the raster boundary.
+    edge_tol = 1e-6
 
-    for coord in new_coords:
+    for coord, (bottom_row, right_col) in zip(new_coords, far_edges):
         minx, miny, maxx, maxy = coord
 
         if (
@@ -380,9 +390,11 @@ def bbox_to_xy(
             and maxx >= 0
             and maxy >= 0
             and minx < width
-            and miny < height
-            and maxx < width
+            and miny <= height
+            and maxx <= width
             and maxy < height
+            and bottom_row <= height + edge_tol
+            and right_col <= width + edge_tol
         ):
             # Note that map bbox coords is [minx, miny, maxx, maxy] from bottomleft to topright
             # While rasterio bbox coords is [minx, max, maxx, min] from topleft to bottomright

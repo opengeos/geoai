@@ -5,7 +5,7 @@ import pytest
 import rasterio
 from rasterio.transform import from_origin
 
-from geoai.utils.conversion import coords_to_xy
+from geoai.utils.conversion import bbox_to_xy, coords_to_xy
 
 
 @pytest.fixture
@@ -79,3 +79,46 @@ def test_3d_grouped_input_with_out_of_bounds_point(raster):
 
     out = coords_to_xy(raster, coords[1:], coord_crs="EPSG:32633")
     assert out.tolist() == [[[2, 2], [3, 2]]]
+
+
+def test_bbox_to_xy_accepts_full_raster_extent(raster):
+    result = bbox_to_xy(
+        raster,
+        [500000, 3999800, 500300, 4000000],
+        coord_crs="EPSG:32633",
+    )
+
+    assert result == [0, 0, 30, 20]
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [500000, 3999800, 500305, 4000000],
+        [500000, 3999795, 500300, 4000000],
+    ],
+)
+def test_bbox_to_xy_rejects_fractional_far_edges_past_raster_extent(raster, bbox):
+    result = bbox_to_xy(raster, bbox, coord_crs="EPSG:32633")
+
+    assert result is None
+
+
+def test_bbox_to_xy_accepts_extent_with_float_error(tmp_path):
+    path = tmp_path / "fine.tif"
+    transform = from_origin(0, 37.8, 0.001, 0.001)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=10,
+        height=20,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:4326",
+        transform=transform,
+    ) as dst:
+        dst.write(np.zeros((1, 20, 10), dtype="uint8"))
+        bounds = list(dst.bounds)
+
+    assert bbox_to_xy(str(path), bounds) == [0, 0, 10, 20]
