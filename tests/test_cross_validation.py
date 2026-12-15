@@ -556,6 +556,89 @@ def test_detection_map_kfold_pooling(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "args,match",
+    [
+        (
+            ([[0, 0, 10, 10]], [1], [[0, 0, np.nan, 10]], [1], [0.9]),
+            "pred_boxes",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1], [[5, 0, 5, 10]], [1], [0.9]),
+            "pred_boxes",
+        ),
+        (
+            ([[10, 0, 0, 10]], [1], [[0, 0, 10, 10]], [1], [0.9]),
+            "gt_boxes",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1.5], [[0, 0, 10, 10]], [1], [0.9]),
+            "gt_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [-1], [0.9]),
+            "pred_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], [np.nan], [[0, 0, 10, 10]], [1], [0.9]),
+            "gt_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [True], [0.9]),
+            "pred_labels",
+        ),
+        (
+            (
+                [[0, 0, 10, 10], [20, 20, 30, 30]],
+                [True, 1],
+                [[0, 0, 10, 10]],
+                [1],
+                [0.9],
+            ),
+            "gt_labels",
+        ),
+        (
+            (
+                [[0, 0, 10, 10]],
+                [1],
+                [[0, 0, 10, 10]],
+                np.array([True], dtype=object),
+                [0.9],
+            ),
+            "pred_labels",
+        ),
+        (
+            (
+                [[0, 0, 10, 10]],
+                np.array([2**63], dtype=np.uint64),
+                [[0, 0, 10, 10]],
+                [1],
+                [0.9],
+            ),
+            "gt_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], "1.0", [[0, 0, 10, 10]], [1], [0.9]),
+            None,
+        ),
+        (
+            (
+                [[0, 0, 10, 10]],
+                [1],
+                [[0, 0, 10, 10]],
+                np.array(["1.0"]),
+                [0.9],
+            ),
+            None,
+        ),
+    ],
+)
+def test_detection_counts_reject_malformed_boxes_and_labels(args, match):
+    """Reject invalid boxes and labels instead of silently corrupting AP counts."""
+    with pytest.raises(ValueError, match=match):
+        detection_counts_from_boxes(*args)
+
+
+@pytest.mark.parametrize(
     "bad_oof",
     [
         {"cm": {"confusion_matrix": [[1, 0]], "num_classes": 2}},

@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from numbers import Integral
+from numbers import Integral, Real
 import os
 import tempfile
 import time
@@ -598,10 +598,54 @@ def detection_counts_from_boxes(
         raise ValueError("iou_threshold must be in (0, 1].")
 
     gb = np.asarray(gt_boxes, dtype=np.float64).reshape(-1, 4)
-    gl = np.asarray(gt_labels, dtype=np.int64).ravel()
     pb = np.asarray(pred_boxes, dtype=np.float64).reshape(-1, 4)
-    pl = np.asarray(pred_labels, dtype=np.int64).ravel()
     ps = np.asarray(pred_scores, dtype=np.float64).ravel()
+
+    for name, boxes in (("gt_boxes", gb), ("pred_boxes", pb)):
+        if boxes.size > 0 and (
+            not np.all(np.isfinite(boxes))
+            or np.any(boxes[:, 2] <= boxes[:, 0])
+            or np.any(boxes[:, 3] <= boxes[:, 1])
+        ):
+            raise ValueError(f"{name} must contain finite, positive-area XYXY boxes.")
+
+    def _validate_labels(labels, name: str) -> np.ndarray:
+        raw = np.asarray(labels)
+        if raw.dtype.kind in {"U", "S", "T"}:
+            raise ValueError(f"{name} must contain non-negative integer class IDs.")
+        object_values = np.asarray(labels, dtype=object)
+        if any(
+            isinstance(value, (bool, np.bool_)) or not isinstance(value, Real)
+            for value in object_values.flat
+        ):
+            raise ValueError(f"{name} must contain non-negative integer class IDs.")
+        if np.issubdtype(raw.dtype, np.integer):
+            if raw.size > 0 and (
+                np.any(raw < 0)
+                or (
+                    np.issubdtype(raw.dtype, np.unsignedinteger)
+                    and np.any(raw > np.iinfo(np.int64).max)
+                )
+            ):
+                raise ValueError(f"{name} must contain non-negative integer class IDs.")
+            return raw.astype(np.int64).ravel()
+        try:
+            values = np.asarray(labels, dtype=np.float64).ravel()
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{name} must contain non-negative integer class IDs."
+            ) from exc
+        if values.size > 0 and (
+            not np.all(np.isfinite(values))
+            or np.any(values < 0)
+            or np.any(values != np.floor(values))
+            or np.any(values >= 2**63)
+        ):
+            raise ValueError(f"{name} must contain non-negative integer class IDs.")
+        return values.astype(np.int64)
+
+    gl = _validate_labels(gt_labels, "gt_labels")
+    pl = _validate_labels(pred_labels, "pred_labels")
 
     if len(gb) != len(gl):
         raise ValueError("gt_boxes and gt_labels must have the same length.")
