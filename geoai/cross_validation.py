@@ -1340,6 +1340,17 @@ def spatial_kfold_split(
                         hi = mid - 1
                     else:
                         lo = mid + 1
+            # Block counts are not monotonic in grid resolution, so the doubling
+            # search can step over the only feasible ones; scan the skipped
+            # resolutions (bounded) before giving up.
+            if len(set(groups)) < k:
+                for n_try in range(start_axis + 1, min(n_samples, 1024) + 1):
+                    bx_t = (extent_x / n_try) if extent_x > 0 else 1.0
+                    by_t = (extent_y / n_try) if extent_y > 0 else 1.0
+                    cand_t = _grid_groups(bx_t, by_t)
+                    if len(set(cand_t)) >= k:
+                        bx, by, groups = bx_t, by_t, cand_t
+                        break
             resolved_block_size = (bx, by)
 
         if len(set(groups)) < k:
@@ -1395,10 +1406,13 @@ def spatial_kfold_split(
                     arr = src.read(1)
                     band_mask = src.read_masks(1)
                     nodata = src.nodata
-            except Exception:
+            except Exception as rio_exc:
                 from PIL import Image
 
-                arr = np.asarray(Image.open(mask_path))
+                try:
+                    arr = np.asarray(Image.open(mask_path))
+                except Exception:
+                    raise rio_exc from None
                 if arr.ndim == 3:
                     arr = arr[:, :, 0]
                 nodata = None

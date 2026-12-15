@@ -690,6 +690,24 @@ class TestEvaluateVectorPredictions(unittest.TestCase):
         self.assertEqual(res["matches"][0]["pred_index"], 1)
         self.assertEqual(res["matches"][0]["gt_index"], 1)
 
+    def test_repaired_spike_and_overlapping_parts(self):
+        """Drop a repaired zero-width spike and dissolve overlapping polygon parts."""
+        import geopandas as gpd
+        from shapely.geometry import GeometryCollection, Polygon, box
+
+        gt = gpd.GeoDataFrame(geometry=[box(0, 0, 10, 10)], crs="EPSG:32610")
+        spike = Polygon([(0, 0), (10, 0), (10, 5), (20, 5), (10, 5), (10, 10), (0, 10)])
+        self.assertFalse(spike.is_valid)
+        pred = gpd.GeoDataFrame(geometry=[spike], crs="EPSG:32610")
+        res = utils.evaluate_vector_predictions(pred, gt, iou_threshold=0.5)
+        self.assertEqual(res["tp"], 1)
+        self.assertAlmostEqual(res["mean_hausdorff_distance"], 0.0)
+
+        overlapping = GeometryCollection([box(0, 0, 6, 10), box(4, 0, 10, 10)])
+        merged = utils.metrics._extract_polygonal_geometry(overlapping)
+        self.assertTrue(merged.is_valid)
+        self.assertAlmostEqual(merged.area, 100.0)
+
 
 class TestLegacyMaskedArrayAndReportGuards(unittest.TestCase):
     """Tests for MaskedArray support, ignored prediction pixels, non-2D ECE, and sparse class limits."""
@@ -731,3 +749,36 @@ class TestLegacyMaskedArrayAndReportGuards(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRasterGridAlignment(unittest.TestCase):
+    """Tests for raster grid checks in compute_confusion_matrix_report."""
+
+    def test_rejects_one_pixel_shift_at_projected_origin(self):
+        """Reject rasters offset by one pixel even at large projected origins."""
+        import tempfile
+
+        import rasterio
+        from rasterio.transform import from_origin
+
+        data = np.array([[0, 1, 1, 0]], dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = {}
+            for name, x0 in (("a", 500000.0), ("b", 500000.0), ("c", 500001.0)):
+                paths[name] = os.path.join(tmp, f"{name}.tif")
+                with rasterio.open(
+                    paths[name],
+                    "w",
+                    driver="GTiff",
+                    height=1,
+                    width=4,
+                    count=1,
+                    dtype="uint8",
+                    crs="EPSG:32610",
+                    transform=from_origin(x0, 4000000.0, 1.0, 1.0),
+                ) as dst:
+                    dst.write(data, 1)
+            report = utils.compute_confusion_matrix_report(paths["a"], paths["b"])
+            self.assertEqual(report["overall_accuracy"], 1.0)
+            with self.assertRaises(ValueError):
+                utils.compute_confusion_matrix_report(paths["a"], paths["c"])

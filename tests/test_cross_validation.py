@@ -984,3 +984,16 @@ def test_spatial_kfold_active_geometry_column_and_band_mask(tmp_path):
         imgs, k=2, method="block", block_size=10.0, stratify_masks=masks
     )
     assert len(sp_masked["folds"]) == 2
+
+
+def test_spatial_kfold_auto_block_size_finds_skipped_resolution():
+    """Find a feasible grid resolution that the doubling search steps over."""
+    tiles = [
+        {"path": str(i), "bounds": b}
+        for i, b in enumerate(
+            [(0, 0, 0.6, 0.1), (0.34, 0, 0.36, 0.1), (0.6, 0, 1, 0.1), (0.6, 0, 1, 0.1)]
+        )
+    ]
+    split = spatial_kfold_split(tiles, k=3)
+    assert len(set(split["groups"])) == 3
+    assert split["groups"][2] == split["groups"][3]

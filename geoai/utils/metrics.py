@@ -674,7 +674,9 @@ def compute_confusion_matrix_report(
             Array and tensor inputs are assumed to be spatially aligned.
         prediction: Predicted class mask with the same spatial shape and grid.
         num_classes: Number of classes. If ``None``, inferred from non-ignored
-            values in ``ground_truth`` and ``prediction`` (minimum 2).
+            values in ``ground_truth`` and ``prediction`` (minimum 2). Pass the
+            model's full class count when ``probabilities`` has channels for
+            classes absent from both masks.
         class_names: Optional list of unique names of length ``num_classes``.
         ignore_index: Optional class label to exclude from all metrics.
         probabilities: Optional probability map of shape ``(C, H, W)``,
@@ -707,7 +709,10 @@ def compute_confusion_matrix_report(
                     f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
                 )
             if not np.allclose(
-                tuple(gt_src.transform)[:6], tuple(pred_src.transform)[:6], atol=1e-6
+                tuple(gt_src.transform)[:6],
+                tuple(pred_src.transform)[:6],
+                rtol=0.0,
+                atol=1e-6,
             ):
                 raise ValueError(
                     f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
@@ -917,7 +922,15 @@ def _extract_polygonal_geometry(geom: Any) -> Any:
                     polys.extend(sub.geoms)
         if not polys:
             return None
-        merged = polys[0] if len(polys) == 1 else MultiPolygon(polys)
+        if len(polys) == 1:
+            merged = polys[0]
+        else:
+            # Dissolve overlapping parts: a raw MultiPolygon of them is invalid.
+            from shapely.ops import unary_union
+
+            merged = unary_union(polys)
+            if merged.geom_type not in ("Polygon", "MultiPolygon"):
+                return None
         return merged if merged.area > 0 else None
     return None
 
@@ -1076,7 +1089,10 @@ def evaluate_vector_predictions(
     indexing and automatic CRS alignment) and reports object-level
     Precision/Recall/F1, mean matched IoU, over/under-segmentation error
     (Clinton et al. area-based OS/US metrics plus split and merge counts), and
-    Hausdorff boundary distance.
+    Hausdorff boundary distance. A split is a ground-truth polygon overlapped
+    by two or more predictions, and a merge is a prediction overlapping two or
+    more ground-truth polygons, where an overlap counts when the intersection
+    covers at least 10% of either polygon's area.
 
     Args:
         pred_gdf: Predicted polygons as a ``geopandas.GeoDataFrame`` or vector
@@ -1176,6 +1192,8 @@ def evaluate_vector_predictions(
                     raise ValueError(
                         f"Missing class value in column {col!r} at row {idx}."
                     )
+                if isinstance(cls_val, np.generic):
+                    cls_val = cls_val.item()
                 classes_out.append(cls_val)
             geoms_out.append(geom)
             positions_out.append(idx)
@@ -1208,9 +1226,16 @@ def evaluate_vector_predictions(
     all_hausdorff: List[float] = []
     all_matches: List[Dict[str, Any]] = []
 
+    pred_by_class: Dict[Any, List[int]] = {}
+    for i, c in enumerate(pred_classes):
+        pred_by_class.setdefault(c, []).append(i)
+    gt_by_class: Dict[Any, List[int]] = {}
+    for i, c in enumerate(gt_classes):
+        gt_by_class.setdefault(c, []).append(i)
+
     for cls_val in all_classes:
-        p_idx_list = [i for i, c in enumerate(pred_classes) if c == cls_val]
-        g_idx_list = [i for i, c in enumerate(gt_classes) if c == cls_val]
+        p_idx_list = pred_by_class.get(cls_val, [])
+        g_idx_list = gt_by_class.get(cls_val, [])
         p_sub = [pred_geoms[i] for i in p_idx_list]
         p_pos_sub = [pred_positions[i] for i in p_idx_list]
         g_sub = [gt_geoms[i] for i in g_idx_list]
