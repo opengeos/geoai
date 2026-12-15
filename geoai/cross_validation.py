@@ -336,6 +336,8 @@ def add_counts(total: dict, counts: dict) -> dict:
     Chan/Welford regression statistics, and per-class detection PR lists.
     """
     if "confusion_matrix" in counts:
+        if "num_classes" not in counts:
+            raise ValueError("Confusion matrix counts must include 'num_classes'.")
         cm_new = counts["confusion_matrix"]
         num_classes = int(counts["num_classes"])
         if len(cm_new) != num_classes or any(len(row) != num_classes for row in cm_new):
@@ -1197,6 +1199,8 @@ def spatial_kfold_split(
         raise ValueError(f"method must be 'block' or 'band', got {method!r}.")
     if stratify_masks is not None and method_norm != "block":
         raise ValueError("stratify_masks is only supported with method='block'.")
+    if block_size is not None and method_norm != "block":
+        raise ValueError("block_size is only supported with method='block'.")
 
     from shapely.geometry import box
 
@@ -1576,8 +1580,13 @@ def run_kfold(
     This utility does not control model training or verify callback predictions.
     Calls sharing an experiment directory must run sequentially.
     """
-    if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 2:
+    if (
+        isinstance(n_samples, bool)
+        or not isinstance(n_samples, Integral)
+        or n_samples < 2
+    ):
         raise ValueError("n_samples must be an integer >= 2.")
+    n_samples = int(n_samples)
     if isinstance(k, bool) or not isinstance(k, Integral) or k < 2:
         raise ValueError("k must be an integer >= 2.")
     if k > n_samples:

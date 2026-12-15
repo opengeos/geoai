@@ -1056,3 +1056,20 @@ def test_run_kfold_rejects_folds_missing_samples(tmp_path):
             lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}},
             folds=[{"train": [1, 2], "val": [0]}, {"train": [0, 2], "val": [1]}],
         )
+
+
+def test_kfold_argument_guards(tmp_path):
+    """Accept NumPy n_samples and reject unsupported argument combinations."""
+    summary = run_kfold(
+        np.int64(4),
+        2,
+        42,
+        tmp_path,
+        lambda f, tr, va, d: {"oof": {"m": {"tp": len(va), "fp": 0, "fn": 0}}},
+    )
+    assert summary["complete"]
+    with pytest.raises(ValueError, match="num_classes"):
+        add_counts({}, {"confusion_matrix": [[1, 0], [0, 1]]})
+    tiles = [{"path": str(i), "bounds": (i, 0, i + 1, 1)} for i in range(4)]
+    with pytest.raises(ValueError, match="block_size"):
+        spatial_kfold_split(tiles, k=2, method="band", block_size=2.0)
