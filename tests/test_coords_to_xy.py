@@ -5,7 +5,7 @@ import pytest
 import rasterio
 from rasterio.transform import from_origin
 
-from geoai.utils.conversion import coords_to_xy
+from geoai.utils.conversion import bbox_to_xy, coords_to_xy
 
 
 @pytest.fixture
@@ -79,3 +79,13 @@ def test_3d_grouped_input_with_out_of_bounds_point(raster):
 
     out = coords_to_xy(raster, coords[1:], coord_crs="EPSG:32633")
     assert out.tolist() == [[[2, 2], [3, 2]]]
+
+
+def test_bbox_to_xy_accepts_full_raster_extent(raster):
+    result = bbox_to_xy(
+        raster,
+        [500000, 3999800, 500300, 4000000],
+        coord_crs="EPSG:32633",
+    )
+
+    assert result == [0, 0, 30, 20]

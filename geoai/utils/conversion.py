@@ -380,8 +380,8 @@ def bbox_to_xy(
             and maxx >= 0
             and maxy >= 0
             and minx < width
-            and miny < height
-            and maxx < width
+            and miny <= height
+            and maxx <= width
             and maxy < height
         ):
             # Note that map bbox coords is [minx, miny, maxx, maxy] from bottomleft to topright
