@@ -1091,7 +1091,7 @@ def _validate_oof(oof: Any) -> None:
                         or not isinstance(iou_sum, (int, float))
                         or not np.isfinite(iou_sum)
                         or iou_sum < min_expected
-                        or iou_sum > tp_sum
+                        or iou_sum > tp_sum + 1e-9
                     ):
                         raise ValueError(
                             f"Invalid matched_iou_sum in {target}.{cls_key}: {iou_sum!r}."

@@ -717,8 +717,8 @@ def compute_confusion_matrix_report(
                 raise ValueError(
                     f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
                 )
-            gt = gt_src.read(band)
-            pred = pred_src.read(band)
+            gt = gt_src.read(band, masked=True)
+            pred = pred_src.read(band, masked=True)
     else:
         gt = _load_mask_array(ground_truth, band=band)
         pred = _load_mask_array(prediction, band=band)

@@ -779,6 +779,37 @@ class TestRasterGridAlignment(unittest.TestCase):
             with self.assertRaises(ValueError):
                 utils.compute_confusion_matrix_report(paths["a"], paths["c"])
 
+    def test_raster_nodata_is_ignored(self):
+        """Exclude raster NoData pixels when both inputs are file paths."""
+        import tempfile
+
+        import rasterio
+        from rasterio.transform import from_origin
+
+        gt = np.array([[0, 1, 255, 1]], dtype=np.uint8)
+        pred = np.array([[0, 1, 255, 1]], dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name, data in (("gt", gt), ("pred", pred)):
+                path = os.path.join(tmp, f"{name}.tif")
+                with rasterio.open(
+                    path,
+                    "w",
+                    driver="GTiff",
+                    height=1,
+                    width=4,
+                    count=1,
+                    dtype="uint8",
+                    nodata=255,
+                    crs="EPSG:32610",
+                    transform=from_origin(500000.0, 4000000.0, 1.0, 1.0),
+                ) as dst:
+                    dst.write(data, 1)
+                paths.append(path)
+            report = utils.compute_confusion_matrix_report(*paths)
+            self.assertEqual(np.asarray(report["confusion_matrix"]).sum(), 3)
+            self.assertEqual(report["overall_accuracy"], 1.0)
+
     def test_numpy_integer_num_classes(self):
         """Accept NumPy integer class counts without overflow."""
         mask = np.zeros((2, 2), dtype=np.uint8)
