@@ -338,6 +338,11 @@ def add_counts(total: dict, counts: dict) -> dict:
     if "confusion_matrix" in counts:
         cm_new = counts["confusion_matrix"]
         num_classes = int(counts["num_classes"])
+        if len(cm_new) != num_classes or any(len(row) != num_classes for row in cm_new):
+            raise ValueError(
+                f"confusion_matrix must be {num_classes} x {num_classes} "
+                "to match num_classes."
+            )
         if "confusion_matrix" not in total:
             total["confusion_matrix"] = [[int(v) for v in row] for row in cm_new]
             total["num_classes"] = num_classes
@@ -403,11 +408,11 @@ def add_counts(total: dict, counts: dict) -> dict:
         thr = float(counts["iou_threshold"])
         if not np.isfinite(thr) or not 0.0 < thr <= 1.0:
             raise ValueError(f"Invalid detection iou_threshold: {thr!r}.")
-        det_tot = total.setdefault("detections", {})
         if "iou_threshold" in total and total["iou_threshold"] != thr:
             raise ValueError(
                 "Cannot pool detection counts with different iou_threshold values."
             )
+        det_tot = total.setdefault("detections", {})
         total["iou_threshold"] = thr
         for cls_key, cls_data in list(counts["detections"].items()):
             entry = det_tot.setdefault(
@@ -1151,7 +1156,8 @@ def spatial_kfold_split(
         k: Number of folds (>= 2). Defaults to 5.
         seed: Random seed for deterministic group-to-fold assignment.
         method: Spatial grouping method: ``"block"`` (regular 2D grid blocks)
-            or ``"quadrant"`` (contiguous spatial bands along the dominant axis).
+            or ``"band"`` (``k`` contiguous bands along the longer axis of the
+            tile extent).
         block_size: Block width (scalar) or ``(bx, by)`` in CRS units (meters for
             projected CRSs; degrees for geographic CRSs such as EPSG:4326) for
             ``method="block"``. When ``None``, automatically sized to produce at
@@ -1187,8 +1193,8 @@ def spatial_kfold_split(
             f"buffer_distance must be finite and >= 0, got {buffer_distance!r}."
         )
     method_norm = method.lower()
-    if method_norm not in {"block", "quadrant"}:
-        raise ValueError(f"method must be 'block' or 'quadrant', got {method!r}.")
+    if method_norm not in {"block", "band"}:
+        raise ValueError(f"method must be 'block' or 'band', got {method!r}.")
     if stratify_masks is not None and method_norm != "block":
         raise ValueError("stratify_masks is only supported with method='block'.")
 
@@ -1262,6 +1268,10 @@ def spatial_kfold_split(
                 common_crs = rec["crs"]
                 break
 
+    if common_crs is not None and any(rec["crs"] is None for rec in records):
+        logger.warning(
+            "Some tiles have no CRS; assuming they are already in %s.", common_crs
+        )
     for rec in records:
         if (
             common_crs is not None
@@ -1556,7 +1566,10 @@ def run_kfold(
     metadata, and fold assignments. ``overwrite=True`` permits rerunning in a
     non-empty directory; it never authorizes mixing incompatible experiments.
     ``groups`` optionally keeps tiles from the same scene/site together (see
-    ``compute_fold_indices``). Set framework seeds yourself, initialize a fresh
+    ``compute_fold_indices``). ``folds`` optionally supplies precomputed
+    ``{"train", "val"}`` index dicts (e.g. ``spatial_kfold_split(...)["folds"]``)
+    instead of computing them; any ``"excluded"`` indices are recorded in the
+    manifest as ``excluded_indices``. Set framework seeds yourself, initialize a fresh
     model and optimizer per fold, and evaluate only the supplied held-out indices.
     This utility does not control model training or verify callback predictions.
     Calls sharing an experiment directory must run sequentially.
@@ -1605,7 +1618,17 @@ def run_kfold(
                     )
                 seen_val_groups.update(val_groups)
             seen_val.update(va)
-            validated_folds.append({"train": tr, "val": va})
+            validated = {"train": tr, "val": va}
+            excluded = fold_entry.get("excluded") or []
+            if excluded:
+                ex = sorted({int(j) for j in excluded})
+                if ex[0] < 0 or ex[-1] >= n_samples or set(ex) & (set(tr) | set(va)):
+                    raise ValueError(
+                        f"Fold {f_idx} excluded indices must be in range and "
+                        "disjoint from train and val."
+                    )
+                validated["excluded"] = ex
+            validated_folds.append(validated)
         folds = validated_folds
     else:
         folds = compute_fold_indices(n_samples, k, seed, groups=groups)
@@ -1648,6 +1671,8 @@ def run_kfold(
             "train_indices": fold["train"],
             "val_indices": fold["val"],
         }
+        if fold.get("excluded"):
+            entry["excluded_indices"] = fold["excluded"]
         if sample_names is not None:
             entry["val_samples"] = [sample_names[j] for j in fold["val"]]
         manifest["fold_assignment"][f"fold_{i}"] = entry

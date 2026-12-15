@@ -632,7 +632,7 @@ def test_run_kfold_rejects_mismatched_num_classes_or_threshold_before_saving(tmp
     assert not (tmp_path / "det_mismatch" / "fold_1" / "oof_metrics.json").exists()
 
 
-def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
+def test_spatial_kfold_split_block_band_buffer_and_run_kfold(tmp_path):
     """Group neighboring tiles into spatial folds, enforce buffer halo, and run K-fold CV."""
     # 4x2 grid of 100m tiles: blocks group adjacent tiles cleanly
     tiles = []
@@ -657,14 +657,14 @@ def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
         train_groups = {split_block["groups"][i] for i in fold["train"]}
         assert not (val_groups & train_groups)
 
-    split_quad = spatial_kfold_split(tiles, k=4, seed=42, method="quadrant")
+    split_quad = spatial_kfold_split(tiles, k=4, seed=42, method="band")
     assert split_quad["metadata"]["n_groups"] == 4
     # Each column pair (row 0 & row 1 at same x) should stay in the same spatial band
     assert split_quad["groups"][0] == split_quad["groups"][4]
 
     # Buffer distance > 0 must exclude adjacent training tiles bordering validation tiles
     split_buf = spatial_kfold_split(
-        tiles, k=2, seed=42, method="quadrant", buffer_distance=10.0
+        tiles, k=2, seed=42, method="band", buffer_distance=10.0
     )
     for fold in split_buf["folds"]:
         assert len(fold["excluded"]) > 0
@@ -687,6 +687,10 @@ def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
     )
     assert summary["complete"]
     assert summary["oof"]["micro"]["mask"]["tp"] == len(tiles)
+    manifest = json.loads((tmp_path / "kfold_manifest.json").read_text())
+    for i, fold in enumerate(split_buf["folds"]):
+        entry = manifest["fold_assignment"][f"fold_{i}"]
+        assert entry["excluded_indices"] == fold["excluded"]
 
     # Reject explicit folds that leak groups or pass k=0 with empty folds=[]
     with pytest.raises(ValueError):
@@ -709,13 +713,13 @@ def test_spatial_kfold_split_block_quadrant_buffer_and_run_kfold(tmp_path):
             folds=[{"train": [1, 3], "val": [0, 2]}, {"train": [0, 2], "val": [1, 3]}],
         )
 
-    # Identical footprints under method="quadrant" must not split copies across bands
+    # Identical footprints under method="band" must not split copies across bands
     dup_tiles = [
         {"path": f"dup_{i}.tif", "bounds": (0.0, 0.0, 10.0, 10.0), "crs": "EPSG:32610"}
         for i in range(4)
     ]
     with pytest.raises(ValueError, match="distinct tile footprints"):
-        spatial_kfold_split(dup_tiles, k=2, method="quadrant")
+        spatial_kfold_split(dup_tiles, k=2, method="band")
 
 
 def test_spatial_kfold_split_reads_geotiffs_and_stratifies(tmp_path):
@@ -799,7 +803,7 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
         {"path": "sq.tif", "geometry": box(105, 105, 110, 110), "crs": "EPSG:3857"},
     ]
     sp = spatial_kfold_split(
-        tiles, k=2, method="quadrant", buffer_distance=10.0, crs="EPSG:3395"
+        tiles, k=2, method="band", buffer_distance=10.0, crs="EPSG:3395"
     )
     assert all(len(f["excluded"]) == 0 for f in sp["folds"])
 
@@ -826,7 +830,7 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
         spatial_kfold_split(
             ["a.tif", "b.tif"],
             k=2,
-            method="quadrant",
+            method="band",
             bounds=[box(0, 0, 10, 10), box(20, 0, 30, 10)],
             stratify_masks=["m1.tif", "m2.tif"],
         )
@@ -834,7 +838,7 @@ def test_regression_overflow_safe_pooling_and_mixed_crs_polygon_buffer():
     sp_geom_bounds = spatial_kfold_split(
         ["a.tif", "b.tif"],
         k=2,
-        method="quadrant",
+        method="band",
         bounds={"a.tif": box(0, 0, 10, 10), "b.tif": box(20, 0, 30, 10)},
     )
     assert len(sp_geom_bounds["folds"]) == 2
@@ -955,7 +959,7 @@ def test_spatial_kfold_active_geometry_column_and_band_mask(tmp_path):
         geometry="footprint",
         crs="EPSG:32610",
     )
-    sp = spatial_kfold_split(gdf, k=2, method="quadrant")
+    sp = spatial_kfold_split(gdf, k=2, method="band")
     assert len(sp["folds"]) == 2
 
     # Write 2 tiles where tile 0 has class 1 valid and class 2 masked via dataset mask
@@ -997,3 +1001,19 @@ def test_spatial_kfold_auto_block_size_finds_skipped_resolution():
     split = spatial_kfold_split(tiles, k=3)
     assert len(set(split["groups"])) == 3
     assert split["groups"][2] == split["groups"][3]
+
+
+def test_add_counts_rejects_bad_matrix_and_threshold_without_mutation():
+    """Reject malformed confusion matrices and leave totals unchanged on threshold mismatch."""
+    with pytest.raises(ValueError, match="confusion_matrix must be"):
+        add_counts({}, {"confusion_matrix": [[1, 0]], "num_classes": 2})
+    total = {"iou_threshold": 0.5}
+    with pytest.raises(ValueError, match="iou_threshold"):
+        add_counts(
+            total,
+            {
+                "iou_threshold": 0.75,
+                "detections": {"0": {"n_gt": 1, "scores": [], "tp_flags": []}},
+            },
+        )
+    assert total == {"iou_threshold": 0.5}
