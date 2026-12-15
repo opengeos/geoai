@@ -782,3 +782,11 @@ class TestRasterGridAlignment(unittest.TestCase):
             self.assertEqual(report["overall_accuracy"], 1.0)
             with self.assertRaises(ValueError):
                 utils.compute_confusion_matrix_report(paths["a"], paths["c"])
+
+    def test_numpy_integer_num_classes(self):
+        """Accept NumPy integer class counts without overflow."""
+        mask = np.zeros((2, 2), dtype=np.uint8)
+        report = utils.compute_confusion_matrix_report(
+            mask, mask, num_classes=np.int8(16)
+        )
+        self.assertEqual(np.asarray(report["confusion_matrix"]).shape, (16, 16))

@@ -767,6 +767,7 @@ def compute_confusion_matrix_report(
         or num_classes < 2
     ):
         raise ValueError(f"num_classes must be an integer >= 2, got {num_classes!r}")
+    num_classes = int(num_classes)
 
     if num_classes > MAX_CONFUSION_MATRIX_CLASSES:
         raise ValueError(
