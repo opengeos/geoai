@@ -19,6 +19,7 @@ nav = [
   { "Changelog" = "https://github.com/opengeos/geoai/releases" },
   { "Report Issues" = "https://github.com/opengeos/geoai/issues" },
   { "Examples" = [
+    { "accuracy_assessment" = "examples/accuracy_assessment.md" },
     { "AI_agents" = "examples/AI_agents.md" },
     { "AlphaEarth" = "examples/AlphaEarth.md" },
     { "AutoModel" = "examples/AutoModel.md" },
