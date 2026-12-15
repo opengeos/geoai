@@ -89,3 +89,16 @@ def test_bbox_to_xy_accepts_full_raster_extent(raster):
     )
 
     assert result == [0, 0, 30, 20]
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [500000, 3999800, 500305, 4000000],
+        [500000, 3999795, 500300, 4000000],
+    ],
+)
+def test_bbox_to_xy_rejects_fractional_far_edges_past_raster_extent(raster, bbox):
+    result = bbox_to_xy(raster, bbox, coord_crs="EPSG:32633")
+
+    assert result is None
