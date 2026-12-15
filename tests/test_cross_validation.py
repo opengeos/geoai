@@ -563,7 +563,7 @@ def test_detection_map_kfold_pooling(tmp_path):
             "pred_boxes",
         ),
         (
-            ([[0, 0, 10, 10]], [1], [[5, 0, 5, 10]], [1], [0.9]),
+            ([[0, 0, 10, 10]], [1], [[5, 10, 6, 0]], [1], [0.9]),
             "pred_boxes",
         ),
         (
@@ -636,6 +636,15 @@ def test_detection_counts_reject_malformed_boxes_and_labels(args, match):
     """Reject invalid boxes and labels instead of silently corrupting AP counts."""
     with pytest.raises(ValueError, match=match):
         detection_counts_from_boxes(*args)
+
+
+def test_detection_counts_zero_area_prediction_is_false_positive():
+    """Count a degenerate (zero-area) prediction as unmatched instead of raising."""
+    counts = detection_counts_from_boxes(
+        [[0, 0, 10, 10]], [1], [[5, 0, 5, 10]], [1], [0.9]
+    )
+    assert counts["detections"]["1"]["tp_flags"] == [0]
+    assert counts["detections"]["1"]["n_gt"] == 1
 
 
 def test_detection_counts_preserve_large_object_integer_labels():

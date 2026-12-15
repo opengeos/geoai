@@ -593,7 +593,16 @@ def detection_counts_from_boxes(
     pred_scores,
     iou_threshold: float = 0.5,
 ) -> dict:
-    """Compute per-class detection match statistics for one image (COCO-style AP pooling)."""
+    """Compute per-class detection match statistics for one image (COCO-style AP pooling).
+
+    Zero-area boxes (for example, detections clipped to a tile edge) are
+    accepted and never match, so they count as false positives or negatives.
+
+    Raises:
+        ValueError: If a box is non-finite or inverted (``x2 < x1`` or
+            ``y2 < y1``), a class label is not a non-negative integer, a
+            score is non-finite, or input lengths disagree.
+    """
     if not np.isfinite(iou_threshold) or not 0.0 < iou_threshold <= 1.0:
         raise ValueError("iou_threshold must be in (0, 1].")
 
@@ -604,10 +613,12 @@ def detection_counts_from_boxes(
     for name, boxes in (("gt_boxes", gb), ("pred_boxes", pb)):
         if boxes.size > 0 and (
             not np.all(np.isfinite(boxes))
-            or np.any(boxes[:, 2] <= boxes[:, 0])
-            or np.any(boxes[:, 3] <= boxes[:, 1])
+            or np.any(boxes[:, 2] < boxes[:, 0])
+            or np.any(boxes[:, 3] < boxes[:, 1])
         ):
-            raise ValueError(f"{name} must contain finite, positive-area XYXY boxes.")
+            raise ValueError(
+                f"{name} must contain finite XYXY boxes with x2 >= x1 and y2 >= y1."
+            )
 
     def _validate_labels(labels, name: str) -> np.ndarray:
         raw = (
