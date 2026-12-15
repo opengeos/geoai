@@ -761,8 +761,12 @@ def compute_confusion_matrix_report(
         if gt_valid.size > 0:
             max_val = max(int(gt_valid.max()), int(pred_valid.max()))
         num_classes = max(2, max_val + 1)
-    elif num_classes < 1:
-        raise ValueError(f"num_classes must be >= 1, got {num_classes}")
+    elif (
+        isinstance(num_classes, bool)
+        or not isinstance(num_classes, (int, np.integer))
+        or num_classes < 2
+    ):
+        raise ValueError(f"num_classes must be an integer >= 2, got {num_classes!r}")
 
     if num_classes > MAX_CONFUSION_MATRIX_CLASSES:
         raise ValueError(

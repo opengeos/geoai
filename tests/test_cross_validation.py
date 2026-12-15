@@ -1017,3 +1017,29 @@ def test_add_counts_rejects_bad_matrix_and_threshold_without_mutation():
             },
         )
     assert total == {"iou_threshold": 0.5}
+
+
+def test_spatial_kfold_auto_block_size_beyond_tile_count():
+    """Allow grid resolutions finer than the number of tiles."""
+    tiles = [
+        {"path": "a", "bounds": (0, 0, 10, 1)},
+        {"path": "b", "bounds": (2, 0, 10, 1)},
+    ]
+    split = spatial_kfold_split(tiles, k=2)
+    assert len(set(split["groups"])) == 2
+
+
+def test_run_kfold_rejects_fractional_excluded_indices(tmp_path):
+    """Reject non-integer excluded indices instead of truncating them."""
+    with pytest.raises(ValueError, match="excluded indices must be integers"):
+        run_kfold(
+            4,
+            2,
+            42,
+            tmp_path,
+            lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}},
+            folds=[
+                {"train": [1], "val": [0], "excluded": [2.9]},
+                {"train": [0], "val": [1, 3]},
+            ],
+        )

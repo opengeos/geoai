@@ -1354,7 +1354,7 @@ def spatial_kfold_split(
             # search can step over the only feasible ones; scan the skipped
             # resolutions (bounded) before giving up.
             if len(set(groups)) < k:
-                for n_try in range(start_axis + 1, min(n_samples, 1024) + 1):
+                for n_try in range(start_axis + 1, 1025):
                     bx_t = (extent_x / n_try) if extent_x > 0 else 1.0
                     by_t = (extent_y / n_try) if extent_y > 0 else 1.0
                     cand_t = _grid_groups(bx_t, by_t)
@@ -1621,6 +1621,10 @@ def run_kfold(
             validated = {"train": tr, "val": va}
             excluded = fold_entry.get("excluded") or []
             if excluded:
+                if any(
+                    isinstance(j, bool) or not isinstance(j, Integral) for j in excluded
+                ):
+                    raise ValueError(f"Fold {f_idx} excluded indices must be integers.")
                 ex = sorted({int(j) for j in excluded})
                 if ex[0] < 0 or ex[-1] >= n_samples or set(ex) & (set(tr) | set(va)):
                     raise ValueError(
