@@ -1043,3 +1043,16 @@ def test_run_kfold_rejects_fractional_excluded_indices(tmp_path):
                 {"train": [0], "val": [1, 3]},
             ],
         )
+
+
+def test_run_kfold_rejects_folds_missing_samples(tmp_path):
+    """Require explicit validation folds to cover every sample."""
+    with pytest.raises(ValueError, match="cover every sample"):
+        run_kfold(
+            4,
+            2,
+            42,
+            tmp_path,
+            lambda *a: {"oof": {"m": {"tp": 1, "fp": 0, "fn": 0}}},
+            folds=[{"train": [1, 2], "val": [0]}, {"train": [0, 2], "val": [1]}],
+        )

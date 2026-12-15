@@ -1635,6 +1635,11 @@ def run_kfold(
                     )
                 validated["excluded"] = ex
             validated_folds.append(validated)
+        if seen_val != set(range(n_samples)):
+            missing = sorted(set(range(n_samples)) - seen_val)
+            raise ValueError(
+                f"Validation folds must cover every sample; missing {missing[:10]}."
+            )
         folds = validated_folds
     else:
         folds = compute_fold_indices(n_samples, k, seed, groups=groups)
