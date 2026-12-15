@@ -3,7 +3,12 @@
 """Tests for `geoai.extract` module."""
 
 import os
+import tempfile
 import unittest
+
+import numpy as np
+import rasterio
+from rasterio.transform import from_origin
 
 from geoai import extract
 
@@ -68,6 +73,35 @@ class TestExtractModule(unittest.TestCase):
             import geoai.extract  # noqa: F401
         except ImportError as e:
             self.fail(f"Failed to import geoai.extract: {e}")
+
+    def test_custom_dataset_applies_band_indexes_to_three_band_raster(self):
+        """CustomDataset applies an explicit band order to RGB rasters."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raster_path = os.path.join(tmpdir, "rgb.tif")
+            data = np.stack(
+                [np.full((2, 2), value, dtype=np.uint8) for value in (10, 20, 30)]
+            )
+            with rasterio.open(
+                raster_path,
+                "w",
+                driver="GTiff",
+                width=2,
+                height=2,
+                count=3,
+                dtype="uint8",
+                transform=from_origin(0, 2, 1, 1),
+            ) as dst:
+                dst.write(data)
+
+            dataset = extract.CustomDataset(
+                raster_path,
+                chip_size=(2, 2),
+                overlap=0,
+                band_indexes=[2, 1, 0],
+            )
+            pixel_values = (dataset[0]["image"][:, 0, 0] * 255).round().int().tolist()
+
+            self.assertEqual(pixel_values, [30, 20, 10])
 
 
 class TestRegularizeObjects(unittest.TestCase):

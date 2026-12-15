@@ -223,17 +223,17 @@ class CustomDataset(NonGeoDataset):
             window = Window(i, j, width, height)
             image = src.read(window=window)
 
+            # Select requested bands before applying the default channel handling
+            if self.band_indexes is not None:
+                image = image[self.band_indexes]
             # Handle RGBA or multispectral images - keep only first 3 bands
-            if image.shape[0] > 3:
+            elif image.shape[0] > 3:
                 if not self.warned_about_bands and self.verbose:
                     logger.debug(
                         f"Image has {image.shape[0]} bands, using first 3 bands only"
                     )
                     self.warned_about_bands = True
-                if self.band_indexes is not None:
-                    image = image[self.band_indexes]
-                else:
-                    image = image[:3]
+                image = image[:3]
             elif image.shape[0] < 3:
                 # If image has fewer than 3 bands, duplicate the last band to make 3
                 if not self.warned_about_bands and self.verbose:
