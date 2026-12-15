@@ -635,6 +635,8 @@ def detection_counts_from_boxes(
                 raise ValueError(error)
             return raw.astype(np.int64).ravel()
         if raw.dtype.kind == "f":
+            # Widen first so the range check cannot overflow small float dtypes.
+            raw = raw.astype(np.float64)
             if raw.size > 0 and (
                 not np.all(np.isfinite(raw))
                 or np.any(raw < 0)

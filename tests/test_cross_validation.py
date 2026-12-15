@@ -638,6 +638,16 @@ def test_detection_counts_reject_malformed_boxes_and_labels(args, match):
         detection_counts_from_boxes(*args)
 
 
+def test_detection_counts_accept_float16_labels_under_strict_errstate():
+    """Validate float16 labels without overflowing the int64 range check."""
+    labels = np.array([1], dtype=np.float16)
+    with np.errstate(over="raise"):
+        counts = detection_counts_from_boxes(
+            [[0, 0, 10, 10]], labels, [[0, 0, 10, 10]], labels, [0.9]
+        )
+    assert counts["detections"]["1"]["tp_flags"] == [1]
+
+
 def test_detection_counts_zero_area_prediction_is_false_positive():
     """Count a degenerate (zero-area) prediction as unmatched instead of raising."""
     counts = detection_counts_from_boxes(
