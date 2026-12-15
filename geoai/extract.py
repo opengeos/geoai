@@ -99,6 +99,7 @@ class CustomDataset(NonGeoDataset):
         transforms: Optional[Any] = None,
         band_indexes: Optional[List[int]] = None,
         verbose: bool = False,
+        ensure_three_channels: bool = False,
     ) -> None:
         """
         Initialize the dataset with overlapping tiles.
@@ -110,6 +111,8 @@ class CustomDataset(NonGeoDataset):
             transforms: Transforms to apply to the image. Default is None.
             band_indexes: List of band indexes to use. Default is None (use all bands).
             verbose: Whether to print detailed processing information. Default is False.
+            ensure_three_channels: Whether selected bands should be adapted to three
+                channels for the default detector. Default is False.
 
         Raises:
             ValueError: If overlap is too high resulting in non-positive stride.
@@ -122,6 +125,7 @@ class CustomDataset(NonGeoDataset):
         self.overlap = overlap
         self.transforms = transforms
         self.band_indexes = band_indexes
+        self.ensure_three_channels = ensure_three_channels
         self.verbose = verbose
         self.warned_about_bands = False
 
@@ -223,18 +227,20 @@ class CustomDataset(NonGeoDataset):
             window = Window(i, j, width, height)
             image = src.read(window=window)
 
+            # Select requested bands before applying the default channel handling.
+            if self.band_indexes is not None:
+                image = image[self.band_indexes]
+
+            adapt_channels = self.band_indexes is None or self.ensure_three_channels
             # Handle RGBA or multispectral images - keep only first 3 bands
-            if image.shape[0] > 3:
+            if adapt_channels and image.shape[0] > 3:
                 if not self.warned_about_bands and self.verbose:
                     logger.debug(
                         f"Image has {image.shape[0]} bands, using first 3 bands only"
                     )
                     self.warned_about_bands = True
-                if self.band_indexes is not None:
-                    image = image[self.band_indexes]
-                else:
-                    image = image[:3]
-            elif image.shape[0] < 3:
+                image = image[:3]
+            elif adapt_channels and image.shape[0] < 3:
                 # If image has fewer than 3 bands, duplicate the last band to make 3
                 if not self.warned_about_bands and self.verbose:
                     logger.debug(
@@ -331,6 +337,9 @@ class ObjectDetector:
         self.max_object_area = None  # Maximum area in pixels to keep an object
         self.mask_threshold = 0.5  # Threshold for mask binarization
         self.simplify_tolerance = 1.0  # Tolerance for polygon simplification
+
+        # Track whether selected bands need adapting for the built-in detector.
+        self._uses_default_model = model is None
 
         # Initialize model
         self.model = self.initialize_model(model, num_classes=num_classes)
@@ -1006,6 +1015,7 @@ class ObjectDetector:
                 chip_size=chip_size,
                 overlap=overlap,
                 band_indexes=band_indexes,
+                ensure_three_channels=getattr(self, "_uses_default_model", False),
             )
 
         # Custom collate function to handle Shapely objects
@@ -2131,6 +2141,7 @@ class ObjectDetector:
                 chip_size=chip_size,
                 overlap=overlap,
                 band_indexes=band_indexes,
+                ensure_three_channels=getattr(self, "_uses_default_model", False),
                 verbose=verbose,
             )
 

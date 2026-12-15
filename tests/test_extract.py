@@ -3,7 +3,13 @@
 """Tests for `geoai.extract` module."""
 
 import os
+import tempfile
 import unittest
+
+import numpy as np
+import rasterio
+import torch
+from rasterio.transform import from_origin
 
 from geoai import extract
 
@@ -68,6 +74,132 @@ class TestExtractModule(unittest.TestCase):
             import geoai.extract  # noqa: F401
         except ImportError as e:
             self.fail(f"Failed to import geoai.extract: {e}")
+
+    def test_custom_dataset_applies_band_indexes_to_three_band_raster(self):
+        """CustomDataset applies an explicit band order to RGB rasters."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raster_path = os.path.join(tmpdir, "rgb.tif")
+            data = np.stack(
+                [np.full((2, 2), value, dtype=np.uint8) for value in (10, 20, 30)]
+            )
+            with rasterio.open(
+                raster_path,
+                "w",
+                driver="GTiff",
+                width=2,
+                height=2,
+                count=3,
+                dtype="uint8",
+                transform=from_origin(0, 2, 1, 1),
+            ) as dst:
+                dst.write(data)
+
+            dataset = extract.CustomDataset(
+                raster_path,
+                chip_size=(2, 2),
+                overlap=0,
+                band_indexes=[2, 1, 0],
+            )
+            pixel_values = (dataset[0]["image"][:, 0, 0] * 255).round().int().tolist()
+
+            self.assertEqual(pixel_values, [30, 20, 10])
+
+            custom_channels = extract.CustomDataset(
+                raster_path,
+                chip_size=(2, 2),
+                overlap=0,
+                band_indexes=[2, 0],
+            )[0]["image"]
+            custom_pixel_values = (
+                custom_channels[:, 0, 0].mul(255).round().int().tolist()
+            )
+            self.assertEqual(custom_pixel_values, [30, 10])
+
+    def _make_default_detector_stub(self, captured_images):
+        """Create a detector stub that records inputs without loading weights."""
+
+        def model(images):
+            captured_images.append(images.cpu())
+            return [
+                {
+                    "masks": torch.zeros((0, 1, *images.shape[-2:])),
+                    "scores": torch.zeros(0),
+                    "labels": torch.zeros(0, dtype=torch.int64),
+                }
+                for _ in images
+            ]
+
+        detector = extract.ObjectDetector.__new__(extract.ObjectDetector)
+        detector.device = torch.device("cpu")
+        detector.model = model
+        detector._uses_default_model = True
+        detector.chip_size = (2, 2)
+        detector.overlap = 0
+        detector.confidence_threshold = 0.5
+        detector.nms_iou_threshold = 0.5
+        detector.mask_threshold = 0.5
+        detector.min_object_area = 1
+        detector.max_object_area = None
+        detector.simplify_tolerance = 1.0
+        return detector
+
+    def _write_three_band_raster(self, raster_path):
+        """Write a small raster whose bands have distinct constant values."""
+        data = np.stack(
+            [np.full((2, 2), value, dtype=np.uint8) for value in (10, 20, 30)]
+        )
+        with rasterio.open(
+            raster_path,
+            "w",
+            driver="GTiff",
+            width=2,
+            height=2,
+            count=3,
+            dtype="uint8",
+            transform=from_origin(0, 2, 1, 1),
+        ) as dst:
+            dst.write(data)
+
+    def test_process_raster_adapts_one_selected_band_for_default_model(self):
+        """process_raster repeats one selected band for the default detector."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raster_path = os.path.join(tmpdir, "rgb.tif")
+            self._write_three_band_raster(raster_path)
+            captured_images = []
+            detector = self._make_default_detector_stub(captured_images)
+
+            detector.process_raster(
+                raster_path,
+                band_indexes=[2],
+                filter_edges=False,
+                batch_size=1,
+            )
+
+            pixel_values = (
+                captured_images[0][0, :, 0, 0].mul(255).round().int().tolist()
+            )
+            self.assertEqual(pixel_values, [30, 30, 30])
+
+    def test_generate_masks_adapts_two_selected_bands_for_default_model(self):
+        """generate_masks preserves two-band order and repeats the last band."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raster_path = os.path.join(tmpdir, "rgb.tif")
+            output_path = os.path.join(tmpdir, "masks.tif")
+            self._write_three_band_raster(raster_path)
+            captured_images = []
+            detector = self._make_default_detector_stub(captured_images)
+
+            detector.generate_masks(
+                raster_path,
+                output_path=output_path,
+                band_indexes=[2, 0],
+                batch_size=1,
+            )
+
+            pixel_values = (
+                captured_images[0][0, :, 0, 0].mul(255).round().int().tolist()
+            )
+            self.assertEqual(pixel_values, [30, 10, 10])
 
 
 class TestRegularizeObjects(unittest.TestCase):
