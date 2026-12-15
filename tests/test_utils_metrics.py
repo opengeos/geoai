@@ -747,10 +747,6 @@ class TestLegacyMaskedArrayAndReportGuards(unittest.TestCase):
             )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestRasterGridAlignment(unittest.TestCase):
     """Tests for raster grid checks in compute_confusion_matrix_report."""
 
@@ -790,3 +786,12 @@ class TestRasterGridAlignment(unittest.TestCase):
             mask, mask, num_classes=np.int8(16)
         )
         self.assertEqual(np.asarray(report["confusion_matrix"]).shape, (16, 16))
+        skipped = utils.compute_confusion_matrix_report(
+            mask, mask, num_classes=2, boundary_tolerance=None
+        )
+        self.assertIsNone(skipped["mean_boundary_f1"])
+        self.assertIsNone(skipped["mean_boundary_iou"])
+
+
+if __name__ == "__main__":
+    unittest.main()

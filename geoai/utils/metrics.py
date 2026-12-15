@@ -900,8 +900,12 @@ def compute_confusion_matrix_report(
         "mean_users_accuracy": _safe_nanmean(users_acc),
         "boundary_f1": boundary_f1,
         "boundary_iou": boundary_iou,
-        "mean_boundary_f1": _safe_nanmean(boundary_f1),
-        "mean_boundary_iou": _safe_nanmean(boundary_iou),
+        "mean_boundary_f1": (
+            _safe_nanmean(boundary_f1) if can_compute_boundary else None
+        ),
+        "mean_boundary_iou": (
+            _safe_nanmean(boundary_iou) if can_compute_boundary else None
+        ),
         "ece": ece,
         "per_class": per_class,
     }

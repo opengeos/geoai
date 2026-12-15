@@ -1164,8 +1164,8 @@ def spatial_kfold_split(
             least ``k`` distinct non-empty spatial blocks when possible.
         buffer_distance: Exclusion buffer halo in CRS units (meters for
             projected CRSs; degrees for geographic CRSs such as EPSG:4326).
-            When ``> 0``, any training tile in a fold whose footprint lies within
-            ``buffer_distance`` of any validation tile in that fold is removed
+            When ``> 0``, any training tile in a fold whose footprint lies closer
+            than ``buffer_distance`` to any validation tile in that fold is removed
             from ``fold["train"]`` and listed in ``fold["excluded"]``.
         bounds: Optional explicit spatial bounds overriding raster metadata.
         crs: Optional target CRS for unifying mixed-CRS tiles.
@@ -1186,7 +1186,7 @@ def spatial_kfold_split(
             - ``"metadata"``: Dict recording method, k, seed, block_size,
               buffer_distance, crs, n_samples, n_groups, and stratified flag.
     """
-    if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+    if isinstance(k, bool) or not isinstance(k, Integral) or k < 2:
         raise ValueError("k must be an integer >= 2.")
     if buffer_distance < 0 or not np.isfinite(buffer_distance):
         raise ValueError(
@@ -1272,11 +1272,13 @@ def spatial_kfold_split(
         logger.warning(
             "Some tiles have no CRS; assuming they are already in %s.", common_crs
         )
+    from rasterio.crs import CRS
+
     for rec in records:
         if (
             common_crs is not None
             and rec["crs"] is not None
-            and str(rec["crs"]) != str(common_crs)
+            and CRS.from_user_input(rec["crs"]) != CRS.from_user_input(common_crs)
         ):
             from rasterio.warp import transform_geom
             from shapely.geometry import mapping, shape
@@ -1576,7 +1578,7 @@ def run_kfold(
     """
     if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples < 2:
         raise ValueError("n_samples must be an integer >= 2.")
-    if isinstance(k, bool) or not isinstance(k, int) or k < 2:
+    if isinstance(k, bool) or not isinstance(k, Integral) or k < 2:
         raise ValueError("k must be an integer >= 2.")
     if k > n_samples:
         raise ValueError(f"k ({k}) cannot exceed number of samples ({n_samples}).")
