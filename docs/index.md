@@ -74,7 +74,7 @@ If you find GeoAI useful in your research, please consider citing the following 
 ### 🖼️ Image Segmentation & Inference
 
 -   Integration with [PyTorch Segmentation Models](https://github.com/qubvel-org/segmentation_models.pytorch) for automatic feature extraction, with automatic mixed precision (`use_amp=True`), gradient accumulation (`grad_accum_steps`), and checkpoint resume (`resume_from`)
--   Reproducible k-fold segmentation training with optional site/scene grouping, loss- or IoU-based checkpoint selection, pooled out-of-fold metrics, and probability-averaged ensemble inference
+-   Reproducible k-fold segmentation training with optional site/scene grouping and spatial cross-validation (`spatial_kfold_split` with `buffer_distance > 0`), loss- or IoU-based checkpoint selection, pooled out-of-fold metrics (binary/instance, multi-class confusion matrix, regression RMSE/MAE/R², and detection mAP), and probability-averaged ensemble inference
 -   Out-of-core row-strip streaming tiled inference (`TiledRasterPredictor`, `stream_predict_geotiff`) with D4 test-time augmentation (TTA), NoData propagation, checkpoint/resume, pixel uncertainty maps, and active-learning tile ranking (`rank_uncertain_tiles`)
 -   Native PyTorch-to-ONNX export (`export_pytorch_to_onnx`) with parity verification, quantization, and normalization sidecar support
 -   Specialized segmentation algorithms optimized for satellite and aerial imagery (buildings, water bodies, wetlands, solar panels, etc.)
@@ -85,7 +85,7 @@ If you find GeoAI useful in your research, please consider citing the following 
 -   Pre-trained models for land cover and land use classification
 -   Transfer learning utilities for fine-tuning models with your own data
 -   Multi-temporal classification support for change detection
--   Accuracy assessment and validation tools
+-   Accuracy assessment and validation tools including multi-class confusion matrix reports (`compute_confusion_matrix_report`: Kappa, Producer's/User's accuracy, Boundary F1/IoU, calibration ECE) and polygon/vector evaluation (`evaluate_vector_predictions`: object-level P/R/F1, over/under-segmentation error, Hausdorff distance)
 
 ### 🛰️ Remote Sensing Foundation Models & Embeddings
 

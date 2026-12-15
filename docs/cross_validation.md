@@ -11,6 +11,10 @@ uses built-in U-Net training, performance plots, batch inference, and prediction
 comparisons. Configure your image/mask paths and select a Python environment
 with the local GeoAI checkout, PyTorch, and segmentation-models-pytorch installed.
 
+For spatial folds (`spatial_kfold_split`), pooled multi-class OOF metrics, and
+pixel- and object-level accuracy reports, see the
+[Accuracy Assessment and Spatial Cross-validation notebook](examples/accuracy_assessment.md).
+
 ## Built-in semantic segmentation training
 
 Add `k_folds` to the usual training call; no callback is needed:

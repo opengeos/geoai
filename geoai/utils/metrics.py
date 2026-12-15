@@ -1,12 +1,58 @@
-"""Segmentation metrics and evaluation utilities."""
+"""Segmentation, confusion-matrix, boundary, calibration, and vector evaluation utilities."""
 
-from typing import Dict, List, Optional, Union
+import os
+import warnings
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import rasterio
 import torch
 
-__all__ = ["calc_iou", "calc_f1_score", "calc_segmentation_metrics"]
+__all__ = [
+    "MAX_CONFUSION_MATRIX_CLASSES",
+    "calc_iou",
+    "calc_f1_score",
+    "calc_segmentation_metrics",
+    "compute_confusion_matrix_report",
+    "evaluate_vector_predictions",
+]
+
+MAX_CONFUSION_MATRIX_CLASSES = 4096
+
+
+def _load_mask_array(
+    mask: Union[str, os.PathLike, np.ndarray, torch.Tensor], band: int = 1
+) -> np.ndarray:
+    """Load a mask from a raster path, NumPy array (preserving MaskedArray), or PyTorch tensor."""
+    if isinstance(mask, (str, os.PathLike)):
+        with rasterio.open(mask) as src:
+            return src.read(band)
+    if isinstance(mask, torch.Tensor):
+        return mask.detach().cpu().numpy()
+    return np.asanyarray(mask)
+
+
+def _extract_unmasked_pair(
+    ground_truth: np.ndarray,
+    prediction: np.ndarray,
+    ignore_index: Optional[int],
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Return raw data arrays and combined valid-pixel mask (handling MaskedArrays)."""
+    gt_masked = np.ma.isMaskedArray(ground_truth)
+    pred_masked = np.ma.isMaskedArray(prediction)
+    gt_data = np.ma.getdata(ground_truth)
+    pred_data = np.ma.getdata(prediction)
+
+    valid_mask: Optional[np.ndarray] = None
+    if ignore_index is not None:
+        valid_mask = gt_data != ignore_index
+    if gt_masked:
+        m_gt = ~np.ma.getmaskarray(ground_truth)
+        valid_mask = m_gt if valid_mask is None else (valid_mask & m_gt)
+    if pred_masked:
+        m_pred = ~np.ma.getmaskarray(prediction)
+        valid_mask = m_pred if valid_mask is None else (valid_mask & m_pred)
+    return gt_data, pred_data, valid_mask
 
 
 def calc_iou(
@@ -72,19 +118,9 @@ def calc_iou(
         >>> print(f"Mean IoU: {np.nanmean(iou):.4f}")
         Mean IoU: 0.7500
     """
-    # Load from file if string path is provided
-    if isinstance(ground_truth, str):
-        with rasterio.open(ground_truth) as src:
-            ground_truth = src.read(band)
-    if isinstance(prediction, str):
-        with rasterio.open(prediction) as src:
-            prediction = src.read(band)
-
-    # Convert to numpy if torch tensor
-    if isinstance(ground_truth, torch.Tensor):
-        ground_truth = ground_truth.detach().cpu().numpy()
-    if isinstance(prediction, torch.Tensor):
-        prediction = prediction.detach().cpu().numpy()
+    # Load from file/tensor/array
+    ground_truth = _load_mask_array(ground_truth, band=band)
+    prediction = _load_mask_array(prediction, band=band)
 
     # Ensure inputs have the same shape
     if ground_truth.shape != prediction.shape:
@@ -92,7 +128,9 @@ def calc_iou(
             f"Shape mismatch: ground_truth {ground_truth.shape} vs prediction {prediction.shape}"
         )
 
-    valid_mask = ground_truth != ignore_index if ignore_index is not None else None
+    ground_truth, prediction, valid_mask = _extract_unmasked_pair(
+        ground_truth, prediction, ignore_index
+    )
 
     # Binary segmentation
     if num_classes is None:
@@ -207,19 +245,9 @@ def calc_f1_score(
         >>> print(f"Mean F1: {np.nanmean(f1):.4f}")
         Mean F1: 0.7302
     """
-    # Load from file if string path is provided
-    if isinstance(ground_truth, str):
-        with rasterio.open(ground_truth) as src:
-            ground_truth = src.read(band)
-    if isinstance(prediction, str):
-        with rasterio.open(prediction) as src:
-            prediction = src.read(band)
-
-    # Convert to numpy if torch tensor
-    if isinstance(ground_truth, torch.Tensor):
-        ground_truth = ground_truth.detach().cpu().numpy()
-    if isinstance(prediction, torch.Tensor):
-        prediction = prediction.detach().cpu().numpy()
+    # Load from file/tensor/array
+    ground_truth = _load_mask_array(ground_truth, band=band)
+    prediction = _load_mask_array(prediction, band=band)
 
     # Ensure inputs have the same shape
     if ground_truth.shape != prediction.shape:
@@ -227,7 +255,9 @@ def calc_f1_score(
             f"Shape mismatch: ground_truth {ground_truth.shape} vs prediction {prediction.shape}"
         )
 
-    valid_mask = ground_truth != ignore_index if ignore_index is not None else None
+    ground_truth, prediction, valid_mask = _extract_unmasked_pair(
+        ground_truth, prediction, ignore_index
+    )
 
     # Binary segmentation
     if num_classes is None:
@@ -403,3 +433,885 @@ def calc_segmentation_metrics(
             )
 
     return results
+
+
+def _compute_boundary_metrics(
+    gt_mask: np.ndarray,
+    pred_mask: np.ndarray,
+    valid_mask: Optional[np.ndarray],
+    boundary_tolerance: int,
+) -> Tuple[float, float]:
+    """Compute boundary F1 (BF-score) and Boundary IoU for one binary class mask."""
+    from scipy.ndimage import binary_erosion, distance_transform_edt
+
+    if gt_mask.ndim != 2 or pred_mask.ndim != 2:
+        raise ValueError(
+            "Boundary metrics require 2D spatial masks (H, W), "
+            f"got {gt_mask.shape} and {pred_mask.shape}."
+        )
+
+    struct = np.ones((3, 3), dtype=bool)
+    gt_in = (gt_mask & valid_mask) if valid_mask is not None else gt_mask
+    pred_in = (pred_mask & valid_mask) if valid_mask is not None else pred_mask
+    gt_b = gt_in & ~binary_erosion(gt_in, structure=struct, border_value=0)
+    pred_b = pred_in & ~binary_erosion(pred_in, structure=struct, border_value=0)
+    if valid_mask is not None:
+        gt_b = gt_b & valid_mask
+        pred_b = pred_b & valid_mask
+
+    has_gt = bool(gt_b.any())
+    has_pred = bool(pred_b.any())
+    if not has_gt and not has_pred:
+        return float("nan"), float("nan")
+    if not has_gt or not has_pred:
+        return 0.0, 0.0
+
+    dist_to_gt = distance_transform_edt(~gt_b)
+    dist_to_pred = distance_transform_edt(~pred_b)
+
+    prec = float(np.mean(dist_to_gt[pred_b] <= boundary_tolerance))
+    rec = float(np.mean(dist_to_pred[gt_b] <= boundary_tolerance))
+    bf1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
+
+    gt_band = gt_mask & (dist_to_gt <= boundary_tolerance)
+    pred_band = pred_mask & (dist_to_pred <= boundary_tolerance)
+    if valid_mask is not None:
+        gt_band = gt_band & valid_mask
+        pred_band = pred_band & valid_mask
+
+    inter = int(np.logical_and(gt_band, pred_band).sum())
+    union = int(np.logical_or(gt_band, pred_band).sum())
+    biou = float(inter / union) if union > 0 else 0.0
+    return bf1, biou
+
+
+def _compute_ece(
+    gt: np.ndarray,
+    probs: np.ndarray,
+    valid_mask: np.ndarray,
+    n_bins: int,
+    num_classes: int,
+    pred: Optional[np.ndarray] = None,
+    channel_axis: Optional[int] = None,
+) -> float:
+    """Compute Expected Calibration Error (ECE) over valid pixels."""
+    if n_bins < 1:
+        raise ValueError(f"n_bins must be >= 1, got {n_bins}")
+
+    if gt.ndim != 2:
+        raise ValueError(
+            f"ECE computation requires 2D spatial masks (H, W), got shape {gt.shape}."
+        )
+
+    if channel_axis is not None and channel_axis not in (0, 2, -1):
+        raise ValueError(
+            f"prob_channel_axis must be 0, 2, -1, or None, got {channel_axis!r}."
+        )
+
+    has_valid = bool(np.any(valid_mask))
+
+    if probs.ndim == 2 and probs.shape == gt.shape:
+        if num_classes != 2:
+            raise ValueError(
+                f"2D probability maps are only supported for binary (num_classes=2) reports, "
+                f"got num_classes={num_classes}."
+            )
+        if not has_valid:
+            return 0.0
+        p = probs[valid_mask].astype(np.float64)
+        if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+            raise ValueError(
+                "probabilities must be finite and in [0, 1] on valid pixels."
+            )
+        confidences = np.where(p > 0.5, p, 1.0 - p)
+        pred_cls = (p > 0.5).astype(np.int64)
+    elif probs.ndim == 3:
+        is_chw = probs.shape[1:] == gt.shape and probs.shape[0] == num_classes
+        is_hwc = probs.shape[:2] == gt.shape and probs.shape[2] == num_classes
+
+        if channel_axis == 0:
+            if not is_chw:
+                raise ValueError(
+                    f"probabilities shape {probs.shape} is incompatible with CHW layout "
+                    f"({num_classes}, {gt.shape[0]}, {gt.shape[1]})."
+                )
+            if not has_valid:
+                return 0.0
+            use_chw = True
+        elif channel_axis in (2, -1):
+            if not is_hwc:
+                raise ValueError(
+                    f"probabilities shape {probs.shape} is incompatible with HWC layout "
+                    f"({gt.shape[0]}, {gt.shape[1]}, {num_classes})."
+                )
+            if not has_valid:
+                return 0.0
+            use_chw = False
+        elif is_chw and is_hwc:
+            if not has_valid:
+                return 0.0
+            # Validate both candidate layouts before comparing prediction agreement
+            p_chw_valid = np.moveaxis(probs, 0, -1)[valid_mask].astype(np.float64)
+            p_hwc_valid = probs[valid_mask].astype(np.float64)
+
+            def _valid_probs(arr: np.ndarray) -> bool:
+                return (
+                    bool(np.all(np.isfinite(arr)))
+                    and not bool(np.any((arr < 0.0) | (arr > 1.0)))
+                    and bool(np.allclose(arr.sum(axis=-1), 1.0, atol=1e-3))
+                )
+
+            chw_ok = _valid_probs(p_chw_valid)
+            hwc_ok = _valid_probs(p_hwc_valid)
+            if chw_ok and not hwc_ok:
+                use_chw = True
+            elif hwc_ok and not chw_ok:
+                use_chw = False
+            elif not chw_ok and not hwc_ok:
+                raise ValueError(
+                    "probabilities must be finite, in [0, 1], and sum to 1.0 per valid pixel."
+                )
+            else:
+                err_chw = float(np.max(np.abs(p_chw_valid.sum(axis=-1) - 1.0)))
+                err_hwc = float(np.max(np.abs(p_hwc_valid.sum(axis=-1) - 1.0)))
+                if abs(err_hwc - err_chw) > 1e-3:
+                    use_chw = err_chw <= err_hwc
+                elif pred is not None:
+                    agree_chw = float(
+                        np.mean(np.argmax(p_chw_valid, axis=-1) == pred[valid_mask])
+                    )
+                    agree_hwc = float(
+                        np.mean(np.argmax(p_hwc_valid, axis=-1) == pred[valid_mask])
+                    )
+                    if abs(agree_chw - agree_hwc) > 1e-12:
+                        use_chw = agree_chw > agree_hwc
+                    else:
+                        raise ValueError(
+                            "Ambiguous 3D probabilities shape (C == H == W); pass prob_channel_axis=0 or 2."
+                        )
+                else:
+                    raise ValueError(
+                        "Ambiguous 3D probabilities shape (C == H == W); pass prob_channel_axis=0 or 2."
+                    )
+        elif is_chw:
+            if not has_valid:
+                return 0.0
+            use_chw = True
+        elif is_hwc:
+            if not has_valid:
+                return 0.0
+            use_chw = False
+        else:
+            raise ValueError(
+                f"probabilities shape {probs.shape} is incompatible with mask shape {gt.shape} "
+                f"and num_classes={num_classes}."
+            )
+
+        p = (
+            np.moveaxis(probs, 0, -1)[valid_mask].astype(np.float64)
+            if use_chw
+            else probs[valid_mask].astype(np.float64)
+        )
+        if not np.all(np.isfinite(p)) or np.any((p < 0.0) | (p > 1.0)):
+            raise ValueError(
+                "probabilities must be finite and in [0, 1] on valid pixels."
+            )
+        if not np.allclose(p.sum(axis=-1), 1.0, atol=1e-3):
+            raise ValueError(
+                "Multi-class probabilities must sum to 1.0 per valid pixel (within 1e-3)."
+            )
+        confidences = np.max(p, axis=-1)
+        pred_cls = np.argmax(p, axis=-1)
+    else:
+        raise ValueError(
+            f"probabilities must have 2 or 3 dimensions matching {gt.shape}, got shape {probs.shape}."
+        )
+
+    if confidences.size == 0:
+        return 0.0
+
+    gt_valid = gt[valid_mask].astype(np.int64)
+    accuracies = (pred_cls == gt_valid).astype(np.float64)
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n_total = float(confidences.size)
+    for b in range(n_bins):
+        lo, hi = bin_edges[b], bin_edges[b + 1]
+        if b == 0:
+            in_bin = (confidences >= lo) & (confidences <= hi)
+        else:
+            in_bin = (confidences > lo) & (confidences <= hi)
+        count = int(in_bin.sum())
+        if count > 0:
+            avg_acc = float(accuracies[in_bin].mean())
+            avg_conf = float(confidences[in_bin].mean())
+            ece += (count / n_total) * abs(avg_acc - avg_conf)
+    return float(ece)
+
+
+def compute_confusion_matrix_report(
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    num_classes: Optional[int] = None,
+    class_names: Optional[List[str]] = None,
+    ignore_index: Optional[int] = None,
+    probabilities: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    n_bins: int = 10,
+    boundary_tolerance: Optional[int] = 2,
+    band: int = 1,
+    prob_channel_axis: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute a comprehensive multi-class segmentation evaluation report.
+
+    Computes the pixel confusion matrix along with Overall Accuracy, Cohen's
+    Kappa, per-class Producer's Accuracy (recall), User's Accuracy (precision),
+    IoU, F1, Boundary F1 / Boundary IoU (within ``boundary_tolerance`` pixels),
+    and optional Expected Calibration Error (ECE) when ``probabilities`` are
+    provided.
+
+    Args:
+        ground_truth: Ground truth mask (raster path, NumPy array, or Tensor).
+            Array and tensor inputs are assumed to be spatially aligned.
+        prediction: Predicted class mask with the same spatial shape and grid.
+        num_classes: Number of classes. If ``None``, inferred from non-ignored
+            values in ``ground_truth`` and ``prediction`` (minimum 2). Pass the
+            model's full class count when ``probabilities`` has channels for
+            classes absent from both masks.
+        class_names: Optional list of unique names of length ``num_classes``.
+        ignore_index: Optional class label to exclude from all metrics.
+        probabilities: Optional probability map of shape ``(C, H, W)``,
+            ``(H, W, C)``, or ``(H, W)`` (binary) used to compute ECE.
+        n_bins: Number of confidence bins for ECE. Defaults to 10.
+        boundary_tolerance: Pixel tolerance for Boundary F1 and Boundary IoU.
+            Defaults to 2. Set to ``None`` to skip boundary computation.
+        band: 1-based band index when reading raster files. Defaults to 1.
+        prob_channel_axis: Optional explicit channel axis (``0`` for CHW or
+            ``2``/``-1`` for HWC) for 3D ``probabilities`` (required if
+            ``C == H == W`` and layout inference ties).
+
+    Returns:
+        Dictionary containing ``confusion_matrix``, ``class_names``,
+        ``overall_accuracy``, ``cohen_kappa``, ``producers_accuracy``,
+        ``users_accuracy``, ``iou``, ``f1``, ``support``, ``mean_iou``,
+        ``mean_f1``, ``mean_producers_accuracy``, ``mean_users_accuracy``,
+        ``boundary_f1``, ``boundary_iou``, ``mean_boundary_f1``,
+        ``mean_boundary_iou``, ``ece``, and ``per_class``.
+    """
+    if isinstance(ground_truth, (str, os.PathLike)) and isinstance(
+        prediction, (str, os.PathLike)
+    ):
+        with (
+            rasterio.open(ground_truth) as gt_src,
+            rasterio.open(prediction) as pred_src,
+        ):
+            if gt_src.crs != pred_src.crs:
+                raise ValueError(
+                    f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
+                )
+            if not np.allclose(
+                tuple(gt_src.transform)[:6],
+                tuple(pred_src.transform)[:6],
+                rtol=0.0,
+                atol=1e-6,
+            ):
+                raise ValueError(
+                    f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
+                )
+            gt = gt_src.read(band, masked=True)
+            pred = pred_src.read(band, masked=True)
+    else:
+        gt = _load_mask_array(ground_truth, band=band)
+        pred = _load_mask_array(prediction, band=band)
+
+    if gt.shape != pred.shape:
+        raise ValueError(
+            f"Shape mismatch: ground_truth {gt.shape} vs prediction {pred.shape}"
+        )
+
+    if boundary_tolerance is not None and boundary_tolerance < 0:
+        raise ValueError(f"boundary_tolerance must be >= 0, got {boundary_tolerance}")
+
+    gt, pred, pre_valid = _extract_unmasked_pair(gt, pred, ignore_index)
+    valid_mask = pre_valid if pre_valid is not None else np.ones(gt.shape, dtype=bool)
+
+    gt_raw_valid = gt[valid_mask]
+    pred_raw_valid = pred[valid_mask]
+
+    if not np.issubdtype(gt.dtype, np.integer):
+        if gt_raw_valid.size > 0 and (
+            not np.all(np.isfinite(gt_raw_valid))
+            or not np.all(gt_raw_valid == np.floor(gt_raw_valid))
+        ):
+            raise ValueError("ground_truth must contain integer class indices.")
+    if not np.issubdtype(pred.dtype, np.integer):
+        if pred_raw_valid.size > 0 and (
+            not np.all(np.isfinite(pred_raw_valid))
+            or not np.all(pred_raw_valid == np.floor(pred_raw_valid))
+        ):
+            raise ValueError("prediction must contain integer class indices.")
+
+    gt_valid = gt_raw_valid.astype(np.int64)
+    pred_valid = pred_raw_valid.astype(np.int64)
+
+    if gt_valid.size > 0 and (gt_valid.min() < 0 or pred_valid.min() < 0):
+        raise ValueError("Class indices on valid pixels must be non-negative.")
+
+    if num_classes is None:
+        max_val = 0
+        if gt_valid.size > 0:
+            max_val = max(int(gt_valid.max()), int(pred_valid.max()))
+        num_classes = max(2, max_val + 1)
+    elif (
+        isinstance(num_classes, bool)
+        or not isinstance(num_classes, (int, np.integer))
+        or num_classes < 2
+    ):
+        raise ValueError(f"num_classes must be an integer >= 2, got {num_classes!r}")
+    num_classes = int(num_classes)
+
+    if num_classes > MAX_CONFUSION_MATRIX_CLASSES:
+        raise ValueError(
+            f"num_classes ({num_classes}) exceeds MAX_CONFUSION_MATRIX_CLASSES "
+            f"({MAX_CONFUSION_MATRIX_CLASSES}) for dense confusion-matrix allocation; "
+            "remap sparse class IDs to contiguous indices [0, C-1] before calling "
+            "compute_confusion_matrix_report."
+        )
+
+    if class_names is not None:
+        if len(class_names) != num_classes:
+            raise ValueError(
+                f"class_names length ({len(class_names)}) must match num_classes ({num_classes})."
+            )
+        if len(set(class_names)) != len(class_names):
+            raise ValueError("class_names must not contain duplicates.")
+    names = (
+        list(class_names)
+        if class_names is not None
+        else [f"class_{i}" for i in range(num_classes)]
+    )
+
+    if gt_valid.size > 0:
+        in_range = (
+            (gt_valid >= 0)
+            & (gt_valid < num_classes)
+            & (pred_valid >= 0)
+            & (pred_valid < num_classes)
+        )
+        if not np.all(in_range):
+            raise ValueError(
+                f"Class indices must lie in [0, {num_classes - 1}] on valid pixels."
+            )
+        cm = np.bincount(
+            gt_valid * num_classes + pred_valid,
+            minlength=num_classes * num_classes,
+        ).reshape(num_classes, num_classes)
+    else:
+        cm = np.zeros((num_classes, num_classes), dtype=np.int64)
+
+    # Build safe integer arrays for boundary and ECE helpers (ignored pixels set to -1)
+    gt_int = np.full(gt.shape, -1, dtype=np.int64)
+    pred_int = np.full(pred.shape, -1, dtype=np.int64)
+    gt_int[valid_mask] = gt_valid
+    pred_int[valid_mask] = pred_valid
+
+    from .._cm_utils import confusion_matrix_summary
+
+    cm_stats = confusion_matrix_summary(cm, ignore_index=ignore_index)
+    overall_accuracy = cm_stats["overall_accuracy"]
+    cohen_kappa = cm_stats["cohen_kappa"]
+    row_sum = cm_stats["support"]
+
+    def _to_nan_array(vals: List[Optional[float]]) -> np.ndarray:
+        return np.array(
+            [np.nan if v is None else float(v) for v in vals], dtype=np.float64
+        )
+
+    producers_acc = _to_nan_array(cm_stats["producers_accuracy"])
+    users_acc = _to_nan_array(cm_stats["users_accuracy"])
+    iou = _to_nan_array(cm_stats["iou"])
+    f1 = _to_nan_array(cm_stats["f1"])
+    boundary_f1 = np.full(num_classes, np.nan, dtype=np.float64)
+    boundary_iou = np.full(num_classes, np.nan, dtype=np.float64)
+
+    can_compute_boundary = gt.ndim == 2 and boundary_tolerance is not None
+    if can_compute_boundary:
+        for c in range(num_classes):
+            if ignore_index is not None and c == ignore_index:
+                continue
+            if cm[c].sum() + cm[:, c].sum() == 0:
+                continue
+            bf1_c, biou_c = _compute_boundary_metrics(
+                gt_int == c,
+                pred_int == c,
+                valid_mask if pre_valid is not None else None,
+                boundary_tolerance,
+            )
+            boundary_f1[c] = bf1_c
+            boundary_iou[c] = biou_c
+
+    def _safe_nanmean(arr: np.ndarray) -> float:
+        valid = arr[~np.isnan(arr)]
+        return float(np.mean(valid)) if valid.size > 0 else 0.0
+
+    ece: Optional[float] = None
+    if probabilities is not None:
+        prob_arr = _load_mask_array(probabilities)
+        ece = _compute_ece(
+            gt_int,
+            prob_arr,
+            valid_mask,
+            n_bins=n_bins,
+            num_classes=num_classes,
+            pred=pred_int,
+            channel_axis=prob_channel_axis,
+        )
+
+    per_class: Dict[str, Dict[str, Any]] = {}
+    for c, name in enumerate(names):
+        per_class[name] = {
+            "iou": None if np.isnan(iou[c]) else float(iou[c]),
+            "f1": None if np.isnan(f1[c]) else float(f1[c]),
+            "producers_accuracy": (
+                None if np.isnan(producers_acc[c]) else float(producers_acc[c])
+            ),
+            "users_accuracy": (None if np.isnan(users_acc[c]) else float(users_acc[c])),
+            "boundary_f1": (
+                None if np.isnan(boundary_f1[c]) else float(boundary_f1[c])
+            ),
+            "boundary_iou": (
+                None if np.isnan(boundary_iou[c]) else float(boundary_iou[c])
+            ),
+            "support": int(row_sum[c]) if c != ignore_index else 0,
+        }
+
+    return {
+        "confusion_matrix": cm,
+        "class_names": names,
+        "overall_accuracy": overall_accuracy,
+        "cohen_kappa": cohen_kappa,
+        "producers_accuracy": producers_acc,
+        "users_accuracy": users_acc,
+        "iou": iou,
+        "f1": f1,
+        "support": row_sum.astype(np.int64),
+        "mean_iou": _safe_nanmean(iou),
+        "mean_f1": _safe_nanmean(f1),
+        "mean_producers_accuracy": _safe_nanmean(producers_acc),
+        "mean_users_accuracy": _safe_nanmean(users_acc),
+        "boundary_f1": boundary_f1,
+        "boundary_iou": boundary_iou,
+        "mean_boundary_f1": (
+            _safe_nanmean(boundary_f1) if can_compute_boundary else None
+        ),
+        "mean_boundary_iou": (
+            _safe_nanmean(boundary_iou) if can_compute_boundary else None
+        ),
+        "ece": ece,
+        "per_class": per_class,
+    }
+
+
+def _extract_polygonal_geometry(geom: Any) -> Any:
+    """Return only polygonal components (Polygon/MultiPolygon) with positive area, or None."""
+    from shapely.geometry import MultiPolygon, Polygon
+
+    if geom is None or geom.is_empty:
+        return None
+    gtype = geom.geom_type
+    if gtype in ("Polygon", "MultiPolygon"):
+        return geom if geom.area > 0 else None
+    if gtype == "GeometryCollection":
+        polys = []
+        for part in geom.geoms:
+            sub = _extract_polygonal_geometry(part)
+            if sub is not None:
+                if sub.geom_type == "Polygon":
+                    polys.append(sub)
+                else:
+                    polys.extend(sub.geoms)
+        if not polys:
+            return None
+        if len(polys) == 1:
+            merged = polys[0]
+        else:
+            # Dissolve overlapping parts: a raw MultiPolygon of them is invalid.
+            from shapely.ops import unary_union
+
+            merged = unary_union(polys)
+            if merged.geom_type not in ("Polygon", "MultiPolygon"):
+                return None
+        return merged if merged.area > 0 else None
+    return None
+
+
+def _evaluate_vector_subset(
+    pred_geoms: List[Any],
+    gt_geoms: List[Any],
+    iou_threshold: float,
+    compute_hausdorff: bool,
+    pred_positions: Optional[List[int]] = None,
+    gt_positions: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """Match and score one class (or class-agnostic) subset of polygon geometries."""
+    from shapely import STRtree
+
+    n_pred = len(pred_geoms)
+    n_gt = len(gt_geoms)
+    p_pos = pred_positions if pred_positions is not None else list(range(n_pred))
+    g_pos = gt_positions if gt_positions is not None else list(range(n_gt))
+
+    if n_pred == 0 or n_gt == 0:
+        return {
+            "tp": 0,
+            "fp": n_pred,
+            "fn": n_gt,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "mean_matched_iou": 0.0,
+            "over_segmentation_error": None,
+            "under_segmentation_error": None,
+            "split_count": 0,
+            "merge_count": 0,
+            "mean_hausdorff_distance": None,
+            "median_hausdorff_distance": None,
+            "max_hausdorff_distance": None,
+            "matches": [],
+        }
+
+    tree = STRtree(gt_geoms)
+    pred_areas = np.array([g.area for g in pred_geoms], dtype=np.float64)
+    gt_areas = np.array([g.area for g in gt_geoms], dtype=np.float64)
+
+    candidate_pairs: List[Tuple[float, int, int, float]] = []
+    gt_overlap_preds: Dict[int, List[int]] = {}
+    pred_overlap_gts: Dict[int, List[int]] = {}
+
+    for p_idx, p_geom in enumerate(pred_geoms):
+        p_area = pred_areas[p_idx]
+        if p_area <= 0:
+            continue
+        for g_idx in tree.query(p_geom, predicate="intersects"):
+            g_idx_int = int(g_idx)
+            g_geom = gt_geoms[g_idx_int]
+            g_area = gt_areas[g_idx_int]
+            if g_area <= 0:
+                continue
+            inter_area = p_geom.intersection(g_geom).area
+            if inter_area <= 0:
+                continue
+            union_area = p_area + g_area - inter_area
+            iou = float(inter_area / union_area) if union_area > 0 else 0.0
+
+            # Ignore tiny boundary-touching numerical slivers when counting splits/merges
+            if (inter_area / p_area >= 0.1) or (inter_area / g_area >= 0.1):
+                gt_overlap_preds.setdefault(g_idx_int, []).append(p_idx)
+                pred_overlap_gts.setdefault(p_idx, []).append(g_idx_int)
+
+            if iou >= iou_threshold:
+                candidate_pairs.append((iou, p_idx, g_idx_int, float(inter_area)))
+
+    # Greedy 1-to-1 matching ordered by descending IoU (ties broken deterministically by input order)
+    candidate_pairs.sort(key=lambda item: (-item[0], p_pos[item[1]], g_pos[item[2]]))
+    used_pred: set = set()
+    used_gt: set = set()
+    matches: List[Dict[str, Any]] = []
+    over_seg_errors: List[float] = []
+    under_seg_errors: List[float] = []
+    hausdorff_dists: List[float] = []
+
+    for iou, p_idx, g_idx, inter_area in candidate_pairs:
+        if p_idx in used_pred or g_idx in used_gt:
+            continue
+        used_pred.add(p_idx)
+        used_gt.add(g_idx)
+        over_seg_errors.append(float(1.0 - inter_area / gt_areas[g_idx]))
+        under_seg_errors.append(float(1.0 - inter_area / pred_areas[p_idx]))
+        match_entry: Dict[str, Any] = {
+            "pred_index": p_pos[p_idx],
+            "gt_index": g_pos[g_idx],
+            "iou": iou,
+        }
+        if compute_hausdorff:
+            h_dist = float(pred_geoms[p_idx].hausdorff_distance(gt_geoms[g_idx]))
+            hausdorff_dists.append(h_dist)
+            match_entry["hausdorff_distance"] = h_dist
+        matches.append(match_entry)
+
+    tp = len(matches)
+    fp = n_pred - tp
+    fn = n_gt - tp
+    precision = float(tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+    recall = float(tp / (tp + fn)) if (tp + fn) > 0 else 0.0
+    f1 = (
+        float(2.0 * precision * recall / (precision + recall))
+        if (precision + recall) > 0
+        else 0.0
+    )
+    mean_matched_iou = float(np.mean([m["iou"] for m in matches])) if tp > 0 else 0.0
+
+    split_count = sum(1 for preds in gt_overlap_preds.values() if len(preds) >= 2)
+    merge_count = sum(1 for gts in pred_overlap_gts.values() if len(gts) >= 2)
+
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "mean_matched_iou": mean_matched_iou,
+        "over_segmentation_error": (
+            float(np.mean(over_seg_errors)) if over_seg_errors else None
+        ),
+        "under_segmentation_error": (
+            float(np.mean(under_seg_errors)) if under_seg_errors else None
+        ),
+        "split_count": split_count,
+        "merge_count": merge_count,
+        "mean_hausdorff_distance": (
+            float(np.mean(hausdorff_dists)) if hausdorff_dists else None
+        ),
+        "median_hausdorff_distance": (
+            float(np.median(hausdorff_dists)) if hausdorff_dists else None
+        ),
+        "max_hausdorff_distance": (
+            float(np.max(hausdorff_dists)) if hausdorff_dists else None
+        ),
+        "matches": matches,
+    }
+
+
+def evaluate_vector_predictions(
+    pred_gdf: Union[str, os.PathLike, Any],
+    gt_gdf: Union[str, os.PathLike, Any],
+    iou_threshold: float = 0.5,
+    class_col: Optional[str] = None,
+    pred_class_col: Optional[str] = None,
+    gt_class_col: Optional[str] = None,
+    compute_hausdorff: bool = True,
+    return_matches: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate predicted polygons against ground-truth vector polygons.
+
+    Performs greedy 1-to-1 IoU matching ordered by descending IoU (with spatial
+    indexing and automatic CRS alignment) and reports object-level
+    Precision/Recall/F1, mean matched IoU, over/under-segmentation error
+    (Clinton et al. area-based OS/US metrics plus split and merge counts), and
+    Hausdorff boundary distance. A split is a ground-truth polygon overlapped
+    by two or more predictions, and a merge is a prediction overlapping two or
+    more ground-truth polygons, where an overlap counts when the intersection
+    covers at least 10% of either polygon's area.
+
+    Args:
+        pred_gdf: Predicted polygons as a ``geopandas.GeoDataFrame`` or vector
+            file path.
+        gt_gdf: Ground-truth polygons as a ``geopandas.GeoDataFrame`` or vector
+            file path.
+        iou_threshold: Minimum polygon IoU required for a true-positive match,
+            in ``(0, 1]``. Defaults to 0.5.
+        class_col: Optional shared class column name in both datasets for
+            class-aware matching and per-class breakdowns.
+        pred_class_col: Optional class column name in ``pred_gdf`` (overrides
+            ``class_col``).
+        gt_class_col: Optional class column name in ``gt_gdf`` (overrides
+            ``class_col``).
+        compute_hausdorff: Whether to compute Hausdorff boundary distances over
+            matched pairs, in CRS units. When the two inputs differ in
+            CRS, the projected one is used. Defaults to True.
+        return_matches: Whether to include per-match records in the returned
+            dictionary under ``"matches"``. ``pred_index`` and ``gt_index``
+            are 0-based positional row indices into the input ``pred_gdf`` and
+            ``gt_gdf``. Defaults to False.
+
+    Returns:
+        Dictionary with ``tp``, ``fp``, ``fn``, ``precision``, ``recall``,
+        ``f1``, ``mean_matched_iou``, ``over_segmentation_error``,
+        ``under_segmentation_error``, ``split_count``, ``merge_count``,
+        ``mean_hausdorff_distance``, ``median_hausdorff_distance``,
+        ``max_hausdorff_distance``, ``iou_threshold``, and optionally
+        ``per_class`` (when class columns are provided) and ``matches``.
+    """
+    import geopandas as gpd
+
+    if not np.isfinite(iou_threshold) or not (0.0 < iou_threshold <= 1.0):
+        raise ValueError(f"iou_threshold must be in (0, 1], got {iou_threshold!r}.")
+
+    if isinstance(pred_gdf, (str, os.PathLike)):
+        pred = gpd.read_file(pred_gdf)
+    else:
+        pred = pred_gdf.copy()
+
+    if isinstance(gt_gdf, (str, os.PathLike)):
+        gt = gpd.read_file(gt_gdf)
+    else:
+        gt = gt_gdf.copy()
+
+    if (pred.crs is None) != (gt.crs is None):
+        raise ValueError(
+            "Both pred_gdf and gt_gdf must declare a CRS when either does "
+            f"(got pred.crs={pred.crs!r}, gt.crs={gt.crs!r})."
+        )
+    if pred.crs is not None and gt.crs is not None and pred.crs != gt.crs:
+        # Prefer a projected CRS so Hausdorff distances are in linear units
+        # rather than degrees.
+        if gt.crs.is_geographic and not pred.crs.is_geographic:
+            gt = gt.to_crs(pred.crs)
+        else:
+            pred = pred.to_crs(gt.crs)
+    if compute_hausdorff and gt.crs is not None and gt.crs.is_geographic:
+        warnings.warn(
+            "pred_gdf and gt_gdf use a geographic CRS, so Hausdorff distances "
+            "are reported in degrees. Reproject both to a projected CRS for "
+            "distances in linear units such as meters.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    p_col = pred_class_col if pred_class_col is not None else class_col
+    g_col = gt_class_col if gt_class_col is not None else class_col
+    if (p_col is None) != (g_col is None):
+        raise ValueError(
+            "Both prediction and ground-truth class columns must be specified together."
+        )
+
+    def _clean_frame(
+        df: "gpd.GeoDataFrame", col: Optional[str]
+    ) -> Tuple[List[Any], List[int], Optional[List[Any]]]:
+        if col is not None and col not in df.columns:
+            raise ValueError(f"Class column {col!r} not found in GeoDataFrame.")
+        import pandas as pd
+        from shapely import make_valid
+
+        geoms_out: List[Any] = []
+        positions_out: List[int] = []
+        classes_out: Optional[List[Any]] = [] if col is not None else None
+        for idx in range(len(df)):
+            geom = df.geometry.iloc[idx]
+            if geom is None or geom.is_empty:
+                continue
+            if not geom.is_valid:
+                geom = make_valid(geom)
+            geom = _extract_polygonal_geometry(geom)
+            if geom is None:
+                continue
+            if classes_out is not None:
+                cls_val = df[col].iloc[idx]
+                if pd.isna(cls_val):
+                    raise ValueError(
+                        f"Missing class value in column {col!r} at row {idx}."
+                    )
+                if isinstance(cls_val, np.generic):
+                    cls_val = cls_val.item()
+                classes_out.append(cls_val)
+            geoms_out.append(geom)
+            positions_out.append(idx)
+        return geoms_out, positions_out, classes_out
+
+    pred_geoms, pred_positions, pred_classes = _clean_frame(pred, p_col)
+    gt_geoms, gt_positions, gt_classes = _clean_frame(gt, g_col)
+
+    if p_col is None:
+        result = _evaluate_vector_subset(
+            pred_geoms,
+            gt_geoms,
+            iou_threshold,
+            compute_hausdorff,
+            pred_positions=pred_positions,
+            gt_positions=gt_positions,
+        )
+        result["iou_threshold"] = float(iou_threshold)
+        if not return_matches:
+            result.pop("matches", None)
+        return result
+
+    all_classes = sorted(set(pred_classes) | set(gt_classes), key=lambda x: str(x))
+    per_class: Dict[Any, Dict[str, Any]] = {}
+    total_tp = total_fp = total_fn = 0
+    total_splits = total_merges = 0
+    all_ious: List[float] = []
+    all_os: List[float] = []
+    all_us: List[float] = []
+    all_hausdorff: List[float] = []
+    all_matches: List[Dict[str, Any]] = []
+
+    pred_by_class: Dict[Any, List[int]] = {}
+    for i, c in enumerate(pred_classes):
+        pred_by_class.setdefault(c, []).append(i)
+    gt_by_class: Dict[Any, List[int]] = {}
+    for i, c in enumerate(gt_classes):
+        gt_by_class.setdefault(c, []).append(i)
+
+    for cls_val in all_classes:
+        p_idx_list = pred_by_class.get(cls_val, [])
+        g_idx_list = gt_by_class.get(cls_val, [])
+        p_sub = [pred_geoms[i] for i in p_idx_list]
+        p_pos_sub = [pred_positions[i] for i in p_idx_list]
+        g_sub = [gt_geoms[i] for i in g_idx_list]
+        g_pos_sub = [gt_positions[i] for i in g_idx_list]
+        sub_res = _evaluate_vector_subset(
+            p_sub,
+            g_sub,
+            iou_threshold,
+            compute_hausdorff,
+            pred_positions=p_pos_sub,
+            gt_positions=g_pos_sub,
+        )
+        total_tp += sub_res["tp"]
+        total_fp += sub_res["fp"]
+        total_fn += sub_res["fn"]
+        total_splits += sub_res["split_count"]
+        total_merges += sub_res["merge_count"]
+        for m in sub_res["matches"]:
+            all_ious.append(m["iou"])
+            if "hausdorff_distance" in m:
+                all_hausdorff.append(m["hausdorff_distance"])
+            if return_matches:
+                all_matches.append({**m, "class": cls_val})
+        if sub_res["over_segmentation_error"] is not None:
+            # Weight by matched TP count in this class
+            all_os.extend([sub_res["over_segmentation_error"]] * sub_res["tp"])
+            all_us.extend([sub_res["under_segmentation_error"]] * sub_res["tp"])
+        if not return_matches:
+            sub_res.pop("matches", None)
+        per_class[cls_val] = sub_res
+
+    precision = (
+        float(total_tp / (total_tp + total_fp)) if (total_tp + total_fp) > 0 else 0.0
+    )
+    recall = (
+        float(total_tp / (total_tp + total_fn)) if (total_tp + total_fn) > 0 else 0.0
+    )
+    f1 = (
+        float(2.0 * precision * recall / (precision + recall))
+        if (precision + recall) > 0
+        else 0.0
+    )
+
+    out: Dict[str, Any] = {
+        "tp": total_tp,
+        "fp": total_fp,
+        "fn": total_fn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "mean_matched_iou": float(np.mean(all_ious)) if all_ious else 0.0,
+        "over_segmentation_error": float(np.mean(all_os)) if all_os else None,
+        "under_segmentation_error": float(np.mean(all_us)) if all_us else None,
+        "split_count": total_splits,
+        "merge_count": total_merges,
+        "mean_hausdorff_distance": (
+            float(np.mean(all_hausdorff)) if all_hausdorff else None
+        ),
+        "median_hausdorff_distance": (
+            float(np.median(all_hausdorff)) if all_hausdorff else None
+        ),
+        "max_hausdorff_distance": (
+            float(np.max(all_hausdorff)) if all_hausdorff else None
+        ),
+        "iou_threshold": float(iou_threshold),
+        "per_class": per_class,
+    }
+    if return_matches:
+        out["matches"] = all_matches
+    return out
