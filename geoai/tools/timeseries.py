@@ -58,6 +58,9 @@ SPECTRAL_INDICES = {
 # Supported change detection methods
 CHANGE_METHODS = ("difference", "ratio", "normalized_difference")
 
+# Supported temporal interpolation methods
+INTERPOLATION_METHODS = ("linear", "nearest")
+
 # Supported temporal statistics
 TEMPORAL_STATISTICS = ("mean", "std", "min", "max", "range", "count", "median")
 
@@ -1303,3 +1306,330 @@ def calculate_temporal_statistics(
         logger.info(f"  Temporal statistics saved to: {output_path}")
 
     return output_path
+
+
+def _parse_temporal_positions(
+    input_paths: List[str],
+    dates: Optional[Sequence[Union[datetime, str, float, int]]],
+) -> np.ndarray:
+    """Convert dates (or filename dates / sequence order) to numeric day offsets."""
+    n = len(input_paths)
+    if dates is None:
+        parsed = extract_dates_from_filenames(input_paths)
+        if all(d is not None for d in parsed):
+            t0 = parsed[0]
+            return np.array(
+                [(d - t0).total_seconds() / 86400.0 for d in parsed],  # type: ignore[operator]
+                dtype=np.float64,
+            )
+        logger.info(
+            "Could not parse dates for all scenes; using uniform unit steps 0..N-1."
+        )
+        return np.arange(n, dtype=np.float64)
+
+    if len(dates) != n:
+        raise ValueError(
+            f"Length of dates ({len(dates)}) must match input_paths ({n})."
+        )
+    if all(
+        not isinstance(d, bool) and isinstance(d, (int, float, np.number))
+        for d in dates
+    ):
+        arr = np.asarray([float(d) for d in dates], dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Numeric dates must all be finite.")
+        return arr
+
+    dt_list: List[datetime] = []
+    for d in dates:
+        if isinstance(d, datetime):
+            dt_list.append(d)
+        elif isinstance(d, str):
+            dt_list.append(datetime.fromisoformat(d.strip()))
+        else:
+            raise ValueError(
+                f"Unsupported date value {d!r}; provide datetime, ISO string, or float."
+            )
+    t0 = dt_list[0]
+    return np.array(
+        [(d - t0).total_seconds() / 86400.0 for d in dt_list], dtype=np.float64
+    )
+
+
+def _interpolate_stack_along_time(
+    stack: np.ndarray,
+    t_vals: np.ndarray,
+    method: str,
+    extrapolate: bool,
+    max_gap_days: Optional[float],
+) -> np.ndarray:
+    """Vectorized temporal interpolation along axis 0 for a (T, H, W) array."""
+    t_len, height, width = stack.shape
+    valid = np.isfinite(stack)
+    out = stack.copy()
+    if np.all(valid):
+        return out
+
+    prev_idx = np.full((t_len, height, width), -1, dtype=np.int32)
+    cur_prev = np.full((height, width), -1, dtype=np.int32)
+    for ti in range(t_len):
+        cur_prev = np.where(valid[ti], ti, cur_prev)
+        prev_idx[ti] = cur_prev
+
+    next_idx = np.full((t_len, height, width), -1, dtype=np.int32)
+    cur_next = np.full((height, width), -1, dtype=np.int32)
+    for ti in range(t_len - 1, -1, -1):
+        cur_next = np.where(valid[ti], ti, cur_next)
+        next_idx[ti] = cur_next
+
+    yy, xx = np.broadcast_to(np.arange(height)[:, None], (height, width)), np.broadcast_to(
+        np.arange(width)[None, :], (height, width)
+    )
+    t_limit = float(max_gap_days) if max_gap_days is not None else None
+
+    for ti in range(t_len):
+        missing = ~valid[ti]
+        if not np.any(missing):
+            continue
+        pi = prev_idx[ti]
+        ni = next_idx[ti]
+        has_prev = pi >= 0
+        has_next = ni >= 0
+        both = missing & has_prev & has_next
+
+        if method == "linear":
+            if np.any(both):
+                p_sel = np.maximum(pi, 0)
+                n_sel = np.maximum(ni, 0)
+                dt = t_vals[n_sel] - t_vals[p_sel]
+                gap_ok = dt > 0.0
+                if t_limit is not None:
+                    gap_ok &= dt <= t_limit
+                fill_mask = both & gap_ok
+                if np.any(fill_mask):
+                    w = (t_vals[ti] - t_vals[p_sel[fill_mask]]) / dt[fill_mask]
+                    vp = stack[p_sel[fill_mask], yy[fill_mask], xx[fill_mask]]
+                    vn = stack[n_sel[fill_mask], yy[fill_mask], xx[fill_mask]]
+                    out[ti, fill_mask] = vp + w * (vn - vp)
+        else:  # nearest
+            if np.any(both):
+                p_sel = np.maximum(pi, 0)
+                n_sel = np.maximum(ni, 0)
+                dp = t_vals[ti] - t_vals[p_sel]
+                dn = t_vals[n_sel] - t_vals[ti]
+                choose_next = dn < dp
+                chosen_idx = np.where(choose_next, n_sel, p_sel)
+                chosen_dist = np.where(choose_next, dn, dp)
+                gap_ok = (
+                    chosen_dist <= t_limit
+                    if t_limit is not None
+                    else np.ones(chosen_dist.shape, dtype=bool)
+                )
+                fill_mask = both & gap_ok
+                if np.any(fill_mask):
+                    out[ti, fill_mask] = stack[
+                        chosen_idx[fill_mask], yy[fill_mask], xx[fill_mask]
+                    ]
+
+        if extrapolate:
+            only_prev = missing & has_prev & (~has_next)
+            if np.any(only_prev):
+                dist_p = t_vals[ti] - t_vals[pi[only_prev]]
+                ok_p = dist_p <= t_limit if t_limit is not None else True
+                if t_limit is not None:
+                    mask_p = np.zeros_like(only_prev)
+                    mask_p[only_prev] = ok_p
+                else:
+                    mask_p = only_prev
+                if np.any(mask_p):
+                    out[ti, mask_p] = stack[pi[mask_p], yy[mask_p], xx[mask_p]]
+
+            only_next = missing & has_next & (~has_prev)
+            if np.any(only_next):
+                dist_n = t_vals[ni[only_next]] - t_vals[ti]
+                ok_n = dist_n <= t_limit if t_limit is not None else True
+                if t_limit is not None:
+                    mask_n = np.zeros_like(only_next)
+                    mask_n[only_next] = ok_n
+                else:
+                    mask_n = only_next
+                if np.any(mask_n):
+                    out[ti, mask_n] = stack[ni[mask_n], yy[mask_n], xx[mask_n]]
+
+    return out
+
+
+def interpolate_temporal_stack(
+    input_paths: List[str],
+    output_dir: str,
+    dates: Optional[Sequence[Union[datetime, str, float, int]]] = None,
+    cloud_mask_paths: Optional[Sequence[str]] = None,
+    mask_type: str = "cloud",
+    method: str = "linear",
+    bands: Optional[List[int]] = None,
+    nodata: Optional[float] = None,
+    extrapolate: bool = False,
+    max_gap_days: Optional[float] = None,
+    suffix: str = "_filled",
+    verbose: bool = True,
+) -> List[str]:
+    """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack.
+
+    Useful for filling persistent monsoon cloud gaps across aligned Sentinel-2
+    or Landsat scenes. Pixels marked missing by NoData, non-finite values, or
+    optional cloud/clear masks are interpolated along the time axis per band.
+
+    Args:
+        input_paths: Aligned input GeoTIFF paths (minimum 2 scenes).
+        output_dir: Directory to save gap-filled GeoTIFF outputs.
+        dates: Optional timestamps (``datetime``, ISO date strings, or numeric
+            day offsets). If ``None``, attempts to parse dates from filenames
+            and falls back to uniform indices ``0..N-1``.
+        cloud_mask_paths: Optional aligned mask GeoTIFFs matching ``input_paths``.
+        mask_type: How to interpret ``cloud_mask_paths``:
+            - ``'cloud'`` (default): pixels with value ``> 0`` are cloudy/gaps
+              (matches raw OmniCloudMask predictions where ``0 = CLEAR``).
+            - ``'clear'``: pixels with value ``== 0`` are cloudy/gaps
+              (matches ``create_cloud_free_mask`` where ``1 = clear``).
+        method: Temporal interpolation method (``'linear'`` or ``'nearest'``).
+        bands: Optional 1-indexed list of bands to process (default: all bands).
+        nodata: Optional NoData value treated as missing.
+        extrapolate: If ``True``, fill leading/trailing unbracketed gaps using the
+            nearest valid observation. Defaults to ``False`` (leave as ``NaN``).
+        max_gap_days: Optional maximum allowed temporal gap in days (or date
+            units) across which interpolation is permitted.
+        suffix: Filename suffix added before the extension. Defaults to ``'_filled'``.
+        verbose: Log progress. Defaults to ``True``.
+
+    Returns:
+        List of output GeoTIFF file paths matching the order of ``input_paths``.
+
+    Raises:
+        ValueError: On invalid arguments, misaligned rasters, or duplicate dates.
+    """
+    check_rasterio_available()
+
+    method_norm = str(method).strip().lower()
+    if method_norm not in INTERPOLATION_METHODS:
+        raise ValueError(
+            f"Unsupported interpolation method '{method}'. "
+            f"Choose from {INTERPOLATION_METHODS}."
+        )
+    mask_type_norm = str(mask_type).strip().lower()
+    if mask_type_norm not in ("cloud", "clear"):
+        raise ValueError(
+            f"Unsupported mask_type '{mask_type}'. Choose 'cloud' or 'clear'."
+        )
+    if max_gap_days is not None and (
+        isinstance(max_gap_days, bool)
+        or not isinstance(max_gap_days, (int, float, np.number))
+        or not np.isfinite(float(max_gap_days))
+        or float(max_gap_days) <= 0.0
+    ):
+        raise ValueError(f"max_gap_days must be finite and > 0, got {max_gap_days!r}.")
+
+    meta = validate_temporal_stack(input_paths)
+    num_scenes = meta["num_files"]
+    num_bands_total = meta["count"]
+    height, width = meta["height"], meta["width"]
+
+    if bands is None:
+        bands = list(range(1, num_bands_total + 1))
+    else:
+        for b in bands:
+            if b < 1 or b > num_bands_total:
+                raise ValueError(
+                    f"Band index {b} out of range [1, {num_bands_total}]."
+                )
+
+    t_vals = _parse_temporal_positions(input_paths, dates)
+    order = np.argsort(t_vals, kind="mergesort")
+    t_sorted = t_vals[order]
+    if np.any(np.diff(t_sorted) <= 0.0):
+        raise ValueError(
+            "Scene timestamps/dates must be strictly distinct for temporal interpolation."
+        )
+
+    mask_sorted: Optional[List[str]] = None
+    if cloud_mask_paths is not None:
+        if len(cloud_mask_paths) != num_scenes:
+            raise ValueError(
+                f"Length of cloud_mask_paths ({len(cloud_mask_paths)}) must match "
+                f"input_paths ({num_scenes})."
+            )
+        validate_temporal_stack([input_paths[0], *cloud_mask_paths])
+        mask_sorted = [os.fspath(cloud_mask_paths[int(i)]) for i in order]
+
+    paths_sorted = [input_paths[int(i)] for i in order]
+    if nodata is None:
+        with rasterio.open(input_paths[0]) as src:
+            nodata = src.nodata
+
+    gap_masks: Optional[np.ndarray] = None
+    if mask_sorted is not None:
+        gap_masks = np.zeros((num_scenes, height, width), dtype=bool)
+        for si, mpath in enumerate(mask_sorted):
+            with rasterio.open(mpath) as msrc:
+                m_arr = msrc.read(1)
+            gap_masks[si] = (
+                (m_arr > 0) if mask_type_norm == "cloud" else (m_arr == 0)
+            )
+
+    if verbose:
+        logger.info(
+            "Temporal %s gap-filling across %d scenes and %d band(s)...",
+            method_norm,
+            num_scenes,
+            len(bands),
+        )
+
+    filled_per_band: List[np.ndarray] = []
+    for b_idx in bands:
+        stack = np.empty((num_scenes, height, width), dtype=np.float32)
+        for si, spath in enumerate(paths_sorted):
+            with rasterio.open(spath) as src:
+                arr = src.read(b_idx).astype(np.float32)
+                bmask = src.read_masks(b_idx)
+            arr[bmask == 0] = np.nan
+            stack[si] = arr
+        if nodata is not None:
+            stack[_nodata_mask(stack, nodata)] = np.nan
+        if gap_masks is not None:
+            stack[gap_masks] = np.nan
+        filled = _interpolate_stack_along_time(
+            stack, t_sorted, method_norm, extrapolate, max_gap_days
+        )
+        filled_per_band.append(filled)
+
+    os.makedirs(output_dir, exist_ok=True)
+    # Build deterministic collision-free output paths preserving input order
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in input_paths]
+    has_dup_stems = len(set(stems)) != len(stems)
+    inv_order = np.argsort(order)
+    out_paths: List[str] = []
+
+    for orig_idx, in_path in enumerate(input_paths):
+        sorted_idx = int(inv_order[orig_idx])
+        with rasterio.open(in_path) as ref:
+            profile = {
+                k: v
+                for k, v in ref.profile.items()
+                if k not in ("blockxsize", "blockysize", "tiled")
+            }
+        profile.update(
+            driver="GTiff",
+            dtype="float32",
+            count=len(bands),
+            compress="lzw",
+            nodata=np.nan,
+        )
+        stem, ext = os.path.splitext(os.path.basename(in_path))
+        prefix = f"{orig_idx:04d}_" if has_dup_stems else ""
+        out_name = f"{prefix}{stem}{suffix}{ext or '.tif'}"
+        out_file = os.path.join(output_dir, out_name)
+        with rasterio.open(out_file, "w", **profile) as dst:
+            for band_pos, band_stack in enumerate(filled_per_band, start=1):
+                dst.write(band_stack[sorted_idx], band_pos)
+        out_paths.append(out_file)
+
+    return out_paths

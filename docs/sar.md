@@ -1,0 +1,7 @@
+# sar module
+
+Synthetic Aperture Radar (SAR) processing and open-water flood mapping utilities for pre-calibrated / terrain-corrected GeoTIFF imagery (e.g., Sentinel-1 RTC).
+
+This module provides decibel conversions (`linear_to_db`, `db_to_linear`), speckle filtering (`speckle_filter` with Lee, Refined Lee, median, and boxcar filters), dual-polarization SAR indices (`calculate_sar_indices`: `vv_vh_ratio`, `vh_vv_ratio`, `ndi`, `rvi`), and flood extent detection (`detect_sar_flood` with single-scene Otsu, bi-temporal log-ratio, temporal baseline Z-score, DEM slope masking, permanent water exclusion, and optional vector export).
+
+::: geoai.tools.sar

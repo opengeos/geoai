@@ -98,6 +98,7 @@ If you find GeoAI useful in your research, please consider citing the following 
 ### 🌍 Additional Capabilities
 
 -   Change detection with AI-enhanced feature extraction and multi-temporal embedding/VLM analysis
+-   SAR flood extent mapping (`detect_sar_flood`), speckle filtering (`speckle_filter`), dual-polarization SAR indices (`calculate_sar_indices`), and optical temporal cloud gap-filling (`interpolate_temporal_stack`)
 -   Object detection in aerial and satellite imagery
 -   Georeferencing utilities for AI model outputs
 -   [Command-line interface (`geoai`)](https://opengeoai.org/cli/) with diagnostics (`geoai doctor`), `raster`, `vector`, `segment`, `detect`, `classify`, `change`, `embeddings`, `models`, `download`, and `pipeline` subcommands

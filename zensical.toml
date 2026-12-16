@@ -192,6 +192,7 @@ nav = [
     { "tools" = [
       { "cloudmask module" = "cloudmask.md" },
       { "multiclean module" = "multiclean.md" },
+      { "sar module" = "sar.md" },
       { "sr module" = "sr.md" },
       { "timeseries module" = "timeseries.md" },
     ] },
