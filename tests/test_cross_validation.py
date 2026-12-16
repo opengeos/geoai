@@ -648,6 +648,19 @@ def test_detection_counts_accept_float16_labels_under_strict_errstate():
     assert counts["detections"]["1"]["tp_flags"] == [1]
 
 
+def test_detection_counts_accept_empty_labels_of_any_dtype():
+    """An image without predictions is valid whatever the empty array's dtype."""
+    counts = detection_counts_from_boxes(
+        [[0, 0, 10, 10]],
+        [1],
+        np.empty((0, 4)),
+        np.array([], dtype=bool),
+        np.array([]),
+    )
+    assert counts["detections"]["1"]["n_gt"] == 1
+    assert counts["detections"]["1"]["tp_flags"] == []
+
+
 def test_detection_counts_zero_area_prediction_is_false_positive():
     """Count a degenerate (zero-area) prediction as unmatched instead of raising."""
     counts = detection_counts_from_boxes(

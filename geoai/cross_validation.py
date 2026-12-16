@@ -627,6 +627,8 @@ def detection_counts_from_boxes(
             else np.asarray(labels, dtype=object)
         )
         error = f"{name} must contain non-negative integer class IDs."
+        if raw.size == 0:
+            return np.empty(0, dtype=np.int64)
         if raw.dtype.kind in {"i", "u"}:
             if raw.size > 0 and (
                 np.any(raw < 0)
