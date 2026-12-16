@@ -419,7 +419,8 @@ def create_temporal_composite(
             Defaults to None.
         nodata (float, optional): Nodata value. Pixels with this value in
             any input are excluded from compositing. If None, uses the
-            nodata value from the first input file. Defaults to None.
+            nodata value from the first input file; if none is known, the
+            float32 output uses NaN as nodata. Defaults to None.
         verbose (bool): Print progress messages. Defaults to True.
 
     Returns:
@@ -541,7 +542,7 @@ def create_temporal_composite(
         composite = _compute_medoid(stack)
 
     # Replace remaining NaN with nodata value
-    output_nodata = nodata if nodata is not None else 0
+    output_nodata = nodata if nodata is not None else np.nan
     nan_mask = np.isnan(composite)
     composite[nan_mask] = output_nodata
 

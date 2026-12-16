@@ -189,6 +189,73 @@ class TestTimeseriesModule(unittest.TestCase):
         self.assertIn("method", sig.parameters)
         self.assertIn("cloud_masks", sig.parameters)
 
+    def test_create_temporal_composite_unknown_nodata_uses_nan(self):
+        """Test valid zeros remain data when no input nodata is known."""
+        import math
+        import tempfile
+
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+
+        from geoai.tools.timeseries import create_temporal_composite
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = {
+                "driver": "GTiff",
+                "height": 2,
+                "width": 2,
+                "count": 1,
+                "dtype": "uint8",
+                "crs": "EPSG:4326",
+                "transform": from_origin(0, 2, 1, 1),
+            }
+            inputs = []
+            masks = []
+            for index, values in enumerate(
+                (
+                    np.array([[0, 2], [4, 6]], dtype=np.uint8),
+                    np.array([[0, 4], [8, 10]], dtype=np.uint8),
+                )
+            ):
+                input_path = os.path.join(tmp, f"input_{index}.tif")
+                with rasterio.open(input_path, "w", **profile) as dst:
+                    dst.write(values, 1)
+                inputs.append(input_path)
+
+                mask_path = os.path.join(tmp, f"mask_{index}.tif")
+                with rasterio.open(mask_path, "w", **profile) as dst:
+                    dst.write(np.array([[0, 0], [1, 0]], dtype=np.uint8), 1)
+                masks.append(mask_path)
+
+            output = os.path.join(tmp, "composite.tif")
+            create_temporal_composite(inputs, output, cloud_masks=masks, verbose=False)
+            with rasterio.open(output) as src:
+                data = src.read(1)
+                masked = src.read(1, masked=True)
+                self.assertTrue(math.isnan(src.nodata))
+
+            self.assertEqual(data[0, 0], 0)
+            self.assertFalse(masked.mask[0, 0])
+            self.assertTrue(math.isnan(data[1, 0]))
+            self.assertTrue(masked.mask[1, 0])
+            self.assertEqual(data[0, 1], 3)
+
+            explicit_output = os.path.join(tmp, "explicit_composite.tif")
+            create_temporal_composite(
+                inputs,
+                explicit_output,
+                cloud_masks=masks,
+                nodata=255,
+                verbose=False,
+            )
+            with rasterio.open(explicit_output) as src:
+                explicit = src.read(1, masked=True)
+                self.assertEqual(src.nodata, 255)
+
+            self.assertEqual(explicit[0, 0], 0)
+            self.assertTrue(explicit.mask[1, 0])
+
     def test_create_cloud_free_composite_exists(self):
         """Test that create_cloud_free_composite function exists."""
         from geoai.tools.timeseries import create_cloud_free_composite
