@@ -556,6 +556,145 @@ def test_detection_map_kfold_pooling(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "args,match",
+    [
+        (
+            ([[0, 0, 10, 10]], [1], [[0, 0, np.nan, 10]], [1], [0.9]),
+            "pred_boxes",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1], [[5, 10, 6, 0]], [1], [0.9]),
+            "pred_boxes",
+        ),
+        (
+            ([[10, 0, 0, 10]], [1], [[0, 0, 10, 10]], [1], [0.9]),
+            "gt_boxes",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1.5], [[0, 0, 10, 10]], [1], [0.9]),
+            "gt_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [-1], [0.9]),
+            "pred_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], [np.nan], [[0, 0, 10, 10]], [1], [0.9]),
+            "gt_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [True], [0.9]),
+            "pred_labels",
+        ),
+        (
+            (
+                [[0, 0, 10, 10], [20, 20, 30, 30]],
+                [True, 1],
+                [[0, 0, 10, 10]],
+                [1],
+                [0.9],
+            ),
+            "gt_labels",
+        ),
+        (
+            (
+                [[0, 0, 10, 10]],
+                [1],
+                [[0, 0, 10, 10]],
+                np.array([True], dtype=object),
+                [0.9],
+            ),
+            "pred_labels",
+        ),
+        (
+            (
+                [[0, 0, 10, 10]],
+                np.array([2**63], dtype=np.uint64),
+                [[0, 0, 10, 10]],
+                [1],
+                [0.9],
+            ),
+            "gt_labels",
+        ),
+        (
+            ([[0, 0, 10, 10]], "1.0", [[0, 0, 10, 10]], [1], [0.9]),
+            None,
+        ),
+        (
+            (
+                [[0, 0, 10, 10]],
+                [1],
+                [[0, 0, 10, 10]],
+                np.array(["1.0"]),
+                [0.9],
+            ),
+            None,
+        ),
+    ],
+)
+def test_detection_counts_reject_malformed_boxes_and_labels(args, match):
+    """Reject invalid boxes and labels instead of silently corrupting AP counts."""
+    with pytest.raises(ValueError, match=match):
+        detection_counts_from_boxes(*args)
+
+
+def test_detection_counts_accept_float16_labels_under_strict_errstate():
+    """Validate float16 labels without overflowing the int64 range check."""
+    labels = np.array([1], dtype=np.float16)
+    with np.errstate(over="raise"):
+        counts = detection_counts_from_boxes(
+            [[0, 0, 10, 10]], labels, [[0, 0, 10, 10]], labels, [0.9]
+        )
+    assert counts["detections"]["1"]["tp_flags"] == [1]
+
+
+def test_detection_counts_accept_empty_labels_of_any_dtype():
+    """An image without predictions is valid whatever the empty array's dtype."""
+    counts = detection_counts_from_boxes(
+        [[0, 0, 10, 10]],
+        [1],
+        np.empty((0, 4)),
+        np.array([], dtype=bool),
+        np.array([]),
+    )
+    assert counts["detections"]["1"]["n_gt"] == 1
+    assert counts["detections"]["1"]["tp_flags"] == []
+
+
+def test_detection_counts_zero_area_prediction_is_false_positive():
+    """Count a degenerate (zero-area) prediction as unmatched instead of raising."""
+    counts = detection_counts_from_boxes(
+        [[0, 0, 10, 10]], [1], [[5, 0, 5, 10]], [1], [0.9]
+    )
+    assert counts["detections"]["1"]["tp_flags"] == [0]
+    assert counts["detections"]["1"]["n_gt"] == 1
+
+
+def test_detection_counts_preserve_large_object_integer_labels():
+    """Keep exact object-array class IDs above float64's integer precision limit."""
+    label = 2**53 + 1
+    args = ([[0, 0, 10, 10]], [[0, 0, 10, 10]], [0.9])
+    from_object = detection_counts_from_boxes(
+        args[0], np.array([label], dtype=object), args[1], [label], args[2]
+    )
+    from_integer = detection_counts_from_boxes(
+        args[0], [label], args[1], [label], args[2]
+    )
+
+    assert from_object == from_integer
+    assert set(from_object["detections"]) == {str(label)}
+
+
+@pytest.mark.parametrize("score", [np.nan, np.inf, -np.inf])
+def test_detection_counts_reject_nonfinite_pred_scores(score):
+    """Reject non-finite confidence scores before detection aggregation."""
+    with pytest.raises(ValueError, match="pred_scores must be finite"):
+        detection_counts_from_boxes(
+            [[0, 0, 10, 10]], [1], [[0, 0, 10, 10]], [1], [score]
+        )
+
+
+@pytest.mark.parametrize(
     "bad_oof",
     [
         {"cm": {"confusion_matrix": [[1, 0]], "num_classes": 2}},

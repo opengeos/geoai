@@ -43,7 +43,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from numbers import Integral
+from numbers import Integral, Real
 import os
 import tempfile
 import time
@@ -593,15 +593,78 @@ def detection_counts_from_boxes(
     pred_scores,
     iou_threshold: float = 0.5,
 ) -> dict:
-    """Compute per-class detection match statistics for one image (COCO-style AP pooling)."""
+    """Compute per-class detection match statistics for one image (COCO-style AP pooling).
+
+    Zero-area boxes (for example, detections clipped to a tile edge) are
+    accepted and never match, so they count as false positives or negatives.
+
+    Raises:
+        ValueError: If a box is non-finite or inverted (``x2 < x1`` or
+            ``y2 < y1``), a class label is not a non-negative integer, a
+            score is non-finite, or input lengths disagree.
+    """
     if not np.isfinite(iou_threshold) or not 0.0 < iou_threshold <= 1.0:
         raise ValueError("iou_threshold must be in (0, 1].")
 
     gb = np.asarray(gt_boxes, dtype=np.float64).reshape(-1, 4)
-    gl = np.asarray(gt_labels, dtype=np.int64).ravel()
     pb = np.asarray(pred_boxes, dtype=np.float64).reshape(-1, 4)
-    pl = np.asarray(pred_labels, dtype=np.int64).ravel()
     ps = np.asarray(pred_scores, dtype=np.float64).ravel()
+
+    for name, boxes in (("gt_boxes", gb), ("pred_boxes", pb)):
+        if boxes.size > 0 and (
+            not np.all(np.isfinite(boxes))
+            or np.any(boxes[:, 2] < boxes[:, 0])
+            or np.any(boxes[:, 3] < boxes[:, 1])
+        ):
+            raise ValueError(
+                f"{name} must contain finite XYXY boxes with x2 >= x1 and y2 >= y1."
+            )
+
+    def _validate_labels(labels, name: str) -> np.ndarray:
+        raw = (
+            np.asarray(labels)
+            if isinstance(labels, np.ndarray)
+            else np.asarray(labels, dtype=object)
+        )
+        error = f"{name} must contain non-negative integer class IDs."
+        if raw.size == 0:
+            return np.empty(0, dtype=np.int64)
+        if raw.dtype.kind in {"i", "u"}:
+            if raw.size > 0 and (
+                np.any(raw < 0)
+                or (raw.dtype.kind == "u" and np.any(raw > np.iinfo(np.int64).max))
+            ):
+                raise ValueError(error)
+            return raw.astype(np.int64).ravel()
+        if raw.dtype.kind == "f":
+            # Widen first so the range check cannot overflow small float dtypes.
+            raw = raw.astype(np.promote_types(raw.dtype, np.float64))
+            if raw.size > 0 and (
+                not np.all(np.isfinite(raw))
+                or np.any(raw < 0)
+                or np.any(raw != np.floor(raw))
+                or np.any(raw >= 2**63)
+            ):
+                raise ValueError(error)
+            return raw.astype(np.int64).ravel()
+        if raw.dtype.kind != "O":
+            raise ValueError(error)
+
+        values = []
+        for value in raw.flat:
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+                raise ValueError(error)
+            try:
+                integer = int(value)
+            except (OverflowError, TypeError, ValueError) as exc:
+                raise ValueError(error) from exc
+            if value != integer or not 0 <= integer <= np.iinfo(np.int64).max:
+                raise ValueError(error)
+            values.append(integer)
+        return np.asarray(values, dtype=np.int64)
+
+    gl = _validate_labels(gt_labels, "gt_labels")
+    pl = _validate_labels(pred_labels, "pred_labels")
 
     if len(gb) != len(gl):
         raise ValueError("gt_boxes and gt_labels must have the same length.")
