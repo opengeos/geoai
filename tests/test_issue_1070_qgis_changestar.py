@@ -7,7 +7,6 @@ from pathlib import Path
 import sys
 import types
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKERS_DIR = REPO_ROOT / "qgis_plugin" / "geoai" / "workers"
 
