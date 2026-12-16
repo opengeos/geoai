@@ -95,7 +95,7 @@ def _clear_incompatible_nodata(meta: Dict[str, Any], dtype: str) -> None:
         try:
             if (
                 (
-                    isinstance(nodata, float)
+                    isinstance(nodata, (float, np.floating))
                     and (not np.isfinite(nodata) or not nodata.is_integer())
                 )
                 or nodata < info.min
