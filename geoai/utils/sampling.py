@@ -206,7 +206,11 @@ def create_spatial_splits(
         raise ValueError(
             f"split_ratios must have 3 elements (train, val, test), got {len(split_ratios)}"
         )
-    if any(not math.isfinite(float(r)) for r in split_ratios):
+    try:
+        finite = all(math.isfinite(float(r)) for r in split_ratios)
+    except OverflowError:
+        finite = False
+    if not finite:
         raise ValueError("split_ratios values must be finite")
     if any(r < 0 for r in split_ratios):
         raise ValueError("split_ratios values must be non-negative")
