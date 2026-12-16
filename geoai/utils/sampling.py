@@ -9,6 +9,7 @@ when they are called.
 from __future__ import annotations
 
 import inspect
+import math
 import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -205,6 +206,8 @@ def create_spatial_splits(
         raise ValueError(
             f"split_ratios must have 3 elements (train, val, test), got {len(split_ratios)}"
         )
+    if any(not math.isfinite(float(r)) for r in split_ratios):
+        raise ValueError("split_ratios values must be finite")
     if any(r < 0 for r in split_ratios):
         raise ValueError("split_ratios values must be non-negative")
     total_ratio = float(sum(split_ratios))
