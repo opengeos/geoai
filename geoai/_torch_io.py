@@ -3,6 +3,7 @@
 import logging
 import os
 import pickle
+import re
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -58,7 +59,8 @@ def _safe_torch_load(
     try:
         return torch.load(path, map_location=map_location, weights_only=True)
     except TypeError as exc:
-        if "weights_only" in str(exc):
+        message = str(exc).lower()
+        if re.search(r"unexpected keyword argument\s+['\"]weights_only['\"]", message):
             return torch.load(path, map_location=map_location)
         raise
     except Exception as exc:
