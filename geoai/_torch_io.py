@@ -60,9 +60,7 @@ def _safe_torch_load(
         return torch.load(path, map_location=map_location, weights_only=True)
     except TypeError as exc:
         message = str(exc).lower()
-        if re.search(
-            r"unexpected keyword argument\s+['\"]weights_only['\"]", message
-        ):
+        if re.search(r"unexpected keyword argument\s+['\"]weights_only['\"]", message):
             return torch.load(path, map_location=map_location)
         raise
     except Exception as exc:
