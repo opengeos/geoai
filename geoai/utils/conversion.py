@@ -183,6 +183,16 @@ def coords_to_xy(
         contain multiple points and any point is removed, the result is flat.
         If requested, also returns the indices of removed points in flattened order.
     """
+    if isinstance(coords, np.ndarray):
+        if coords.ndim not in (2, 3) or coords.shape[-1] != 2:
+            raise ValueError("coords must have shape (n, 2) or (n, m, 2).")
+        if coords.size == 0:
+            output = np.empty(coords.shape, dtype=int)
+            return (output, []) if return_out_of_bounds else output
+    elif len(coords) == 0:
+        output = np.empty((0, 2), dtype=int)
+        return (output, []) if return_out_of_bounds else output
+
     from rasterio.warp import transform as transform_coords
 
     out_of_bounds = []

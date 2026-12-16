@@ -64,6 +64,41 @@ def test_3d_input_all_out_of_bounds(raster):
     assert oob == [0]
 
 
+@pytest.mark.parametrize(
+    "coords, expected_shape",
+    [
+        ([], (0, 2)),
+        (np.empty((0, 2)), (0, 2)),
+        (np.empty((0, 1, 2)), (0, 1, 2)),
+        (np.empty((1, 0, 2)), (1, 0, 2)),
+    ],
+)
+def test_empty_input_returns_empty_coordinates_without_opening_raster(
+    coords, expected_shape
+):
+    out, oob = coords_to_xy("does-not-exist.tif", coords, return_out_of_bounds=True)
+
+    assert out.shape == expected_shape
+    assert out.dtype.kind in "iu"
+    assert oob == []
+
+
+@pytest.mark.parametrize(
+    "coords",
+    [
+        np.empty((0,)),
+        np.empty((0, 1)),
+        np.empty((0, 1, 3)),
+        np.ones((2,)),
+        np.ones((1, 3)),
+        np.ones((1, 1, 1, 2)),
+    ],
+)
+def test_invalid_numpy_shape_raises_value_error_before_opening_raster(coords):
+    with pytest.raises(ValueError, match="coords must have shape"):
+        coords_to_xy("does-not-exist.tif", coords)
+
+
 def test_3d_grouped_input_with_out_of_bounds_point(raster):
     coords = np.array(
         [
