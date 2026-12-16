@@ -55,11 +55,14 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 - **OSM Integration**: Optional OpenStreetMap data for refinement (water features, buildings, roads)
 - **Output Options**: Save results as raster (GeoTIFF) or vector (GeoPackage, Shapefile) with optional smoothing and minimum polygon size filtering
 
-### Change Detection Panel (AnyChange)
+### Change Detection Panel (AnyChange and ChangeStar)
 
-- **Change Detection**: Detect changes between two co-registered images with the training-free [AnyChange](https://github.com/Z-Zheng/pytorch-change-models) model, built on SAM
-- **Threshold Control**: Set the change angle manually or let AnyChange pick it automatically
+- **Method Selection**: Detect general changes with training-free [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), or building changes with [ChangeStar](https://github.com/likyoo/ChangeStar)
+- **Threshold Control**: Set the AnyChange angle manually or automatically; configure the ChangeStar probability threshold, model, tile size, and overlap
 - **Output Options**: Save the change mask as raster (GeoTIFF) and, optionally, one polygon per detected change (GeoPackage, GeoJSON, Shapefile)
+
+!!! warning "ChangeStar weights are non-commercial"
+    The `EVER-Z/Changen2-ChangeStar1x256` weights used by ChangeStar are licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) and are restricted to non-commercial use.
 
 ### Moondream Vision-Language Model Panel
 
@@ -568,9 +571,9 @@ Steps:
     - **Smooth**: Enable polygon smoothing with configurable iterations
 7. Click "Run" to start water segmentation
 
-### Change Detection Panel (AnyChange)
+### Change Detection Panel (AnyChange and ChangeStar)
 
-The Change Detection panel finds changes between a before and an after image using [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), a zero-shot change detection model built on the Segment Anything Model (SAM).
+The Change Detection panel compares a before and an after image with either [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), a zero-shot general change detection model built on SAM, or [ChangeStar](https://github.com/likyoo/ChangeStar), a building change detection model.
 
 Sample datasets: [las_vegas_naip_2019_a.tif](https://huggingface.co/datasets/giswqs/geospatial/resolve/main/las_vegas_naip_2019_a.tif) and [las_vegas_naip_2022_a.tif](https://huggingface.co/datasets/giswqs/geospatial/resolve/main/las_vegas_naip_2022_a.tif)
 
@@ -578,12 +581,17 @@ Steps:
 
 1. Click the **Change Detection** button in the GeoAI toolbar (or `GeoAI` menu → `Change Detection`)
 2. Select the **Before** and **After** raster layers. Both must use the same CRS; only the first three bands are used
-3. Choose the **SAM Model** (vit_b is the default and the fastest on CPU) and the **Change Angle** (default 145°), or enable **Auto threshold**
+3. Choose a **Method** and its settings:
+    - **AnyChange** (default): choose the SAM model and change angle, or enable **Auto threshold**
+    - **ChangeStar**: choose `s1_s1c1_vitb` (default) or `s1_s1c1_vitl`, then set the probability threshold, tile size, and overlap
 4. Optionally enable **Generate change polygons** and set a minimum polygon area
 5. Set the output paths (by default the results are saved next to the after image)
 6. Click "Run Change Detection"
 
-AnyChange resizes the overlapping area of the two images to 1024×1024 pixels, so the panel warns before running on larger images. Because AnyChange is zero-shot, expect coarse change masks that suit screening better than precise mapping.
+AnyChange resizes the overlapping area of the two images to 1024×1024 pixels, so the panel warns before running on larger images. Because AnyChange is zero-shot, expect coarse change masks that suit screening better than precise mapping. ChangeStar instead processes large images in overlapping tiles.
+
+!!! warning "ChangeStar weights are non-commercial"
+    ChangeStar downloads `EVER-Z/Changen2-ChangeStar1x256` weights. Those weights are licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/) and are restricted to non-commercial use.
 
 ### Moondream Vision-Language Model
 

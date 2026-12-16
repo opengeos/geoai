@@ -47,11 +47,13 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 - **Patch-based Inference & OSM Integration**: Sliding-window inference with optional OpenStreetMap water, building, and road refinement
 - **Output Options**: Save masks as GeoTIFF or smoothed/filtered vector polygons (GeoPackage, Shapefile)
 
-### Change Detection Panel (AnyChange)
+### Change Detection Panel (AnyChange and ChangeStar)
 
-- **Zero-Shot Change Detection**: Detect changes between two co-registered raster layers using [AnyChange](https://github.com/Z-Zheng/pytorch-change-models) built on SAM
-- **Threshold Control**: Set the change angle manually or enable automatic thresholding
+- **Method Selection**: Detect general changes with [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), or building changes with [ChangeStar](https://github.com/likyoo/ChangeStar)
+- **Model Controls**: Configure AnyChange's SAM model and change angle, or ChangeStar's model, probability threshold, tile size, and overlap
 - **Output Options**: Save change masks as GeoTIFF and optional change polygons (GeoPackage, GeoJSON, Shapefile)
+
+> **Non-commercial weights:** ChangeStar uses `EVER-Z/Changen2-ChangeStar1x256` weights licensed [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/). The weights are restricted to non-commercial use.
 
 ### Moondream Vision-Language Model Panel
 

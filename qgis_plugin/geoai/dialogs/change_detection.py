@@ -2,8 +2,7 @@
 Change Detection Dock Widget for GeoAI Plugin
 
 This dock widget provides an interface for detecting changes between two
-co-registered images using the AnyChange model (torchange + SAM) via
-geoai.change_detection.ChangeDetection.
+co-registered images using AnyChange or ChangeStar.
 """
 
 import inspect
@@ -16,6 +15,7 @@ from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDockWidget,
+    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -84,7 +84,7 @@ def _keep_thread_alive(thread: QThread) -> None:
 
 
 class ChangeDetectionWorker(QThread):
-    """Worker thread for running AnyChange change detection."""
+    """Worker thread for running change detection."""
 
     finished = pyqtSignal(str, str)  # (output_raster_path, output_vector_path)
     error = pyqtSignal(str)
@@ -112,7 +112,15 @@ class ChangeDetectionWorker(QThread):
             kwargs = {"progress_callback": self.progress.emit}
             if "cancel_event" in inspect.signature(run_geoai_task).parameters:
                 kwargs["cancel_event"] = self._cancel_event
-            result = run_geoai_task("detect_changes", self.params, **kwargs)
+            action = (
+                "detect_changestar"
+                if self.params.get("method") == "ChangeStar"
+                else "detect_changes"
+            )
+            params = {
+                key: value for key, value in self.params.items() if key != "method"
+            }
+            result = run_geoai_task(action, params, **kwargs)
             if not self._cancel_event.is_set():
                 self.finished.emit(
                     result["output_raster"], result.get("output_vector", "")
@@ -124,7 +132,7 @@ class ChangeDetectionWorker(QThread):
 
 
 class ChangeDetectionDockWidget(QDockWidget):
-    """Dock widget for bi-temporal change detection using AnyChange."""
+    """Dock widget for bi-temporal change detection."""
 
     def __init__(self, iface, parent=None):
         """Initialize the Change Detection dock widget.
@@ -156,7 +164,9 @@ class ChangeDetectionDockWidget(QDockWidget):
 
         header_label = QLabel(
             "<b>Change Detection</b> — "
-            '<a href="https://github.com/Z-Zheng/pytorch-change-models">AnyChange</a>'
+            '<a href="https://github.com/Z-Zheng/pytorch-change-models">'
+            "AnyChange</a> / "
+            '<a href="https://github.com/likyoo/ChangeStar">ChangeStar</a>'
         )
         header_label.setOpenExternalLinks(True)
         main_layout.addWidget(header_label)
@@ -229,13 +239,25 @@ class ChangeDetectionDockWidget(QDockWidget):
         return group
 
     def _create_model_group(self):
-        """Create the AnyChange model settings group.
+        """Create the change detection model settings group.
 
         Returns:
             QGroupBox with model parameter controls.
         """
         group = QGroupBox("Model Settings")
         layout = QVBoxLayout()
+
+        method_row = QHBoxLayout()
+        method_row.addWidget(QLabel("Method:"))
+        self.method_combo = QComboBox()
+        self.method_combo.addItems(["AnyChange", "ChangeStar"])
+        method_row.addWidget(self.method_combo)
+        layout.addLayout(method_row)
+
+        self.anychange_settings = QWidget()
+        anychange_layout = QVBoxLayout()
+        anychange_layout.setContentsMargins(0, 0, 0, 0)
+        self.anychange_settings.setLayout(anychange_layout)
 
         model_row = QHBoxLayout()
         model_row.addWidget(QLabel("SAM Model:"))
@@ -248,7 +270,7 @@ class ChangeDetectionDockWidget(QDockWidget):
             "(vit_b ~375 MB, vit_h ~2.5 GB)."
         )
         model_row.addWidget(self.model_combo)
-        layout.addLayout(model_row)
+        anychange_layout.addLayout(model_row)
 
         angle_row = QHBoxLayout()
         angle_row.addWidget(QLabel("Change Angle (°):"))
@@ -260,7 +282,7 @@ class ChangeDetectionDockWidget(QDockWidget):
             "detect more changes; lower values keep only the strongest ones."
         )
         angle_row.addWidget(self.angle_spin)
-        layout.addLayout(angle_row)
+        anychange_layout.addLayout(angle_row)
 
         self.auto_threshold_check = QCheckBox("Auto threshold")
         self.auto_threshold_check.setToolTip(
@@ -269,10 +291,71 @@ class ChangeDetectionDockWidget(QDockWidget):
         self.auto_threshold_check.toggled.connect(
             lambda checked: self.angle_spin.setEnabled(not checked)
         )
-        layout.addWidget(self.auto_threshold_check)
+        anychange_layout.addWidget(self.auto_threshold_check)
+        layout.addWidget(self.anychange_settings)
+
+        self.changestar_settings = QWidget()
+        changestar_layout = QVBoxLayout()
+        changestar_layout.setContentsMargins(0, 0, 0, 0)
+        self.changestar_settings.setLayout(changestar_layout)
+
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Model:"))
+        self.changestar_model_combo = QComboBox()
+        self.changestar_model_combo.addItems(["s1_s1c1_vitb", "s1_s1c1_vitl"])
+        model_row.addWidget(self.changestar_model_combo)
+        changestar_layout.addLayout(model_row)
+
+        threshold_row = QHBoxLayout()
+        threshold_row.addWidget(QLabel("Threshold:"))
+        self.changestar_threshold_spin = QDoubleSpinBox()
+        self.changestar_threshold_spin.setRange(0.0, 1.0)
+        self.changestar_threshold_spin.setSingleStep(0.05)
+        self.changestar_threshold_spin.setValue(0.5)
+        threshold_row.addWidget(self.changestar_threshold_spin)
+        changestar_layout.addLayout(threshold_row)
+
+        tile_row = QHBoxLayout()
+        tile_row.addWidget(QLabel("Tile Size:"))
+        self.changestar_tile_size_spin = QSpinBox()
+        self.changestar_tile_size_spin.setRange(256, 8192)
+        self.changestar_tile_size_spin.setSingleStep(256)
+        self.changestar_tile_size_spin.setValue(1024)
+        tile_row.addWidget(self.changestar_tile_size_spin)
+        changestar_layout.addLayout(tile_row)
+
+        overlap_row = QHBoxLayout()
+        overlap_row.addWidget(QLabel("Overlap:"))
+        self.changestar_overlap_spin = QSpinBox()
+        self.changestar_overlap_spin.setRange(0, 4096)
+        self.changestar_overlap_spin.setValue(64)
+        overlap_row.addWidget(self.changestar_overlap_spin)
+        changestar_layout.addLayout(overlap_row)
+
+        license_note = QLabel(
+            "ChangeStar uses "
+            '<a href="https://huggingface.co/EVER-Z/Changen2-ChangeStar1x256">'
+            "EVER-Z/Changen2-ChangeStar1x256</a> weights licensed "
+            '<a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">'
+            "CC BY-NC-SA 4.0</a> for non-commercial use."
+        )
+        license_note.setOpenExternalLinks(True)
+        license_note.setWordWrap(True)
+        license_note.setStyleSheet("color: gray;")
+        changestar_layout.addWidget(license_note)
+        layout.addWidget(self.changestar_settings)
+
+        self.method_combo.currentTextChanged.connect(self._on_method_changed)
+        self._on_method_changed(self.method_combo.currentText())
 
         group.setLayout(layout)
         return group
+
+    def _on_method_changed(self, method):
+        """Show only the settings for the selected method."""
+        is_changestar = method == "ChangeStar"
+        self.anychange_settings.setVisible(not is_changestar)
+        self.changestar_settings.setVisible(is_changestar)
 
     def _create_vectorization_group(self):
         """Create the vectorization options group.
@@ -396,7 +479,7 @@ class ChangeDetectionDockWidget(QDockWidget):
     # ---- Run detection ----
 
     def _selected_layers(self):
-        """Return the before/after layers if AnyChange can use them.
+        """Return the before/after layers if the selected method can use them.
 
         Returns:
             Tuple of (before_layer, after_layer).
@@ -447,7 +530,7 @@ class ChangeDetectionDockWidget(QDockWidget):
             self.show_error(str(e))
             return
 
-        # ChangeDetection reads the overlap at the before layer's resolution.
+        # Both detectors read the overlap at the before layer's resolution.
         overlap = before.extent().intersect(after.extent())
         overlap_px = round(
             max(
@@ -455,7 +538,8 @@ class ChangeDetectionDockWidget(QDockWidget):
                 overlap.height() / before.rasterUnitsPerPixelY(),
             )
         )
-        if overlap_px > ANYCHANGE_TARGET_SIZE:
+        method = self.method_combo.currentText()
+        if method == "AnyChange" and overlap_px > ANYCHANGE_TARGET_SIZE:
             reply = QMessageBox.question(
                 self,
                 "Large Raster",
@@ -516,15 +600,31 @@ class ChangeDetectionDockWidget(QDockWidget):
                 return
 
         params = {
+            "method": method,
             "before_path": os.path.abspath(before.source()),
             "after_path": os.path.abspath(after.source()),
             "output_raster": output_raster,
             "output_vector": output_vector,
-            "sam_model_type": self.model_combo.currentText(),
-            "change_confidence_threshold": self.angle_spin.value(),
-            "auto_threshold": self.auto_threshold_check.isChecked(),
             "min_area": self.min_area_spin.value(),
         }
+        if method == "ChangeStar":
+            tile_size = self.changestar_tile_size_spin.value()
+            overlap = self.changestar_overlap_spin.value()
+            if overlap >= tile_size:
+                self.show_error("ChangeStar overlap must be smaller than tile size.")
+                return
+            params.update(
+                model_name=self.changestar_model_combo.currentText(),
+                threshold=self.changestar_threshold_spin.value(),
+                tile_size=tile_size,
+                overlap=overlap,
+            )
+        else:
+            params.update(
+                sam_model_type=self.model_combo.currentText(),
+                change_confidence_threshold=self.angle_spin.value(),
+                auto_threshold=self.auto_threshold_check.isChecked(),
+            )
 
         retained = getattr(self, "_retained_workers", None)
         if retained:
@@ -583,7 +683,7 @@ class ChangeDetectionDockWidget(QDockWidget):
         monitor_qthread_worker(
             self,
             worker,
-            "Change detection (AnyChange)",
+            f"Change detection ({method})",
             prefix="change-detection",
             monitor=self._processing_monitor,
             cancel_callback=worker.cancel,
