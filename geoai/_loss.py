@@ -63,7 +63,22 @@ class SafeCrossEntropyLoss(nn.Module):
             or tensor matching ``target.shape`` when ``reduction`` is ``"none"``.
         """
         valid_mask = target != self.ignore_index
-        if not torch.any(valid_mask):
+        if not target.is_floating_point() and not torch.any(valid_mask):
+            if input.ndim < 1:
+                raise ValueError(
+                    "Expected input tensor to have at least one dimension."
+                )
+            expected_shape = (
+                torch.Size([])
+                if input.ndim == 1
+                else torch.Size((input.shape[0], *input.shape[2:]))
+            )
+            if target.shape != expected_shape:
+                raise ValueError(
+                    "Expected target shape "
+                    f"{tuple(expected_shape)} for input shape {tuple(input.shape)}, "
+                    f"got {tuple(target.shape)}."
+                )
             # Sum an empty view of input to stay connected to autograd with the
             # same dtype/device without overflowing float16 on large logit tensors.
             zero = input.reshape(-1)[:0].sum()
