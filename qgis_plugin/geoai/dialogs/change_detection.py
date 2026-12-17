@@ -94,7 +94,7 @@ class ChangeDetectionWorker(QThread):
         """Initialize the change detection worker.
 
         Args:
-            params: Keyword arguments for the ``detect_changes`` task.
+            params: Keyword arguments for the change detection task.
         """
         super().__init__()
         self.params = params
@@ -166,7 +166,7 @@ class ChangeDetectionDockWidget(QDockWidget):
             "<b>Change Detection</b> — "
             '<a href="https://github.com/Z-Zheng/pytorch-change-models">'
             "AnyChange</a> / "
-            '<a href="https://github.com/likyoo/ChangeStar">ChangeStar</a>'
+            '<a href="https://github.com/Z-Zheng/ChangeStar">ChangeStar</a>'
         )
         header_label.setOpenExternalLinks(True)
         main_layout.addWidget(header_label)
@@ -303,6 +303,10 @@ class ChangeDetectionDockWidget(QDockWidget):
         model_row.addWidget(QLabel("Model:"))
         self.changestar_model_combo = QComboBox()
         self.changestar_model_combo.addItems(["s1_s1c1_vitb", "s1_s1c1_vitl"])
+        self.changestar_model_combo.setToolTip(
+            "ChangeStar Changen2 backbone for building change detection. "
+            "s1_s1c1_vitb is faster; s1_s1c1_vitl is larger and more accurate."
+        )
         model_row.addWidget(self.changestar_model_combo)
         changestar_layout.addLayout(model_row)
 
@@ -312,6 +316,10 @@ class ChangeDetectionDockWidget(QDockWidget):
         self.changestar_threshold_spin.setRange(0.0, 1.0)
         self.changestar_threshold_spin.setSingleStep(0.05)
         self.changestar_threshold_spin.setValue(0.5)
+        self.changestar_threshold_spin.setToolTip(
+            "Probability threshold for binary building change masks. Higher "
+            "values keep only more confident detections."
+        )
         threshold_row.addWidget(self.changestar_threshold_spin)
         changestar_layout.addLayout(threshold_row)
 
@@ -321,6 +329,9 @@ class ChangeDetectionDockWidget(QDockWidget):
         self.changestar_tile_size_spin.setRange(256, 8192)
         self.changestar_tile_size_spin.setSingleStep(256)
         self.changestar_tile_size_spin.setValue(1024)
+        self.changestar_tile_size_spin.setToolTip(
+            "Tile size in pixels for sliding-window inference on large rasters."
+        )
         tile_row.addWidget(self.changestar_tile_size_spin)
         changestar_layout.addLayout(tile_row)
 
@@ -329,6 +340,9 @@ class ChangeDetectionDockWidget(QDockWidget):
         self.changestar_overlap_spin = QSpinBox()
         self.changestar_overlap_spin.setRange(0, 4096)
         self.changestar_overlap_spin.setValue(64)
+        self.changestar_overlap_spin.setToolTip(
+            "Overlap in pixels between adjacent tiles. Must be smaller than Tile Size."
+        )
         overlap_row.addWidget(self.changestar_overlap_spin)
         changestar_layout.addLayout(overlap_row)
 
@@ -539,7 +553,13 @@ class ChangeDetectionDockWidget(QDockWidget):
             )
         )
         method = self.method_combo.currentText()
-        if method == "AnyChange" and overlap_px > ANYCHANGE_TARGET_SIZE:
+        if method == "ChangeStar":
+            tile_size = self.changestar_tile_size_spin.value()
+            tile_overlap = self.changestar_overlap_spin.value()
+            if tile_overlap >= tile_size:
+                self.show_error("ChangeStar overlap must be smaller than tile size.")
+                return
+        elif overlap_px > ANYCHANGE_TARGET_SIZE:
             reply = QMessageBox.question(
                 self,
                 "Large Raster",
@@ -608,16 +628,11 @@ class ChangeDetectionDockWidget(QDockWidget):
             "min_area": self.min_area_spin.value(),
         }
         if method == "ChangeStar":
-            tile_size = self.changestar_tile_size_spin.value()
-            overlap = self.changestar_overlap_spin.value()
-            if overlap >= tile_size:
-                self.show_error("ChangeStar overlap must be smaller than tile size.")
-                return
             params.update(
                 model_name=self.changestar_model_combo.currentText(),
                 threshold=self.changestar_threshold_spin.value(),
                 tile_size=tile_size,
-                overlap=overlap,
+                overlap=tile_overlap,
             )
         else:
             params.update(

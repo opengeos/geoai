@@ -57,7 +57,7 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 
 ### Change Detection Panel (AnyChange and ChangeStar)
 
-- **Method Selection**: Detect general changes with training-free [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), or building changes with [ChangeStar](https://github.com/likyoo/ChangeStar)
+- **Method Selection**: Detect general changes with training-free [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), or building changes with [ChangeStar](https://github.com/Z-Zheng/ChangeStar)
 - **Threshold Control**: Set the AnyChange angle manually or automatically; configure the ChangeStar probability threshold, model, tile size, and overlap
 - **Output Options**: Save the change mask as raster (GeoTIFF) and, optionally, one polygon per detected change (GeoPackage, GeoJSON, Shapefile)
 
@@ -573,7 +573,7 @@ Steps:
 
 ### Change Detection Panel (AnyChange and ChangeStar)
 
-The Change Detection panel compares a before and an after image with either [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), a zero-shot general change detection model built on SAM, or [ChangeStar](https://github.com/likyoo/ChangeStar), a building change detection model.
+The Change Detection panel compares a before and an after image with either [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), a zero-shot general change detection model built on SAM, or [ChangeStar](https://github.com/Z-Zheng/ChangeStar), a building change detection model.
 
 Sample datasets: [las_vegas_naip_2019_a.tif](https://huggingface.co/datasets/giswqs/geospatial/resolve/main/las_vegas_naip_2019_a.tif) and [las_vegas_naip_2022_a.tif](https://huggingface.co/datasets/giswqs/geospatial/resolve/main/las_vegas_naip_2022_a.tif)
 

@@ -49,7 +49,7 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 
 ### Change Detection Panel (AnyChange and ChangeStar)
 
-- **Method Selection**: Detect general changes with [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), or building changes with [ChangeStar](https://github.com/likyoo/ChangeStar)
+- **Method Selection**: Detect general changes with [AnyChange](https://github.com/Z-Zheng/pytorch-change-models), or building changes with [ChangeStar](https://github.com/Z-Zheng/ChangeStar)
 - **Model Controls**: Configure AnyChange's SAM model and change angle, or ChangeStar's model, probability threshold, tile size, and overlap
 - **Output Options**: Save change masks as GeoTIFF and optional change polygons (GeoPackage, GeoJSON, Shapefile)
 
