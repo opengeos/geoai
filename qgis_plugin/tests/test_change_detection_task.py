@@ -277,9 +277,11 @@ def test_panel_method_toggle_and_overlap_validation_before_overwrite_prompt(
     assert app is not None
 
     monkeypatch.setattr(
-        cd_mod.QgsProject,
-        "instance",
-        lambda: types.SimpleNamespace(mapLayers=lambda: {}),
+        cd_mod,
+        "QgsProject",
+        types.SimpleNamespace(
+            instance=lambda: types.SimpleNamespace(mapLayers=lambda: {})
+        ),
     )
     dock = cd_mod.ChangeDetectionDockWidget(iface=None)
     try:

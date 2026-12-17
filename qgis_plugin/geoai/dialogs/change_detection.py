@@ -305,7 +305,9 @@ class ChangeDetectionDockWidget(QDockWidget):
         self.changestar_model_combo.addItems(["s1_s1c1_vitb", "s1_s1c1_vitl"])
         self.changestar_model_combo.setToolTip(
             "ChangeStar Changen2 backbone for building change detection. "
-            "s1_s1c1_vitb is faster; s1_s1c1_vitl is larger and more accurate."
+            "s1_s1c1_vitb is faster; s1_s1c1_vitl is larger and more accurate. "
+            "Weights are downloaded from Hugging Face on first use "
+            "(s1_s1c1_vitb ~400 MB, s1_s1c1_vitl ~1.3 GB)."
         )
         model_row.addWidget(self.changestar_model_combo)
         changestar_layout.addLayout(model_row)
