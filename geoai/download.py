@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple, Union
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import geopandas as gpd
 import matplotlib.pyplot as plt
@@ -649,8 +649,8 @@ def download_pc_stac_item(
     try:
         col_idx = path_parts.index("collections")
         items_idx = path_parts.index("items", col_idx + 1)
-        collection = path_parts[col_idx + 1]
-        item_id = path_parts[items_idx + 1]
+        collection = unquote(path_parts[col_idx + 1])
+        item_id = unquote(path_parts[items_idx + 1])
     except (ValueError, IndexError) as exc:
         raise ValueError(
             f"Invalid Planetary Computer STAC item URL: {item_url!r}"
