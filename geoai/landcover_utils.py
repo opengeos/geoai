@@ -39,6 +39,15 @@ __all__ = [
 ]
 
 
+def _tile_axis_positions(dimension: int, tile_size: int, stride: int) -> List[int]:
+    """Return full-size tile starts, including a shifted edge tile."""
+    positions = list(range(0, dimension - tile_size + 1, stride))
+    final_position = dimension - tile_size
+    if positions and positions[-1] != final_position:
+        positions.append(final_position)
+    return positions
+
+
 def export_landcover_tiles(
     in_raster: str,
     out_folder: str,
@@ -68,7 +77,9 @@ def export_landcover_tiles(
         out_folder: Output directory for tiles
         in_class_data: Path to vector mask or GeoDataFrame (optional for image-only export)
         tile_size: Size of output tiles in pixels (default: 256)
-        stride: Stride for sliding window (default: 128)
+        stride: Stride for sliding window (default: 128). When the raster size is
+            not covered exactly, a final full-size tile is shifted back to end at
+            the raster edge, so it may overlap its neighbour.
         class_value_field: Field name containing class values (default: "class")
         buffer_radius: Buffer radius around features in pixels (default: 0)
         max_tiles: Maximum number of tiles to export (default: None)
@@ -256,10 +267,9 @@ def export_landcover_tiles(
                 )
 
         # Calculate tile positions
-        tile_positions = []
-        for y in range(0, height - tile_size + 1, stride):
-            for x in range(0, width - tile_size + 1, stride):
-                tile_positions.append((x, y))
+        x_positions = _tile_axis_positions(width, tile_size, stride)
+        y_positions = _tile_axis_positions(height, tile_size, stride)
+        tile_positions = [(x, y) for y in y_positions for x in x_positions]
 
         if max_tiles:
             tile_positions = tile_positions[:max_tiles]

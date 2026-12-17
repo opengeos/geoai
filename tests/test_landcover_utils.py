@@ -25,6 +25,7 @@ from geoai.landcover_utils import (
     _load_raster,
     _sample_selection,
     _save_raster,
+    export_landcover_tiles,
     normalize_radiometric,
 )
 
@@ -51,6 +52,90 @@ def _create_test_raster(path, height=50, width=50, bands=3, seed=42):
     with rasterio.open(path, "w", **profile) as dst:
         dst.write(data)
     return data, profile
+
+
+def _create_uint8_raster(path, height, width, transform, value=1):
+    """Write a single-band uint8 GeoTIFF for landcover tiling tests."""
+    data = np.full((1, height, width), value, dtype=np.uint8)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:3857",
+        transform=transform,
+    ) as dst:
+        dst.write(data)
+
+
+# ===================================================================
+# Landcover tile export
+# ===================================================================
+
+
+@unittest.skipUnless(HAS_RASTERIO, "rasterio not available")
+class TestExportLandcoverTiles(unittest.TestCase):
+    """Regression tests for full raster-edge coverage."""
+
+    def _export_and_get_starts(self, tmpdir, size):
+        transform = rasterio.transform.from_origin(0, size, 1, 1)
+        image_path = os.path.join(tmpdir, "image.tif")
+        label_path = os.path.join(tmpdir, "labels.tif")
+        _create_uint8_raster(image_path, size, size, transform)
+        _create_uint8_raster(label_path, size, size, transform)
+
+        output_dir = os.path.join(tmpdir, "tiles")
+        stats = export_landcover_tiles(
+            image_path,
+            output_dir,
+            in_class_data=label_path,
+            tile_size=4,
+            stride=4,
+            quiet=True,
+        )
+
+        starts = []
+        tile_bounds = []
+        for tile_path in sorted(
+            os.path.join(output_dir, "images", name)
+            for name in os.listdir(os.path.join(output_dir, "images"))
+        ):
+            with rasterio.open(tile_path) as tile:
+                starts.append(
+                    (
+                        round(tile.transform.c),
+                        round(size - tile.transform.f),
+                    )
+                )
+                tile_bounds.append(tile.bounds)
+
+        label_count = len(os.listdir(os.path.join(output_dir, "labels")))
+        return stats, starts, tile_bounds, label_count
+
+    def test_shifted_final_tiles_cover_raster_edges_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stats, starts, tile_bounds, label_count = self._export_and_get_starts(
+                tmpdir, 5
+            )
+
+        self.assertEqual(stats["tiles_exported"], 4)
+        self.assertEqual(starts, [(0, 0), (1, 0), (0, 1), (1, 1)])
+        self.assertEqual(label_count, 4)
+        self.assertEqual(min(bounds.left for bounds in tile_bounds), 0)
+        self.assertEqual(max(bounds.right for bounds in tile_bounds), 5)
+        self.assertEqual(min(bounds.bottom for bounds in tile_bounds), 0)
+        self.assertEqual(max(bounds.top for bounds in tile_bounds), 5)
+
+    def test_aligned_final_tiles_are_not_duplicated(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stats, starts, _, label_count = self._export_and_get_starts(tmpdir, 8)
+
+        self.assertEqual(stats["tiles_exported"], 4)
+        self.assertEqual(starts, [(0, 0), (4, 0), (0, 4), (4, 4)])
+        self.assertEqual(label_count, 4)
 
 
 # ===================================================================
