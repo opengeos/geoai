@@ -332,7 +332,8 @@ class ChangeDetectionDockWidget(QDockWidget):
         self.changestar_tile_size_spin.setSingleStep(256)
         self.changestar_tile_size_spin.setValue(1024)
         self.changestar_tile_size_spin.setToolTip(
-            "Tile size in pixels for sliding-window inference on large rasters."
+            "Tile size in pixels for sliding-window inference on large rasters. "
+            "Must be a multiple of 16."
         )
         tile_row.addWidget(self.changestar_tile_size_spin)
         changestar_layout.addLayout(tile_row)
@@ -558,6 +559,9 @@ class ChangeDetectionDockWidget(QDockWidget):
         if method == "ChangeStar":
             tile_size = self.changestar_tile_size_spin.value()
             tile_overlap = self.changestar_overlap_spin.value()
+            if tile_size % 16 != 0:
+                self.show_error("ChangeStar tile size must be a multiple of 16.")
+                return
             if tile_overlap >= tile_size:
                 self.show_error("ChangeStar overlap must be smaller than tile size.")
                 return

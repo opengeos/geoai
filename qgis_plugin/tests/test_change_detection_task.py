@@ -327,6 +327,14 @@ def test_panel_method_toggle_and_overlap_validation_before_overwrite_prompt(
 
         assert prompted == []
         assert errors == ["ChangeStar overlap must be smaller than tile size."]
+
+        errors.clear()
+        dock.changestar_tile_size_spin.setValue(513)
+        dock.changestar_overlap_spin.setValue(64)
+        dock.run_detection()
+
+        assert prompted == []
+        assert errors == ["ChangeStar tile size must be a multiple of 16."]
     finally:
         dock.cleanup()
         dock.deleteLater()
