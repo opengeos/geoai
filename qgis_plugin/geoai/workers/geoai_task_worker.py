@@ -430,6 +430,45 @@ def _task_detect_changes(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"output_raster": output_raster, "output_vector": output_vector}
 
 
+def _task_detect_changestar(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Run ChangeStar without importing its ML stack in the QGIS process."""
+    from geoai.change_detection import ChangeStarDetection
+    from geoai.utils.raster import raster_to_vector
+
+    output_raster = params["output_raster"]
+    output_vector = params["output_vector"]
+    for path in (output_raster, output_vector):
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+
+    _progress(f"Loading ChangeStar ({params['model_name']})...")
+    detector = _run_with_progress(
+        lambda: ChangeStarDetection(model_name=params["model_name"])
+    )
+    _progress("Detecting building changes...")
+    _run_with_progress(
+        lambda: detector.predict(
+            params["before_path"],
+            params["after_path"],
+            output_change=output_raster,
+            tile_size=params["tile_size"],
+            overlap=params["overlap"],
+            threshold=params["threshold"],
+        )
+    )
+
+    if output_vector:
+        _progress("Converting building changes to polygons...")
+        raster_to_vector(
+            output_raster,
+            output_path=output_vector,
+            min_area=params["min_area"],
+        )
+
+    return {"output_raster": output_raster, "output_vector": output_vector}
+
+
 def _redact(text: Any, secret: str) -> str:
     """Replace every occurrence of ``secret`` in ``text`` with ``***``.
 
@@ -611,6 +650,7 @@ _TASKS = {
     "smooth_vector": _task_smooth_vector,
     "segment_water": _task_segment_water,
     "detect_changes": _task_detect_changes,
+    "detect_changestar": _task_detect_changestar,
     "hf_login": _task_hf_login,
     "hf_whoami": _task_hf_whoami,
 }

@@ -156,3 +156,185 @@ def test_detect_changes_creates_missing_folders(monkeypatch, tmp_path, torch_hom
     assert torch_home.is_dir()
     assert output_raster.parent.is_dir()
     assert output_vector.parent.is_dir()
+
+
+class FakeChangeStarDetection:
+    instances = []
+
+    def __init__(self, model_name):
+        self.model_name = model_name
+        self.predict_args = None
+        FakeChangeStarDetection.instances.append(self)
+
+    def predict(self, image1_path, image2_path, **kwargs):
+        self.predict_args = (image1_path, image2_path, kwargs)
+        return {"change_map": object()}
+
+
+def _install_changestar_fakes(monkeypatch, vectorized):
+    change_module = types.ModuleType("geoai.change_detection")
+    change_module.ChangeStarDetection = FakeChangeStarDetection
+    raster_module = types.ModuleType("geoai.utils.raster")
+    raster_module.raster_to_vector = lambda path, **kwargs: vectorized.append(
+        (path, kwargs)
+    )
+    monkeypatch.setitem(sys.modules, "geoai.change_detection", change_module)
+    monkeypatch.setitem(sys.modules, "geoai.utils.raster", raster_module)
+    monkeypatch.setattr(geoai_task_worker, "_emit", lambda message: None)
+    FakeChangeStarDetection.instances.clear()
+
+
+def _changestar_params(**overrides):
+    params = {
+        "before_path": "before.tif",
+        "after_path": "after.tif",
+        "output_raster": "changes.tif",
+        "output_vector": "",
+        "model_name": "s1_s1c1_vitb",
+        "threshold": 0.5,
+        "tile_size": 1024,
+        "overlap": 64,
+        "min_area": 0,
+    }
+    params.update(overrides)
+    return params
+
+
+def test_detect_changestar_is_registered():
+    assert (
+        geoai_task_worker._TASKS["detect_changestar"]
+        is geoai_task_worker._task_detect_changestar
+    )
+
+
+def test_detect_changestar_skips_vectorization_when_empty(monkeypatch, tmp_path):
+    vectorized = []
+    _install_changestar_fakes(monkeypatch, vectorized)
+    output_raster = tmp_path / "out" / "changes.tif"
+
+    result = geoai_task_worker._task_detect_changestar(
+        _changestar_params(output_raster=str(output_raster), output_vector="")
+    )
+
+    detector = FakeChangeStarDetection.instances[0]
+    assert detector.model_name == "s1_s1c1_vitb"
+    assert detector.predict_args == (
+        "before.tif",
+        "after.tif",
+        {
+            "output_change": str(output_raster),
+            "tile_size": 1024,
+            "overlap": 64,
+            "threshold": 0.5,
+        },
+    )
+    assert output_raster.parent.is_dir()
+    assert vectorized == []
+    assert result == {"output_raster": str(output_raster), "output_vector": ""}
+
+
+def test_change_detection_worker_dispatches_by_method(monkeypatch):
+    from geoai.core import geoai_task_subprocess
+    from geoai.dialogs.change_detection import ChangeDetectionWorker
+
+    calls = []
+
+    def fake_run_geoai_task(action, params, **kwargs):
+        calls.append((action, params))
+        return {"output_raster": params["output_raster"], "output_vector": ""}
+
+    monkeypatch.setattr(geoai_task_subprocess, "run_geoai_task", fake_run_geoai_task)
+
+    for method, expected_action in [
+        ("AnyChange", "detect_changes"),
+        ("ChangeStar", "detect_changestar"),
+    ]:
+        worker = ChangeDetectionWorker(
+            {
+                "method": method,
+                "before_path": "before.tif",
+                "after_path": "after.tif",
+                "output_raster": "changes.tif",
+                "output_vector": "",
+            }
+        )
+        worker.run()
+
+    assert [c[0] for c in calls] == ["detect_changes", "detect_changestar"]
+    assert all("method" not in c[1] for c in calls)
+
+
+def test_panel_method_toggle_and_overlap_validation_before_overwrite_prompt(
+    monkeypatch, tmp_path
+):
+    from unittest.mock import MagicMock
+
+    from PyQt6.QtWidgets import QApplication, QMessageBox
+
+    from geoai.dialogs import change_detection as cd_mod
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    monkeypatch.setattr(
+        cd_mod,
+        "QgsProject",
+        types.SimpleNamespace(
+            instance=lambda: types.SimpleNamespace(mapLayers=lambda: {})
+        ),
+    )
+    dock = cd_mod.ChangeDetectionDockWidget(iface=None)
+    try:
+        assert dock.method_combo.currentText() == "AnyChange"
+        assert not dock.anychange_settings.isHidden()
+        assert dock.changestar_settings.isHidden()
+
+        dock.method_combo.setCurrentText("ChangeStar")
+        assert dock.anychange_settings.isHidden()
+        assert not dock.changestar_settings.isHidden()
+
+        existing_out = tmp_path / "existing.tif"
+        existing_out.write_bytes(b"old")
+        dock.output_raster_edit.setText(str(existing_out))
+        dock.changestar_tile_size_spin.setValue(512)
+        dock.changestar_overlap_spin.setValue(512)
+
+        overlap_rect = MagicMock()
+        overlap_rect.width.return_value = 256.0
+        overlap_rect.height.return_value = 256.0
+        before_layer = MagicMock()
+        before_layer.extent.return_value.intersect.return_value = overlap_rect
+        before_layer.rasterUnitsPerPixelX.return_value = 1.0
+        before_layer.rasterUnitsPerPixelY.return_value = 1.0
+        before_layer.source.return_value = str(tmp_path / "before.tif")
+        after_layer = MagicMock()
+        after_layer.source.return_value = str(tmp_path / "after.tif")
+        monkeypatch.setattr(
+            dock, "_selected_layers", lambda: (before_layer, after_layer)
+        )
+
+        prompted = []
+        errors = []
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            lambda *args, **kwargs: prompted.append(args)
+            or QMessageBox.StandardButton.Yes,
+        )
+        monkeypatch.setattr(dock, "show_error", lambda msg: errors.append(msg))
+
+        dock.run_detection()
+
+        assert prompted == []
+        assert errors == ["ChangeStar overlap must be smaller than tile size."]
+
+        errors.clear()
+        dock.changestar_tile_size_spin.setValue(513)
+        dock.changestar_overlap_spin.setValue(64)
+        dock.run_detection()
+
+        assert prompted == []
+        assert errors == ["ChangeStar tile size must be a multiple of 16."]
+    finally:
+        dock.cleanup()
+        dock.deleteLater()
