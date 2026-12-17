@@ -1486,12 +1486,16 @@ class TestDownloadAndFtwFixes(unittest.TestCase):
             with rxr.open_rasterio(res["merged"]) as merged:
                 self.assertEqual(merged.shape, (2, 8, 8))
 
-            # Invalid traversal item ID in URL must raise ValueError
-            with self.assertRaises(ValueError):
-                download_pc_stac_item(
-                    "https://planetarycomputer.microsoft.com/api/stac/v1/collections/col/items/..%2Fbad",
-                    output_dir=out_dir,
-                )
+            # Invalid traversal item ID in URL must raise ValueError before querying STAC
+            with patch(
+                "geoai.download.Client.open",
+                side_effect=AssertionError("Client.open should not be called"),
+            ):
+                with self.assertRaises(ValueError):
+                    download_pc_stac_item(
+                        "https://planetarycomputer.microsoft.com/api/stac/v1/collections/col/items/..%2Fbad",
+                        output_dir=out_dir,
+                    )
 
     def test_utils_download_file_validation_root_zip_and_zip_bomb(self):
         from geoai.utils.download import download_file
