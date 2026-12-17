@@ -148,7 +148,13 @@ def nms_boxes(
     Returns:
         Filtered list of kept detection dictionaries, ordered by descending
         score.
+
+    Raises:
+        ValueError: If ``iou_threshold`` is not finite or outside ``[0, 1]``.
     """
+    if not np.isfinite(iou_threshold) or not 0.0 <= iou_threshold <= 1.0:
+        raise ValueError("iou_threshold must be finite and between 0 and 1.")
+
     if not detections:
         return []
 

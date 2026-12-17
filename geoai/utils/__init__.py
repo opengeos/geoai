@@ -17,26 +17,14 @@ This package is organized into focused submodules:
 All public functions are re-exported here for backward compatibility,
 so ``from geoai.utils import <function>`` continues to work.
 
-Submodules that require PyTorch (``metrics``, ``models``, ``training``,
-``visualization``) are loaded lazily on first access so that importing
-``geoai.utils`` does not require torch to be available — which allows the
-library to load inside environments where torch DLLs cannot be initialized
-(e.g. the QGIS process on Windows).
+Dependency-heavy submodules are loaded lazily on first access so importing
+``geoai.utils`` does not initialize geospatial, visualization, or PyTorch
+dependencies. This keeps lightweight helpers such as normalization usable on
+their own.
 """
 
 import importlib
 
-# ---------------------------------------------------------------------------
-# Eager imports — submodules with no PyTorch dependency
-# ---------------------------------------------------------------------------
-
-from .conversion import (
-    bbox_to_xy,
-    coords_to_xy,
-    dict_to_image,
-    dict_to_rioxarray,
-    rowcol_to_xy,
-)
 from .device import (
     empty_cache,
     get_device,
@@ -47,14 +35,6 @@ from .download import (
     download_file,
     download_model_from_hf,
 )
-from .geometry import (
-    adaptive_regularization,
-    hybrid_regularization,
-    orthogonalize,
-    region_groups,
-    regularization,
-    regularize,
-)
 from .normalization import (
     NORMALIZATION_STATS_FILENAME,
     apply_normalization,
@@ -63,52 +43,59 @@ from .normalization import (
     resolve_normalization_stats,
     save_normalization_stats,
 )
-from .raster import (
-    RasterMetadata,
-    batch_vector_to_raster,
-    calc_stats,
-    clean_instance_mask,
-    clip_raster_by_bbox,
-    get_raster_info,
-    get_raster_info_gdal,
-    get_raster_resolution,
-    get_raster_stats,
-    masks_to_vector,
-    mosaic_geotiffs,
-    print_raster_info,
-    raster_to_vector,
-    raster_to_vector_batch,
-    read_raster,
-    read_raster_metadata,
-    read_vector,
-    stack_bands,
-    vector_to_raster,
-    write_cog,
-    write_colormap,
-)
-from .vector import (
-    add_geometric_properties,
-    analyze_vector_attributes,
-    boxes_to_vector,
-    export_tiles_to_geojson,
-    geojson_to_coords,
-    geojson_to_xy,
-    get_vector_info,
-    get_vector_info_ogr,
-    print_vector_info,
-    smooth_vector,
-    vector_to_geojson,
-    visualize_vector_by_attribute,
-    write_vector,
-)
 
-# ---------------------------------------------------------------------------
-# Lazy imports — submodules that import torch at the top level.
-# These are resolved on first attribute access via __getattr__ so that
-# importing geoai.utils never forces torch to load.
-# ---------------------------------------------------------------------------
+# Public symbols are resolved on first access via ``__getattr__``.
 
 _LAZY_IMPORTS: dict = {
+    # .conversion
+    "bbox_to_xy": "conversion",
+    "coords_to_xy": "conversion",
+    "dict_to_image": "conversion",
+    "dict_to_rioxarray": "conversion",
+    "rowcol_to_xy": "conversion",
+    # .geometry
+    "adaptive_regularization": "geometry",
+    "hybrid_regularization": "geometry",
+    "orthogonalize": "geometry",
+    "region_groups": "geometry",
+    "regularization": "geometry",
+    "regularize": "geometry",
+    # .raster
+    "RasterMetadata": "raster",
+    "batch_vector_to_raster": "raster",
+    "calc_stats": "raster",
+    "clean_instance_mask": "raster",
+    "clip_raster_by_bbox": "raster",
+    "get_raster_info": "raster",
+    "get_raster_info_gdal": "raster",
+    "get_raster_resolution": "raster",
+    "get_raster_stats": "raster",
+    "masks_to_vector": "raster",
+    "mosaic_geotiffs": "raster",
+    "print_raster_info": "raster",
+    "raster_to_vector": "raster",
+    "raster_to_vector_batch": "raster",
+    "read_raster": "raster",
+    "read_raster_metadata": "raster",
+    "read_vector": "raster",
+    "stack_bands": "raster",
+    "vector_to_raster": "raster",
+    "write_cog": "raster",
+    "write_colormap": "raster",
+    # .vector
+    "add_geometric_properties": "vector",
+    "analyze_vector_attributes": "vector",
+    "boxes_to_vector": "vector",
+    "export_tiles_to_geojson": "vector",
+    "geojson_to_coords": "vector",
+    "geojson_to_xy": "vector",
+    "get_vector_info": "vector",
+    "get_vector_info_ogr": "vector",
+    "print_vector_info": "vector",
+    "smooth_vector": "vector",
+    "vector_to_geojson": "vector",
+    "visualize_vector_by_attribute": "vector",
+    "write_vector": "vector",
     # .metrics
     "calc_f1_score": "metrics",
     "calc_iou": "metrics",
