@@ -80,20 +80,22 @@ def _create_uint8_raster(path, height, width, transform, value=1):
 class TestExportLandcoverTiles(unittest.TestCase):
     """Regression tests for full raster-edge coverage."""
 
-    def _export_and_get_starts(self, tmpdir, size):
-        transform = rasterio.transform.from_origin(0, size, 1, 1)
+    def _export_and_get_starts(self, tmpdir, height, width=None, tile_size=4, stride=4):
+        if width is None:
+            width = height
+        transform = rasterio.transform.from_origin(0, height, 1, 1)
         image_path = os.path.join(tmpdir, "image.tif")
         label_path = os.path.join(tmpdir, "labels.tif")
-        _create_uint8_raster(image_path, size, size, transform)
-        _create_uint8_raster(label_path, size, size, transform)
+        _create_uint8_raster(image_path, height, width, transform)
+        _create_uint8_raster(label_path, height, width, transform)
 
         output_dir = os.path.join(tmpdir, "tiles")
         stats = export_landcover_tiles(
             image_path,
             output_dir,
             in_class_data=label_path,
-            tile_size=4,
-            stride=4,
+            tile_size=tile_size,
+            stride=stride,
             quiet=True,
         )
 
@@ -107,7 +109,7 @@ class TestExportLandcoverTiles(unittest.TestCase):
                 starts.append(
                     (
                         round(tile.transform.c),
-                        round(size - tile.transform.f),
+                        round(height - tile.transform.f),
                     )
                 )
                 tile_bounds.append(tile.bounds)
@@ -136,6 +138,51 @@ class TestExportLandcoverTiles(unittest.TestCase):
         self.assertEqual(stats["tiles_exported"], 4)
         self.assertEqual(starts, [(0, 0), (4, 0), (0, 4), (4, 4)])
         self.assertEqual(label_count, 4)
+
+    def test_non_square_raster_handles_axes_independently(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stats, starts, tile_bounds, label_count = self._export_and_get_starts(
+                tmpdir, height=5, width=8, tile_size=4, stride=4
+            )
+
+        self.assertEqual(stats["tiles_exported"], 4)
+        self.assertEqual(starts, [(0, 0), (4, 0), (0, 1), (4, 1)])
+        self.assertEqual(label_count, 4)
+        self.assertEqual(max(bounds.right for bounds in tile_bounds), 8)
+        self.assertEqual(min(bounds.bottom for bounds in tile_bounds), 0)
+
+    def test_overlapping_stride_aligned_and_shifted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stats, starts, _, label_count = self._export_and_get_starts(
+                tmpdir, height=10, width=10, tile_size=4, stride=3
+            )
+
+        expected_aligned = [(x, y) for y in (0, 3, 6) for x in (0, 3, 6)]
+        self.assertEqual(stats["tiles_exported"], 9)
+        self.assertEqual(starts, expected_aligned)
+        self.assertEqual(label_count, 9)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stats, starts, tile_bounds, label_count = self._export_and_get_starts(
+                tmpdir, height=11, width=11, tile_size=4, stride=3
+            )
+
+        expected_shifted = [(x, y) for y in (0, 3, 6, 7) for x in (0, 3, 6, 7)]
+        self.assertEqual(stats["tiles_exported"], 16)
+        self.assertEqual(starts, expected_shifted)
+        self.assertEqual(label_count, 16)
+        self.assertEqual(max(bounds.right for bounds in tile_bounds), 11)
+        self.assertEqual(min(bounds.bottom for bounds in tile_bounds), 0)
+
+    def test_raster_smaller_than_tile_size_exports_no_tiles(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stats, starts, _, label_count = self._export_and_get_starts(
+                tmpdir, height=3, width=3, tile_size=4, stride=4
+            )
+
+        self.assertEqual(stats["tiles_exported"], 0)
+        self.assertEqual(starts, [])
+        self.assertEqual(label_count, 0)
 
 
 # ===================================================================
