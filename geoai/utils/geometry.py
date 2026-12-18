@@ -536,15 +536,19 @@ def region_groups(
 
     label_image = measure.label(array, connectivity=connectivity)
 
+    # Sizes (regions and holes) are measured in spacing units when given
+    spacing = kwargs.get("spacing")
+    pixel_area = 1.0
+    if spacing is not None:
+        spacing_arr = np.broadcast_to(
+            np.asarray(spacing, dtype=float), (label_image.ndim,)
+        )
+        pixel_area = float(np.prod(spacing_arr))
+
     # Filter regions by size using a vectorized boolean lookup table
     unique_labels, counts = np.unique(label_image, return_counts=True)
     if unique_labels.size > 0:
-        spacing = kwargs.get("spacing")
         if spacing is not None:
-            spacing_arr = np.broadcast_to(
-                np.asarray(spacing, dtype=float), (label_image.ndim,)
-            )
-            pixel_area = float(np.prod(spacing_arr))
             sizes = counts.astype(float) * pixel_area
         else:
             sizes = counts
@@ -566,7 +570,7 @@ def region_groups(
 
     # Loop through each hole and fill it if it is smaller than the threshold
     for prop in hole_props:
-        if prop.area < threshold:
+        if prop.area * pixel_area < threshold:
             # Get the coordinates of the small hole
             coords = prop.coords
 
