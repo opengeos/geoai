@@ -568,8 +568,13 @@ def region_groups(
     # Measure properties of the labeled holes, including area and bounding box
     hole_props = measure.regionprops(labeled_holes)
 
-    # Loop through each hole and fill it if it is smaller than the threshold
+    # Loop through each hole and fill it if it is smaller than the threshold.
+    # Background that touches the image edge is not enclosed, so not a hole.
+    height, width = label_image.shape[:2]
     for prop in hole_props:
+        min_row, min_col, max_row, max_col = prop.bbox
+        if min_row == 0 or min_col == 0 or max_row == height or max_col == width:
+            continue
         if prop.area * pixel_area < threshold:
             # Get the coordinates of the small hole
             coords = prop.coords

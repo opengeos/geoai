@@ -1,6 +1,7 @@
 """region_groups measures holes in the same units as min_size when spacing is set."""
 
 import numpy as np
+import pytest
 
 from geoai.utils.geometry import region_groups
 
@@ -37,3 +38,17 @@ def test_hole_smaller_than_threshold_is_filled_with_spacing():
 
     assert labels[15, 15] != 0
     assert df["area"].tolist() == [40000.0]
+
+
+def test_background_touching_the_image_edge_is_not_filled():
+    # The ring of background around the square touches the image edge, so
+    # it is not a hole even though its area (0.76) is below min_size (1).
+    arr = np.zeros((20, 20), dtype=np.uint8)
+    arr[1:19, 1:19] = 1
+
+    labels, df = region_groups(
+        arr, min_size=1, properties=["label", "area"], spacing=(0.1, 0.1)
+    )
+
+    assert int((labels > 0).sum()) == 324
+    assert df["area"].tolist() == pytest.approx([3.24])
