@@ -20,7 +20,7 @@ def _source(transform):
 
 
 def test_export_tiles_to_geojson_uses_full_affine_for_rotated_tile(tmp_path):
-    transform = Affine.translation(100, 200) @ Affine.rotation(30) @ Affine.scale(2, -2)
+    transform = Affine(2.0, 1.0, 100.0, 0.5, -2.0, 200.0)
     tile = {"index": 0, "x": 2, "y": 3, "width": 4, "height": 2}
     output = tmp_path / "rotated.geojson"
 
@@ -38,7 +38,7 @@ def test_export_tiles_to_geojson_uses_full_affine_for_rotated_tile(tmp_path):
     assert geometry["coordinates"][0] == [list(point) for point in expected_corners]
 
 
-def test_export_tiles_to_geojson_north_up_is_byte_identical_to_main(tmp_path):
+def test_export_tiles_to_geojson_north_up_output_unchanged(tmp_path):
     transform = Affine(2, 0, 100, 0, -3, 200)
     tile = {
         "index": 7,
@@ -62,6 +62,17 @@ def test_export_tiles_to_geojson_north_up_is_byte_identical_to_main(tmp_path):
         '"EPSG:3857", "total_tiles": 1, "source_raster_dimensions": [10, 8]}}'
     )
     assert output.read_bytes() == main_output.encode()
+    geometry = json.loads(output.read_text())["features"][0]["geometry"]
+    assert geometry == json.loads(json.dumps(mapping(box(104.0, 188.0, 112.0, 197.0))))
+
+
+def test_export_tiles_to_geojson_accepts_tuple_north_up_transform(tmp_path):
+    transform = (2, 0, 100, 0, -3, 200)
+    tile = {"index": 0, "x": 2, "y": 1, "width": 4, "height": 3}
+    output = tmp_path / "tuple-north-up.geojson"
+
+    export_tiles_to_geojson([tile], _source(transform), str(output))
+
     geometry = json.loads(output.read_text())["features"][0]["geometry"]
     assert geometry == json.loads(json.dumps(mapping(box(104.0, 188.0, 112.0, 197.0))))
 

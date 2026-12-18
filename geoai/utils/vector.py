@@ -346,6 +346,7 @@ def export_tiles_to_geojson(
 
     Args:
         tile_coordinates (list): A list of dictionaries containing tile information.
+            A tile's supplied ``bounds`` take precedence over the source transform.
         src (rasterio.io.DatasetReader): The source raster dataset.
         output_path (str): The path where the GeoJSON will be saved.
         tile_size (int, optional): The size of each tile in pixels. Only needed if not in tile_coordinates.
@@ -377,7 +378,7 @@ def export_tiles_to_geojson(
                 # Convert pixel coordinates to geo coordinates
                 window_transform = src.transform
                 x, y = tile["x"], tile["y"]
-                if window_transform.b == 0 and window_transform.d == 0:
+                if window_transform[1] == 0 and window_transform[3] == 0:
                     minx = window_transform[2] + x * window_transform[0]
                     maxy = window_transform[5] + y * window_transform[4]
                     maxx = minx + tile_width * window_transform[0]
