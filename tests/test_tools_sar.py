@@ -63,7 +63,9 @@ def test_lazy_exports_and_minimal_import_surface():
     repo_root = str(Path(__file__).resolve().parent.parent)
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    )
     code = (
         "import sys, geoai, geoai.tools; "
         "_ = geoai.detect_sar_flood; _ = geoai.interpolate_temporal_stack; "
@@ -410,7 +412,9 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
 
     # 3. Otsu split uses bin upper edge so clustered dark pixels are captured
     dark_pair = np.array([[-20.0, -19.98], [-10.0, -10.0]], dtype=np.float32)
-    dark_tif = _write_tif(tmp_path / "dark_pair.tif", db_to_linear(dark_pair).astype(np.float32))
+    dark_tif = _write_tif(
+        tmp_path / "dark_pair.tif", db_to_linear(dark_pair).astype(np.float32)
+    )
     res_pair = detect_sar_flood(
         dark_tif,
         str(tmp_path / "dark_pair_out.tif"),
@@ -472,7 +476,9 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
         dem_path=ft_dem_tif,
         max_slope_deg=10.0,
     )
-    assert res_ft["flood_pixels"] == 0  # steep in real meters despite ~5.7 deg in raw ft
+    assert (
+        res_ft["flood_pixels"] == 0
+    )  # steep in real meters despite ~5.7 deg in raw ft
     res_ft_area = detect_sar_flood(
         ft_tif,
         str(tmp_path / "ft_out2.tif"),
@@ -480,13 +486,27 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
         threshold=-15.0,
         speckle_method=None,
     )
-    assert res_ft_area["flood_area_m2"] == pytest.approx(64 * (10.0 * 0.3048006096) ** 2, rel=1e-4)
+    assert res_ft_area["flood_area_m2"] == pytest.approx(
+        64 * (10.0 * 0.3048006096) ** 2, rel=1e-4
+    )
 
     # 8. Temporal interpolation edge cases: S2 sub-day, DST UTC, mixed tz, +inf, extreme spans,
     #    per-scene nodata=0 preservation, band mismatch, windowing, and overwrite rejection
-    s2_am = _write_tif(tmp_path / "S2_20250101T030000.tif", np.full((5, 5), 10.0, dtype=np.float32), nodata=0.0)
-    s2_mid = _write_tif(tmp_path / "S2_20250101T080000.tif", np.full((5, 5), 0.0, dtype=np.float32), nodata=-9999.0)
-    s2_pm = _write_tif(tmp_path / "S2_20250101T130000.tif", np.full((5, 5), 30.0, dtype=np.float32), nodata=-9999.0)
+    s2_am = _write_tif(
+        tmp_path / "S2_20250101T030000.tif",
+        np.full((5, 5), 10.0, dtype=np.float32),
+        nodata=0.0,
+    )
+    s2_mid = _write_tif(
+        tmp_path / "S2_20250101T080000.tif",
+        np.full((5, 5), 0.0, dtype=np.float32),
+        nodata=-9999.0,
+    )
+    s2_pm = _write_tif(
+        tmp_path / "S2_20250101T130000.tif",
+        np.full((5, 5), 30.0, dtype=np.float32),
+        nodata=-9999.0,
+    )
     monkeypatch.setattr(ts_mod, "_INTERPOLATE_WINDOW_SIZE", 2)
     outs_s2 = interpolate_temporal_stack(
         [s2_am, s2_mid, s2_pm], str(tmp_path / "s2_subday")
@@ -497,7 +517,9 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
 
     # Overwrite check rejects colliding input and output paths
     s_plain = _write_tif(tmp_path / "scene.tif", np.full((4, 4), 1.0, dtype=np.float32))
-    s_filled = _write_tif(tmp_path / "scene_filled.tif", np.full((4, 4), 2.0, dtype=np.float32))
+    s_filled = _write_tif(
+        tmp_path / "scene_filled.tif", np.full((4, 4), 2.0, dtype=np.float32)
+    )
     with pytest.raises(ValueError, match="overwrite"):
         interpolate_temporal_stack([s_plain, s_filled], str(tmp_path), dates=[0, 1])
 
@@ -509,8 +531,12 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
             dates=["2025-03-08T12:00:00", "2025-03-09T12:00:00+00:00"],
         )
 
-    dst_a = _write_tif(tmp_path / "dst_a.tif", np.array([[np.inf, 10.0]], dtype=np.float32))
-    dst_b = _write_tif(tmp_path / "dst_b.tif", np.array([[20.0, np.nan]], dtype=np.float32))
+    dst_a = _write_tif(
+        tmp_path / "dst_a.tif", np.array([[np.inf, 10.0]], dtype=np.float32)
+    )
+    dst_b = _write_tif(
+        tmp_path / "dst_b.tif", np.array([[20.0, np.nan]], dtype=np.float32)
+    )
     outs_dst = interpolate_temporal_stack(
         [dst_a, dst_b],
         str(tmp_path / "dst_out"),
@@ -542,4 +568,6 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
     two_band = _write_tif(tmp_path / "two_b.tif", np.ones((2, 4, 4), dtype=np.float32))
     one_band = _write_tif(tmp_path / "one_b.tif", np.ones((1, 4, 4), dtype=np.float32))
     with pytest.raises(ValueError, match="Band index 2 out of range"):
-        interpolate_temporal_stack([two_band, one_band], str(tmp_path / "b_err"), bands=[2], dates=[0, 1])
+        interpolate_temporal_stack(
+            [two_band, one_band], str(tmp_path / "b_err"), bands=[2], dates=[0, 1]
+        )

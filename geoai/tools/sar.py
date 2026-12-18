@@ -135,9 +135,7 @@ def _check_aligned_profiles(
         to = tuple(other_profile["transform"])[:6]
         tr = tuple(ref_profile["transform"])[:6]
         if not np.allclose(to, tr, rtol=0.0, atol=tolerance):
-            raise ValueError(
-                f"Transform mismatch for '{other_name}': {to} != {tr}."
-            )
+            raise ValueError(f"Transform mismatch for '{other_name}': {to} != {tr}.")
 
 
 def _write_geotiff(

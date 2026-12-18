@@ -1692,7 +1692,10 @@ def interpolate_temporal_stack(
             else None
         )
         dst_handles = (
-            [stack_ctx.enter_context(rasterio.open(op, "r+")) for op in out_paths_sorted]
+            [
+                stack_ctx.enter_context(rasterio.open(op, "r+"))
+                for op in out_paths_sorted
+            ]
             if use_open_handles
             else None
         )
@@ -1717,9 +1720,7 @@ def interpolate_temporal_stack(
                         )
 
                 for band_pos, b_idx in enumerate(bands, start=1):
-                    win_stack = np.empty(
-                        (num_scenes, win_h, win_w), dtype=np.float32
-                    )
+                    win_stack = np.empty((num_scenes, win_h, win_w), dtype=np.float32)
                     for si, spath in enumerate(paths_sorted):
                         if src_handles is not None:
                             src = src_handles[si]
@@ -1749,8 +1750,6 @@ def interpolate_temporal_stack(
                             )
                         else:
                             with rasterio.open(out_file, "r+") as dst:
-                                dst.write(
-                                    filled_win[si], indexes=band_pos, window=win
-                                )
+                                dst.write(filled_win[si], indexes=band_pos, window=win)
 
     return out_paths
