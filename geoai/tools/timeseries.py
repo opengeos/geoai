@@ -15,6 +15,7 @@ from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import errno
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -22,8 +23,6 @@ import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
-
-from .sar import _create_temp_path
 
 logger = logging.getLogger(__name__)
 
@@ -1793,6 +1792,8 @@ def interpolate_temporal_stack(
     """
     from rasterio.windows import Window
 
+    from .sar import _create_temp_path
+
     check_rasterio_available()
 
     method_norm = str(method).strip().lower()
@@ -1939,7 +1940,12 @@ def interpolate_temporal_stack(
                 scene_scales.append(tuple(float(s) for s in src.scales))
                 scene_offsets.append(tuple(float(o) for o in src.offsets))
 
-        win_size = max(1, int(_INTERPOLATE_WINDOW_SIZE))
+        # Keep working arrays (~17 bytes per scene-pixel) within ~64 MB per window
+        max_pixels_per_window = max(
+            1, (64 * 1024 * 1024) // max(1, num_scenes * 17)
+        )
+        budget_win = max(16, int(math.isqrt(max_pixels_per_window)))
+        win_size = min(max(1, int(_INTERPOLATE_WINDOW_SIZE)), budget_win)
         use_open_handles = num_scenes <= 64
 
         with ExitStack() as stack_ctx:
