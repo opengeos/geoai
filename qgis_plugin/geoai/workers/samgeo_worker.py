@@ -210,21 +210,128 @@ def _resolve_device(device: Any) -> Any:
     return "cpu"
 
 
+def _is_cuda_device(device: Any) -> bool:
+    """Return True if *device* selects a CUDA device."""
+    return isinstance(device, str) and device.strip().lower().startswith("cuda")
+
+
+def _validate_requested_device(device: Any) -> None:
+    """Raise a clear error when an explicitly requested accelerator is absent."""
+    if not device or not isinstance(device, str):
+        return
+    normalized = device.strip().lower()
+    if normalized in ("auto", "cpu"):
+        return
+
+    try:
+        import torch
+    except Exception:
+        return
+
+    if normalized.startswith("cuda"):
+        cuda_available = False
+        try:
+            cuda_available = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_available = False
+        if not cuda_available:
+            torch_ver = getattr(torch, "__version__", "unknown")
+            cuda_ver = getattr(getattr(torch, "version", None), "cuda", None) or "None"
+            raise RuntimeError(
+                "CUDA device was requested, but CUDA is not available in this "
+                f"PyTorch environment (PyTorch {torch_ver}, CUDA build: {cuda_ver}). "
+                "Choose 'auto' or 'cpu' in the Device dropdown to run on CPU."
+            )
+    elif normalized == "mps":
+        mps_available = False
+        try:
+            mps = getattr(torch.backends, "mps", None)
+            mps_available = bool(mps is not None and mps.is_available())
+        except Exception:
+            mps_available = False
+        if not mps_available:
+            raise RuntimeError(
+                "MPS device was requested, but Apple Metal (MPS) is not "
+                "available in this PyTorch environment. Choose 'auto' or "
+                "'cpu' in the Device dropdown."
+            )
+
+
+def _transformers_sam3_available() -> bool:
+    """Return True if SamGeo3's Transformers backend can be imported."""
+    try:
+        from samgeo import samgeo3
+
+        if hasattr(samgeo3, "SAM3_TRANSFORMERS_AVAILABLE"):
+            return bool(samgeo3.SAM3_TRANSFORMERS_AVAILABLE)
+    except Exception:
+        pass
+
+    try:
+        from transformers import Sam3Model, Sam3Processor  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_sam3_backend(backend: Any, device: Any) -> tuple[str, str | None]:
+    """Resolve the SamGeo3 backend for *device*.
+
+    Meta's published ``sam3`` package (<=0.1.4) hardcodes ``device="cuda"``
+    during model construction, which raises ``Torch not compiled with CUDA
+    enabled`` on CPU-only PyTorch (issue #1108) and leaves CUDA cache tensors
+    on CPU models even when a GPU is present. On non-CUDA devices (``cpu``,
+    ``mps``), switch ``meta`` to ``transformers`` so SAM 3 loads and runs.
+
+    Args:
+        backend: Requested backend (``"meta"`` or ``"transformers"``).
+        device: Resolved torch device string.
+
+    Returns:
+        Tuple of ``(effective_backend, note)`` where *note* explains any
+        automatic fallback, or None if the requested backend was kept.
+    """
+    normalized = str(backend).strip().lower() if backend else "meta"
+    if normalized != "meta" or _is_cuda_device(device):
+        return normalized, None
+
+    device_label = str(device) if device else "cpu"
+    if _transformers_sam3_available():
+        note = (
+            f"Meta SAM 3 backend requires CUDA; switched to 'transformers' "
+            f"backend for {device_label}."
+        )
+        return "transformers", note
+
+    raise RuntimeError(
+        f"Meta SAM 3 backend requires an NVIDIA GPU with CUDA (current "
+        f"device: {device_label}), and the 'transformers' SAM 3 backend is "
+        f"not available in this environment. Upgrade 'transformers' "
+        f"(>=4.56.2) to run SAM 3 on {device_label}."
+    )
+
+
 def _handle_init(req: dict) -> Any:
     shim_installed = _ensure_pkg_resources_shim()
 
     model_version = str(req.get("model_version") or "")
     backend = req.get("backend")
-    device = _resolve_device(req.get("device"))
+    requested_device = req.get("device")
+    _validate_requested_device(requested_device)
+    device = _resolve_device(requested_device)
     confidence = req.get("confidence")
     enable_interactive = bool(req.get("enable_interactive", False))
 
+    effective_backend = backend
+    backend_note = None
     if "SamGeo3" in model_version:
         from samgeo import SamGeo3
 
+        effective_backend, backend_note = _resolve_sam3_backend(backend, device)
         sam = _run_quiet_stdout(
             SamGeo3,
-            backend=backend,
+            backend=effective_backend,
             device=device,
             confidence_threshold=confidence,
             enable_inst_interactivity=enable_interactive,
@@ -249,6 +356,9 @@ def _handle_init(req: dict) -> Any:
         {
             "status": "ready",
             "model_name": model_name,
+            "backend": effective_backend,
+            "device": device,
+            "backend_note": backend_note,
             "mask_count": _mask_count(),
             "supported_methods": sorted(_STATE["supported_methods"]),
             "pkg_resources_shim_installed": shim_installed,

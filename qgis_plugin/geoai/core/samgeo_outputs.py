@@ -58,6 +58,13 @@ _HF_AUTH_MARKERS = (
     "unauthorized",
 )
 
+_CUDA_UNAVAILABLE_MARKERS = (
+    "torch not compiled with cuda enabled",
+    "no cuda gpus are available",
+    "found no nvidia driver",
+    "cuda driver version is insufficient",
+)
+
 # ``GPKG:<path>.gpkg[:<layer>]``: the path ends at a ``.gpkg`` that is
 # followed by the layer separator or the end of the string.
 _GPKG_PREFIXED = re.compile(r"^(.*?\.gpkg)(?::[^/\\]*)?$", re.IGNORECASE)
@@ -375,6 +382,42 @@ def hf_access_help(message: Optional[str]) -> Optional[str]:
         f"2. Create a Read token at {HF_TOKENS_URL}.\n"
         "3. Paste the token in the Hugging Face field on the Model tab, click "
         "Log in, then load the model again."
+    )
+
+
+def is_cuda_unavailable_error(message: Optional[str]) -> bool:
+    """Tell whether a model-loading error means CUDA is unavailable.
+
+    Args:
+        message: The error message.
+
+    Returns:
+        True for PyTorch errors indicating CUDA is not compiled or no CUDA
+        GPU/driver is available.
+    """
+    lower = (message or "").lower()
+    return any(marker in lower for marker in _CUDA_UNAVAILABLE_MARKERS)
+
+
+def cuda_unavailable_help(message: Optional[str]) -> Optional[str]:
+    """Build an actionable explanation for a CUDA-unavailable load error.
+
+    Args:
+        message: The original model-loading error message.
+
+    Returns:
+        A user-facing explanation, or None if ``message`` is not a
+        CUDA-unavailable error.
+    """
+    if not is_cuda_unavailable_error(message):
+        return None
+    return (
+        "CUDA is not available in this PyTorch environment, and the Meta "
+        "SAM 3 backend requires an NVIDIA GPU with CUDA.\n\n"
+        "To run SAM 3 on CPU (or Apple Silicon):\n"
+        "1. Set Backend to 'transformers'.\n"
+        "2. Set Device to 'cpu' (or 'auto').\n"
+        "3. Click Load Model again."
     )
 
 

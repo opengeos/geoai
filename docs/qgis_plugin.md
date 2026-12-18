@@ -347,7 +347,7 @@ pixi run hf download facebook/sam3
 
 See [Hugging Face Authentication (SAM 3)](#hugging-face-authentication-sam-3) for token requirements and troubleshooting.
 
-**Important Note**: SAM 3 currently requires an NVIDIA GPU with CUDA support. You won't be able to use SAM 3 if you have a CPU-only system ([source](https://github.com/facebookresearch/sam3/issues/164)). You will get an error message like this: `Failed to load model: Torch not compiled with CUDA enabled`.
+**Important Note**: The `meta` backend for SAM 3 requires an NVIDIA GPU with CUDA support ([source](https://github.com/facebookresearch/sam3/issues/164)). On CPU-only systems and Apple Silicon (MPS), use the `transformers` backend (the plugin selects `transformers` automatically when CUDA is unavailable). Note that text prompts, tiled text prompts, and box prompts work with `transformers`, while interactive point prompts require the `meta` backend with CUDA.
 
 ### 2. Install the QGIS plugin
 
@@ -482,7 +482,7 @@ export HF_TOKEN=hf_your_token_here
 
 If that is awkward, prefer the panel's **Log in** button or `hf auth login` above. By default they write the token to `~/.cache/huggingface/token`, which is read no matter how QGIS was started. If `HF_HOME` or `HF_TOKEN_PATH` is set, the token is stored in that location instead, so the panel, the `hf` command and every later QGIS launch must use the same Hugging Face cache settings to find it.
 
-**Important Note**: SAM 3 currently requires an NVIDIA GPU with CUDA support. You won't be able to use SAM 3 if you have a CPU-only system ([source](https://github.com/facebookresearch/sam3/issues/164)). You will get an error message like this: `Failed to load model: Torch not compiled with CUDA enabled`. Use SAM 1 or SAM 2 on CPU-only systems.
+**Important Note**: The `meta` backend for SAM 3 requires an NVIDIA GPU with CUDA support ([source](https://github.com/facebookresearch/sam3/issues/164)). On CPU-only systems and Apple Silicon (MPS), use the `transformers` backend (the plugin selects `transformers` automatically when CUDA is unavailable). Note that text prompts, tiled text prompts, and box prompts work with `transformers`, while interactive point prompts require the `meta` backend with CUDA.
 
 ## Usage
 

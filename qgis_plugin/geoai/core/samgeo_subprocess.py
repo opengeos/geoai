@@ -84,6 +84,7 @@ class SamGeoSubprocessClient(PersistentSubprocessClient):
         self.enable_interactive = bool(enable_interactive)
 
         self.model_name = "SamGeo"
+        self.backend_note = None
         self.supported_methods = set()
         self.masks = None
         self.mask_scores = None
@@ -126,6 +127,11 @@ class SamGeoSubprocessClient(PersistentSubprocessClient):
                 raise
 
             self.model_name = str(result.get("model_name") or "SamGeo")
+            if result.get("backend"):
+                self.backend = str(result["backend"])
+            if result.get("device"):
+                self.device = str(result["device"])
+            self.backend_note = result.get("backend_note") or None
             self.supported_methods = set(result.get("supported_methods") or [])
             self._set_mask_count(result.get("mask_count", 0))
 

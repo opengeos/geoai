@@ -58,6 +58,7 @@ from ..core.processing_monitor import get_processing_monitor
 from ..core.samgeo_outputs import (
     add_mask_attributes,
     count_raster_labels,
+    cuda_unavailable_help,
     default_output_path,
     format_prompt_label,
     hf_access_help,
@@ -98,6 +99,34 @@ def _use_samgeo_subprocess() -> bool:
     from ..core.venv_manager import venv_exists
 
     return venv_exists()
+
+
+def _default_sam3_backend() -> str:
+    """Pick the default SamGeo3 backend without importing PyTorch.
+
+    Meta's SAM 3 backend requires CUDA, whereas the Transformers backend works
+    on CPU, Apple Silicon (MPS), and CUDA. Check the managed venv's recorded
+    CUDA flag first (a fast file read), falling back to GPU detection when no
+    flag exists.
+
+    Returns:
+        ``"meta"`` when CUDA is expected to be available, else
+        ``"transformers"``.
+    """
+    if sys.platform == "darwin":
+        return "transformers"
+    try:
+        from ..core import venv_manager
+
+        cuda_flag = venv_manager._read_cuda_flag()
+        if cuda_flag == "cuda":
+            return "meta"
+        if cuda_flag in ("cpu", "cuda_fallback"):
+            return "transformers"
+        has_gpu, _gpu_info = venv_manager.detect_nvidia_gpu()
+        return "meta" if has_gpu else "transformers"
+    except Exception:
+        return "transformers"
 
 
 # Worker threads still running when their dock was cleaned up. Holding a
@@ -245,14 +274,34 @@ class SamGeoModelLoadWorker(QThread):
 
             if "SamGeo3" in self.model_version:
                 from samgeo import SamGeo3
+                from ..workers.samgeo_worker import (
+                    _resolve_device,
+                    _resolve_sam3_backend,
+                    _validate_requested_device,
+                )
 
-                self.progress.emit("Loading SamGeo3 model...")
+                _validate_requested_device(self.device)
+                effective_device = _resolve_device(self.device)
+                effective_backend, backend_note = _resolve_sam3_backend(
+                    self.backend, effective_device
+                )
+                if backend_note:
+                    self.progress.emit(backend_note)
+                self.progress.emit(
+                    f"Loading SamGeo3 model "
+                    f"({effective_backend}, {effective_device})..."
+                )
                 model = SamGeo3(
-                    backend=self.backend,
-                    device=self.device,
+                    backend=effective_backend,
+                    device=effective_device,
                     confidence_threshold=self.confidence,
                     enable_inst_interactivity=self.enable_interactive,
                 )
+                if backend_note:
+                    try:
+                        model.backend_note = backend_note
+                    except Exception:
+                        pass
                 model_name = "SamGeo3"
             elif "SamGeo2" in self.model_version:
                 from samgeo import SamGeo2
@@ -454,8 +503,11 @@ class SamGeoDockWidget(QDockWidget):
         backend_row.addWidget(QLabel("Backend:"))
         self.backend_combo = QComboBox()
         self.backend_combo.addItems(["meta", "transformers"])
-        if sys.platform == "darwin":
-            self.backend_combo.setCurrentText("transformers")
+        self.backend_combo.setCurrentText(_default_sam3_backend())
+        self.backend_combo.setToolTip(
+            "SAM 3 backend: 'meta' requires an NVIDIA GPU with CUDA; "
+            "'transformers' works on CPU, MPS, and CUDA."
+        )
         backend_row.addWidget(self.backend_combo)
         backend_layout.addLayout(backend_row)
 
@@ -464,6 +516,11 @@ class SamGeoDockWidget(QDockWidget):
         device_row.addWidget(QLabel("Device:"))
         self.device_combo = QComboBox()
         self.device_combo.addItems(["auto", "cuda", "cpu", "mps"])
+        self.device_combo.setToolTip(
+            "Compute device: 'auto' uses CUDA/MPS if available, otherwise CPU. "
+            "CPU and MPS automatically use the 'transformers' backend for SAM 3."
+        )
+        self.device_combo.currentTextChanged.connect(self._on_device_changed)
         device_row.addWidget(self.device_combo)
         backend_layout.addLayout(device_row)
 
@@ -1842,6 +1899,15 @@ class SamGeoDockWidget(QDockWidget):
         self.progress_bar.setVisible(False)
         self.load_model_btn.setEnabled(True)
 
+    def _on_device_changed(self, device_text: str):
+        """Switch SAM 3 backend to 'transformers' when CPU or MPS is selected."""
+        if (
+            device_text in ("cpu", "mps")
+            and hasattr(self, "backend_combo")
+            and self.backend_combo.currentText() == "meta"
+        ):
+            self.backend_combo.setCurrentText("transformers")
+
     def on_model_load_progress(self, message: str):
         """Handle model loading progress updates."""
         self.model_status.setText(message)
@@ -1866,7 +1932,26 @@ class SamGeoDockWidget(QDockWidget):
         self.sam = model
         self._set_tiled_result(None)
         self._image_state_stale = False
-        self.model_status.setText(f"Model: {model_name} loaded")
+
+        effective_backend = getattr(model, "backend", None)
+        effective_device = getattr(model, "device", None)
+        backend_note = getattr(model, "backend_note", None)
+        if (
+            isinstance(effective_backend, str)
+            and effective_backend in ("meta", "transformers")
+            and hasattr(self, "backend_combo")
+            and self.backend_combo.currentText() != effective_backend
+        ):
+            self.backend_combo.setCurrentText(effective_backend)
+        if isinstance(backend_note, str) and backend_note:
+            self.log_message(backend_note, level=Qgis.Warning)
+
+        if isinstance(effective_backend, str) and isinstance(effective_device, str):
+            self.model_status.setText(
+                f"Model: {model_name} loaded ({effective_backend}, {effective_device})"
+            )
+        else:
+            self.model_status.setText(f"Model: {model_name} loaded")
         self.model_status.setStyleSheet("color: green;")
         self.progress_bar.setVisible(False)
         self.load_model_btn.setEnabled(True)
@@ -1891,6 +1976,17 @@ class SamGeoDockWidget(QDockWidget):
                 f"{help_text}\n\nOriginal error:\n{error_message[:1500]}",
             )
             self.hf_token_edit.setFocus()
+            return
+        cuda_help = cuda_unavailable_help(error_message)
+        if cuda_help:
+            self.log_message(
+                f"Failed to load model: {error_message}", level=Qgis.Critical
+            )
+            QMessageBox.critical(
+                self,
+                "Segment Anything: CUDA unavailable",
+                f"{cuda_help}\n\nOriginal error:\n{error_message[:1500]}",
+            )
             return
         self.show_error(f"Failed to load model: {error_message}")
 
