@@ -390,7 +390,7 @@ def _directional_lee_stats(
 
     half = window_size // 2
     yy, xx = np.mgrid[-half : half + 1, -half : half + 1]
-    # 8 directional half-plane masks + center pixel for edge preservation
+    # 8 directional half-plane masks (each includes the center pixel)
     half_masks = [
         yy <= 0,
         yy >= 0,
@@ -407,6 +407,7 @@ def _directional_lee_stats(
 
     best_mean = np.full(arr.shape, np.nan, dtype=np.float64)
     best_var = np.full(arr.shape, np.inf, dtype=np.float64)
+    min_samples = 3.0
     for mask in half_masks:
         kernel = mask.astype(np.float64)
         cnt = correlate(valid_f, kernel, mode="nearest")
@@ -414,9 +415,15 @@ def _directional_lee_stats(
         mean_k = correlate(arr_zero, kernel, mode="nearest") / safe_cnt
         mean2_k = correlate(arr2_zero, kernel, mode="nearest") / safe_cnt
         var_k = np.maximum(0.0, mean2_k - mean_k * mean_k)
-        better = valid & (cnt >= 1.0) & (var_k < best_var)
+        better = valid & (cnt >= min_samples) & (var_k < best_var)
         best_var = np.where(better, var_k, best_var)
         best_mean = np.where(better, mean_k, best_mean)
+
+    fallback = valid & (~np.isfinite(best_mean))
+    if np.any(fallback):
+        fb_mean, fb_var = _local_valid_stats(arr, valid, window_size)
+        best_mean = np.where(fallback, fb_mean, best_mean)
+        best_var = np.where(fallback, fb_var, best_var)
 
     best_var = np.where(valid & np.isfinite(best_mean), best_var, np.nan)
     return best_mean, best_var
@@ -930,6 +937,12 @@ def detect_sar_flood(
         Dictionary with ``output_path``, ``vector_output_path``, ``method``,
         ``threshold_used``, ``flood_pixels``, ``valid_pixels``, ``flood_fraction``,
         ``flood_area_m2``, and ``permanent_water_excluded_pixels``.
+
+    Note:
+        Each output file is written atomically via temporary staging (for
+        single-file vector formats), and when ``vector_output_path`` is set the
+        vector file is published before the raster mask; the two outputs are
+        not committed as a single cross-file transaction.
     """
     method_norm = str(method).strip().lower()
     if method_norm not in FLOOD_METHODS:

@@ -1927,10 +1927,16 @@ def interpolate_temporal_stack(
                     "compress": "lzw",
                     "nodata": np.nan,
                 }
+                descs = ref.descriptions or ()
+                band_descs = [
+                    descs[b - 1] if (b - 1) < len(descs) else None for b in bands
+                ]
             tmp_file = create_temp_path(stage_dir, f".tmp_{orig_idx:04d}_", ".tif")
             tmp_paths.append(tmp_file)
-            with rasterio.open(tmp_file, "w", **profile):
-                pass
+            with rasterio.open(tmp_file, "w", **profile) as dst_init:
+                for out_b, desc in enumerate(band_descs, start=1):
+                    if desc:
+                        dst_init.set_band_description(out_b, desc)
 
         tmp_paths_sorted = [tmp_paths[int(i)] for i in order]
         scene_nodatas: List[Optional[float]] = []

@@ -1500,3 +1500,43 @@ def test_lock_timeout_atomic_vector_and_scipy_guard(tmp_path, monkeypatch):
     with pytest.raises(ImportError, match="pip install scipy"):
         _require_scipy_ndimage()
     monkeypatch.undo()
+
+
+def test_refined_lee_void_edge_and_band_descriptions(tmp_path):
+    """Verify Refined Lee smooths near NoData edges and temporal fill keeps band names."""
+    arr = np.full((7, 7), np.nan, dtype=np.float64)
+    arr[2:5, 1:3] = 0.25
+    arr[3, 3] = 0.35  # Mild speckle spike bordering NoData on 3 sides
+    filt = speckle_filter(arr, method="refined_lee", window_size=3, enl=4.0)
+    assert np.isfinite(filt[3, 3])
+    assert 0.25 < filt[3, 3] < 0.33
+
+    isolated = np.full((5, 5), np.nan, dtype=np.float64)
+    isolated[2, 2] = 0.5
+    filt_iso = speckle_filter(isolated, method="refined_lee", window_size=3, enl=4.0)
+    assert filt_iso[2, 2] == pytest.approx(0.5)
+
+    p0 = str(tmp_path / "desc_0.tif")
+    p1 = str(tmp_path / "desc_1.tif")
+    for p, val in ((p0, 1.0), (p1, 3.0)):
+        with rasterio.open(
+            p,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=2,
+            dtype="float32",
+            crs="EPSG:32648",
+            transform=from_origin(500000.0, 1800000.0, 10.0, 10.0),
+        ) as dst:
+            dst.write(np.full((2, 2), val, dtype=np.float32), 1)
+            dst.write(np.full((2, 2), val * 2.0, dtype=np.float32), 2)
+            dst.set_band_description(1, "B4")
+            dst.set_band_description(2, "B8")
+
+    outs = interpolate_temporal_stack(
+        [p0, p1], str(tmp_path / "desc_out"), dates=[0, 1], bands=[2, 1]
+    )
+    with rasterio.open(outs[0]) as src:
+        assert src.descriptions == ("B8", "B4")
