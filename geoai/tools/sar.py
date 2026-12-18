@@ -294,9 +294,7 @@ def _write_flood_outputs(
                     preserve_existing_mode(tmp_vec, pinned_vec)
                     bak_ras: Optional[str] = None
                     if os.path.lexists(pinned_out):
-                        bak_ras = create_temp_path(
-                            ras_parent, ".geoai_bak_", ".tif"
-                        )
+                        bak_ras = create_temp_path(ras_parent, ".geoai_bak_", ".tif")
                         os.replace(pinned_out, bak_ras)
                     installed_ras = False
                     try:
