@@ -1312,15 +1312,19 @@ def calculate_temporal_statistics(
 
 
 def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
-    """Extract datetime (preserving time when present) or date from a filename."""
+    """Extract datetime (preserving fractional seconds when present) or date."""
     basename = os.path.basename(path)
-    m_s2 = re.search(r"(\d{8}T\d{6})", basename)
+    m_s2 = re.search(r"(\d{8}T\d{6}(?:\.\d+)?)", basename)
     if m_s2:
+        token = m_s2.group(1)
+        fmt = "%Y%m%dT%H%M%S.%f" if "." in token else "%Y%m%dT%H%M%S"
         try:
-            return datetime.strptime(m_s2.group(1), "%Y%m%dT%H%M%S")
+            return datetime.strptime(token, fmt)
         except ValueError:
             pass
-    m_iso = re.search(r"(\d{4}-\d{2}-\d{2}[T_ ]\d{2}[:-]\d{2}[:-]\d{2})", basename)
+    m_iso = re.search(
+        r"(\d{4}-\d{2}-\d{2}[T_ ]\d{2}[:-]\d{2}[:-]\d{2}(?:\.\d+)?)", basename
+    )
     if m_iso:
         token = m_iso.group(1).replace("_", "T").replace(" ", "T")
         date_part, time_part = token.split("T", 1)
@@ -1332,31 +1336,42 @@ def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
     return extract_dates_from_filenames([path])[0]
 
 
-def _datetimes_to_day_offsets(dt_list: List[datetime]) -> np.ndarray:
-    """Validate naive/aware consistency and return elapsed UTC days from first timestamp."""
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_NAIVE_EPOCH = datetime(1970, 1, 1)
+
+
+def _datetimes_to_microseconds(dt_list: List[datetime]) -> np.ndarray:
+    """Validate naive/aware consistency and convert datetimes to exact integer microseconds."""
     has_tz = [
         d.tzinfo is not None and d.tzinfo.utcoffset(d) is not None for d in dt_list
     ]
     if any(has_tz) and not all(has_tz):
         raise ValueError("Cannot mix timezone-naive and timezone-aware timestamps.")
     if all(has_tz):
-        dt_list = [d.astimezone(timezone.utc) for d in dt_list]
-    t0 = dt_list[0]
-    return np.array(
-        [(d - t0).total_seconds() / 86400.0 for d in dt_list], dtype=np.float64
-    )
+        epoch = _UTC_EPOCH
+        dt_norm = [d.astimezone(timezone.utc) for d in dt_list]
+    else:
+        epoch = _NAIVE_EPOCH
+        dt_norm = dt_list
+    us_vals = []
+    for d in dt_norm:
+        delta = d - epoch
+        us_vals.append(
+            (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+        )
+    return np.array(us_vals, dtype=np.int64)
 
 
 def _parse_temporal_positions(
     input_paths: List[str],
     dates: Optional[Sequence[Union[datetime, str, float, int]]],
 ) -> np.ndarray:
-    """Convert dates (or filename dates / sequence order) to numeric day offsets."""
+    """Convert dates to integer microseconds (datetimes) or float64 day offsets."""
     n = len(input_paths)
     if dates is None:
         parsed = [_extract_datetime_or_date_from_filename(p) for p in input_paths]
         if all(d is not None for d in parsed):
-            return _datetimes_to_day_offsets(parsed)  # type: ignore[arg-type]
+            return _datetimes_to_microseconds(parsed)  # type: ignore[arg-type]
         logger.info(
             "Could not parse dates for all scenes; using uniform unit steps 0..N-1."
         )
@@ -1385,7 +1400,7 @@ def _parse_temporal_positions(
             raise ValueError(
                 f"Unsupported date value {d!r}; provide datetime, ISO string, or float."
             )
-    return _datetimes_to_day_offsets(dt_list)
+    return _datetimes_to_microseconds(dt_list)
 
 
 def _interpolate_stack_along_time(
@@ -1416,9 +1431,18 @@ def _interpolate_stack_along_time(
 
     yy = np.broadcast_to(np.arange(height)[:, None], (height, width))
     xx = np.broadcast_to(np.arange(width)[None, :], (height, width))
-    # Halve timestamps to prevent overflow on extreme spans like [-1e308, 0, 1e308]
-    t_half = t_vals * 0.5
-    half_limit = float(max_gap_days) * 0.5 if max_gap_days is not None else None
+
+    is_micros = np.issubdtype(t_vals.dtype, np.integer)
+    if is_micros:
+        limit_us = (
+            float(max_gap_days) * 86_400_000_000.0
+            if max_gap_days is not None
+            else None
+        )
+    else:
+        # Halve float timestamps to prevent overflow on extreme spans like [-1e308, 0, 1e308]
+        t_half = t_vals * 0.5
+        half_limit = float(max_gap_days) * 0.5 if max_gap_days is not None else None
 
     for ti in range(t_len):
         missing = ~valid[ti]
@@ -1434,13 +1458,26 @@ def _interpolate_stack_along_time(
             if np.any(both):
                 p_sel = np.maximum(pi, 0)
                 n_sel = np.maximum(ni, 0)
-                half_dt = t_half[n_sel] - t_half[p_sel]
-                gap_ok = np.isfinite(half_dt) & (half_dt > 0.0)
-                if half_limit is not None:
-                    gap_ok &= half_dt <= half_limit
+                if is_micros:
+                    dt_us = t_vals[n_sel] - t_vals[p_sel]
+                    gap_ok = dt_us > 0
+                    if limit_us is not None:
+                        gap_ok &= dt_us.astype(np.float64) <= limit_us
+                else:
+                    half_dt = t_half[n_sel] - t_half[p_sel]
+                    gap_ok = np.isfinite(half_dt) & (half_dt > 0.0)
+                    if half_limit is not None:
+                        gap_ok &= half_dt <= half_limit
                 fill_mask = both & gap_ok
                 if np.any(fill_mask):
-                    w = (t_half[ti] - t_half[p_sel[fill_mask]]) / half_dt[fill_mask]
+                    if is_micros:
+                        w = (t_vals[ti] - t_vals[p_sel[fill_mask]]).astype(
+                            np.float64
+                        ) / dt_us[fill_mask].astype(np.float64)
+                    else:
+                        w = (t_half[ti] - t_half[p_sel[fill_mask]]) / half_dt[
+                            fill_mask
+                        ]
                     vp64 = stack[p_sel[fill_mask], yy[fill_mask], xx[fill_mask]].astype(
                         np.float64
                     )
@@ -1452,16 +1489,28 @@ def _interpolate_stack_along_time(
             if np.any(both):
                 p_sel = np.maximum(pi, 0)
                 n_sel = np.maximum(ni, 0)
-                dp_half = t_half[ti] - t_half[p_sel]
-                dn_half = t_half[n_sel] - t_half[ti]
-                choose_next = dn_half < dp_half
-                chosen_idx = np.where(choose_next, n_sel, p_sel)
-                chosen_dist_half = np.where(choose_next, dn_half, dp_half)
-                gap_ok = (
-                    chosen_dist_half <= half_limit
-                    if half_limit is not None
-                    else np.ones(chosen_dist_half.shape, dtype=bool)
-                )
+                if is_micros:
+                    dp = t_vals[ti] - t_vals[p_sel]
+                    dn = t_vals[n_sel] - t_vals[ti]
+                    choose_next = dn < dp
+                    chosen_idx = np.where(choose_next, n_sel, p_sel)
+                    chosen_dist = np.where(choose_next, dn, dp)
+                    gap_ok = (
+                        chosen_dist.astype(np.float64) <= limit_us
+                        if limit_us is not None
+                        else np.ones(chosen_dist.shape, dtype=bool)
+                    )
+                else:
+                    dp_half = t_half[ti] - t_half[p_sel]
+                    dn_half = t_half[n_sel] - t_half[ti]
+                    choose_next = dn_half < dp_half
+                    chosen_idx = np.where(choose_next, n_sel, p_sel)
+                    chosen_dist_half = np.where(choose_next, dn_half, dp_half)
+                    gap_ok = (
+                        chosen_dist_half <= half_limit
+                        if half_limit is not None
+                        else np.ones(chosen_dist_half.shape, dtype=bool)
+                    )
                 fill_mask = both & gap_ok
                 if np.any(fill_mask):
                     out[ti, fill_mask] = stack[
@@ -1471,23 +1520,39 @@ def _interpolate_stack_along_time(
         if extrapolate:
             only_prev = missing & has_prev & (~has_next)
             if np.any(only_prev):
-                dist_p_half = t_half[ti] - t_half[pi[only_prev]]
-                if half_limit is not None:
-                    mask_p = np.zeros_like(only_prev)
-                    mask_p[only_prev] = dist_p_half <= half_limit
+                if is_micros:
+                    dist_p = (t_vals[ti] - t_vals[pi[only_prev]]).astype(np.float64)
+                    if limit_us is not None:
+                        mask_p = np.zeros_like(only_prev)
+                        mask_p[only_prev] = dist_p <= limit_us
+                    else:
+                        mask_p = only_prev
                 else:
-                    mask_p = only_prev
+                    dist_p_half = t_half[ti] - t_half[pi[only_prev]]
+                    if half_limit is not None:
+                        mask_p = np.zeros_like(only_prev)
+                        mask_p[only_prev] = dist_p_half <= half_limit
+                    else:
+                        mask_p = only_prev
                 if np.any(mask_p):
                     out[ti, mask_p] = stack[pi[mask_p], yy[mask_p], xx[mask_p]]
 
             only_next = missing & has_next & (~has_prev)
             if np.any(only_next):
-                dist_n_half = t_half[ni[only_next]] - t_half[ti]
-                if half_limit is not None:
-                    mask_n = np.zeros_like(only_next)
-                    mask_n[only_next] = dist_n_half <= half_limit
+                if is_micros:
+                    dist_n = (t_vals[ni[only_next]] - t_vals[ti]).astype(np.float64)
+                    if limit_us is not None:
+                        mask_n = np.zeros_like(only_next)
+                        mask_n[only_next] = dist_n <= limit_us
+                    else:
+                        mask_n = only_next
                 else:
-                    mask_n = only_next
+                    dist_n_half = t_half[ni[only_next]] - t_half[ti]
+                    if half_limit is not None:
+                        mask_n = np.zeros_like(only_next)
+                        mask_n[only_next] = dist_n_half <= half_limit
+                    else:
+                        mask_n = only_next
                 if np.any(mask_n):
                     out[ti, mask_n] = stack[ni[mask_n], yy[mask_n], xx[mask_n]]
 
@@ -1625,24 +1690,41 @@ def interpolate_temporal_stack(
 
     paths_sorted = [input_paths[int(i)] for i in order]
 
-    # Build deterministic collision-free output paths and reject input overwrites upfront
-    stems = [os.path.splitext(os.path.basename(p))[0] for p in input_paths]
-    has_dup_stems = len(set(stems)) != len(stems)
+    # Build collision-free output paths (case-insensitive) and reject overwrites upfront
+    lower_stems = [os.path.splitext(os.path.basename(p))[0].lower() for p in input_paths]
+    has_dup_stems = len(set(lower_stems)) != len(lower_stems)
     out_paths: List[str] = []
     for orig_idx, in_path in enumerate(input_paths):
         stem, ext = os.path.splitext(os.path.basename(in_path))
         prefix = f"{orig_idx:04d}_" if has_dup_stems else ""
         out_name = f"{prefix}{stem}{suffix}{ext or '.tif'}"
         out_paths.append(os.path.join(output_dir, out_name))
+    # Also ensure distinct extensions/paths cannot collide case-insensitively
+    norm_outs = [os.path.normcase(os.path.abspath(p)) for p in out_paths]
+    if len(set(norm_outs)) != len(norm_outs):
+        out_paths = []
+        for orig_idx, in_path in enumerate(input_paths):
+            stem, ext = os.path.splitext(os.path.basename(in_path))
+            out_paths.append(
+                os.path.join(output_dir, f"{orig_idx:04d}_{stem}{suffix}{ext or '.tif'}")
+            )
 
-    input_resolved = {Path(p).resolve() for p in input_paths}
+    input_resolved = {
+        os.path.normcase(str(Path(p).resolve())) for p in input_paths
+    }
     if mask_sorted is not None:
-        input_resolved.update(Path(m).resolve() for m in mask_sorted)
+        input_resolved.update(
+            os.path.normcase(str(Path(m).resolve())) for m in mask_sorted
+        )
     for out_file in out_paths:
-        if Path(out_file).resolve() in input_resolved:
+        if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
             raise ValueError(
                 f"Output path '{out_file}' would overwrite an input file. "
                 "Specify a separate output_dir or non-colliding suffix."
+            )
+        if os.path.isdir(out_file):
+            raise IsADirectoryError(
+                f"Output path '{out_file}' is an existing directory."
             )
 
     if verbose:
@@ -1654,102 +1736,167 @@ def interpolate_temporal_stack(
         )
 
     os.makedirs(output_dir, exist_ok=True)
-    for orig_idx, in_path in enumerate(input_paths):
-        with rasterio.open(in_path) as ref:
-            profile = {
-                k: v
-                for k, v in ref.profile.items()
-                if k not in ("blockxsize", "blockysize", "tiled")
-            }
-        profile.update(
-            driver="GTiff",
-            dtype="float32",
-            count=len(bands),
-            compress="lzw",
-            nodata=np.nan,
-        )
-        with rasterio.open(out_paths[orig_idx], "w", **profile):
-            pass
+    tmp_paths: List[str] = []
+    try:
+        for orig_idx, in_path in enumerate(input_paths):
+            with rasterio.open(in_path) as ref:
+                profile = {
+                    "driver": "GTiff",
+                    "height": ref.height,
+                    "width": ref.width,
+                    "count": len(bands),
+                    "dtype": "float32",
+                    "crs": ref.crs,
+                    "transform": ref.transform,
+                    "compress": "lzw",
+                    "nodata": np.nan,
+                }
+            tmp_fd, tmp_file = tempfile.mkstemp(
+                dir=output_dir, prefix=f".tmp_{orig_idx:04d}_", suffix=".tif"
+            )
+            os.close(tmp_fd)
+            tmp_paths.append(tmp_file)
+            with rasterio.open(tmp_file, "w", **profile):
+                pass
 
-    out_paths_sorted = [out_paths[int(i)] for i in order]
-    scene_nodatas: List[Optional[float]] = []
-    for spath in paths_sorted:
-        with rasterio.open(spath) as src:
-            scene_nodatas.append(src.nodata if nodata is None else nodata)
+        tmp_paths_sorted = [tmp_paths[int(i)] for i in order]
+        scene_nodatas: List[Optional[float]] = []
+        scene_scales: List[Tuple[float, ...]] = []
+        scene_offsets: List[Tuple[float, ...]] = []
+        for spath in paths_sorted:
+            with rasterio.open(spath) as src:
+                scene_nodatas.append(src.nodata if nodata is None else nodata)
+                scene_scales.append(tuple(float(s) for s in src.scales))
+                scene_offsets.append(tuple(float(o) for o in src.offsets))
 
-    win_size = max(1, int(_INTERPOLATE_WINDOW_SIZE))
-    use_open_handles = num_scenes <= 64
+        win_size = max(1, int(_INTERPOLATE_WINDOW_SIZE))
+        use_open_handles = num_scenes <= 64
 
-    with ExitStack() as stack_ctx:
-        src_handles = (
-            [stack_ctx.enter_context(rasterio.open(p)) for p in paths_sorted]
-            if use_open_handles
-            else None
-        )
-        mask_handles = (
-            [stack_ctx.enter_context(rasterio.open(m)) for m in mask_sorted]
-            if (use_open_handles and mask_sorted is not None)
-            else None
-        )
-        dst_handles = (
-            [
-                stack_ctx.enter_context(rasterio.open(op, "r+"))
-                for op in out_paths_sorted
-            ]
-            if use_open_handles
-            else None
-        )
+        with ExitStack() as stack_ctx:
+            src_handles = (
+                [stack_ctx.enter_context(rasterio.open(p)) for p in paths_sorted]
+                if use_open_handles
+                else None
+            )
+            mask_handles = (
+                [stack_ctx.enter_context(rasterio.open(m)) for m in mask_sorted]
+                if (use_open_handles and mask_sorted is not None)
+                else None
+            )
+            dst_handles = (
+                [
+                    stack_ctx.enter_context(rasterio.open(tp, "r+"))
+                    for tp in tmp_paths_sorted
+                ]
+                if use_open_handles
+                else None
+            )
 
-        for r0 in range(0, height, win_size):
-            win_h = min(win_size, height - r0)
-            for c0 in range(0, width, win_size):
-                win_w = min(win_size, width - c0)
-                win = Window(c0, r0, win_w, win_h)
+            for r0 in range(0, height, win_size):
+                win_h = min(win_size, height - r0)
+                for c0 in range(0, width, win_size):
+                    win_w = min(win_size, width - c0)
+                    win = Window(c0, r0, win_w, win_h)
 
-                gap_win: Optional[np.ndarray] = None
-                if mask_sorted is not None:
-                    gap_win = np.zeros((num_scenes, win_h, win_w), dtype=bool)
-                    for si, mpath in enumerate(mask_sorted):
-                        if mask_handles is not None:
-                            m_arr = mask_handles[si].read(1, window=win)
-                        else:
-                            with rasterio.open(mpath) as msrc:
-                                m_arr = msrc.read(1, window=win)
-                        gap_win[si] = (
-                            (m_arr > 0) if mask_type_norm == "cloud" else (m_arr == 0)
+                    gap_win: Optional[np.ndarray] = None
+                    if mask_sorted is not None:
+                        gap_win = np.zeros((num_scenes, win_h, win_w), dtype=bool)
+                        for si, mpath in enumerate(mask_sorted):
+                            if mask_handles is not None:
+                                m_arr = mask_handles[si].read(1, window=win)
+                            else:
+                                with rasterio.open(mpath) as msrc:
+                                    m_arr = msrc.read(1, window=win)
+                            gap_win[si] = (
+                                (m_arr > 0)
+                                if mask_type_norm == "cloud"
+                                else (m_arr == 0)
+                            )
+
+                    for band_pos, b_idx in enumerate(bands, start=1):
+                        win_stack = np.empty(
+                            (num_scenes, win_h, win_w), dtype=np.float32
+                        )
+                        for si, spath in enumerate(paths_sorted):
+                            if src_handles is not None:
+                                src = src_handles[si]
+                                raw_arr = src.read(b_idx, window=win)
+                                bmask = src.read_masks(b_idx, window=win)
+                            else:
+                                with rasterio.open(spath) as src:
+                                    raw_arr = src.read(b_idx, window=win)
+                                    bmask = src.read_masks(b_idx, window=win)
+
+                            invalid = bmask == 0
+                            nd = scene_nodatas[si]
+                            if nd is not None:
+                                invalid |= _nodata_mask(raw_arr, nd)
+
+                            scale = scene_scales[si][b_idx - 1]
+                            offset = scene_offsets[si][b_idx - 1]
+                            if scale != 1.0 or offset != 0.0:
+                                arr = (
+                                    raw_arr.astype(np.float64) * scale + offset
+                                ).astype(np.float32)
+                            else:
+                                arr = raw_arr.astype(np.float32)
+                            arr[invalid] = np.nan
+                            win_stack[si] = arr
+
+                        if gap_win is not None:
+                            win_stack[gap_win] = np.nan
+
+                        filled_win = _interpolate_stack_along_time(
+                            win_stack, t_sorted, method_norm, extrapolate, max_gap_days
                         )
 
-                for band_pos, b_idx in enumerate(bands, start=1):
-                    win_stack = np.empty((num_scenes, win_h, win_w), dtype=np.float32)
-                    for si, spath in enumerate(paths_sorted):
-                        if src_handles is not None:
-                            src = src_handles[si]
-                            arr = src.read(b_idx, window=win).astype(np.float32)
-                            bmask = src.read_masks(b_idx, window=win)
-                        else:
-                            with rasterio.open(spath) as src:
-                                arr = src.read(b_idx, window=win).astype(np.float32)
-                                bmask = src.read_masks(b_idx, window=win)
-                        arr[bmask == 0] = np.nan
-                        nd = scene_nodatas[si]
-                        if nd is not None:
-                            arr[_nodata_mask(arr, nd)] = np.nan
-                        win_stack[si] = arr
+                        for si, tmp_file in enumerate(tmp_paths_sorted):
+                            if dst_handles is not None:
+                                dst_handles[si].write(
+                                    filled_win[si], indexes=band_pos, window=win
+                                )
+                            else:
+                                with rasterio.open(tmp_file, "r+") as dst:
+                                    dst.write(
+                                        filled_win[si], indexes=band_pos, window=win
+                                    )
 
-                    if gap_win is not None:
-                        win_stack[gap_win] = np.nan
-
-                    filled_win = _interpolate_stack_along_time(
-                        win_stack, t_sorted, method_norm, extrapolate, max_gap_days
+        backups: List[Tuple[str, Optional[str]]] = []
+        try:
+            for idx_commit, (tmp_file, out_file) in enumerate(zip(tmp_paths, out_paths)):
+                bak_file: Optional[str] = None
+                if os.path.exists(out_file):
+                    bak_fd, bak_file = tempfile.mkstemp(
+                        dir=output_dir, prefix=f".bak_{idx_commit:04d}_", suffix=".tif"
                     )
-
-                    for si, out_file in enumerate(out_paths_sorted):
-                        if dst_handles is not None:
-                            dst_handles[si].write(
-                                filled_win[si], indexes=band_pos, window=win
-                            )
-                        else:
-                            with rasterio.open(out_file, "r+") as dst:
-                                dst.write(filled_win[si], indexes=band_pos, window=win)
+                    os.close(bak_fd)
+                    os.replace(out_file, bak_file)
+                backups.append((out_file, bak_file))
+                os.replace(tmp_file, out_file)
+        except Exception:
+            for out_file, bak_file in reversed(backups):
+                if bak_file is not None and os.path.exists(bak_file):
+                    os.replace(bak_file, out_file)
+                elif os.path.exists(out_file):
+                    try:
+                        os.remove(out_file)
+                    except OSError:
+                        pass
+            raise
+        finally:
+            for _, bak_file in backups:
+                if bak_file is not None and os.path.exists(bak_file):
+                    try:
+                        os.remove(bak_file)
+                    except OSError:
+                        pass
+    except Exception:
+        for tmp_file in tmp_paths:
+            if os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except OSError:
+                    pass
+        raise
 
     return out_paths

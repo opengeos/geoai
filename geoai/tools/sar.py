@@ -14,6 +14,7 @@ import math
 import os
 from numbers import Integral
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -145,7 +146,7 @@ def _write_geotiff(
     dtype: str = "float32",
     nodata: Optional[float] = np.nan,
 ) -> str:
-    """Write a 2D or 3D (C, H, W) array to GeoTIFF using reference metadata."""
+    """Write a 2D or 3D (C, H, W) array atomically to GeoTIFF."""
     _check_rasterio_available()
     out_str = os.fspath(output_path)
     out_dir = os.path.dirname(os.path.abspath(out_str))
@@ -153,19 +154,31 @@ def _write_geotiff(
         os.makedirs(out_dir, exist_ok=True)
     arr = data[np.newaxis, :, :] if data.ndim == 2 else data
     profile = {
-        k: v
-        for k, v in ref_profile.items()
-        if not k.startswith("_") and k not in ("blockxsize", "blockysize", "tiled")
+        "driver": "GTiff",
+        "height": int(arr.shape[1]),
+        "width": int(arr.shape[2]),
+        "count": int(arr.shape[0]),
+        "dtype": dtype,
+        "crs": ref_profile.get("crs", ref_profile.get("_crs")),
+        "transform": ref_profile["transform"],
+        "compress": "lzw",
+        "nodata": nodata,
     }
-    profile.update(
-        driver="GTiff",
-        dtype=dtype,
-        count=int(arr.shape[0]),
-        compress="lzw",
-        nodata=nodata,
+    tmp_fd, tmp_path = tempfile.mkstemp(
+        dir=out_dir or ".", prefix=".tmp_geoai_", suffix=".tif"
     )
-    with rasterio.open(out_str, "w", **profile) as dst:
-        dst.write(arr.astype(dtype, copy=False))
+    os.close(tmp_fd)
+    try:
+        with rasterio.open(tmp_path, "w", **profile) as dst:
+            dst.write(arr.astype(dtype, copy=False))
+        os.replace(tmp_path, out_str)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
     return out_str
 
 
@@ -670,8 +683,8 @@ def _compute_slope_deg(
         dx_m = float(abs(res_x) * 111320.0 * max(math.cos(math.radians(lat_mid)), 1e-6))
     elif crs is not None and crs.is_projected:
         unit_to_m = float(crs.linear_units_factor[1])
-        dy_m = float(math.hypot(t.d, t.e) * unit_to_m)
-        dx_m = float(math.hypot(t.a, t.b) * unit_to_m)
+        dy_m = float(math.hypot(t.b, t.e) * unit_to_m)
+        dx_m = float(math.hypot(t.a, t.d) * unit_to_m)
     else:
         dy_m = float(abs(res_y))
         dx_m = float(abs(res_x))
@@ -774,6 +787,39 @@ def detect_sar_flood(
     if speckle_method is not None:
         sm_norm = _validate_speckle_params(speckle_method, speckle_window, enl)
 
+    pre_paths: List[_PathLike] = []
+    if pre_flood_path is not None:
+        if isinstance(pre_flood_path, (str, os.PathLike)):
+            pre_paths = [pre_flood_path]
+        else:
+            pre_paths = list(pre_flood_path)
+            if not pre_paths:
+                raise ValueError("pre_flood_path sequence cannot be empty.")
+
+    input_paths_to_protect = [during_flood_path, *pre_paths]
+    if dem_path is not None:
+        input_paths_to_protect.append(dem_path)
+    if permanent_water_path is not None:
+        input_paths_to_protect.append(permanent_water_path)
+    protected_resolved = {
+        os.path.normcase(str(Path(os.fspath(p)).resolve()))
+        for p in input_paths_to_protect
+    }
+    out_resolved = os.path.normcase(str(Path(os.fspath(output_path)).resolve()))
+    if out_resolved in protected_resolved:
+        raise ValueError(
+            f"output_path '{os.fspath(output_path)}' would overwrite an input raster."
+        )
+    if vector_output_path is not None:
+        vec_resolved = os.path.normcase(
+            str(Path(os.fspath(vector_output_path)).resolve())
+        )
+        if vec_resolved in protected_resolved or vec_resolved == out_resolved:
+            raise ValueError(
+                f"vector_output_path '{os.fspath(vector_output_path)}' collides with "
+                "an input or raster output path."
+            )
+
     def _load_db(
         path: _PathLike, ref_prof: Optional[Dict[str, Any]]
     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
@@ -803,15 +849,6 @@ def detect_sar_flood(
         return db, val2d, prof
 
     during_db, valid, ref_profile = _load_db(during_flood_path, None)
-
-    pre_paths: List[_PathLike] = []
-    if pre_flood_path is not None:
-        if isinstance(pre_flood_path, (str, os.PathLike)):
-            pre_paths = [pre_flood_path]
-        else:
-            pre_paths = list(pre_flood_path)
-            if not pre_paths:
-                raise ValueError("pre_flood_path sequence cannot be empty.")
 
     if not pre_paths:
         effective_method = "otsu" if method_norm == "auto" else method_norm

@@ -571,3 +571,145 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
         interpolate_temporal_stack(
             [two_band, one_band], str(tmp_path / "b_err"), bands=[2], dates=[0, 1]
         )
+
+
+def test_sar_and_temporal_round2_fixes(tmp_path):
+    """Cover rotated DEM spacing, atomic writes, uint32 nodata, scale/offset, and sub-second parsing."""
+    from rasterio.transform import Affine
+
+    # 1. Rotated affine transform DEM slope uses (t.b, t.e) for row spacing (30 m -> 5.71 deg)
+    rot_t = Affine(0.0, 30.0, 500000.0, 10.0, 0.0, 1800000.0)
+    sar_rot = str(tmp_path / "sar_rot.tif")
+    dem_rot = str(tmp_path / "dem_rot.tif")
+    sar_arr = db_to_linear(np.full((6, 6), -22.0, dtype=np.float32)).astype(np.float32)
+    dem_arr = np.vstack([np.full((1, 6), r * 3.0, dtype=np.float32) for r in range(6)])
+    for p, a in ((sar_rot, sar_arr), (dem_rot, dem_arr)):
+        with rasterio.open(
+            p,
+            "w",
+            driver="GTiff",
+            height=6,
+            width=6,
+            count=1,
+            dtype="float32",
+            crs="EPSG:32648",
+            transform=rot_t,
+        ) as dst:
+            dst.write(a, 1)
+
+    res_rot = detect_sar_flood(
+        sar_rot,
+        str(tmp_path / "rot_out.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        dem_path=dem_rot,
+        max_slope_deg=10.0,
+    )
+    assert res_rot["flood_pixels"] == 36
+
+    # Input overwrite guard in detect_sar_flood
+    with pytest.raises(ValueError, match="overwrite"):
+        detect_sar_flood(sar_rot, sar_rot, speckle_method=None)
+
+    # 2. Fractional-second filename parsing & exact microsecond nearest tie stability
+    f_100 = _write_tif(
+        tmp_path / "scene_2025-01-01T08-00-00.100.tif",
+        np.array([[10.0]], dtype=np.float32),
+    )
+    f_gap = _write_tif(
+        tmp_path / "scene_2025-01-01T08-00-00.500.tif",
+        np.array([[np.nan]], dtype=np.float32),
+    )
+    f_900 = _write_tif(
+        tmp_path / "scene_2025-01-01T08-00-00.900.tif",
+        np.array([[30.0]], dtype=np.float32),
+    )
+    outs_frac = interpolate_temporal_stack(
+        [f_100, f_gap, f_900], str(tmp_path / "frac_out"), method="linear"
+    )
+    with rasterio.open(outs_frac[1]) as df:
+        assert df.read(1)[0, 0] == pytest.approx(20.0, abs=1e-4)
+
+    # Order-independent nearest tie: both orders break exact tie identically (left=10.0)
+    outs_tie_a = interpolate_temporal_stack(
+        [f_100, f_gap, f_900], str(tmp_path / "tie_a"), method="nearest"
+    )
+    outs_tie_b = interpolate_temporal_stack(
+        [f_900, f_gap, f_100], str(tmp_path / "tie_b"), method="nearest"
+    )
+    with rasterio.open(outs_tie_a[1]) as ta, rasterio.open(outs_tie_b[1]) as tb:
+        assert ta.read(1)[0, 0] == pytest.approx(tb.read(1)[0, 0])
+
+    # 3. Case-equivalent filenames get distinct outputs
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    c_low = _write_tif(d1 / "scene.tif", np.array([[1.0]], dtype=np.float32))
+    c_up = _write_tif(d2 / "SCENE.tif", np.array([[2.0]], dtype=np.float32))
+    outs_case = interpolate_temporal_stack(
+        [c_low, c_up], str(tmp_path / "case_out"), dates=[0, 1]
+    )
+    assert len({os.path.normcase(p) for p in outs_case}) == 2
+
+    # 4. Atomic write leaves existing output intact when another output path is a directory
+    atomic_dir = tmp_path / "atomic_dir"
+    atomic_dir.mkdir()
+    existing_out = atomic_dir / "scene_filled.tif"
+    _write_tif(existing_out, np.array([[99.0]], dtype=np.float32))
+    (atomic_dir / "second_filled.tif").mkdir()  # directory collision triggers write failure
+    s_two = _write_tif(d2 / "second.tif", np.array([[5.0]], dtype=np.float32))
+    with pytest.raises(Exception):
+        interpolate_temporal_stack([c_low, s_two], str(atomic_dir), dates=[0, 1])
+    with rasterio.open(existing_out) as chk:
+        assert chk.read(1)[0, 0] == pytest.approx(99.0)
+
+    # 5. Native uint32 nodata=16777216 preserves valid 16777217 without float32 rounding loss
+    u0 = _write_tif(
+        tmp_path / "u0.tif",
+        np.array([[10]], dtype=np.uint32),
+        nodata=16777216,
+    )
+    u1 = _write_tif(
+        tmp_path / "u1.tif",
+        np.array([[16777217]], dtype=np.uint32),
+        nodata=16777216,
+    )
+    u2 = _write_tif(
+        tmp_path / "u2.tif",
+        np.array([[30]], dtype=np.uint32),
+        nodata=16777216,
+    )
+    outs_u32 = interpolate_temporal_stack(
+        [u0, u1, u2], str(tmp_path / "u32_out"), dates=[0, 1, 2]
+    )
+    with rasterio.open(outs_u32[1]) as du1:
+        assert du1.read(1)[0, 0] == pytest.approx(16777217.0, rel=1e-6)
+
+    # 6. Band scale & offset applied to physical output units
+    sc_paths = []
+    for idx, val in enumerate([20000, 0, 30000]):
+        sp = str(tmp_path / f"sc_{idx}.tif")
+        with rasterio.open(
+            sp,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="uint16",
+            crs="EPSG:32648",
+            transform=from_origin(500000.0, 1800000.0, 10.0, 10.0),
+            nodata=0,
+        ) as dst:
+            dst.write(np.full((1, 2, 2), val, dtype=np.uint16))
+            dst.scales = (0.0000275,)
+            dst.offsets = (-0.2,)
+        sc_paths.append(sp)
+    outs_sc = interpolate_temporal_stack(
+        sc_paths, str(tmp_path / "sc_out"), dates=[0, 1, 2]
+    )
+    with rasterio.open(outs_sc[0]) as s_0, rasterio.open(outs_sc[1]) as s_1:
+        assert s_0.read(1)[0, 0] == pytest.approx(0.35, abs=1e-5)
+        assert s_1.read(1)[0, 0] == pytest.approx(0.4875, abs=1e-5)
