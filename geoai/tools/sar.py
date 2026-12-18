@@ -143,18 +143,14 @@ def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
     """Atomically reserve a unique temp path respecting the process umask."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     for _ in range(32):
-        candidate = os.path.join(
-            directory, f"{prefix}{secrets.token_hex(8)}{suffix}"
-        )
+        candidate = os.path.join(directory, f"{prefix}{secrets.token_hex(8)}{suffix}")
         try:
             fd = os.open(candidate, flags, 0o666)
         except FileExistsError:
             continue
         os.close(fd)
         return candidate
-    raise RuntimeError(
-        f"Could not create a unique temporary file in '{directory}'."
-    )
+    raise RuntimeError(f"Could not create a unique temporary file in '{directory}'.")
 
 
 def _write_geotiff(

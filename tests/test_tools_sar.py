@@ -953,16 +953,16 @@ def test_dem_void_slope_cleanup_marker_concurrency_and_perms(tmp_path, monkeypat
         assert o0.read(1)[0, 0] == pytest.approx(10.0)
         assert o1.read(1)[0, 0] == pytest.approx(30.0)
     bak_dirs = [
-        d for d in clean_dir.iterdir() if d.is_dir() and d.name.startswith(".geoai_bak_")
+        d
+        for d in clean_dir.iterdir()
+        if d.is_dir() and d.name.startswith(".geoai_bak_")
     ]
     assert len(bak_dirs) == 1
     assert (bak_dirs[0] / ".committed").is_file()
 
     # Subsequent run automatically sweeps committed backup directory
     interpolate_temporal_stack([t_0, t_1], str(clean_dir), dates=[0, 1])
-    assert not any(
-        d.name.startswith(".geoai_bak_") for d in clean_dir.iterdir()
-    )
+    assert not any(d.name.startswith(".geoai_bak_") for d in clean_dir.iterdir())
 
     # 3. Concurrent publications to shared destination names never mix generations
     src_a = tmp_path / "src_a"
