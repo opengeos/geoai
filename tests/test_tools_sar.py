@@ -715,3 +715,87 @@ def test_sar_and_temporal_round2_fixes(tmp_path):
     with rasterio.open(outs_sc[0]) as s_0, rasterio.open(outs_sc[1]) as s_1:
         assert s_0.read(1)[0, 0] == pytest.approx(0.35, abs=1e-5)
         assert s_1.read(1)[0, 0] == pytest.approx(0.4875, abs=1e-5)
+
+
+def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
+    """Cover 7-digit fractions, 11us limits, subnormals, float32 overflow, .msk, and KeyboardInterrupt rollback."""
+    # 1. 7-digit fractional seconds in S2 filenames stay distinct
+    s_am = _write_tif(
+        tmp_path / "S2_20250101T080000.1234567.tif",
+        np.array([[10.0]], dtype=np.float32),
+    )
+    s_mid = _write_tif(
+        tmp_path / "S2_20250101T103000.1234567.tif",
+        np.array([[np.nan]], dtype=np.float32),
+    )
+    s_pm = _write_tif(
+        tmp_path / "S2_20250101T130000.1234567.tif",
+        np.array([[30.0]], dtype=np.float32),
+    )
+    outs_7 = interpolate_temporal_stack([s_am, s_mid, s_pm], str(tmp_path / "frac7"))
+    with rasterio.open(outs_7[1]) as d7:
+        assert d7.read(1)[0, 0] == pytest.approx(20.0, abs=1e-4)
+
+    # 2. Exact 11us duration passes max_gap_days = 11 / 86_400_000_000
+    t_0 = _write_tif(tmp_path / "us0.tif", np.array([[10.0]], dtype=np.float32))
+    t_1 = _write_tif(tmp_path / "us1.tif", np.array([[np.nan]], dtype=np.float32))
+    t_2 = _write_tif(tmp_path / "us2.tif", np.array([[30.0]], dtype=np.float32))
+    outs_us = interpolate_temporal_stack(
+        [t_0, t_1, t_2],
+        str(tmp_path / "us_out"),
+        dates=[
+            "2025-01-01T00:00:00.000000",
+            "2025-01-01T00:00:00.000005",
+            "2025-01-01T00:00:00.000011",
+        ],
+        max_gap_days=11.0 / 86_400_000_000.0,
+    )
+    with rasterio.open(outs_us[1]) as dus:
+        assert np.isfinite(dus.read(1)[0, 0])
+
+    # 3. Subnormal numeric dates [0, 5e-324, 1e-323] use unscaled diff -> 20.0
+    sub_s = 5e-324
+    outs_sub = interpolate_temporal_stack(
+        [t_0, t_1, t_2], str(tmp_path / "sub_out"), dates=[0.0, sub_s, 2.0 * sub_s]
+    )
+    with rasterio.open(outs_sub[1]) as dsub:
+        assert dsub.read(1)[0, 0] == pytest.approx(20.0, abs=1e-4)
+
+    # 4. Valid float64 1e40 sample raises ValueError instead of turning into gap
+    big_a = _write_tif(tmp_path / "big_a.tif", np.array([[1e40]], dtype=np.float64))
+    big_b = _write_tif(tmp_path / "big_b.tif", np.array([[10.0]], dtype=np.float64))
+    with pytest.raises(ValueError, match="outside float32 range"):
+        interpolate_temporal_stack([big_a, big_b], str(tmp_path / "big_out"), dates=[0, 1])
+
+    # 5. Stale .msk sidecar at destination raises ValueError
+    msk_dir = tmp_path / "msk_dir"
+    msk_dir.mkdir()
+    (msk_dir / "us0_filled.tif.msk").write_text("dummy", encoding="utf-8")
+    with pytest.raises(ValueError, match="mask sidecar"):
+        interpolate_temporal_stack([t_0, t_2], str(msk_dir), dates=[0, 1])
+
+    # 6. KeyboardInterrupt mid-commit rolls back existing outputs cleanly
+    ki_dir = tmp_path / "ki_dir"
+    ki_dir.mkdir()
+    ex_0 = ki_dir / "us0_filled.tif"
+    ex_1 = ki_dir / "us2_filled.tif"
+    _write_tif(ex_0, np.array([[77.0]], dtype=np.float32))
+    _write_tif(ex_1, np.array([[88.0]], dtype=np.float32))
+
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def _interrupt_on_second_install(src, dst):
+        if os.path.basename(src).startswith(".tmp_") and os.path.abspath(dst) == os.path.abspath(ex_1):
+            calls["n"] += 1
+            raise KeyboardInterrupt("simulated ctrl-c")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _interrupt_on_second_install)
+    with pytest.raises(KeyboardInterrupt):
+        interpolate_temporal_stack([t_0, t_2], str(ki_dir), dates=[0, 1])
+    monkeypatch.undo()
+
+    with rasterio.open(ex_0) as k0, rasterio.open(ex_1) as k1:
+        assert k0.read(1)[0, 0] == pytest.approx(77.0)
+        assert k1.read(1)[0, 0] == pytest.approx(88.0)

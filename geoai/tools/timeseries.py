@@ -1312,12 +1312,17 @@ def calculate_temporal_statistics(
 
 
 def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
-    """Extract datetime (preserving fractional seconds when present) or date."""
+    """Extract datetime (preserving up to microsecond precision) or date."""
     basename = os.path.basename(path)
     m_s2 = re.search(r"(\d{8}T\d{6}(?:\.\d+)?)", basename)
     if m_s2:
         token = m_s2.group(1)
-        fmt = "%Y%m%dT%H%M%S.%f" if "." in token else "%Y%m%dT%H%M%S"
+        if "." in token:
+            whole, frac = token.split(".", 1)
+            token = f"{whole}.{frac[:6]}"
+            fmt = "%Y%m%dT%H%M%S.%f"
+        else:
+            fmt = "%Y%m%dT%H%M%S"
         try:
             return datetime.strptime(token, fmt)
         except ValueError:
@@ -1329,6 +1334,9 @@ def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
         token = m_iso.group(1).replace("_", "T").replace(" ", "T")
         date_part, time_part = token.split("T", 1)
         time_part = time_part.replace("-", ":")
+        if "." in time_part:
+            t_whole, t_frac = time_part.split(".", 1)
+            time_part = f"{t_whole}.{t_frac[:6]}"
         try:
             return datetime.fromisoformat(f"{date_part}T{time_part}")
         except ValueError:
@@ -1433,14 +1441,31 @@ def _interpolate_stack_along_time(
     xx = np.broadcast_to(np.arange(width)[None, :], (height, width))
 
     is_micros = np.issubdtype(t_vals.dtype, np.integer)
-    if is_micros:
-        limit_us = (
-            float(max_gap_days) * 86_400_000_000.0 if max_gap_days is not None else None
+    limit_days = float(max_gap_days) if max_gap_days is not None else None
+    t_half = None if is_micros else (t_vals * 0.5)
+    half_limit = (limit_days * 0.5) if limit_days is not None else None
+
+    def _float_gap_ok(num_diff: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """Check ``0 <= diff <= limit`` using unscaled diff unless it overflows."""
+        overflow = ~np.isfinite(num_diff)
+        if not np.any(overflow):
+            return (
+                (num_diff <= limit_days)
+                if limit_days is not None
+                else np.ones(num_diff.shape, dtype=bool)
+            )
+        ok = np.zeros(num_diff.shape, dtype=bool)
+        if np.any(~overflow):
+            ok[~overflow] = (
+                num_diff[~overflow] <= limit_days if limit_days is not None else True
+            )
+        half_diff = (a[overflow] * 0.5) - (b[overflow] * 0.5)
+        ok[overflow] = (
+            np.isfinite(half_diff) & (half_diff <= half_limit)
+            if half_limit is not None
+            else np.isfinite(half_diff)
         )
-    else:
-        # Halve float timestamps to prevent overflow on extreme spans like [-1e308, 0, 1e308]
-        t_half = t_vals * 0.5
-        half_limit = float(max_gap_days) * 0.5 if max_gap_days is not None else None
+        return ok
 
     for ti in range(t_len):
         missing = ~valid[ti]
@@ -1459,13 +1484,15 @@ def _interpolate_stack_along_time(
                 if is_micros:
                     dt_us = t_vals[n_sel] - t_vals[p_sel]
                     gap_ok = dt_us > 0
-                    if limit_us is not None:
-                        gap_ok &= dt_us.astype(np.float64) <= limit_us
+                    if limit_days is not None:
+                        gap_ok &= (dt_us.astype(np.float64) / 86_400_000_000.0) <= limit_days
                 else:
+                    with np.errstate(over="ignore"):
+                        dt_raw = t_vals[n_sel] - t_vals[p_sel]
+                    overflow = ~np.isfinite(dt_raw)
                     half_dt = t_half[n_sel] - t_half[p_sel]
-                    gap_ok = np.isfinite(half_dt) & (half_dt > 0.0)
-                    if half_limit is not None:
-                        gap_ok &= half_dt <= half_limit
+                    pos_dt = np.where(overflow, half_dt > 0.0, dt_raw > 0.0)
+                    gap_ok = pos_dt & _float_gap_ok(dt_raw, t_vals[n_sel], t_vals[p_sel])
                 fill_mask = both & gap_ok
                 if np.any(fill_mask):
                     if is_micros:
@@ -1473,7 +1500,17 @@ def _interpolate_stack_along_time(
                             np.float64
                         ) / dt_us[fill_mask].astype(np.float64)
                     else:
-                        w = (t_half[ti] - t_half[p_sel[fill_mask]]) / half_dt[fill_mask]
+                        pm = p_sel[fill_mask]
+                        nm = n_sel[fill_mask]
+                        dt_m = dt_raw[fill_mask]
+                        ov_m = ~np.isfinite(dt_m)
+                        w = np.empty(dt_m.shape, dtype=np.float64)
+                        if np.any(~ov_m):
+                            w[~ov_m] = (t_vals[ti] - t_vals[pm[~ov_m]]) / dt_m[~ov_m]
+                        if np.any(ov_m):
+                            w[ov_m] = (t_half[ti] - t_half[pm[ov_m]]) / (
+                                t_half[nm[ov_m]] - t_half[pm[ov_m]]
+                            )
                     vp64 = stack[p_sel[fill_mask], yy[fill_mask], xx[fill_mask]].astype(
                         np.float64
                     )
@@ -1492,21 +1529,24 @@ def _interpolate_stack_along_time(
                     chosen_idx = np.where(choose_next, n_sel, p_sel)
                     chosen_dist = np.where(choose_next, dn, dp)
                     gap_ok = (
-                        chosen_dist.astype(np.float64) <= limit_us
-                        if limit_us is not None
+                        (chosen_dist.astype(np.float64) / 86_400_000_000.0) <= limit_days
+                        if limit_days is not None
                         else np.ones(chosen_dist.shape, dtype=bool)
                     )
                 else:
-                    dp_half = t_half[ti] - t_half[p_sel]
-                    dn_half = t_half[n_sel] - t_half[ti]
-                    choose_next = dn_half < dp_half
+                    with np.errstate(over="ignore"):
+                        dp_raw = t_vals[ti] - t_vals[p_sel]
+                        dn_raw = t_vals[n_sel] - t_vals[ti]
+                    ov_pair = (~np.isfinite(dp_raw)) | (~np.isfinite(dn_raw))
+                    dp_cmp = np.where(ov_pair, t_half[ti] - t_half[p_sel], dp_raw)
+                    dn_cmp = np.where(ov_pair, t_half[n_sel] - t_half[ti], dn_raw)
+                    choose_next = dn_cmp < dp_cmp
                     chosen_idx = np.where(choose_next, n_sel, p_sel)
-                    chosen_dist_half = np.where(choose_next, dn_half, dp_half)
-                    gap_ok = (
-                        chosen_dist_half <= half_limit
-                        if half_limit is not None
-                        else np.ones(chosen_dist_half.shape, dtype=bool)
-                    )
+                    chosen_hi = np.where(choose_next, t_vals[chosen_idx], t_vals[ti])
+                    chosen_lo = np.where(choose_next, t_vals[ti], t_vals[chosen_idx])
+                    with np.errstate(over="ignore"):
+                        chosen_diff = chosen_hi - chosen_lo
+                    gap_ok = _float_gap_ok(chosen_diff, chosen_hi, chosen_lo)
                 fill_mask = both & gap_ok
                 if np.any(fill_mask):
                     out[ti, fill_mask] = stack[
@@ -1517,17 +1557,21 @@ def _interpolate_stack_along_time(
             only_prev = missing & has_prev & (~has_next)
             if np.any(only_prev):
                 if is_micros:
-                    dist_p = (t_vals[ti] - t_vals[pi[only_prev]]).astype(np.float64)
-                    if limit_us is not None:
+                    dist_p_days = (
+                        t_vals[ti] - t_vals[pi[only_prev]]
+                    ).astype(np.float64) / 86_400_000_000.0
+                    if limit_days is not None:
                         mask_p = np.zeros_like(only_prev)
-                        mask_p[only_prev] = dist_p <= limit_us
+                        mask_p[only_prev] = dist_p_days <= limit_days
                     else:
                         mask_p = only_prev
                 else:
-                    dist_p_half = t_half[ti] - t_half[pi[only_prev]]
-                    if half_limit is not None:
+                    if limit_days is not None:
+                        p_idx = pi[only_prev]
+                        t_ti = np.full(p_idx.shape, t_vals[ti], dtype=np.float64)
+                        ok_p = _float_gap_ok(t_ti - t_vals[p_idx], t_ti, t_vals[p_idx])
                         mask_p = np.zeros_like(only_prev)
-                        mask_p[only_prev] = dist_p_half <= half_limit
+                        mask_p[only_prev] = ok_p
                     else:
                         mask_p = only_prev
                 if np.any(mask_p):
@@ -1536,17 +1580,21 @@ def _interpolate_stack_along_time(
             only_next = missing & has_next & (~has_prev)
             if np.any(only_next):
                 if is_micros:
-                    dist_n = (t_vals[ni[only_next]] - t_vals[ti]).astype(np.float64)
-                    if limit_us is not None:
+                    dist_n_days = (
+                        t_vals[ni[only_next]] - t_vals[ti]
+                    ).astype(np.float64) / 86_400_000_000.0
+                    if limit_days is not None:
                         mask_n = np.zeros_like(only_next)
-                        mask_n[only_next] = dist_n <= limit_us
+                        mask_n[only_next] = dist_n_days <= limit_days
                     else:
                         mask_n = only_next
                 else:
-                    dist_n_half = t_half[ni[only_next]] - t_half[ti]
-                    if half_limit is not None:
+                    if limit_days is not None:
+                        n_idx = ni[only_next]
+                        t_ti = np.full(n_idx.shape, t_vals[ti], dtype=np.float64)
+                        ok_n = _float_gap_ok(t_vals[n_idx] - t_ti, t_vals[n_idx], t_ti)
                         mask_n = np.zeros_like(only_next)
-                        mask_n[only_next] = dist_n_half <= half_limit
+                        mask_n[only_next] = ok_n
                     else:
                         mask_n = only_next
                 if np.any(mask_n):
@@ -1709,20 +1757,35 @@ def interpolate_temporal_stack(
                 )
             )
 
-    input_resolved = {os.path.normcase(str(Path(p).resolve())) for p in input_paths}
+    all_inputs: List[str] = list(input_paths)
     if mask_sorted is not None:
-        input_resolved.update(
-            os.path.normcase(str(Path(m).resolve())) for m in mask_sorted
-        )
+        all_inputs.extend(mask_sorted)
+    input_resolved = {os.path.normcase(str(Path(p).resolve())) for p in all_inputs}
     for out_file in out_paths:
+        if os.path.islink(out_file):
+            raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
+        if os.path.isdir(out_file):
+            raise IsADirectoryError(
+                f"Output path '{out_file}' is an existing directory."
+            )
         if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
             raise ValueError(
                 f"Output path '{out_file}' would overwrite an input file. "
                 "Specify a separate output_dir or non-colliding suffix."
             )
-        if os.path.isdir(out_file):
-            raise IsADirectoryError(
-                f"Output path '{out_file}' is an existing directory."
+        if os.path.lexists(out_file):
+            for inp in all_inputs:
+                if os.path.lexists(inp) and os.path.samefile(out_file, inp):
+                    raise ValueError(
+                        f"Output path '{out_file}' would overwrite input '{inp}'. "
+                        "Specify a separate output_dir or non-colliding suffix."
+                    )
+        msk_sidecar = f"{out_file}.msk"
+        if os.path.lexists(msk_sidecar):
+            raise ValueError(
+                f"Existing GDAL mask sidecar '{msk_sidecar}' would apply stale "
+                f"masking to replaced output '{out_file}'. Remove it or choose "
+                "a different output_dir."
             )
 
     if verbose:
@@ -1832,12 +1895,20 @@ def interpolate_temporal_stack(
 
                             scale = scene_scales[si][b_idx - 1]
                             offset = scene_offsets[si][b_idx - 1]
-                            if scale != 1.0 or offset != 0.0:
-                                arr = (
-                                    raw_arr.astype(np.float64) * scale + offset
-                                ).astype(np.float32)
-                            else:
-                                arr = raw_arr.astype(np.float32)
+                            phys64 = (
+                                raw_arr.astype(np.float64) * scale + offset
+                                if (scale != 1.0 or offset != 0.0)
+                                else raw_arr.astype(np.float64)
+                            )
+                            finite_valid = (~invalid) & np.isfinite(phys64)
+                            if np.any(finite_valid):
+                                max_f32 = float(np.finfo(np.float32).max)
+                                if np.any(np.abs(phys64[finite_valid]) > max_f32):
+                                    raise ValueError(
+                                        f"Scene '{os.path.basename(spath)}' contains finite "
+                                        "values outside float32 range; float32 output would overflow."
+                                    )
+                            arr = phys64.astype(np.float32)
                             arr[invalid] = np.nan
                             win_stack[si] = arr
 
@@ -1859,40 +1930,91 @@ def interpolate_temporal_stack(
                                         filled_win[si], indexes=band_pos, window=win
                                     )
 
-        backups: List[Tuple[str, Optional[str]]] = []
+        commit_records: List[Dict[str, Any]] = []
+        unused_placeholders: List[str] = []
+        commit_succeeded = False
         try:
             for idx_commit, (tmp_file, out_file) in enumerate(
                 zip(tmp_paths, out_paths)
             ):
                 bak_file: Optional[str] = None
-                if os.path.exists(out_file):
+                if os.path.lexists(out_file):
                     bak_fd, bak_file = tempfile.mkstemp(
                         dir=output_dir, prefix=f".bak_{idx_commit:04d}_", suffix=".tif"
                     )
                     os.close(bak_fd)
+                    unused_placeholders.append(bak_file)
+                rec: Dict[str, Any] = {
+                    "out": out_file,
+                    "tmp": tmp_file,
+                    "bak": bak_file,
+                    "moved_orig": False,
+                    "installed_new": False,
+                }
+                commit_records.append(rec)
+                if bak_file is not None:
                     os.replace(out_file, bak_file)
-                backups.append((out_file, bak_file))
+                    rec["moved_orig"] = True
+                    unused_placeholders.remove(bak_file)
                 os.replace(tmp_file, out_file)
-        except Exception:
-            for out_file, bak_file in reversed(backups):
-                if bak_file is not None and os.path.exists(bak_file):
-                    os.replace(bak_file, out_file)
-                elif os.path.exists(out_file):
+                rec["installed_new"] = True
+            commit_succeeded = True
+        except BaseException as exc:
+            failed_restores: List[str] = []
+            for rec in reversed(commit_records):
+                out_f = rec["out"]
+                bak_f = rec["bak"]
+                has_backup = bak_f is not None and (
+                    rec["moved_orig"]
+                    or (not os.path.lexists(out_f) and os.path.lexists(bak_f))
+                )
+                if has_backup and bak_f not in unused_placeholders:
+                    if os.path.lexists(bak_f):
+                        try:
+                            os.replace(bak_f, out_f)
+                        except OSError as restore_err:
+                            logger.error(
+                                "Failed to restore backup '%s' to '%s': %s",
+                                bak_f,
+                                out_f,
+                                restore_err,
+                            )
+                            failed_restores.append(bak_f)
+                elif (rec["installed_new"] or os.path.lexists(out_f)) and rec[
+                    "bak"
+                ] is None:
+                    if os.path.lexists(out_f):
+                        try:
+                            os.remove(out_f)
+                        except OSError:
+                            pass
+            for ph in unused_placeholders:
+                if os.path.lexists(ph):
                     try:
-                        os.remove(out_file)
+                        os.remove(ph)
                     except OSError:
                         pass
+            if failed_restores:
+                logger.error(
+                    "Unrestored backups preserved on disk: %s", failed_restores
+                )
+                if isinstance(exc, Exception):
+                    raise RuntimeError(
+                        f"Commit failed ({exc}); unrestored backups preserved at: {failed_restores}"
+                    ) from exc
             raise
         finally:
-            for _, bak_file in backups:
-                if bak_file is not None and os.path.exists(bak_file):
-                    try:
-                        os.remove(bak_file)
-                    except OSError:
-                        pass
-    except Exception:
+            if commit_succeeded:
+                for rec in commit_records:
+                    bak_f = rec["bak"]
+                    if bak_f is not None and os.path.lexists(bak_f):
+                        try:
+                            os.remove(bak_f)
+                        except OSError:
+                            pass
+    except BaseException:
         for tmp_file in tmp_paths:
-            if os.path.exists(tmp_file):
+            if os.path.lexists(tmp_file):
                 try:
                     os.remove(tmp_file)
                 except OSError:
