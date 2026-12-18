@@ -14,6 +14,33 @@ import rasterio
 from rasterio.windows import from_bounds
 from skimage.transform import resize
 
+
+def _ensure_torch_jit_script() -> None:
+    """Install a passthrough ``torch.jit.script`` decorator on PyTorch 2.16+.
+
+    PyTorch 2.16 removed ``torch.jit.script``, which ``ever`` (a dependency of
+    ``torchange``) uses as a bare decorator in ``ever.module.loss``. Installing
+    a no-op shim when the attribute is missing lets ``torchange`` import and
+    run in eager mode.
+    """
+    try:
+        import torch
+    except (ImportError, OSError):
+        return
+
+    jit = getattr(torch, "jit", None)
+    if jit is not None and not hasattr(jit, "script"):
+
+        def _noop_script(obj=None, *_args, **_kwargs):
+            if obj is None:
+                return lambda fn: fn
+            return obj
+
+        jit.script = _noop_script
+
+
+_ensure_torch_jit_script()
+
 try:
     from torchange.models.segment_any_change import AnyChange, show_change_masks
 except ImportError:
@@ -1762,6 +1789,7 @@ class ChangeStarDetection:
 
     def _init_model(self):
         """Initialize the ChangeStar model and preprocessing pipeline."""
+        _ensure_torch_jit_script()
         try:
             import torch
             from torchange.models import changen2

@@ -959,6 +959,7 @@ def test_torchange_verification_imports_anychange():
     code = venv_manager._get_verification_code("torchange")
 
     assert "add_dll_directory" in code
+    assert "torch.jit" in code
     assert "from torchange.models.segment_any_change import AnyChange" in code
 
 

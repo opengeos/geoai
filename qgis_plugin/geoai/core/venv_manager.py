@@ -3614,6 +3614,9 @@ def _get_verification_code(package_name: str) -> str:
     elif package_name == "torchange":
         code = (
             "import torch; "
+            "(setattr(torch.jit, 'script', lambda obj=None, *a, **kw: "
+            "(lambda fn: fn) if obj is None else obj) "
+            "if hasattr(torch, 'jit') and not hasattr(torch.jit, 'script') else None); "
             "from torchange.models.segment_any_change import AnyChange; "
             "print('ok')"
         )
