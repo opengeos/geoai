@@ -1574,7 +1574,9 @@ def _interpolate_stack_along_time(
                     if limit_days is not None:
                         p_idx = pi[only_prev]
                         t_ti = np.full(p_idx.shape, t_vals[ti], dtype=np.float64)
-                        ok_p = _float_gap_ok(t_ti - t_vals[p_idx], t_ti, t_vals[p_idx])
+                        with np.errstate(over="ignore"):
+                            diff_p = t_ti - t_vals[p_idx]
+                        ok_p = _float_gap_ok(diff_p, t_ti, t_vals[p_idx])
                         mask_p = np.zeros_like(only_prev)
                         mask_p[only_prev] = ok_p
                     else:
@@ -1597,7 +1599,9 @@ def _interpolate_stack_along_time(
                     if limit_days is not None:
                         n_idx = ni[only_next]
                         t_ti = np.full(n_idx.shape, t_vals[ti], dtype=np.float64)
-                        ok_n = _float_gap_ok(t_vals[n_idx] - t_ti, t_vals[n_idx], t_ti)
+                        with np.errstate(over="ignore"):
+                            diff_n = t_vals[n_idx] - t_ti
+                        ok_n = _float_gap_ok(diff_n, t_vals[n_idx], t_ti)
                         mask_n = np.zeros_like(only_next)
                         mask_n[only_next] = ok_n
                     else:
@@ -1785,13 +1789,14 @@ def interpolate_temporal_stack(
                         f"Output path '{out_file}' would overwrite input '{inp}'. "
                         "Specify a separate output_dir or non-colliding suffix."
                     )
-        msk_sidecar = f"{out_file}.msk"
-        if os.path.lexists(msk_sidecar):
-            raise ValueError(
-                f"Existing GDAL mask sidecar '{msk_sidecar}' would apply stale "
-                f"masking to replaced output '{out_file}'. Remove it or choose "
-                "a different output_dir."
-            )
+        for sidecar_ext in (".msk", ".aux.xml"):
+            sidecar_path = f"{out_file}{sidecar_ext}"
+            if os.path.lexists(sidecar_path):
+                raise ValueError(
+                    f"Existing GDAL sidecar '{sidecar_path}' could alter masking or "
+                    f"georeferencing of replaced output '{out_file}'. Remove it or "
+                    "choose a different output_dir."
+                )
 
     if verbose:
         logger.info(
@@ -1897,6 +1902,8 @@ def interpolate_temporal_stack(
                             nd = scene_nodatas[si]
                             if nd is not None:
                                 invalid |= _nodata_mask(raw_arr, nd)
+                            if gap_win is not None:
+                                invalid |= gap_win[si]
 
                             scale = scene_scales[si][b_idx - 1]
                             offset = scene_offsets[si][b_idx - 1]
@@ -1913,12 +1920,9 @@ def interpolate_temporal_stack(
                                         f"Scene '{os.path.basename(spath)}' contains finite "
                                         "values outside float32 range; float32 output would overflow."
                                     )
+                            phys64[invalid] = np.nan
                             arr = phys64.astype(np.float32)
-                            arr[invalid] = np.nan
                             win_stack[si] = arr
-
-                        if gap_win is not None:
-                            win_stack[gap_win] = np.nan
 
                         filled_win = _interpolate_stack_along_time(
                             win_stack, t_sorted, method_norm, extrapolate, max_gap_days
@@ -1936,7 +1940,6 @@ def interpolate_temporal_stack(
                                     )
 
         commit_records: List[Dict[str, Any]] = []
-        unused_placeholders: List[str] = []
         commit_succeeded = False
         try:
             for idx_commit, (tmp_file, out_file) in enumerate(
@@ -1948,7 +1951,6 @@ def interpolate_temporal_stack(
                         dir=output_dir, prefix=f".bak_{idx_commit:04d}_", suffix=".tif"
                     )
                     os.close(bak_fd)
-                    unused_placeholders.append(bak_file)
                 rec: Dict[str, Any] = {
                     "out": out_file,
                     "tmp": tmp_file,
@@ -1960,7 +1962,6 @@ def interpolate_temporal_stack(
                 if bak_file is not None:
                     os.replace(out_file, bak_file)
                     rec["moved_orig"] = True
-                    unused_placeholders.remove(bak_file)
                 os.replace(tmp_file, out_file)
                 rec["installed_new"] = True
             commit_succeeded = True
@@ -1969,11 +1970,11 @@ def interpolate_temporal_stack(
             for rec in reversed(commit_records):
                 out_f = rec["out"]
                 bak_f = rec["bak"]
-                has_backup = bak_f is not None and (
-                    rec["moved_orig"]
-                    or (not os.path.lexists(out_f) and os.path.lexists(bak_f))
+                # Rely solely on move state + filesystem state so interrupts never discard a moved original
+                moved_original = bak_f is not None and (
+                    rec["moved_orig"] or not os.path.lexists(out_f)
                 )
-                if has_backup and bak_f not in unused_placeholders:
+                if moved_original:
                     if os.path.lexists(bak_f):
                         try:
                             os.replace(bak_f, out_f)
@@ -1985,20 +1986,19 @@ def interpolate_temporal_stack(
                                 restore_err,
                             )
                             failed_restores.append(bak_f)
-                elif (rec["installed_new"] or os.path.lexists(out_f)) and rec[
-                    "bak"
-                ] is None:
-                    if os.path.lexists(out_f):
+                else:
+                    if bak_f is not None and os.path.lexists(bak_f):
+                        # Unused 0-byte mkstemp placeholder (original was never moved)
                         try:
-                            os.remove(out_f)
+                            os.remove(bak_f)
                         except OSError:
                             pass
-            for ph in unused_placeholders:
-                if os.path.lexists(ph):
-                    try:
-                        os.remove(ph)
-                    except OSError:
-                        pass
+                    if (rec["installed_new"] or os.path.lexists(out_f)) and bak_f is None:
+                        if os.path.lexists(out_f):
+                            try:
+                                os.remove(out_f)
+                            except OSError:
+                                pass
             if failed_restores:
                 logger.error(
                     "Unrestored backups preserved on disk: %s", failed_restores
