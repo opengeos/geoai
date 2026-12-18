@@ -363,7 +363,9 @@ def _speckle_filter_2d(
             bytes_per_row = max(1, work.shape[1] * (window_size**2) * 8)
             chunk_rows = max(1, (64 * 1024 * 1024) // bytes_per_row)
             with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", "All-NaN slice encountered", RuntimeWarning)
+                warnings.filterwarnings(
+                    "ignore", "All-NaN slice encountered", RuntimeWarning
+                )
                 for r0 in range(0, work.shape[0], chunk_rows):
                     r1 = min(work.shape[0], r0 + chunk_rows)
                     sub = padded[r0 : r1 + 2 * pad, :]
