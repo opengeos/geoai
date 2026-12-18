@@ -876,8 +876,9 @@ class TestRasterUtilsFixes(unittest.TestCase):
             self.assertFalse(os.path.exists(existing_vrt))
 
     def test_masks_to_vector_nms_skips_suppressed_nested_polygons(self):
-        import cv2
+        from shapely.geometry import mapping
 
+        from geoai.utils import raster
         from geoai.utils.raster import masks_to_vector
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -885,16 +886,18 @@ class TestRasterUtilsFixes(unittest.TestCase):
             mask[10:110, 10:110] = 255
             tif = _write_geotiff(os.path.join(tmpdir, "nested.tif"), mask)
 
-            # Return 50 nearly identical nested square contours to trigger dense NMS
-            nested_contours = [
-                np.array(
-                    [
-                        [[10, 10]],
-                        [[109 - (k % 2), 10]],
-                        [[109 - (k % 2), 109 - (k % 2)]],
-                        [[10, 109 - (k % 2)]],
-                    ],
-                    dtype=np.int32,
+            # Return 50 nearly identical nested squares to trigger dense NMS
+            nested_shapes = [
+                (
+                    mapping(
+                        box(
+                            500010.0,
+                            4000000.0 - (110 - (k % 2)),
+                            500000.0 + (110 - (k % 2)),
+                            3999990.0,
+                        )
+                    ),
+                    1,
                 )
                 for k in range(50)
             ]
@@ -911,7 +914,7 @@ class TestRasterUtilsFixes(unittest.TestCase):
                     return self._inner.query(*args, **kwargs)
 
             with (
-                patch.object(cv2, "findContours", return_value=(nested_contours, None)),
+                patch.object(raster.features, "shapes", return_value=nested_shapes),
                 patch.object(
                     gpd.GeoDataFrame,
                     "sindex",
