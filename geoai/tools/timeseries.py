@@ -1941,9 +1941,7 @@ def interpolate_temporal_stack(
                 scene_offsets.append(tuple(float(o) for o in src.offsets))
 
         # Keep working arrays (~17 bytes per scene-pixel) within ~64 MB per window
-        max_pixels_per_window = max(
-            1, (64 * 1024 * 1024) // max(1, num_scenes * 17)
-        )
+        max_pixels_per_window = max(1, (64 * 1024 * 1024) // max(1, num_scenes * 17))
         budget_win = max(16, int(math.isqrt(max_pixels_per_window)))
         win_size = min(max(1, int(_INTERPOLATE_WINDOW_SIZE)), budget_win)
         use_open_handles = num_scenes <= 64
