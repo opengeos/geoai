@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import rasterio
+from affine import Affine
 from shapely.geometry import MultiPolygon, Polygon, box, mapping
 
 from .conversion import coords_to_xy
@@ -385,11 +386,12 @@ def export_tiles_to_geojson(
                     miny = maxy + tile_height * window_transform[4]
                     polygon = box(minx, miny, maxx, maxy)
                 else:
+                    affine_transform = Affine(*window_transform[:6])
                     corners = [
-                        window_transform * (x, y),
-                        window_transform * (x + tile_width, y),
-                        window_transform * (x + tile_width, y + tile_height),
-                        window_transform * (x, y + tile_height),
+                        affine_transform * (x, y),
+                        affine_transform * (x + tile_width, y),
+                        affine_transform * (x + tile_width, y + tile_height),
+                        affine_transform * (x, y + tile_height),
                     ]
                     polygon = Polygon(corners)
             else:

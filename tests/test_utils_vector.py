@@ -77,6 +77,20 @@ def test_export_tiles_to_geojson_accepts_tuple_north_up_transform(tmp_path):
     assert geometry == json.loads(json.dumps(mapping(box(104.0, 188.0, 112.0, 197.0))))
 
 
+def test_export_tiles_to_geojson_accepts_tuple_rotated_transform(tmp_path):
+    transform = (2.0, 1.0, 100.0, 0.5, -2.0, 200.0)
+    tile = {"index": 0, "x": 2, "y": 3, "width": 4, "height": 2}
+    tuple_output = tmp_path / "tuple-rotated.geojson"
+    affine_output = tmp_path / "affine-rotated.geojson"
+
+    export_tiles_to_geojson([tile], _source(transform), str(tuple_output))
+    export_tiles_to_geojson([tile], _source(Affine(*transform)), str(affine_output))
+
+    tuple_geometry = json.loads(tuple_output.read_text())["features"][0]["geometry"]
+    affine_geometry = json.loads(affine_output.read_text())["features"][0]["geometry"]
+    assert tuple_geometry == affine_geometry
+
+
 def test_export_tiles_to_geojson_preserves_supplied_bounds(tmp_path):
     transform = Affine.rotation(30)
     tile = {
