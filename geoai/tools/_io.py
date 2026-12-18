@@ -224,9 +224,7 @@ def remove_stale_sidecars(pinned_out: str) -> None:
         except FileNotFoundError:
             continue
         except OSError as exc:
-            logger.warning(
-                "Could not inspect GDAL sidecar '%s': %s", sidecar_path, exc
-            )
+            logger.warning("Could not inspect GDAL sidecar '%s': %s", sidecar_path, exc)
             continue
         if stat.S_ISREG(sc_stat.st_mode):
             try:
