@@ -35,3 +35,33 @@ def test_single_band_dataarray_matches_file_path(tmp_path):
     assert labels_da.shape == (40, 40)
     np.testing.assert_array_equal(labels_da.values, labels_path.values)
     assert df_da["area"].tolist() == df_path["area"].tolist() == [100.0, 225.0]
+
+
+def test_single_row_raster_keeps_its_spatial_axes(tmp_path):
+    # Both background gaps are >= min_size (10), so no hole is filled
+    arr = np.zeros((1, 40), dtype=np.uint8)
+    arr[0, 12:29] = 1
+    path = tmp_path / "row.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=40,
+        height=1,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 1, 1),
+    ) as dst:
+        dst.write(arr, 1)
+
+    da = rioxarray.open_rasterio(path)
+    out = tmp_path / "labels.tif"
+
+    labels, df = region_groups(da, properties=["label", "area"], out_image=str(out))
+
+    assert labels.shape == (1, 40)
+    assert df["area"].tolist() == [17.0]
+    with rasterio.open(out) as src:
+        assert src.shape == (1, 40)
+        assert src.transform == from_origin(500000, 4000000, 1, 1)

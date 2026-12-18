@@ -471,8 +471,11 @@ def region_groups(
         da = ds.sel(band=1)
         array = da.values.squeeze()
     elif isinstance(image, xr.DataArray):
-        # Drop a length-1 band dimension so labels fit back into ``da``
-        da = image.squeeze(drop=True)
+        # Drop a length-1 band dimension so labels fit back into ``da``,
+        # but keep the spatial axes even when one of them has length 1
+        da = image
+        while da.ndim > 2 and da.shape[0] == 1:
+            da = da.isel({da.dims[0]: 0}, drop=True)
         array = da.values
     elif isinstance(image, np.ndarray):
         array = image
