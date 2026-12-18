@@ -242,6 +242,8 @@ def db_to_linear(
 
     Returns:
         Array (or Python ``float`` for scalar input) in linear power scale.
+        ``float32`` array inputs automatically promote to ``float64`` if any
+        converted linear value exceeds the representable ``float32`` range.
     """
     raw = np.asarray(values)
     is_scalar = raw.ndim == 0
@@ -334,7 +336,9 @@ def _speckle_filter_2d(
     is_db: bool,
 ) -> np.ndarray:
     """Apply a single-band 2D speckle filter in linear power domain."""
-    from scipy.ndimage import generic_filter, median_filter
+    import warnings
+    from numpy.lib.stride_tricks import sliding_window_view
+    from scipy.ndimage import median_filter
 
     arr = band_arr.astype(np.float64, copy=False)
     if is_db:
@@ -352,10 +356,18 @@ def _speckle_filter_2d(
         if np.all(work_valid):
             filtered = median_filter(work, size=window_size, mode="nearest")
         else:
+            pad = window_size // 2
             masked_in = np.where(work_valid, work, np.nan)
-            filtered = generic_filter(
-                masked_in, np.nanmedian, size=window_size, mode="nearest"
-            )
+            padded = np.pad(masked_in, pad, mode="edge")
+            filtered = np.full(work.shape, np.nan, dtype=np.float64)
+            chunk_rows = 256
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "All-NaN slice encountered", RuntimeWarning)
+                for r0 in range(0, work.shape[0], chunk_rows):
+                    r1 = min(work.shape[0], r0 + chunk_rows)
+                    sub = padded[r0 : r1 + 2 * pad, :]
+                    win_view = sliding_window_view(sub, (window_size, window_size))
+                    filtered[r0:r1, :] = np.nanmedian(win_view, axis=(-2, -1))
         filtered = np.where(work_valid, filtered, np.nan)
     else:
         # Multiplicative Lee / Refined Lee in linear intensity scale

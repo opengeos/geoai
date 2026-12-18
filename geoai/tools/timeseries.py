@@ -1907,15 +1907,19 @@ def interpolate_temporal_stack(
 
                             scale = scene_scales[si][b_idx - 1]
                             offset = scene_offsets[si][b_idx - 1]
-                            phys64 = (
-                                raw_arr.astype(np.float64) * scale + offset
-                                if (scale != 1.0 or offset != 0.0)
-                                else raw_arr.astype(np.float64)
-                            )
-                            finite_valid = (~invalid) & np.isfinite(phys64)
-                            if np.any(finite_valid):
+                            raw_finite = (~invalid) & np.isfinite(raw_arr)
+                            with np.errstate(over="ignore"):
+                                phys64 = (
+                                    raw_arr.astype(np.float64) * scale + offset
+                                    if (scale != 1.0 or offset != 0.0)
+                                    else raw_arr.astype(np.float64)
+                                )
+                            if np.any(raw_finite):
                                 max_f32 = float(np.finfo(np.float32).max)
-                                if np.any(np.abs(phys64[finite_valid]) > max_f32):
+                                vals = phys64[raw_finite]
+                                if np.any(~np.isfinite(vals)) or np.any(
+                                    np.abs(vals) > max_f32
+                                ):
                                     raise ValueError(
                                         f"Scene '{os.path.basename(spath)}' contains finite "
                                         "values outside float32 range; float32 output would overflow."

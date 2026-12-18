@@ -770,13 +770,33 @@ def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
     with rasterio.open(outs_sub[1]) as dsub:
         assert dsub.read(1)[0, 0] == pytest.approx(20.0, abs=1e-4)
 
-    # 4. Valid float64 1e40 sample raises when unmasked, but succeeds when cloud-masked
+    # 4. Valid float64 1e40 sample or scale-overflowing 1e308*2 raises when unmasked
     big_a = _write_tif(tmp_path / "big_a.tif", np.array([[1e40]], dtype=np.float64))
     big_b = _write_tif(tmp_path / "big_b.tif", np.array([[10.0]], dtype=np.float64))
     big_c = _write_tif(tmp_path / "big_c.tif", np.array([[30.0]], dtype=np.float64))
     with pytest.raises(ValueError, match="outside float32 range"):
         interpolate_temporal_stack(
             [big_a, big_b], str(tmp_path / "big_out"), dates=[0, 1]
+        )
+
+    sc_ov_path = str(tmp_path / "sc_overflow.tif")
+    with rasterio.open(
+        sc_ov_path,
+        "w",
+        driver="GTiff",
+        height=1,
+        width=1,
+        count=1,
+        dtype="float64",
+        crs="EPSG:32648",
+        transform=from_origin(500000.0, 1800000.0, 10.0, 10.0),
+    ) as dst:
+        dst.write(np.array([[[1e308]]], dtype=np.float64))
+        dst.scales = (2.0,)
+        dst.offsets = (0.0,)
+    with pytest.raises(ValueError, match="outside float32 range"):
+        interpolate_temporal_stack(
+            [sc_ov_path, big_b], str(tmp_path / "sc_ov_out"), dates=[0, 1]
         )
     cm_clr = _write_tif(tmp_path / "cm_clr.tif", np.array([[0]], dtype=np.uint8))
     cm_cld = _write_tif(tmp_path / "cm_cld.tif", np.array([[1]], dtype=np.uint8))
