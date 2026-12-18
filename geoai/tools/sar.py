@@ -804,9 +804,12 @@ def detect_sar_flood(
     - **Bi-temporal change** (single ``pre_flood_path``): computes decibel change
       ``during_db - pre_db`` and classifies negative drops using Otsu or a fixed
       ``log_ratio`` drop threshold (default ``-3.0`` dB when ``method='log_ratio'``).
-    - **Temporal baseline Z-score** (list of ``>= 2`` ``pre_flood_path`` scenes):
-      computes pixel-wise baseline mean and std in dB and detects flood pixels
-      with ``zscore <= threshold`` (default ``-2.0``) or Otsu.
+    - **Temporal baseline** (list of ``>= 2`` ``pre_flood_path`` scenes):
+      computes pixel-wise baseline mean and std in dB; ``method='auto'`` or
+      ``'zscore'`` detects flood pixels using ``zscore <= threshold`` (default
+      ``-2.0`` standard deviations), whereas ``'log_ratio'``, ``'otsu'``, and
+      ``'threshold'`` operate on the decibel drop ``during_db - mean_pre`` from
+      the multi-date baseline mean.
 
     Note:
         Single-channel SAR open-water mapping excels on non-vegetated floodplains
@@ -821,8 +824,9 @@ def detect_sar_flood(
         band: 1-indexed SAR band to read from input GeoTIFF(s). Defaults to ``1``.
         method: Detection method from ``FLOOD_METHODS`` (``'auto'``, ``'otsu'``,
             ``'log_ratio'``, ``'zscore'``, ``'threshold'``). Defaults to ``'auto'``.
-        threshold: Optional explicit threshold (in dB for single/log-ratio, or
-            standard deviations for z-score).
+        threshold: Optional explicit threshold (in dB for single-scene,
+            log-ratio, or baseline-mean change methods, or standard deviations
+            for ``'zscore'``).
         max_flood_db: Optional upper dB cap on ``during_flood_path`` backscatter
             (e.g. ``-14.0``) to ensure flood candidates also appear dark in SAR.
         is_db: Set ``True`` if input GeoTIFFs are already in decibels (dB).
@@ -985,18 +989,19 @@ def detect_sar_flood(
             delta2 = pdb[ok] - mean_pre[ok]
             m2_pre[ok] += delta * delta2
 
-        min_obs = 1 if effective_method == "log_ratio" else 2
+        use_zscore = effective_method == "zscore"
+        min_obs = 2 if use_zscore else 1
         has_pre = count_pre >= min_obs
-        if effective_method == "log_ratio":
-            valid &= has_pre
-            signal = np.where(valid, during_db - mean_pre, np.nan)
-        else:
+        if use_zscore:
             sigma_pre = np.full(during_db.shape, np.nan, dtype=np.float64)
             sigma_pre[has_pre] = np.maximum(
                 np.sqrt(m2_pre[has_pre] / (count_pre[has_pre] - 1)), 1e-3
             )
             valid &= has_pre
             signal = np.where(valid, (during_db - mean_pre) / sigma_pre, np.nan)
+        else:
+            valid &= has_pre
+            signal = np.where(valid, during_db - mean_pre, np.nan)
 
     if not np.any(valid):
         raise ValueError("No valid overlapping SAR pixels found.")

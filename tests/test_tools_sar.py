@@ -292,6 +292,36 @@ def test_detect_sar_flood_single_bitemporal_and_baseline_modes(tmp_path):
     assert res_z["method"] == "zscore"
     assert res_z["flood_pixels"] == 12 * 16
 
+    # Multi-date baseline with method='threshold' applies threshold in dB drop units
+    res_base_thr = detect_sar_flood(
+        during_tif,
+        str(tmp_path / "flood_base_thr.tif"),
+        pre_flood_path=[t_b1, t_b2, t_b3],
+        method="threshold",
+        threshold=-5.0,
+        speckle_method=None,
+        dem_path=dem_tif,
+        max_slope_deg=10.0,
+        permanent_water_path=perm_tif,
+        min_area_pixels=4,
+    )
+    assert res_base_thr["method"] == "threshold"
+    assert res_base_thr["flood_pixels"] == 12 * 16
+
+    res_base_thr_high = detect_sar_flood(
+        during_tif,
+        str(tmp_path / "flood_base_thr_high.tif"),
+        pre_flood_path=[t_b1, t_b2, t_b3],
+        method="threshold",
+        threshold=-20.0,
+        speckle_method=None,
+        dem_path=dem_tif,
+        max_slope_deg=10.0,
+        permanent_water_path=perm_tif,
+        min_area_pixels=4,
+    )
+    assert res_base_thr_high["flood_pixels"] == 0
+
     # Empty flood mask with vector export succeeds cleanly
     dry_tif = _write_tif(
         tmp_path / "dry.tif", db_to_linear(pre_db * 0.0 - 9.0).astype(np.float32)
