@@ -1756,8 +1756,8 @@ def interpolate_temporal_stack(
 
     Note:
         Input rasters and cloud masks must remain unmodified for the duration of
-        the call. Publication coordinates via per-destination ``0o600`` lock
-        files inside the system temporary directory.
+        the call. Concurrent calls coordinate publication using per-destination
+        ``0o600`` lock files inside the system temporary directory.
     """
     from rasterio.windows import Window
 

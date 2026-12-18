@@ -9,6 +9,7 @@ exclusion.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import math
 import os
@@ -172,14 +173,15 @@ def _check_aligned_profiles(
             raise ValueError(f"Transform mismatch for '{other_name}': {to} != {tr}.")
 
 
-def _write_geotiff(
+@contextmanager
+def _staged_geotiff(
     output_path: _PathLike,
     data: np.ndarray,
     ref_profile: Dict[str, Any],
     dtype: str = "float32",
     nodata: Optional[float] = np.nan,
-) -> str:
-    """Write a 2D or 3D (C, H, W) array atomically to GeoTIFF."""
+):
+    """Stage a 2D or 3D (C, H, W) array to a temp GeoTIFF next to destination."""
     _check_rasterio_available()
     out_str = os.fspath(output_path)
     real_parent, pinned_out = pin_destination_path(out_str)
@@ -203,11 +205,7 @@ def _write_geotiff(
         tmp_path = create_temp_path(stage_dir, ".tmp_geoai_", ".tif")
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
-        with publish_locks([pinned_out]):
-            validate_destination_path(pinned_out)
-            preserve_existing_mode(tmp_path, pinned_out)
-            os.replace(tmp_path, pinned_out)
-            remove_stale_sidecars(pinned_out)
+        yield out_str, pinned_out, tmp_path
     finally:
         if tmp_path is not None and os.path.lexists(tmp_path):
             try:
@@ -218,6 +216,26 @@ def _write_geotiff(
             os.rmdir(stage_dir)
         except OSError:
             pass
+
+
+def _write_geotiff(
+    output_path: _PathLike,
+    data: np.ndarray,
+    ref_profile: Dict[str, Any],
+    dtype: str = "float32",
+    nodata: Optional[float] = np.nan,
+) -> str:
+    """Write a 2D or 3D (C, H, W) array atomically to GeoTIFF."""
+    with _staged_geotiff(output_path, data, ref_profile, dtype, nodata) as (
+        out_str,
+        pinned_out,
+        tmp_path,
+    ):
+        with publish_locks([pinned_out]):
+            validate_destination_path(pinned_out)
+            preserve_existing_mode(tmp_path, pinned_out)
+            os.replace(tmp_path, pinned_out)
+            remove_stale_sidecars(pinned_out)
     return out_str
 
 
@@ -232,44 +250,96 @@ _ATOMIC_VECTOR_EXTS = (
 )
 
 
-def _write_vector_atomic(gdf: Any, vector_output_path: _PathLike) -> str:
-    """Write a GeoDataFrame atomically for single-file formats, or locked otherwise."""
+def _write_flood_outputs(
+    output_path: _PathLike,
+    out_mask: np.ndarray,
+    ref_profile: Dict[str, Any],
+    gdf: Optional[Any],
+    vector_output_path: Optional[_PathLike],
+) -> Tuple[str, Optional[str]]:
+    """Stage flood raster (and optional vector) before publishing together."""
+    if vector_output_path is None:
+        return (
+            _write_geotiff(
+                output_path, out_mask, ref_profile, dtype="uint8", nodata=255
+            ),
+            None,
+        )
+
     vec_out_str = os.fspath(vector_output_path)
-    real_parent, pinned_vec = pin_destination_path(vec_out_str)
+    vec_parent, pinned_vec = pin_destination_path(vec_out_str)
     validate_destination_path(pinned_vec, check_sidecars=False)
-    os.makedirs(real_parent, exist_ok=True)
+    os.makedirs(vec_parent, exist_ok=True)
     ext = os.path.splitext(pinned_vec)[1].lower()
 
-    def _write_target(target_path: str) -> None:
+    def _write_vec(target_path: str) -> None:
         if ext in (".parquet", ".geoparquet", ".pq"):
             gdf.to_parquet(target_path)
         else:
             gdf.to_file(target_path)
 
-    if ext in _ATOMIC_VECTOR_EXTS:
-        stage_dir = tempfile.mkdtemp(dir=real_parent, prefix=".geoai_stage_")
-        tmp_vec = os.path.join(stage_dir, f"vector{ext}")
-        try:
-            _write_target(tmp_vec)
-            with publish_locks([pinned_vec]):
-                validate_destination_path(pinned_vec, check_sidecars=False)
-                preserve_existing_mode(tmp_vec, pinned_vec)
-                os.replace(tmp_vec, pinned_vec)
-        finally:
-            if os.path.lexists(tmp_vec):
+    with _staged_geotiff(
+        output_path, out_mask, ref_profile, dtype="uint8", nodata=255
+    ) as (out_str, pinned_out, tmp_tif):
+        ras_parent = os.path.dirname(pinned_out)
+        if ext in _ATOMIC_VECTOR_EXTS:
+            stage_vec_dir = tempfile.mkdtemp(dir=vec_parent, prefix=".geoai_stage_")
+            tmp_vec = os.path.join(stage_vec_dir, f"vector{ext}")
+            try:
+                _write_vec(tmp_vec)
+                with publish_locks([pinned_out, pinned_vec]):
+                    validate_destination_path(pinned_out)
+                    validate_destination_path(pinned_vec, check_sidecars=False)
+                    preserve_existing_mode(tmp_tif, pinned_out)
+                    preserve_existing_mode(tmp_vec, pinned_vec)
+                    bak_ras: Optional[str] = None
+                    if os.path.lexists(pinned_out):
+                        bak_ras = create_temp_path(
+                            ras_parent, ".geoai_bak_", ".tif"
+                        )
+                        os.replace(pinned_out, bak_ras)
+                    installed_ras = False
+                    try:
+                        os.replace(tmp_tif, pinned_out)
+                        installed_ras = True
+                        os.replace(tmp_vec, pinned_vec)
+                    except BaseException:
+                        if bak_ras is not None and os.path.lexists(bak_ras):
+                            try:
+                                os.replace(bak_ras, pinned_out)
+                            except OSError:
+                                pass
+                        elif installed_ras and os.path.lexists(pinned_out):
+                            try:
+                                os.remove(pinned_out)
+                            except OSError:
+                                pass
+                        raise
+                    if bak_ras is not None and os.path.lexists(bak_ras):
+                        try:
+                            os.remove(bak_ras)
+                        except OSError:
+                            pass
+                    remove_stale_sidecars(pinned_out)
+            finally:
+                if os.path.lexists(tmp_vec):
+                    try:
+                        os.remove(tmp_vec)
+                    except OSError:
+                        pass
                 try:
-                    os.remove(tmp_vec)
+                    os.rmdir(stage_vec_dir)
                 except OSError:
                     pass
-            try:
-                os.rmdir(stage_dir)
-            except OSError:
-                pass
-    else:
-        with publish_locks([pinned_vec]):
-            validate_destination_path(pinned_vec, check_sidecars=False)
-            _write_target(pinned_vec)
-    return vec_out_str
+        else:
+            with publish_locks([pinned_out, pinned_vec]):
+                validate_destination_path(pinned_out)
+                validate_destination_path(pinned_vec, check_sidecars=False)
+                _write_vec(pinned_vec)
+                preserve_existing_mode(tmp_tif, pinned_out)
+                os.replace(tmp_tif, pinned_out)
+                remove_stale_sidecars(pinned_out)
+    return out_str, vec_out_str
 
 
 def linear_to_db(
@@ -939,10 +1009,8 @@ def detect_sar_flood(
         ``flood_area_m2``, and ``permanent_water_excluded_pixels``.
 
     Note:
-        Each output file is written atomically via temporary staging (for
-        single-file vector formats), and when ``vector_output_path`` is set the
-        vector file is published before the raster mask; the two outputs are
-        not committed as a single cross-file transaction.
+        The raster mask and any single-file vector output are staged completely
+        before publication and committed together under per-destination locks.
     """
     method_norm = str(method).strip().lower()
     if method_norm not in FLOOD_METHODS:
@@ -957,7 +1025,11 @@ def detect_sar_flood(
         raise ValueError(
             f"min_area_pixels must be a non-negative integer, got {min_area_pixels!r}."
         )
-    if threshold is not None and not np.isfinite(float(threshold)):
+    if threshold is not None and (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float, np.number))
+        or not np.isfinite(float(threshold))
+    ):
         raise ValueError(f"threshold must be finite, got {threshold!r}.")
     if max_flood_db is not None and (
         isinstance(max_flood_db, bool)
@@ -1160,7 +1232,7 @@ def detect_sar_flood(
     out_mask[valid] = 0
     out_mask[flood] = 1
 
-    vec_written: Optional[str] = None
+    gdf: Optional[Any] = None
     if vector_output_path is not None:
         from rasterio.features import shapes
         from shapely.geometry import shape
@@ -1184,10 +1256,9 @@ def detect_sar_flood(
                 {"flood": np.empty(0, dtype=np.int64)},
                 geometry=gpd.GeoSeries([], dtype="geometry", crs=ref_profile["_crs"]),
             )
-        vec_written = _write_vector_atomic(gdf, vector_output_path)
 
-    out_written = _write_geotiff(
-        output_path, out_mask, ref_profile, dtype="uint8", nodata=255
+    out_written, vec_written = _write_flood_outputs(
+        output_path, out_mask, ref_profile, gdf, vector_output_path
     )
 
     flood_pixels = int(np.sum(flood))

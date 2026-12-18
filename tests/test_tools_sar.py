@@ -1540,3 +1540,70 @@ def test_refined_lee_void_edge_and_band_descriptions(tmp_path):
     )
     with rasterio.open(outs[0]) as src:
         assert src.descriptions == ("B8", "B4")
+
+
+def test_threshold_validation_joint_rollback_and_parallel_locks(tmp_path, monkeypatch):
+    """Cover strict threshold validation, joint publish rollback, and concurrent locks."""
+    from geoai.tools._io import publish_locks
+
+    # 1. Non-numeric and bool thresholds raise ValueError before opening rasters
+    for bad_thr in (True, False, "bad", float("nan")):
+        with pytest.raises(ValueError, match="threshold"):
+            detect_sar_flood(
+                str(tmp_path / "missing_sar.tif"),
+                str(tmp_path / "never.tif"),
+                method="threshold",
+                threshold=bad_thr,
+            )
+
+    # 2. Vector install failure rolls back newly installed or pre-existing raster
+    sar_in = _write_tif(
+        tmp_path / "joint_in.tif",
+        db_to_linear(np.full((3, 3), -22.0, dtype=np.float32)).astype(np.float32),
+    )
+    ras_out = tmp_path / "joint_ras.tif"
+    vec_out = tmp_path / "joint_vec.geojson"
+    _write_tif(ras_out, np.full((3, 3), 7, dtype=np.uint8))
+
+    real_replace = os.replace
+
+    def _fail_vec_replace(src, dst):
+        if os.path.basename(os.fspath(src)).startswith("vector"):
+            raise OSError("simulated vector replace error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_vec_replace)
+    with pytest.raises(OSError, match="simulated vector replace error"):
+        detect_sar_flood(
+            sar_in,
+            str(ras_out),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+            vector_output_path=str(vec_out),
+        )
+    monkeypatch.undo()
+    assert not vec_out.exists()
+    with rasterio.open(ras_out) as rsrc:
+        assert int(rsrc.read(1)[0, 0]) == 7
+
+    # 3. Distinct destination locks do not serialize each other across threads
+    path_a = str(tmp_path / "parallel_a.tif")
+    path_b = str(tmp_path / "parallel_b.tif")
+    barrier = threading.Barrier(2)
+    errs = []
+
+    def _hold_lock(p):
+        try:
+            with publish_locks([p], timeout=5.0):
+                barrier.wait(timeout=2.0)
+        except BaseException as exc:  # pragma: no cover
+            errs.append(exc)
+
+    ta = threading.Thread(target=_hold_lock, args=(path_a,))
+    tb = threading.Thread(target=_hold_lock, args=(path_b,))
+    ta.start()
+    tb.start()
+    ta.join(timeout=5.0)
+    tb.join(timeout=5.0)
+    assert not errs

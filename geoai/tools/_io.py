@@ -12,7 +12,7 @@ import stat
 import tempfile
 import threading
 import time
-from typing import List, Sequence, Tuple, Union
+from typing import Any, Dict, List, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,8 @@ _PathLike = Union[str, os.PathLike]
 
 GDAL_SIDECAR_EXTS = (".msk", ".aux.xml", ".ovr", ".OVR")
 _RESERVED_INTERNAL_PREFIXES = (".geoai_bak_", ".geoai_stage_", ".geoai_lock_")
-_PUBLISH_THREAD_LOCK = threading.Lock()
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: Dict[str, List[Any]] = {}
 
 
 def pin_destination_path(path: _PathLike) -> Tuple[str, str]:
@@ -68,87 +69,113 @@ def publish_locks(pinned_paths: Sequence[str], timeout: float = 30.0):
     """Serialize publication across threads and processes per destination file."""
     lock_paths = sorted({destination_lock_path(p) for p in pinned_paths})
     deadline = time.monotonic() + float(timeout)
-    with _PUBLISH_THREAD_LOCK:
-        opened_fds: List[int] = []
-        locked_fds: List[int] = []
-        try:
-            for lock_path in lock_paths:
-                if os.path.islink(lock_path):
-                    raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
-                fd = os.open(
-                    lock_path,
-                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
+    held_entries: List[Tuple[str, List[Any]]] = []
+    with _PATH_LOCKS_GUARD:
+        for lp in lock_paths:
+            entry = _PATH_LOCKS.get(lp)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                _PATH_LOCKS[lp] = entry
+            entry[1] += 1
+            held_entries.append((lp, entry))
+
+    acquired_tlocks: List[threading.Lock] = []
+    opened_fds: List[int] = []
+    locked_fds: List[int] = []
+    try:
+        for lp, entry in held_entries:
+            tlock = entry[0]
+            remaining = max(0.0, deadline - time.monotonic())
+            if not tlock.acquire(timeout=remaining):
+                raise TimeoutError(
+                    f"Timed out after {timeout}s waiting for publish lock '{lp}'."
                 )
-                opened_fds.append(fd)
-                if os.name == "posix":
-                    import fcntl
+            acquired_tlocks.append(tlock)
 
-                    while True:
-                        try:
-                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            locked_fds.append(fd)
-                            break
-                        except OSError as lock_err:
-                            if lock_err.errno in (
-                                errno.EACCES,
-                                errno.EAGAIN,
-                                errno.EWOULDBLOCK,
-                            ):
-                                if time.monotonic() >= deadline:
-                                    raise TimeoutError(
-                                        f"Timed out after {timeout}s waiting for "
-                                        f"publish lock '{lock_path}'."
-                                    ) from lock_err
-                                time.sleep(0.01)
-                            else:
-                                raise
-                elif os.name == "nt":
-                    import msvcrt
+        for lock_path in lock_paths:
+            if os.path.islink(lock_path):
+                raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
+            fd = os.open(
+                lock_path,
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            opened_fds.append(fd)
+            if os.name == "posix":
+                import fcntl
 
-                    if os.fstat(fd).st_size < 1:
-                        os.write(fd, b"\0")
-                    while True:
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                            locked_fds.append(fd)
-                            break
-                        except OSError as lock_err:
-                            if lock_err.errno in (
-                                errno.EACCES,
-                                errno.EAGAIN,
-                                errno.EDEADLK,
-                            ):
-                                if time.monotonic() >= deadline:
-                                    raise TimeoutError(
-                                        f"Timed out after {timeout}s waiting for "
-                                        f"publish lock '{lock_path}'."
-                                    ) from lock_err
-                                time.sleep(0.01)
-                            else:
-                                raise
-            yield
-        finally:
-            locked_set = set(locked_fds)
-            for fd in reversed(opened_fds):
-                if fd in locked_set:
+                while True:
                     try:
-                        if os.name == "posix":
-                            import fcntl
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked_fds.append(fd)
+                        break
+                    except OSError as lock_err:
+                        if lock_err.errno in (
+                            errno.EACCES,
+                            errno.EAGAIN,
+                            errno.EWOULDBLOCK,
+                        ):
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out after {timeout}s waiting for "
+                                    f"publish lock '{lock_path}'."
+                                ) from lock_err
+                            time.sleep(0.01)
+                        else:
+                            raise
+            elif os.name == "nt":
+                import msvcrt
 
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                        elif os.name == "nt":
-                            import msvcrt
-
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
+                if os.fstat(fd).st_size < 1:
+                    os.write(fd, b"\0")
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked_fds.append(fd)
+                        break
+                    except OSError as lock_err:
+                        if lock_err.errno in (
+                            errno.EACCES,
+                            errno.EAGAIN,
+                            errno.EDEADLK,
+                        ):
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out after {timeout}s waiting for "
+                                    f"publish lock '{lock_path}'."
+                                ) from lock_err
+                            time.sleep(0.01)
+                        else:
+                            raise
+        yield
+    finally:
+        locked_set = set(locked_fds)
+        for fd in reversed(opened_fds):
+            if fd in locked_set:
                 try:
-                    os.close(fd)
+                    if os.name == "posix":
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for tlock in reversed(acquired_tlocks):
+            tlock.release()
+        with _PATH_LOCKS_GUARD:
+            for lp, entry in held_entries:
+                entry[1] -= 1
+                if entry[1] <= 0 and _PATH_LOCKS.get(lp) is entry:
+                    _PATH_LOCKS.pop(lp, None)
 
 
 def preserve_existing_mode(tmp_path: str, existing_path: str) -> None:
