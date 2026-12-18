@@ -1607,3 +1607,58 @@ def test_threshold_validation_joint_rollback_and_parallel_locks(tmp_path, monkey
     ta.join(timeout=5.0)
     tb.join(timeout=5.0)
     assert not errs
+
+
+def test_sar_float32_overflow_promotion_and_single_band_geotiff_nodata(tmp_path):
+    """Verify float32 overflow promotion and single-band GeoTIFF nodata handling."""
+    # 1. Extreme ratio and dB speckle inputs stay finite without float32 overflow to inf
+    vv_big = np.array([[1e20]], dtype=np.float32)
+    vh_tiny = np.array([[1e-25]], dtype=np.float32)
+    ratio = calculate_sar_indices(vv_big, vh_tiny, index="vv_vh_ratio")
+    assert ratio.dtype == np.float64
+    assert np.isfinite(ratio[0, 0])
+    assert ratio[0, 0] == pytest.approx(1e45)
+
+    filt_big = speckle_filter(
+        np.full((3, 3), 400.0, dtype=np.float32),
+        method="boxcar",
+        window_size=3,
+        is_db=True,
+    )
+    assert isinstance(filt_big, np.ndarray)
+    assert filt_big.dtype == np.float32
+    assert filt_big[1, 1] == pytest.approx(400.0, abs=1e-4)
+
+    big_ratio_out = tmp_path / "big_ratio.tif"
+    calculate_sar_indices(
+        _write_tif(tmp_path / "vv_big.tif", np.array([[1e20]], dtype=np.float32)),
+        _write_tif(tmp_path / "vh_tiny.tif", np.array([[1e-25]], dtype=np.float32)),
+        index="vv_vh_ratio",
+        output_path=str(big_ratio_out),
+    )
+    with rasterio.open(big_ratio_out) as br_src:
+        assert br_src.dtypes[0] == "float64"
+        assert np.isfinite(br_src.read(1)[0, 0])
+
+    # 2. Multi-band GeoTIFF with numeric nodata & band=1 writes 1-band NaN GeoTIFF
+    mb_path = tmp_path / "mb_nodata.tif"
+    b1 = np.full((4, 4), -12.0, dtype=np.float32)
+    b1[0, 0] = -9999.0
+    b2 = np.full((4, 4), -18.0, dtype=np.float32)
+    _write_tif(mb_path, np.stack([b1, b2], axis=0), nodata=-9999.0)
+    out_1b = tmp_path / "out_1b.tif"
+    speckle_filter(
+        str(mb_path),
+        method="lee",
+        window_size=3,
+        enl=4.0,
+        is_db=True,
+        band=1,
+        output_path=str(out_1b),
+    )
+    with rasterio.open(out_1b) as osrc:
+        assert osrc.count == 1
+        assert np.isnan(osrc.nodata)
+        data = osrc.read(1)
+        assert np.isnan(data[0, 0])
+        assert data[2, 2] == pytest.approx(-12.0, abs=1e-4)

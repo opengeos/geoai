@@ -102,6 +102,17 @@ def _result_float_dtype(arr: np.ndarray) -> np.dtype:
     return np.dtype(np.float64) if arr.dtype == np.float64 else np.dtype(np.float32)
 
 
+def _cast_float_output(arr64: np.ndarray, target_dtype: np.dtype) -> np.ndarray:
+    """Cast *arr64* to *target_dtype*, keeping float64 if float32 would overflow."""
+    if target_dtype == np.float32:
+        finite = np.isfinite(arr64)
+        if np.any(finite) and np.any(
+            np.abs(arr64[finite]) > float(np.finfo(np.float32).max)
+        ):
+            return arr64
+    return arr64.astype(target_dtype, copy=False)
+
+
 def _read_raster_bands(
     path: _PathLike, bands: Optional[Sequence[int]] = None
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
@@ -188,12 +199,19 @@ def _staged_geotiff(
     validate_destination_path(pinned_out)
     os.makedirs(real_parent, exist_ok=True)
     arr = data[np.newaxis, :, :] if data.ndim == 2 else data
+    out_dtype = dtype
+    if dtype == "float32" and np.issubdtype(arr.dtype, np.floating):
+        finite = np.isfinite(arr)
+        if np.any(finite) and np.any(
+            np.abs(arr[finite]) > float(np.finfo(np.float32).max)
+        ):
+            out_dtype = "float64"
     profile = {
         "driver": "GTiff",
         "height": int(arr.shape[1]),
         "width": int(arr.shape[2]),
         "count": int(arr.shape[0]),
-        "dtype": dtype,
+        "dtype": out_dtype,
         "crs": ref_profile.get("crs", ref_profile.get("_crs")),
         "transform": ref_profile["transform"],
         "compress": "lzw",
@@ -204,7 +222,7 @@ def _staged_geotiff(
     try:
         tmp_path = create_temp_path(stage_dir, ".tmp_geoai_", ".tif")
         with rasterio.open(tmp_path, "w", **profile) as dst:
-            dst.write(arr.astype(dtype, copy=False))
+            dst.write(arr.astype(out_dtype, copy=False))
         yield out_str, pinned_out, tmp_path
     finally:
         if tmp_path is not None and os.path.lexists(tmp_path):
@@ -415,11 +433,7 @@ def db_to_linear(
         out[valid] = np.power(10.0, safe_db / 10.0)
     if is_scalar:
         return float(out.item())
-    if out_dtype == np.float32 and np.any(valid):
-        max_f32 = float(np.finfo(np.float32).max)
-        if np.any(np.abs(out[valid]) > max_f32):
-            return out
-    return out.astype(out_dtype, copy=False)
+    return _cast_float_output(out, out_dtype)
 
 
 def _local_valid_stats(
@@ -628,8 +642,10 @@ def speckle_filter(
             GeoTIFF path; returns the written path).
 
     Returns:
-        Filtered float array (matching 2D/3D shape) when ``output_path`` is
-        ``None``, or ``output_path`` as ``str`` when writing a GeoTIFF.
+        Filtered float array (matching 2D/3D shape; ``float32`` arrays promote to
+        ``float64`` if any filtered value exceeds ``float32`` range) when
+        ``output_path`` is ``None``, or ``output_path`` as ``str`` when writing
+        a GeoTIFF.
 
     Raises:
         ValueError: If parameters or input shapes are invalid.
@@ -683,7 +699,7 @@ def speckle_filter(
             nodata=np.nan,
         )
     result = out_arr[0] if was_2d else out_arr
-    return result.astype(out_dtype, copy=False)
+    return _cast_float_output(result, out_dtype)
 
 
 def calculate_sar_indices(
@@ -719,7 +735,9 @@ def calculate_sar_indices(
         output_path: Optional GeoTIFF path when reading GeoTIFF inputs.
 
     Returns:
-        2D float array of index values, or ``output_path`` when saving GeoTIFF.
+        2D float array of index values (``float32`` promotes to ``float64`` if
+        any value exceeds ``float32`` range), or ``output_path`` when saving
+        GeoTIFF.
     """
     idx_norm = str(index).strip().lower()
     if idx_norm not in SAR_INDICES:
@@ -808,7 +826,7 @@ def calculate_sar_indices(
 
     if output_path is not None and profile is not None:
         return _write_geotiff(output_path, out, profile, dtype="float32", nodata=np.nan)
-    return out.astype(out_dtype, copy=False)
+    return _cast_float_output(out, out_dtype)
 
 
 def _otsu_threshold(values: np.ndarray, nbins: int = 256) -> float:
