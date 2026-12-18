@@ -47,7 +47,10 @@ def _write_tif(
 
 
 def test_lazy_exports_and_minimal_import_surface():
-    """SAR and temporal interpolation exports are reachable via lazy geoai imports."""
+    """SAR and temporal interpolation exports remain lazy in a clean Python process."""
+    import subprocess
+    from pathlib import Path
+
     import geoai
     import geoai.tools
 
@@ -56,8 +59,25 @@ def test_lazy_exports_and_minimal_import_surface():
     assert geoai.tools.speckle_filter is speckle_filter
     assert "detect_sar_flood" in geoai.tools.__all__
     assert "interpolate_temporal_stack" in geoai.tools.__all__
-    assert "torch" not in sys.modules
-    assert "leafmap" not in sys.modules
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+    code = (
+        "import sys, geoai, geoai.tools; "
+        "_ = geoai.detect_sar_flood; _ = geoai.interpolate_temporal_stack; "
+        "assert 'torch' not in sys.modules; "
+        "assert 'leafmap' not in sys.modules"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
 
 
 def test_linear_db_conversions_and_nodata():
@@ -371,3 +391,155 @@ def test_interpolate_temporal_stack_cloud_gaps_and_ordering(tmp_path):
     # Duplicate timestamps rejected
     with pytest.raises(ValueError, match="strictly distinct"):
         interpolate_temporal_stack([p0, p1], str(tmp_path / "bad"), dates=[0, 0])
+
+
+def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
+    """Cover transform, unit conversion, Otsu, numeric stability, and windowing edge cases."""
+    from rasterio.transform import Affine
+    import geoai.tools.timeseries as ts_mod
+
+    # 1. db_to_linear promotes float32 output to float64 when values exceed float32 max
+    lin_400 = db_to_linear(np.array([400.0], dtype=np.float32))
+    assert np.isfinite(lin_400[0])
+    assert lin_400.dtype == np.float64
+
+    # 2. speckle_filter(is_db=True) preserves -110 dB without public -100 dB floor
+    deep_db = np.full((6, 6), -110.0, dtype=np.float64)
+    filt_deep = speckle_filter(deep_db, method="boxcar", window_size=3, is_db=True)
+    assert filt_deep[3, 3] == pytest.approx(-110.0, abs=1e-5)
+
+    # 3. Otsu split uses bin upper edge so clustered dark pixels are captured
+    dark_pair = np.array([[-20.0, -19.98], [-10.0, -10.0]], dtype=np.float32)
+    dark_tif = _write_tif(tmp_path / "dark_pair.tif", db_to_linear(dark_pair).astype(np.float32))
+    res_pair = detect_sar_flood(
+        dark_tif,
+        str(tmp_path / "dark_pair_out.tif"),
+        speckle_method=None,
+    )
+    assert res_pair["flood_pixels"] == 2
+
+    # 4. Identical pre & during rasters must yield 0 flooded pixels in automatic change mode
+    same_tif = _write_tif(
+        tmp_path / "same.tif",
+        db_to_linear(np.full((8, 8), -10.0, dtype=np.float32)).astype(np.float32),
+    )
+    res_same = detect_sar_flood(
+        same_tif,
+        str(tmp_path / "same_out.tif"),
+        pre_flood_path=same_tif,
+        speckle_method=None,
+    )
+    assert res_same["flood_pixels"] == 0
+
+    # 5. detect_sar_flood validates enl upfront
+    with pytest.raises(ValueError, match="enl"):
+        detect_sar_flood(same_tif, str(tmp_path / "bad_enl.tif"), enl=0.0)
+
+    # 6. Affine transform mismatch rejected even when bounds/dims/res match
+    t_normal = Affine(10.0, 0.0, 500000.0, 0.0, -10.0, 1800020.0)
+    t_rot = Affine(0.0, 10.0, 500000.0, -10.0, 0.0, 1800020.0)
+    a_p = str(tmp_path / "a_norm.tif")
+    b_p = str(tmp_path / "b_rot.tif")
+    for path, tr in ((a_p, t_normal), (b_p, t_rot)):
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="float32",
+            crs="EPSG:32648",
+            transform=tr,
+        ) as dst:
+            dst.write(np.ones((1, 2, 2), dtype=np.float32))
+    with pytest.raises(ValueError, match="Transform mismatch"):
+        calculate_sar_indices(a_p, b_p)
+
+    # 7. US survey foot CRS converts area to m^2 and horizontal spacing for DEM slope
+    ft_arr = db_to_linear(np.full((8, 8), -22.0, dtype=np.float32)).astype(np.float32)
+    ft_dem = np.zeros((8, 8), dtype=np.float32)
+    for r in range(8):
+        ft_dem[r, :] = r * 1.0  # 1m rise / 10 US survey feet (~3.048m) -> ~18.2 deg
+    ft_tif = _write_tif(tmp_path / "ft_sar.tif", ft_arr, crs="EPSG:2263")
+    ft_dem_tif = _write_tif(tmp_path / "ft_dem.tif", ft_dem, crs="EPSG:2263")
+    res_ft = detect_sar_flood(
+        ft_tif,
+        str(tmp_path / "ft_out.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        dem_path=ft_dem_tif,
+        max_slope_deg=10.0,
+    )
+    assert res_ft["flood_pixels"] == 0  # steep in real meters despite ~5.7 deg in raw ft
+    res_ft_area = detect_sar_flood(
+        ft_tif,
+        str(tmp_path / "ft_out2.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+    )
+    assert res_ft_area["flood_area_m2"] == pytest.approx(64 * (10.0 * 0.3048006096) ** 2, rel=1e-4)
+
+    # 8. Temporal interpolation edge cases: S2 sub-day, DST UTC, mixed tz, +inf, extreme spans,
+    #    per-scene nodata=0 preservation, band mismatch, windowing, and overwrite rejection
+    s2_am = _write_tif(tmp_path / "S2_20250101T030000.tif", np.full((5, 5), 10.0, dtype=np.float32), nodata=0.0)
+    s2_mid = _write_tif(tmp_path / "S2_20250101T080000.tif", np.full((5, 5), 0.0, dtype=np.float32), nodata=-9999.0)
+    s2_pm = _write_tif(tmp_path / "S2_20250101T130000.tif", np.full((5, 5), 30.0, dtype=np.float32), nodata=-9999.0)
+    monkeypatch.setattr(ts_mod, "_INTERPOLATE_WINDOW_SIZE", 2)
+    outs_s2 = interpolate_temporal_stack(
+        [s2_am, s2_mid, s2_pm], str(tmp_path / "s2_subday")
+    )
+    with rasterio.open(outs_s2[1]) as dst_mid:
+        # Scene 1's valid 0 must NOT be overwritten by Scene 0's nodata=0
+        assert dst_mid.read(1)[2, 2] == pytest.approx(0.0, abs=1e-5)
+
+    # Overwrite check rejects colliding input and output paths
+    s_plain = _write_tif(tmp_path / "scene.tif", np.full((4, 4), 1.0, dtype=np.float32))
+    s_filled = _write_tif(tmp_path / "scene_filled.tif", np.full((4, 4), 2.0, dtype=np.float32))
+    with pytest.raises(ValueError, match="overwrite"):
+        interpolate_temporal_stack([s_plain, s_filled], str(tmp_path), dates=[0, 1])
+
+    # Mixed naive and aware timestamps raise ValueError; DST aware uses 23h UTC
+    with pytest.raises(ValueError, match="naive and timezone-aware"):
+        interpolate_temporal_stack(
+            [s_plain, s_filled],
+            str(tmp_path / "tz_bad"),
+            dates=["2025-03-08T12:00:00", "2025-03-09T12:00:00+00:00"],
+        )
+
+    dst_a = _write_tif(tmp_path / "dst_a.tif", np.array([[np.inf, 10.0]], dtype=np.float32))
+    dst_b = _write_tif(tmp_path / "dst_b.tif", np.array([[20.0, np.nan]], dtype=np.float32))
+    outs_dst = interpolate_temporal_stack(
+        [dst_a, dst_b],
+        str(tmp_path / "dst_out"),
+        dates=["2025-03-08T12:00:00-05:00", "2025-03-09T12:00:00-04:00"],
+        extrapolate=True,
+        max_gap_days=0.98,  # 23h = 0.9583 days <= 0.98 -> fills in UTC!
+    )
+    with rasterio.open(outs_dst[0]) as da, rasterio.open(outs_dst[1]) as db:
+        assert da.read(1)[0, 0] == pytest.approx(20.0)
+        assert db.read(1)[0, 1] == pytest.approx(10.0)
+
+    # +inf without extrapolate turns into NaN; extreme timestamps & float32 range stay finite
+    outs_no_ex = interpolate_temporal_stack(
+        [dst_a, dst_b], str(tmp_path / "no_ex"), dates=[0, 1], extrapolate=False
+    )
+    with rasterio.open(outs_no_ex[0]) as d0:
+        assert np.isnan(d0.read(1)[0, 0])
+
+    ex0 = _write_tif(tmp_path / "ex0.tif", np.array([[-3e38]], dtype=np.float32))
+    ex1 = _write_tif(tmp_path / "ex1.tif", np.array([[np.nan]], dtype=np.float32))
+    ex2 = _write_tif(tmp_path / "ex2.tif", np.array([[3e38]], dtype=np.float32))
+    outs_ex = interpolate_temporal_stack(
+        [ex0, ex1, ex2], str(tmp_path / "ex_out"), dates=[-1e308, 0.0, 1e308]
+    )
+    with rasterio.open(outs_ex[1]) as dex:
+        assert dex.read(1)[0, 0] == pytest.approx(0.0, abs=1e30)
+
+    # Per-scene band validation raises ValueError cleanly
+    two_band = _write_tif(tmp_path / "two_b.tif", np.ones((2, 4, 4), dtype=np.float32))
+    one_band = _write_tif(tmp_path / "one_b.tif", np.ones((1, 4, 4), dtype=np.float32))
+    with pytest.raises(ValueError, match="Band index 2 out of range"):
+        interpolate_temporal_stack([two_band, one_band], str(tmp_path / "b_err"), bands=[2], dates=[0, 1])

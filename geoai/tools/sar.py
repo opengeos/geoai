@@ -105,7 +105,7 @@ def _check_aligned_profiles(
     other_name: str,
     tolerance: float = 1e-6,
 ) -> None:
-    """Ensure two raster profiles match in CRS, dimensions, resolution, and bounds."""
+    """Ensure two raster profiles match in CRS, dimensions, resolution, bounds, and transform."""
     if other_profile["_crs"] != ref_profile["_crs"]:
         raise ValueError(
             f"CRS mismatch for '{other_name}': "
@@ -131,6 +131,13 @@ def _check_aligned_profiles(
         or abs(bo.top - br.top) > tolerance
     ):
         raise ValueError(f"Bounds mismatch for '{other_name}': {bo} != {br}.")
+    if "transform" in ref_profile and "transform" in other_profile:
+        to = tuple(other_profile["transform"])[:6]
+        tr = tuple(ref_profile["transform"])[:6]
+        if not np.allclose(to, tr, rtol=0.0, atol=tolerance):
+            raise ValueError(
+                f"Transform mismatch for '{other_name}': {to} != {tr}."
+            )
 
 
 def _write_geotiff(
@@ -237,6 +244,10 @@ def db_to_linear(
         out[valid] = np.power(10.0, safe_db / 10.0)
     if is_scalar:
         return float(out.item())
+    if out_dtype == np.float32 and np.any(valid):
+        max_f32 = float(np.finfo(np.float32).max)
+        if np.any(np.abs(out[valid]) > max_f32):
+            return out
     return out.astype(out_dtype, copy=False)
 
 
@@ -358,9 +369,38 @@ def _speckle_filter_2d(
         filtered = np.where(work_valid, mean_x + weight * (work - mean_x), np.nan)
 
     if is_db:
-        out = linear_to_db(filtered)
-        return np.where(work_valid, out, np.nan)
+        out = np.full(filtered.shape, np.nan, dtype=np.float64)
+        pos = work_valid & np.isfinite(filtered) & (filtered > 0.0)
+        if np.any(pos):
+            out[pos] = 10.0 * np.log10(filtered[pos])
+        return out
     return filtered
+
+
+def _validate_speckle_params(method: str, window_size: int, enl: float) -> str:
+    """Validate speckle filtering parameters and return normalized method name."""
+    method_norm = str(method).strip().lower()
+    if method_norm not in SPECKLE_METHODS:
+        raise ValueError(
+            f"Unsupported speckle method '{method}'. Choose from {SPECKLE_METHODS}."
+        )
+    if (
+        isinstance(window_size, bool)
+        or not isinstance(window_size, Integral)
+        or window_size < 3
+        or window_size % 2 == 0
+    ):
+        raise ValueError(
+            f"window_size must be an odd integer >= 3, got {window_size!r}."
+        )
+    if (
+        isinstance(enl, bool)
+        or not isinstance(enl, (int, float, np.number))
+        or not np.isfinite(float(enl))
+        or float(enl) <= 0.0
+    ):
+        raise ValueError(f"enl must be finite and > 0, got {enl!r}.")
+    return method_norm
 
 
 def speckle_filter(
@@ -396,27 +436,7 @@ def speckle_filter(
     Raises:
         ValueError: If parameters or input shapes are invalid.
     """
-    method_norm = str(method).strip().lower()
-    if method_norm not in SPECKLE_METHODS:
-        raise ValueError(
-            f"Unsupported speckle method '{method}'. Choose from {SPECKLE_METHODS}."
-        )
-    if (
-        isinstance(window_size, bool)
-        or not isinstance(window_size, Integral)
-        or window_size < 3
-        or window_size % 2 == 0
-    ):
-        raise ValueError(
-            f"window_size must be an odd integer >= 3, got {window_size!r}."
-        )
-    if (
-        isinstance(enl, bool)
-        or not isinstance(enl, (int, float, np.number))
-        or not np.isfinite(float(enl))
-        or float(enl) <= 0.0
-    ):
-        raise ValueError(f"enl must be finite and > 0, got {enl!r}.")
+    method_norm = _validate_speckle_params(method, window_size, enl)
 
     is_path_input = isinstance(image, (str, os.PathLike))
     if output_path is not None and not is_path_input:
@@ -614,17 +634,21 @@ def _otsu_threshold(values: np.ndarray, nbins: int = 256) -> float:
     ]
     variance = weight1[:-1] * weight2[1:] * ((mean1[:-1] - mean2[1:]) ** 2)
     idx = int(np.argmax(variance))
-    return float(centers[idx])
+    # Return the bin boundary separating dark class (0..idx) from bright class (idx+1..N-1)
+    return float(bin_edges[idx + 1])
 
 
 def _pixel_area_m2(profile: Dict[str, Any]) -> Optional[float]:
-    """Compute nominal pixel area in m^2 (approximated at center lat if geographic)."""
+    """Compute nominal pixel area in m^2 (converting projected linear units)."""
     crs = profile.get("_crs")
     res_x, res_y = profile["_res"]
     if crs is None:
         return None
     if crs.is_projected:
-        return float(abs(res_x) * abs(res_y))
+        t = profile["transform"]
+        unit_to_m = float(crs.linear_units_factor[1])
+        area_crs_units = abs(float(t.a) * float(t.e) - float(t.b) * float(t.d))
+        return float(area_crs_units * (unit_to_m**2))
     if crs.is_geographic:
         b = profile["_bounds"]
         lat_mid = 0.5 * (b.bottom + b.top)
@@ -637,14 +661,19 @@ def _pixel_area_m2(profile: Dict[str, Any]) -> Optional[float]:
 def _compute_slope_deg(
     dem_arr: np.ndarray, dem_valid: np.ndarray, profile: Dict[str, Any]
 ) -> np.ndarray:
-    """Compute terrain slope in degrees from a DEM aligned to *profile*."""
+    """Compute terrain slope in degrees from a DEM aligned to *profile* (meters elevation)."""
     crs = profile.get("_crs")
     res_x, res_y = profile["_res"]
+    t = profile["transform"]
     if crs is not None and crs.is_geographic:
         b = profile["_bounds"]
         lat_mid = 0.5 * (b.bottom + b.top)
         dy_m = float(abs(res_y) * 111320.0)
         dx_m = float(abs(res_x) * 111320.0 * max(math.cos(math.radians(lat_mid)), 1e-6))
+    elif crs is not None and crs.is_projected:
+        unit_to_m = float(crs.linear_units_factor[1])
+        dy_m = float(math.hypot(t.d, t.e) * unit_to_m)
+        dx_m = float(math.hypot(t.a, t.b) * unit_to_m)
     else:
         dy_m = float(abs(res_y))
         dx_m = float(abs(res_x))
@@ -708,8 +737,9 @@ def detect_sar_flood(
             (``'lee'``, ``'refined_lee'``, ``'median'``, ``'boxcar'``, or ``None``).
         speckle_window: Odd filter window size ``>= 3``. Defaults to ``5``.
         enl: Equivalent Number of Looks for Lee filters. Defaults to ``4.0``.
-        dem_path: Optional aligned DEM GeoTIFF; pixels steeper than
-            ``max_slope_deg`` are excluded to suppress radar shadow false positives.
+        dem_path: Optional aligned DEM GeoTIFF (elevations in metres); pixels
+            steeper than ``max_slope_deg`` are excluded to suppress radar shadow
+            false positives.
         max_slope_deg: Maximum allowed slope in degrees when ``dem_path`` is set.
         permanent_water_path: Optional aligned binary mask GeoTIFF (``> 0``) of
             permanent water to exclude from new flood extent.
@@ -742,6 +772,9 @@ def detect_sar_flood(
         )
     if threshold is not None and not np.isfinite(float(threshold)):
         raise ValueError(f"threshold must be finite, got {threshold!r}.")
+    sm_norm: Optional[str] = None
+    if speckle_method is not None:
+        sm_norm = _validate_speckle_params(speckle_method, speckle_window, enl)
 
     def _load_db(
         path: _PathLike, ref_prof: Optional[Dict[str, Any]]
@@ -752,21 +785,7 @@ def detect_sar_flood(
         arr2d, val2d = arr_3d[0], val_3d[0]
         if nodata is not None:
             val2d &= ~_nodata_mask(arr2d, nodata)
-        if speckle_method is not None:
-            sm_norm = str(speckle_method).strip().lower()
-            if sm_norm not in SPECKLE_METHODS:
-                raise ValueError(
-                    f"Unsupported speckle_method '{speckle_method}'. Choose from {SPECKLE_METHODS}."
-                )
-            if (
-                isinstance(speckle_window, bool)
-                or not isinstance(speckle_window, Integral)
-                or speckle_window < 3
-                or speckle_window % 2 == 0
-            ):
-                raise ValueError(
-                    f"speckle_window must be an odd integer >= 3, got {speckle_window!r}."
-                )
+        if sm_norm is not None:
             arr2d = _speckle_filter_2d(
                 arr2d,
                 val2d,
@@ -814,30 +833,38 @@ def detect_sar_flood(
         signal = during_db - pre_db
     else:
         effective_method = "zscore" if method_norm == "auto" else method_norm
-        pre_stack = []
+        # Stream Welford online mean and variance across baseline scenes without stacking
+        count_pre = np.zeros(during_db.shape, dtype=np.int32)
+        mean_pre = np.zeros(during_db.shape, dtype=np.float64)
+        m2_pre = np.zeros(during_db.shape, dtype=np.float64)
         for p in pre_paths:
             pdb, pval, _ = _load_db(p, ref_profile)
-            pre_stack.append(np.where(pval, pdb, np.nan))
-        stack_arr = np.stack(pre_stack, axis=0)
-        count_pre = np.sum(np.isfinite(stack_arr), axis=0)
-        # Keep pixels with valid observations in baseline stack (ignore empty-all-NaN warnings)
-        has_pre = count_pre >= (1 if effective_method == "log_ratio" else 2)
-        mu_pre = np.full(during_db.shape, np.nan, dtype=np.float64)
-        mu_pre[has_pre] = np.nanmean(stack_arr[:, has_pre], axis=0)
+            ok = pval & np.isfinite(pdb)
+            if not np.any(ok):
+                continue
+            count_pre[ok] += 1
+            delta = pdb[ok] - mean_pre[ok]
+            mean_pre[ok] += delta / count_pre[ok]
+            delta2 = pdb[ok] - mean_pre[ok]
+            m2_pre[ok] += delta * delta2
+
+        min_obs = 1 if effective_method == "log_ratio" else 2
+        has_pre = count_pre >= min_obs
         if effective_method == "log_ratio":
             valid &= has_pre
-            signal = during_db - mu_pre
+            signal = np.where(valid, during_db - mean_pre, np.nan)
         else:
             sigma_pre = np.full(during_db.shape, np.nan, dtype=np.float64)
             sigma_pre[has_pre] = np.maximum(
-                np.nanstd(stack_arr[:, has_pre], axis=0, ddof=1), 1e-3
+                np.sqrt(m2_pre[has_pre] / (count_pre[has_pre] - 1)), 1e-3
             )
             valid &= has_pre
-            signal = (during_db - mu_pre) / sigma_pre
+            signal = np.where(valid, (during_db - mean_pre) / sigma_pre, np.nan)
 
     if not np.any(valid):
         raise ValueError("No valid overlapping SAR pixels found.")
 
+    use_strict_otsu = False
     if effective_method == "threshold":
         if threshold is None:
             raise ValueError(
@@ -849,11 +876,18 @@ def detect_sar_flood(
     elif effective_method == "zscore":
         thr_used = float(threshold) if threshold is not None else -2.0
     else:  # otsu
-        thr_used = (
-            _otsu_threshold(signal[valid]) if threshold is None else float(threshold)
-        )
+        if threshold is None:
+            valid_vals = signal[valid]
+            thr_used = _otsu_threshold(valid_vals)
+            # Strict < for bin-edge Otsu unless distribution is constant (single value)
+            use_strict_otsu = float(np.max(valid_vals) - np.min(valid_vals)) > 1e-12
+        else:
+            thr_used = float(threshold)
 
-    flood = valid & (signal <= thr_used)
+    flood = valid & ((signal < thr_used) if use_strict_otsu else (signal <= thr_used))
+    # Automatic two-scene/baseline change detection requires an actual backscatter drop
+    if pre_paths and threshold is None:
+        flood &= signal < 0.0
     if max_flood_db is not None:
         if not np.isfinite(float(max_flood_db)):
             raise ValueError(f"max_flood_db must be finite, got {max_flood_db!r}.")
