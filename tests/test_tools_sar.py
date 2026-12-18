@@ -765,7 +765,9 @@ def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
     big_a = _write_tif(tmp_path / "big_a.tif", np.array([[1e40]], dtype=np.float64))
     big_b = _write_tif(tmp_path / "big_b.tif", np.array([[10.0]], dtype=np.float64))
     with pytest.raises(ValueError, match="outside float32 range"):
-        interpolate_temporal_stack([big_a, big_b], str(tmp_path / "big_out"), dates=[0, 1])
+        interpolate_temporal_stack(
+            [big_a, big_b], str(tmp_path / "big_out"), dates=[0, 1]
+        )
 
     # 5. Stale .msk sidecar at destination raises ValueError
     msk_dir = tmp_path / "msk_dir"
@@ -786,7 +788,9 @@ def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
     calls = {"n": 0}
 
     def _interrupt_on_second_install(src, dst):
-        if os.path.basename(src).startswith(".tmp_") and os.path.abspath(dst) == os.path.abspath(ex_1):
+        if os.path.basename(src).startswith(".tmp_") and os.path.abspath(
+            dst
+        ) == os.path.abspath(ex_1):
             calls["n"] += 1
             raise KeyboardInterrupt("simulated ctrl-c")
         return real_replace(src, dst)

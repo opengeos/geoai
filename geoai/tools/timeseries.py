@@ -1485,14 +1485,18 @@ def _interpolate_stack_along_time(
                     dt_us = t_vals[n_sel] - t_vals[p_sel]
                     gap_ok = dt_us > 0
                     if limit_days is not None:
-                        gap_ok &= (dt_us.astype(np.float64) / 86_400_000_000.0) <= limit_days
+                        gap_ok &= (
+                            dt_us.astype(np.float64) / 86_400_000_000.0
+                        ) <= limit_days
                 else:
                     with np.errstate(over="ignore"):
                         dt_raw = t_vals[n_sel] - t_vals[p_sel]
                     overflow = ~np.isfinite(dt_raw)
                     half_dt = t_half[n_sel] - t_half[p_sel]
                     pos_dt = np.where(overflow, half_dt > 0.0, dt_raw > 0.0)
-                    gap_ok = pos_dt & _float_gap_ok(dt_raw, t_vals[n_sel], t_vals[p_sel])
+                    gap_ok = pos_dt & _float_gap_ok(
+                        dt_raw, t_vals[n_sel], t_vals[p_sel]
+                    )
                 fill_mask = both & gap_ok
                 if np.any(fill_mask):
                     if is_micros:
@@ -1529,7 +1533,8 @@ def _interpolate_stack_along_time(
                     chosen_idx = np.where(choose_next, n_sel, p_sel)
                     chosen_dist = np.where(choose_next, dn, dp)
                     gap_ok = (
-                        (chosen_dist.astype(np.float64) / 86_400_000_000.0) <= limit_days
+                        (chosen_dist.astype(np.float64) / 86_400_000_000.0)
+                        <= limit_days
                         if limit_days is not None
                         else np.ones(chosen_dist.shape, dtype=bool)
                     )
@@ -1557,9 +1562,9 @@ def _interpolate_stack_along_time(
             only_prev = missing & has_prev & (~has_next)
             if np.any(only_prev):
                 if is_micros:
-                    dist_p_days = (
-                        t_vals[ti] - t_vals[pi[only_prev]]
-                    ).astype(np.float64) / 86_400_000_000.0
+                    dist_p_days = (t_vals[ti] - t_vals[pi[only_prev]]).astype(
+                        np.float64
+                    ) / 86_400_000_000.0
                     if limit_days is not None:
                         mask_p = np.zeros_like(only_prev)
                         mask_p[only_prev] = dist_p_days <= limit_days
@@ -1580,9 +1585,9 @@ def _interpolate_stack_along_time(
             only_next = missing & has_next & (~has_prev)
             if np.any(only_next):
                 if is_micros:
-                    dist_n_days = (
-                        t_vals[ni[only_next]] - t_vals[ti]
-                    ).astype(np.float64) / 86_400_000_000.0
+                    dist_n_days = (t_vals[ni[only_next]] - t_vals[ti]).astype(
+                        np.float64
+                    ) / 86_400_000_000.0
                     if limit_days is not None:
                         mask_n = np.zeros_like(only_next)
                         mask_n[only_next] = dist_n_days <= limit_days
