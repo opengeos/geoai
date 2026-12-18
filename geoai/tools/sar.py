@@ -267,9 +267,7 @@ def _validate_geotiff_destination(out_str: str) -> None:
     if os.path.islink(out_str):
         raise ValueError(f"Output path '{out_str}' cannot be a symlink.")
     if os.path.isdir(out_str):
-        raise IsADirectoryError(
-            f"Output path '{out_str}' is an existing directory."
-        )
+        raise IsADirectoryError(f"Output path '{out_str}' is an existing directory.")
     for sidecar_ext in _GDAL_SIDECAR_EXTS:
         sidecar_path = f"{out_str}{sidecar_ext}"
         if os.path.lexists(sidecar_path):

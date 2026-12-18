@@ -1356,9 +1356,7 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         np.array([[15.0]], dtype=np.float32),
     )
     with pytest.raises(ValueError, match="Cannot mix timezone-naive"):
-        interpolate_temporal_stack(
-            [iso_a, naive_s], str(tmp_path / "iso_mix_out")
-        )
+        interpolate_temporal_stack([iso_a, naive_s], str(tmp_path / "iso_mix_out"))
 
     # 12. Case-insensitive reserved lock name and active recovery-input preservation
     lock_src_upper = tmp_path / "lock_src_upper"
