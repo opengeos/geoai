@@ -433,6 +433,10 @@ class SamGeoDockWidget(QDockWidget):
         self._hf_worker = None
         self._hf_queued = None
 
+        # Remember a user's/default backend before auto-switching to
+        # 'transformers' for CPU/MPS so switching back to auto/cuda restores it.
+        self._backend_before_cpu_switch = None
+
         self._setup_ui()
         self.check_hf_status()
 
@@ -508,6 +512,7 @@ class SamGeoDockWidget(QDockWidget):
             "SAM 3 backend: 'meta' requires an NVIDIA GPU with CUDA; "
             "'transformers' works on CPU, MPS, and CUDA."
         )
+        self.backend_combo.activated.connect(self._on_backend_activated)
         backend_row.addWidget(self.backend_combo)
         backend_layout.addLayout(backend_row)
 
@@ -1899,14 +1904,23 @@ class SamGeoDockWidget(QDockWidget):
         self.progress_bar.setVisible(False)
         self.load_model_btn.setEnabled(True)
 
+    def _on_backend_activated(self, _index: int):
+        """Clear saved auto-switch state when the user manually picks a backend."""
+        self._backend_before_cpu_switch = None
+
     def _on_device_changed(self, device_text: str):
-        """Switch SAM 3 backend to 'transformers' when CPU or MPS is selected."""
-        if (
-            device_text in ("cpu", "mps")
-            and hasattr(self, "backend_combo")
-            and self.backend_combo.currentText() == "meta"
-        ):
-            self.backend_combo.setCurrentText("transformers")
+        """Switch SAM 3 backend to 'transformers' for CPU/MPS and restore on CUDA/auto."""
+        if not hasattr(self, "backend_combo"):
+            return
+        if device_text in ("cpu", "mps"):
+            if self.backend_combo.currentText() == "meta":
+                self._backend_before_cpu_switch = "meta"
+                self.backend_combo.setCurrentText("transformers")
+        elif device_text in ("auto", "cuda"):
+            previous = getattr(self, "_backend_before_cpu_switch", None)
+            if previous and self.backend_combo.currentText() == "transformers":
+                self.backend_combo.setCurrentText(previous)
+            self._backend_before_cpu_switch = None
 
     def on_model_load_progress(self, message: str):
         """Handle model loading progress updates."""
@@ -1933,16 +1947,13 @@ class SamGeoDockWidget(QDockWidget):
         self._set_tiled_result(None)
         self._image_state_stale = False
 
-        effective_backend = getattr(model, "backend", None)
-        effective_device = getattr(model, "device", None)
+        effective_backend = getattr(model, "effective_backend", None)
+        if not isinstance(effective_backend, str):
+            effective_backend = getattr(model, "backend", None)
+        effective_device = getattr(model, "effective_device", None)
+        if not isinstance(effective_device, str):
+            effective_device = getattr(model, "device", None)
         backend_note = getattr(model, "backend_note", None)
-        if (
-            isinstance(effective_backend, str)
-            and effective_backend in ("meta", "transformers")
-            and hasattr(self, "backend_combo")
-            and self.backend_combo.currentText() != effective_backend
-        ):
-            self.backend_combo.setCurrentText(effective_backend)
         if isinstance(backend_note, str) and backend_note:
             self.log_message(backend_note, level=Qgis.Warning)
 

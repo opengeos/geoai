@@ -88,7 +88,7 @@ def test_resolve_sam3_backend_keeps_explicit_transformers():
 def test_resolve_sam3_backend_raises_when_transformers_unavailable(monkeypatch):
     monkeypatch.setattr(samgeo_worker, "_transformers_sam3_available", lambda: False)
 
-    with pytest.raises(RuntimeError, match="transformers"):
+    with pytest.raises(RuntimeError, match=r"transformers.*>=5\.0\.0"):
         samgeo_worker._resolve_sam3_backend("meta", "cpu")
 
 
@@ -217,8 +217,12 @@ def test_subprocess_client_stores_effective_backend_device_and_note(monkeypatch)
     client.initialize()
 
     assert client.model_name == "SamGeo3"
-    assert client.backend == "transformers"
-    assert client.device == "cpu"
+    # Requested policy stays intact across worker restarts.
+    assert client.backend == "meta"
+    assert client.device is None
+    # Effective values from the worker are stored separately.
+    assert client.effective_backend == "transformers"
+    assert client.effective_device == "cpu"
     assert client.backend_note is not None
     assert "transformers" in client.backend_note
 
@@ -274,14 +278,24 @@ def test_panel_switches_backend_when_cpu_device_selected(qapp, monkeypatch):
         dock.device_combo.setCurrentText("cpu")
         assert dock.backend_combo.currentText() == "transformers"
 
-        dock.backend_combo.setCurrentText("meta")
+        # Returning to auto/cuda restores the remembered 'meta' selection.
+        dock.device_combo.setCurrentText("auto")
+        assert dock.backend_combo.currentText() == "meta"
+
         dock.device_combo.setCurrentText("mps")
+        assert dock.backend_combo.currentText() == "transformers"
+
+        # A manual backend edit clears the auto-switch memory.
+        dock._on_backend_activated(dock.backend_combo.currentIndex())
+        dock.device_combo.setCurrentText("cuda")
         assert dock.backend_combo.currentText() == "transformers"
     finally:
         dock.cleanup()
 
 
-def test_on_model_loaded_syncs_backend_and_logs_fallback_note(qapp, monkeypatch):
+def test_on_model_loaded_reports_effective_backend_without_overwriting_combo(
+    qapp, monkeypatch
+):
     monkeypatch.setattr(venv_manager, "venv_exists", lambda *_a, **_k: False)
     monkeypatch.setattr(samgeo, "_default_sam3_backend", lambda: "meta")
     dock = samgeo.SamGeoDockWidget(MagicMock())
@@ -291,8 +305,10 @@ def test_on_model_loaded_syncs_backend_and_logs_fallback_note(qapp, monkeypatch)
     )
     try:
         fake_model = types.SimpleNamespace(
-            backend="transformers",
-            device="cpu",
+            backend="meta",
+            device=None,
+            effective_backend="transformers",
+            effective_device="cpu",
             backend_note=(
                 "Meta SAM 3 backend requires CUDA; switched to "
                 "'transformers' backend for cpu."
@@ -301,7 +317,7 @@ def test_on_model_loaded_syncs_backend_and_logs_fallback_note(qapp, monkeypatch)
         )
         dock.on_model_loaded(fake_model, "SamGeo3")
 
-        assert dock.backend_combo.currentText() == "transformers"
+        assert dock.backend_combo.currentText() == "meta"
         assert "transformers, cpu" in dock.model_status.text()
         assert any("transformers" in msg for msg, _ in logged)
     finally:

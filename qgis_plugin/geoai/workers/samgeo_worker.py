@@ -308,7 +308,7 @@ def _resolve_sam3_backend(backend: Any, device: Any) -> tuple[str, str | None]:
         f"Meta SAM 3 backend requires an NVIDIA GPU with CUDA (current "
         f"device: {device_label}), and the 'transformers' SAM 3 backend is "
         f"not available in this environment. Upgrade 'transformers' "
-        f"(>=4.56.2) to run SAM 3 on {device_label}."
+        f"(>=5.0.0) to run SAM 3 on {device_label}."
     )
 
 
