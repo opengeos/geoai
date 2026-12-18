@@ -340,7 +340,9 @@ def export_tiles_to_geojson(
     tile_coordinates, src, output_path, tile_size=None, stride=None
 ) -> str:
     """
-    Export tile rectangles directly to GeoJSON without creating an overview image.
+    Export tile footprints directly to GeoJSON without creating an overview image.
+
+    Derived footprints follow the source raster's full affine transform.
 
     Args:
         tile_coordinates (list): A list of dictionaries containing tile information.
@@ -368,16 +370,27 @@ def export_tiles_to_geojson(
         if "bounds" in tile:
             # If bounds are already in geo coordinates
             minx, miny, maxx, maxy = tile["bounds"]
+            polygon = box(minx, miny, maxx, maxy)
         else:
             # Try to calculate bounds from transform if available
             if hasattr(src, "transform"):
                 # Convert pixel coordinates to geo coordinates
                 window_transform = src.transform
                 x, y = tile["x"], tile["y"]
-                minx = window_transform[2] + x * window_transform[0]
-                maxy = window_transform[5] + y * window_transform[4]
-                maxx = minx + tile_width * window_transform[0]
-                miny = maxy + tile_height * window_transform[4]
+                if window_transform.b == 0 and window_transform.d == 0:
+                    minx = window_transform[2] + x * window_transform[0]
+                    maxy = window_transform[5] + y * window_transform[4]
+                    maxx = minx + tile_width * window_transform[0]
+                    miny = maxy + tile_height * window_transform[4]
+                    polygon = box(minx, miny, maxx, maxy)
+                else:
+                    corners = [
+                        window_transform * (x, y),
+                        window_transform * (x + tile_width, y),
+                        window_transform * (x + tile_width, y + tile_height),
+                        window_transform * (x, y + tile_height),
+                    ]
+                    polygon = Polygon(corners)
             else:
                 raise ValueError(
                     "Cannot determine bounds. Neither 'bounds' in tile nor transform in src."
@@ -387,9 +400,6 @@ def export_tiles_to_geojson(
         overlap = 0
         if stride is not None and stride < tile_width:
             overlap = tile_width - stride
-
-        # Create a polygon from the bounds
-        polygon = box(minx, miny, maxx, maxy)
 
         # Create a GeoJSON feature
         feature = {
