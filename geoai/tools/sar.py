@@ -360,7 +360,8 @@ def _speckle_filter_2d(
             masked_in = np.where(work_valid, work, np.nan)
             padded = np.pad(masked_in, pad, mode="edge")
             filtered = np.full(work.shape, np.nan, dtype=np.float64)
-            chunk_rows = 256
+            bytes_per_row = max(1, work.shape[1] * (window_size**2) * 8)
+            chunk_rows = max(1, (64 * 1024 * 1024) // bytes_per_row)
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", "All-NaN slice encountered", RuntimeWarning)
                 for r0 in range(0, work.shape[0], chunk_rows):
@@ -761,8 +762,9 @@ def detect_sar_flood(
         speckle_window: Odd filter window size ``>= 3``. Defaults to ``5``.
         enl: Equivalent Number of Looks for Lee filters. Defaults to ``4.0``.
         dem_path: Optional aligned DEM GeoTIFF (elevations in metres); pixels
-            steeper than ``max_slope_deg`` are excluded to suppress radar shadow
-            false positives.
+            with finite slope steeper than ``max_slope_deg`` are excluded to
+            suppress radar shadow false positives (DEM NoData pixels remain
+            unmasked by the slope filter).
         max_slope_deg: Maximum allowed slope in degrees when ``dem_path`` is set.
         permanent_water_path: Optional aligned binary mask GeoTIFF (``> 0``) of
             permanent water to exclude from new flood extent.
@@ -985,11 +987,17 @@ def detect_sar_flood(
             )
             if val == 1
         ]
-        gdf = gpd.GeoDataFrame(
-            {"flood": [1] * len(geoms)},
-            geometry=geoms,
-            crs=ref_profile["_crs"],
-        )
+        if geoms:
+            gdf = gpd.GeoDataFrame(
+                {"flood": [1] * len(geoms)},
+                geometry=geoms,
+                crs=ref_profile["_crs"],
+            )
+        else:
+            gdf = gpd.GeoDataFrame(
+                {"flood": np.empty(0, dtype=np.int64)},
+                geometry=gpd.GeoSeries([], dtype="geometry", crs=ref_profile["_crs"]),
+            )
         vec_out_str = os.fspath(vector_output_path)
         vec_dir = os.path.dirname(os.path.abspath(vec_out_str))
         if vec_dir:
