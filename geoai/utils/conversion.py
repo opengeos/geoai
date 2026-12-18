@@ -215,7 +215,7 @@ def coords_to_xy(
         width = src.width
         height = src.height
         if coord_crs != src.crs:
-            xs, ys = transform_coords(coord_crs, src.crs, xs, ys, **kwargs)
+            xs, ys = transform_coords(coord_crs, src.crs, xs, ys)
         rows, cols = rasterio.transform.rowcol(src.transform, xs, ys, **kwargs)
 
     result = [[col, row] for col, row in zip(cols, rows)]
