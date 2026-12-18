@@ -1739,10 +1739,28 @@ def _cleanup_committed_backups(output_dir: str) -> None:
 
 
 def _validate_output_destinations(
-    out_paths: Sequence[str], all_inputs: Sequence[str], input_resolved: set
+    out_paths: Sequence[str],
+    all_inputs: Sequence[str],
+    input_resolved: set,
+    output_dir: str,
 ) -> None:
     """Validate destination paths against symlinks, dirs, inputs, and GDAL sidecars."""
+    out_dir_abs = os.path.normcase(os.path.abspath(output_dir))
     for out_file in out_paths:
+        if (
+            os.path.normcase(os.path.dirname(os.path.abspath(out_file)))
+            != out_dir_abs
+        ):
+            raise ValueError(
+                f"Output path '{out_file}' escapes output_dir '{output_dir}'."
+            )
+        base_name = os.path.basename(out_file)
+        if base_name in (".", "..", ".geoai_ts_publish.lock") or base_name.startswith(
+            (".geoai_bak_", ".geoai_stage_")
+        ):
+            raise ValueError(
+                f"Output filename '{base_name}' conflicts with a reserved internal name."
+            )
         if os.path.islink(out_file):
             raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
         if os.path.isdir(out_file):
@@ -1852,6 +1870,18 @@ def interpolate_temporal_stack(
         or float(max_gap_days) <= 0.0
     ):
         raise ValueError(f"max_gap_days must be finite and > 0, got {max_gap_days!r}.")
+    if not isinstance(suffix, str):
+        raise ValueError(f"suffix must be a string, got {type(suffix).__name__}.")
+    if (
+        "/" in suffix
+        or "\\" in suffix
+        or os.sep in suffix
+        or (os.altsep and os.altsep in suffix)
+        or "\x00" in suffix
+    ):
+        raise ValueError(
+            f"suffix cannot contain path separators or null bytes, got {suffix!r}."
+        )
 
     meta = validate_temporal_stack(input_paths)
     num_scenes = meta["num_files"]
@@ -1899,6 +1929,17 @@ def interpolate_temporal_stack(
         validate_temporal_stack([input_paths[0], *cloud_mask_paths])
         for mpath in cloud_mask_paths:
             with rasterio.open(mpath) as msrc:
+                if (
+                    mask_type_norm == "cloud"
+                    and msrc.nodata is not None
+                    and msrc.nodata == 0
+                ):
+                    raise ValueError(
+                        f"Cloud mask '{os.path.basename(os.fspath(mpath))}' declares "
+                        "nodata=0, which conflicts with the CLEAR sentinel (0) in "
+                        "mask_type='cloud'. Clear nodata metadata or use a non-zero "
+                        "nodata value."
+                    )
                 if not np.allclose(
                     tuple(msrc.transform)[:6], ref_transform_tuple, rtol=0.0, atol=1e-6
                 ):
@@ -1937,7 +1978,7 @@ def interpolate_temporal_stack(
     if mask_sorted is not None:
         all_inputs.extend(mask_sorted)
     input_resolved = {os.path.normcase(str(Path(p).resolve())) for p in all_inputs}
-    _validate_output_destinations(out_paths, all_inputs, input_resolved)
+    _validate_output_destinations(out_paths, all_inputs, input_resolved, output_dir)
 
     if verbose:
         logger.info(
@@ -1948,6 +1989,7 @@ def interpolate_temporal_stack(
         )
 
     os.makedirs(output_dir, exist_ok=True)
+    stage_dir = tempfile.mkdtemp(dir=output_dir, prefix=".geoai_stage_")
     tmp_paths: List[str] = []
     try:
         for orig_idx, in_path in enumerate(input_paths):
@@ -1963,9 +2005,8 @@ def interpolate_temporal_stack(
                     "compress": "lzw",
                     "nodata": np.nan,
                 }
-            tmp_file = _create_temp_path(output_dir, f".tmp_{orig_idx:04d}_", ".tif")
+            tmp_file = _create_temp_path(stage_dir, f".tmp_{orig_idx:04d}_", ".tif")
             tmp_paths.append(tmp_file)
-            _preserve_existing_mode(tmp_file, out_paths[orig_idx])
             with rasterio.open(tmp_file, "w", **profile):
                 pass
 
@@ -2095,7 +2136,9 @@ def interpolate_temporal_stack(
                                     )
 
         with _publish_lock(output_dir):
-            _validate_output_destinations(out_paths, all_inputs, input_resolved)
+            _validate_output_destinations(
+                out_paths, all_inputs, input_resolved, output_dir
+            )
             _cleanup_committed_backups(output_dir)
 
             commit_records: List[Dict[str, Any]] = []
@@ -2170,6 +2213,7 @@ def interpolate_temporal_stack(
                     except OSError:
                         pass
                 failed_restores: List[str] = []
+                failed_cleanups: List[str] = []
                 for rec in reversed(commit_records):
                     out_f = rec["out"]
                     bak_f = rec["bak"]
@@ -2190,20 +2234,40 @@ def interpolate_temporal_stack(
                     ):
                         try:
                             os.remove(out_f)
-                        except OSError:
-                            pass
+                        except OSError as rm_err:
+                            logger.error(
+                                "Failed to remove partially installed output '%s': %s",
+                                out_f,
+                                rm_err,
+                            )
+                            failed_cleanups.append(out_f)
                 if bak_dir is not None and not failed_restores:
                     try:
                         os.rmdir(bak_dir)
                     except OSError:
                         pass
-                if failed_restores:
-                    logger.error(
-                        "Unrestored backups preserved on disk: %s", failed_restores
-                    )
+                if failed_restores or failed_cleanups:
+                    if failed_restores:
+                        logger.error(
+                            "Unrestored backups preserved on disk: %s", failed_restores
+                        )
+                    if failed_cleanups:
+                        logger.error(
+                            "Partially installed outputs left on disk: %s",
+                            failed_cleanups,
+                        )
                     if isinstance(exc, Exception):
+                        parts = []
+                        if failed_restores:
+                            parts.append(
+                                f"unrestored backups preserved at: {failed_restores}"
+                            )
+                        if failed_cleanups:
+                            parts.append(
+                                f"partially installed outputs left at: {failed_cleanups}"
+                            )
                         raise RuntimeError(
-                            f"Commit failed ({exc}); unrestored backups preserved at: {failed_restores}"
+                            f"Commit failed ({exc}); {'; '.join(parts)}"
                         ) from exc
                 raise
 
@@ -2242,13 +2306,16 @@ def interpolate_temporal_stack(
                             f"inside '{bak_dir}')."
                         )
                     raise
-    except BaseException:
+    finally:
         for tmp_file in tmp_paths:
             if os.path.lexists(tmp_file):
                 try:
                     os.remove(tmp_file)
                 except OSError:
                     pass
-        raise
+        try:
+            os.rmdir(stage_dir)
+        except OSError:
+            pass
 
     return out_paths

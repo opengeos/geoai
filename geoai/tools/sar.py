@@ -16,6 +16,7 @@ from numbers import Integral
 from pathlib import Path
 import secrets
 import stat
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -221,20 +222,24 @@ def _write_geotiff(
         "compress": "lzw",
         "nodata": nodata,
     }
-    tmp_path = _create_temp_path(out_dir or ".", ".tmp_geoai_", ".tif")
+    stage_dir = tempfile.mkdtemp(dir=out_dir or ".", prefix=".geoai_stage_")
+    tmp_path: Optional[str] = None
     try:
-        _preserve_existing_mode(tmp_path, out_str)
+        tmp_path = _create_temp_path(stage_dir, ".tmp_geoai_", ".tif")
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
         _preserve_existing_mode(tmp_path, out_str)
         os.replace(tmp_path, out_str)
-    except BaseException:
-        if os.path.lexists(tmp_path):
+    finally:
+        if tmp_path is not None and os.path.lexists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        raise
+        try:
+            os.rmdir(stage_dir)
+        except OSError:
+            pass
     return out_str
 
 
@@ -837,11 +842,11 @@ def detect_sar_flood(
       ``during_db - pre_db`` and classifies negative drops using Otsu or a fixed
       ``log_ratio`` drop threshold (default ``-3.0`` dB when ``method='log_ratio'``).
     - **Temporal baseline** (list of ``>= 2`` ``pre_flood_path`` scenes):
-      computes pixel-wise baseline mean and std in dB; ``method='auto'`` or
-      ``'zscore'`` detects flood pixels using ``zscore <= threshold`` (default
-      ``-2.0`` standard deviations), whereas ``'log_ratio'``, ``'otsu'``, and
-      ``'threshold'`` operate on the decibel drop ``during_db - mean_pre`` from
-      the multi-date baseline mean.
+      computes pixel-wise baseline mean and std in dB (std floored at ``0.5`` dB);
+      ``method='auto'`` or ``'zscore'`` detects flood pixels using
+      ``zscore <= threshold`` (default ``-2.0`` standard deviations), whereas
+      ``'log_ratio'``, ``'otsu'``, and ``'threshold'`` operate on the decibel
+      drop ``during_db - mean_pre`` from the multi-date baseline mean.
 
     Note:
         Single-channel SAR open-water mapping excels on non-vegetated floodplains
@@ -858,7 +863,10 @@ def detect_sar_flood(
             ``'log_ratio'``, ``'zscore'``, ``'threshold'``). Defaults to ``'auto'``.
         threshold: Optional explicit threshold (in dB for single-scene,
             log-ratio, or baseline-mean change methods, or standard deviations
-            for ``'zscore'``).
+            for ``'zscore'``). When ``pre_flood_path`` is set and ``threshold``
+            is ``None``, automatic detection additionally enforces a negative
+            backscatter drop (``signal < 0``); an explicit ``threshold`` is
+            evaluated directly via ``signal <= threshold``.
         max_flood_db: Optional upper dB cap on ``during_flood_path`` backscatter
             (e.g. ``-14.0``) to ensure flood candidates also appear dark in SAR.
         is_db: Set ``True`` if input GeoTIFFs are already in decibels (dB).
@@ -1033,7 +1041,7 @@ def detect_sar_flood(
         if use_zscore:
             sigma_pre = np.full(during_db.shape, np.nan, dtype=np.float64)
             sigma_pre[has_pre] = np.maximum(
-                np.sqrt(m2_pre[has_pre] / (count_pre[has_pre] - 1)), 1e-3
+                np.sqrt(m2_pre[has_pre] / (count_pre[has_pre] - 1)), 0.5
             )
             valid &= has_pre
             signal = np.where(valid, (during_db - mean_pre) / sigma_pre, np.nan)

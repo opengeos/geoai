@@ -1202,7 +1202,7 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     assert unrelated.is_file()
     assert not (bak_dirs[0] / ".committed").exists()
 
-    # 6. Restrictive POSIX 0o600 destination permissions preserved on overwrite
+    # 6. Restrictive POSIX 0o600 & 0o400 destination permissions preserved on overwrite
     if os.name == "posix":
         os.chmod(existing_flood, 0o600)
         detect_sar_flood(
@@ -1217,23 +1217,41 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         def _fail_chmod(_path, _mode):
             raise PermissionError("simulated chmod failure")
 
-        monkeypatch.setattr(os, "chmod", _fail_chmod)
-        with pytest.raises(PermissionError):
-            detect_sar_flood(
-                sar_2x2,
-                str(existing_flood),
-                method="threshold",
-                threshold=-15.0,
-                speckle_method=None,
-            )
-        monkeypatch.undo()
+        old_umask = os.umask(0o022)
+        try:
+            monkeypatch.setattr(os, "chmod", _fail_chmod)
+            with pytest.raises(PermissionError):
+                detect_sar_flood(
+                    sar_2x2,
+                    str(existing_flood),
+                    method="threshold",
+                    threshold=-15.0,
+                    speckle_method=None,
+                )
+        finally:
+            monkeypatch.undo()
+            os.umask(old_umask)
         assert (os.stat(existing_flood).st_mode & 0o777) == 0o600
 
-        os.chmod(px0, 0o600)
-        interpolate_temporal_stack([t0, t1], str(perm_dir), dates=[0, 1])
-        assert (os.stat(px0).st_mode & 0o777) == 0o600
+        # Read-only 0o400 existing destination overwrites cleanly & keeps 0o400
+        ro_flood = tmp_path / "ro_flood.tif"
+        _write_tif(ro_flood, np.full((2, 2), 9, dtype=np.uint8))
+        os.chmod(ro_flood, 0o400)
+        detect_sar_flood(
+            sar_2x2,
+            str(ro_flood),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+        )
+        assert (os.stat(ro_flood).st_mode & 0o777) == 0o400
 
-    # 7. Clear-mask NoData pixel (255 != 0) still marks a temporal gap
+        os.chmod(px0, 0o400)
+        interpolate_temporal_stack([t0, t1], str(perm_dir), dates=[0, 1])
+        assert (os.stat(px0).st_mode & 0o777) == 0o400
+
+    # 7. Clear-mask NoData pixel (255 != 0) still marks a temporal gap;
+    #    cloud-mask nodata=0 is rejected upfront
     t_mid = _write_tif(tmp_path / "m_mid.tif", np.array([[99.0]], dtype=np.float32))
     cm_ok = _write_tif(
         tmp_path / "cm_ok.tif", np.array([[1]], dtype=np.uint8), nodata=255
@@ -1251,6 +1269,18 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     with rasterio.open(outs_mnd[1]) as sm:
         assert float(sm.read(1)[0, 0]) == pytest.approx(20.0)
 
+    cm_zero_nd = _write_tif(
+        tmp_path / "cm_zero_nd.tif", np.array([[0]], dtype=np.uint8), nodata=0
+    )
+    with pytest.raises(ValueError, match="nodata=0"):
+        interpolate_temporal_stack(
+            [t0, t1],
+            str(tmp_path / "cloud_nd0_out"),
+            dates=[0, 1],
+            cloud_mask_paths=[cm_zero_nd, cm_zero_nd],
+            mask_type="cloud",
+        )
+
     # 8. Invalid max_flood_db validates up-front before touching input rasters
     with pytest.raises(ValueError, match="max_flood_db"):
         detect_sar_flood(
@@ -1258,3 +1288,46 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
             str(tmp_path / "never_written.tif"),
             max_flood_db=float("nan"),
         )
+
+    # 9. Suffix path separators and reserved lock filename are rejected
+    for bad_suffix in ("../escape", "sub/dir"):
+        with pytest.raises(ValueError, match="path separators"):
+            interpolate_temporal_stack(
+                [t0, t1], str(tmp_path / "bad_suf"), dates=[0, 1], suffix=bad_suffix
+            )
+    lock_src_dir = tmp_path / "lock_src"
+    lock_src_dir.mkdir()
+    lock_named_tif = _write_tif(
+        lock_src_dir / ".geoai_ts_publish.lock",
+        np.array([[10.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="reserved internal name"):
+        interpolate_temporal_stack(
+            [lock_named_tif, t1],
+            str(tmp_path / "lock_collide"),
+            dates=[0, 1],
+            suffix="",
+        )
+
+    # 10. Failed first-publication rollback reports unremovable new outputs
+    rb_fail_dir = tmp_path / "rb_fail_dir"
+    real_replace = os.replace
+    real_remove_rb = os.remove
+
+    def _fail_second_install(src, dst):
+        if os.path.basename(os.fspath(src)).startswith(".tmp_0001_"):
+            raise OSError("simulated second install failure")
+        return real_replace(src, dst)
+
+    def _deny_first_cleanup(path, *args, **kwargs):
+        if os.path.abspath(os.fspath(path)) == os.path.abspath(
+            rb_fail_dir / "m0_filled.tif"
+        ):
+            raise PermissionError("simulated cleanup denial")
+        return real_remove_rb(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", _fail_second_install)
+    monkeypatch.setattr(os, "remove", _deny_first_cleanup)
+    with pytest.raises(RuntimeError, match="partially installed outputs"):
+        interpolate_temporal_stack([t0, t1], str(rb_fail_dir), dates=[0, 1])
+    monkeypatch.undo()
