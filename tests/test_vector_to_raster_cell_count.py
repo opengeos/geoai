@@ -29,3 +29,13 @@ def test_cell_count_survives_float_rounding(
     with rasterio.open(out) as src:
         assert src.res == pytest.approx((pixel_size, pixel_size))
         assert tuple(src.bounds) == pytest.approx(bounds)
+
+
+def test_non_divisible_extent_still_floors_on_long_grids():
+    # 1000000.9995 cells is a real remainder, not float noise, so floor it.
+    bounds = (0.0, 0.0, 1000000.9995, 1.0)
+    gdf = gpd.GeoDataFrame({"v": [1]}, geometry=[box(*bounds)], crs="EPSG:3857")
+
+    arr = vector_to_raster(gdf, bounds=bounds, pixel_size=1.0)
+
+    assert arr.shape == (1, 1000000)
