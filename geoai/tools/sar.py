@@ -257,17 +257,6 @@ def _write_geotiff(
     return out_str
 
 
-_ATOMIC_VECTOR_EXTS = (
-    ".parquet",
-    ".geoparquet",
-    ".pq",
-    ".geojson",
-    ".json",
-    ".gpkg",
-    ".fgb",
-)
-
-
 def _write_flood_outputs(
     output_path: _PathLike,
     out_mask: np.ndarray,
@@ -299,62 +288,82 @@ def _write_flood_outputs(
     with _staged_geotiff(
         output_path, out_mask, ref_profile, dtype="uint8", nodata=255
     ) as (out_str, pinned_out, tmp_tif):
-        ras_parent = os.path.dirname(pinned_out)
-        if ext in _ATOMIC_VECTOR_EXTS:
-            stage_vec_dir = tempfile.mkdtemp(dir=vec_parent, prefix=".geoai_stage_")
-            tmp_vec = os.path.join(stage_vec_dir, f"vector{ext}")
-            try:
-                _write_vec(tmp_vec)
-                with publish_locks([pinned_out, pinned_vec]):
-                    validate_destination_path(pinned_out)
-                    validate_destination_path(pinned_vec, check_sidecars=False)
-                    preserve_existing_mode(tmp_tif, pinned_out)
-                    preserve_existing_mode(tmp_vec, pinned_vec)
-                    bak_ras: Optional[str] = None
-                    if os.path.lexists(pinned_out):
-                        bak_ras = create_temp_path(ras_parent, ".geoai_bak_", ".tif")
-                        os.replace(pinned_out, bak_ras)
-                    installed_ras = False
-                    try:
-                        os.replace(tmp_tif, pinned_out)
-                        installed_ras = True
-                        os.replace(tmp_vec, pinned_vec)
-                    except BaseException:
-                        if bak_ras is not None and os.path.lexists(bak_ras):
+        stage_vec_dir = tempfile.mkdtemp(dir=vec_parent, prefix=".geoai_stage_")
+        tmp_vec = os.path.join(stage_vec_dir, os.path.basename(pinned_vec))
+        try:
+            _write_vec(tmp_vec)
+            staged_names = sorted(os.listdir(stage_vec_dir))
+            if not staged_names:
+                raise RuntimeError(
+                    f"Vector writer produced no output files for '{vec_out_str}'."
+                )
+            pairs = [(tmp_tif, pinned_out)] + [
+                (
+                    os.path.join(stage_vec_dir, name),
+                    os.path.join(vec_parent, name),
+                )
+                for name in staged_names
+            ]
+            with publish_locks([dst for _, dst in pairs]):
+                validate_destination_path(pinned_out)
+                for _, dst in pairs[1:]:
+                    validate_destination_path(dst, check_sidecars=False)
+                for src, dst in pairs:
+                    preserve_existing_mode(src, dst)
+
+                commit_log: List[Tuple[str, Optional[str], bool]] = []
+                try:
+                    for src, dst in pairs:
+                        bak_path: Optional[str] = None
+                        if os.path.lexists(dst):
+                            bak_path = create_temp_path(
+                                os.path.dirname(dst), ".geoai_bak_", ".tmp"
+                            )
                             try:
-                                os.replace(bak_ras, pinned_out)
+                                os.replace(dst, bak_path)
+                            except BaseException:
+                                if os.path.lexists(bak_path):
+                                    try:
+                                        os.remove(bak_path)
+                                    except OSError:
+                                        pass
+                                raise
+                        commit_log.append((dst, bak_path, False))
+                        os.replace(src, dst)
+                        commit_log[-1] = (dst, bak_path, True)
+                except BaseException:
+                    for dst, bak_path, installed in reversed(commit_log):
+                        if bak_path is not None and os.path.lexists(bak_path):
+                            try:
+                                os.replace(bak_path, dst)
                             except OSError:
                                 pass
-                        elif installed_ras and os.path.lexists(pinned_out):
+                        elif installed and os.path.lexists(dst):
                             try:
-                                os.remove(pinned_out)
+                                os.remove(dst)
                             except OSError:
                                 pass
-                        raise
-                    if bak_ras is not None and os.path.lexists(bak_ras):
+                    raise
+
+                for _, bak_path, _ in commit_log:
+                    if bak_path is not None and os.path.lexists(bak_path):
                         try:
-                            os.remove(bak_ras)
+                            os.remove(bak_path)
                         except OSError:
                             pass
-                    remove_stale_sidecars(pinned_out)
-            finally:
-                if os.path.lexists(tmp_vec):
+                remove_stale_sidecars(pinned_out)
+        finally:
+            for leftover in os.listdir(stage_vec_dir):
+                leftover_path = os.path.join(stage_vec_dir, leftover)
+                if os.path.lexists(leftover_path):
                     try:
-                        os.remove(tmp_vec)
+                        os.remove(leftover_path)
                     except OSError:
                         pass
-                try:
-                    os.rmdir(stage_vec_dir)
-                except OSError:
-                    pass
-        else:
-            with publish_locks([pinned_out, pinned_vec]):
-                validate_destination_path(pinned_out)
-                validate_destination_path(pinned_vec, check_sidecars=False)
-                _write_vec(pinned_vec)
-                preserve_existing_mode(tmp_tif, pinned_out)
-                os.replace(tmp_tif, pinned_out)
-                remove_stale_sidecars(pinned_out)
+            try:
+                os.rmdir(stage_vec_dir)
+            except OSError:
+                pass
     return out_str, vec_out_str
 
 
@@ -1025,8 +1034,9 @@ def detect_sar_flood(
         ``flood_area_m2``, and ``permanent_water_excluded_pixels``.
 
     Note:
-        The raster mask and any single-file vector output are staged completely
-        before publication and committed together under per-destination locks.
+        The raster mask and any vector output (including multi-file formats
+        such as Shapefiles) are staged completely before publication and
+        committed together under per-destination locks.
     """
     method_norm = str(method).strip().lower()
     if method_norm not in FLOOD_METHODS:
@@ -1205,6 +1215,14 @@ def detect_sar_flood(
             thr_used = _otsu_threshold(valid_vals)
             # Strict < for bin-edge Otsu unless distribution is constant (single value)
             use_strict_otsu = float(np.max(valid_vals) - np.min(valid_vals)) > 1e-12
+            if not pre_paths and max_flood_db is None and thr_used > -12.0:
+                logger.warning(
+                    "Single-scene Otsu selected a high threshold (%.2f dB > -12.0 dB), "
+                    "which can over-flag land pixels when little or no open water is "
+                    "present. Consider setting max_flood_db (e.g. -14.0) or providing "
+                    "pre_flood_path.",
+                    thr_used,
+                )
         else:
             thr_used = float(threshold)
 

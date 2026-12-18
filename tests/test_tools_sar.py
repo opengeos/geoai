@@ -1568,7 +1568,7 @@ def test_threshold_validation_joint_rollback_and_parallel_locks(tmp_path, monkey
     real_replace = os.replace
 
     def _fail_vec_replace(src, dst):
-        if os.path.basename(os.fspath(src)).startswith("vector"):
+        if os.path.basename(os.fspath(src)).startswith("joint_vec"):
             raise OSError("simulated vector replace error")
         return real_replace(src, dst)
 
@@ -1662,3 +1662,70 @@ def test_sar_float32_overflow_promotion_and_single_band_geotiff_nodata(tmp_path)
         data = osrc.read(1)
         assert np.isnan(data[0, 0])
         assert data[2, 2] == pytest.approx(-12.0, abs=1e-4)
+
+
+def test_shapefile_staged_commit_and_single_scene_otsu_warning(
+    tmp_path, monkeypatch, caplog
+):
+    """Verify Shapefile staged commit/rollback and single-scene Otsu high-dB warning."""
+    import logging
+    import geopandas as gpd
+
+    sar_in = _write_tif(
+        tmp_path / "shp_in.tif",
+        db_to_linear(np.full((4, 4), -22.0, dtype=np.float32)).astype(np.float32),
+    )
+    ras_out = tmp_path / "shp_ras.tif"
+    shp_out = tmp_path / "shp_vec.shp"
+
+    # 1. Simulated .dbf replace failure rolls back both raster and .shp sidecars
+    real_replace = os.replace
+
+    def _fail_dbf_replace(src, dst):
+        if os.fspath(src).lower().endswith(".dbf"):
+            raise OSError("simulated dbf replace error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _fail_dbf_replace)
+    with pytest.raises(OSError, match="simulated dbf replace error"):
+        detect_sar_flood(
+            sar_in,
+            str(ras_out),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+            vector_output_path=str(shp_out),
+        )
+    monkeypatch.undo()
+    assert not ras_out.exists()
+    assert not shp_out.exists()
+    assert not (tmp_path / "shp_vec.dbf").exists()
+
+    # 2. Normal Shapefile export publishes all companions cleanly
+    res_shp = detect_sar_flood(
+        sar_in,
+        str(ras_out),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        vector_output_path=str(shp_out),
+    )
+    assert res_shp["vector_output_path"] == str(shp_out)
+    assert ras_out.is_file()
+    assert shp_out.is_file()
+    assert (tmp_path / "shp_vec.dbf").is_file()
+    assert len(gpd.read_file(shp_out)) == 1
+    assert not any(p.name.startswith(".geoai_stage_") for p in tmp_path.iterdir())
+    assert not any(p.name.startswith(".geoai_bak_") for p in tmp_path.iterdir())
+
+    # 3. Single-scene Otsu on all-land scene (> -12 dB) logs warning
+    land_db = np.tile(np.array([[-10.0, -6.0]], dtype=np.float32), (4, 2))
+    land_tif = _write_tif(tmp_path / "all_land.tif", db_to_linear(land_db))
+    caplog.set_level(logging.WARNING, logger="geoai.tools.sar")
+    detect_sar_flood(
+        land_tif,
+        str(tmp_path / "all_land_out.tif"),
+        method="otsu",
+        speckle_method=None,
+    )
+    assert any("max_flood_db" in rec.message for rec in caplog.records)
