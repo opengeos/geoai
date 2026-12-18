@@ -9,22 +9,24 @@ exclusion.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import errno
-import hashlib
 import logging
 import math
 import os
 from numbers import Integral
 from pathlib import Path
-import secrets
-import stat
 import tempfile
-import threading
-import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+
+from ._io import (
+    create_temp_path,
+    pin_destination_path,
+    preserve_existing_mode,
+    publish_locks,
+    remove_stale_sidecars,
+    validate_destination_path,
+)
 
 try:
     import rasterio
@@ -72,6 +74,18 @@ def _check_vector_export_available() -> None:
             "Vector export (vector_output_path) requires 'geopandas' and 'shapely'. "
             "Install them with: pip install geopandas shapely"
         ) from exc
+
+
+def _require_scipy_ndimage():
+    """Import and return ``scipy.ndimage`` with an explicit install hint."""
+    try:
+        import scipy.ndimage as ndimage
+    except ImportError as exc:
+        raise ImportError(
+            "scipy is required for SAR filtering and flood post-processing. "
+            "Please install it with: pip install scipy"
+        ) from exc
+    return ndimage
 
 
 def _nodata_mask(arr: np.ndarray, nodata: Optional[float]) -> np.ndarray:
@@ -158,156 +172,6 @@ def _check_aligned_profiles(
             raise ValueError(f"Transform mismatch for '{other_name}': {to} != {tr}.")
 
 
-_GDAL_SIDECAR_EXTS = (".msk", ".aux.xml", ".ovr", ".OVR")
-
-
-def _preserve_existing_mode(tmp_path: str, existing_path: str) -> None:
-    """Preserve restrictive POSIX permission bits when overwriting an existing file."""
-    if os.name != "posix":
-        return
-    try:
-        existing_stat = os.lstat(existing_path)
-    except FileNotFoundError:
-        return
-    if stat.S_ISLNK(existing_stat.st_mode):
-        return
-    existing_mode = stat.S_IMODE(existing_stat.st_mode)
-    tmp_mode = stat.S_IMODE(os.lstat(tmp_path).st_mode)
-    tighter_mode = tmp_mode & existing_mode
-    if tighter_mode != tmp_mode:
-        os.chmod(tmp_path, tighter_mode)
-
-
-def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
-    """Atomically reserve a unique temp path respecting the process umask."""
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    for _ in range(32):
-        candidate = os.path.join(directory, f"{prefix}{secrets.token_hex(8)}{suffix}")
-        try:
-            fd = os.open(candidate, flags, 0o666)
-        except FileExistsError:
-            continue
-        os.close(fd)
-        return candidate
-    raise RuntimeError(f"Could not create a unique temporary file in '{directory}'.")
-
-
-def _pin_destination_path(path: _PathLike) -> Tuple[str, str]:
-    """Resolve parent symlinks without lexical collapse and return (parent, pinned)."""
-    raw = os.fspath(path)
-    parent_raw, name = os.path.split(raw)
-    if not name or name in (".", ".."):
-        raise ValueError(f"Output path '{raw}' does not name a valid file.")
-    real_parent = os.path.realpath(parent_raw or ".")
-    return real_parent, os.path.join(real_parent, name)
-
-
-def _destination_lock_path(pinned_path: str) -> str:
-    """Return a deterministic per-destination lock path inside the pinned directory."""
-    parent = os.path.dirname(pinned_path)
-    digest = hashlib.sha256(
-        os.path.basename(pinned_path).lower().encode("utf-8")
-    ).hexdigest()[:16]
-    return os.path.join(parent, f".geoai_lock_{digest}.lock")
-
-
-_PUBLISH_THREAD_LOCK = threading.Lock()
-
-
-@contextmanager
-def _publish_locks(pinned_paths: Sequence[str]):
-    """Serialize publication across threads and processes per destination file."""
-    lock_paths = sorted({_destination_lock_path(p) for p in pinned_paths})
-    with _PUBLISH_THREAD_LOCK:
-        fds: List[int] = []
-        try:
-            for lock_path in lock_paths:
-                if os.path.islink(lock_path):
-                    raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
-                fd = os.open(
-                    lock_path,
-                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-                fds.append(fd)
-                if os.name == "posix":
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                elif os.name == "nt":
-                    import msvcrt
-
-                    if os.fstat(fd).st_size < 1:
-                        os.write(fd, b"\0")
-                    while True:
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                            break
-                        except OSError as lock_err:
-                            if lock_err.errno in (
-                                errno.EACCES,
-                                errno.EAGAIN,
-                                errno.EDEADLK,
-                            ):
-                                time.sleep(0.01)
-                            else:
-                                raise
-            yield
-        finally:
-            for fd in reversed(fds):
-                try:
-                    if os.name == "posix":
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    elif os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-
-def _validate_geotiff_destination(pinned_out: str) -> None:
-    """Validate destination path against reserved names, links, dirs, and sidecars."""
-    base_lower = os.path.basename(pinned_out).lower()
-    if base_lower in (".", "..") or base_lower.startswith(
-        (".geoai_bak_", ".geoai_stage_", ".geoai_lock_")
-    ):
-        raise ValueError(
-            f"Output filename '{os.path.basename(pinned_out)}' conflicts with a "
-            "reserved internal name."
-        )
-    try:
-        dst_stat = os.lstat(pinned_out)
-    except FileNotFoundError:
-        dst_stat = None
-    if dst_stat is not None:
-        if stat.S_ISLNK(dst_stat.st_mode):
-            raise ValueError(f"Output path '{pinned_out}' cannot be a symlink.")
-        if stat.S_ISDIR(dst_stat.st_mode):
-            raise IsADirectoryError(
-                f"Output path '{pinned_out}' is an existing directory."
-            )
-    for sidecar_ext in _GDAL_SIDECAR_EXTS:
-        sidecar_path = f"{pinned_out}{sidecar_ext}"
-        try:
-            os.lstat(sidecar_path)
-        except FileNotFoundError:
-            continue
-        raise ValueError(
-            f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
-            f"overviews, or georeferencing of replaced output '{pinned_out}'. "
-            "Remove it or choose a different output path."
-        )
-
-
 def _write_geotiff(
     output_path: _PathLike,
     data: np.ndarray,
@@ -318,8 +182,8 @@ def _write_geotiff(
     """Write a 2D or 3D (C, H, W) array atomically to GeoTIFF."""
     _check_rasterio_available()
     out_str = os.fspath(output_path)
-    real_parent, pinned_out = _pin_destination_path(out_str)
-    _validate_geotiff_destination(pinned_out)
+    real_parent, pinned_out = pin_destination_path(out_str)
+    validate_destination_path(pinned_out)
     os.makedirs(real_parent, exist_ok=True)
     arr = data[np.newaxis, :, :] if data.ndim == 2 else data
     profile = {
@@ -336,13 +200,14 @@ def _write_geotiff(
     stage_dir = tempfile.mkdtemp(dir=real_parent, prefix=".geoai_stage_")
     tmp_path: Optional[str] = None
     try:
-        tmp_path = _create_temp_path(stage_dir, ".tmp_geoai_", ".tif")
+        tmp_path = create_temp_path(stage_dir, ".tmp_geoai_", ".tif")
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
-        with _publish_locks([pinned_out]):
-            _validate_geotiff_destination(pinned_out)
-            _preserve_existing_mode(tmp_path, pinned_out)
+        with publish_locks([pinned_out]):
+            validate_destination_path(pinned_out)
+            preserve_existing_mode(tmp_path, pinned_out)
             os.replace(tmp_path, pinned_out)
+            remove_stale_sidecars(pinned_out)
     finally:
         if tmp_path is not None and os.path.lexists(tmp_path):
             try:
@@ -354,6 +219,57 @@ def _write_geotiff(
         except OSError:
             pass
     return out_str
+
+
+_ATOMIC_VECTOR_EXTS = (
+    ".parquet",
+    ".geoparquet",
+    ".pq",
+    ".geojson",
+    ".json",
+    ".gpkg",
+    ".fgb",
+)
+
+
+def _write_vector_atomic(gdf: Any, vector_output_path: _PathLike) -> str:
+    """Write a GeoDataFrame atomically for single-file formats, or locked otherwise."""
+    vec_out_str = os.fspath(vector_output_path)
+    real_parent, pinned_vec = pin_destination_path(vec_out_str)
+    validate_destination_path(pinned_vec, check_sidecars=False)
+    os.makedirs(real_parent, exist_ok=True)
+    ext = os.path.splitext(pinned_vec)[1].lower()
+
+    def _write_target(target_path: str) -> None:
+        if ext in (".parquet", ".geoparquet", ".pq"):
+            gdf.to_parquet(target_path)
+        else:
+            gdf.to_file(target_path)
+
+    if ext in _ATOMIC_VECTOR_EXTS:
+        stage_dir = tempfile.mkdtemp(dir=real_parent, prefix=".geoai_stage_")
+        tmp_vec = os.path.join(stage_dir, f"vector{ext}")
+        try:
+            _write_target(tmp_vec)
+            with publish_locks([pinned_vec]):
+                validate_destination_path(pinned_vec, check_sidecars=False)
+                preserve_existing_mode(tmp_vec, pinned_vec)
+                os.replace(tmp_vec, pinned_vec)
+        finally:
+            if os.path.lexists(tmp_vec):
+                try:
+                    os.remove(tmp_vec)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(stage_dir)
+            except OSError:
+                pass
+    else:
+        with publish_locks([pinned_vec]):
+            validate_destination_path(pinned_vec, check_sidecars=False)
+            _write_target(pinned_vec)
+    return vec_out_str
 
 
 def linear_to_db(
@@ -442,7 +358,7 @@ def _local_valid_stats(
     arr: np.ndarray, valid: np.ndarray, window_size: int
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute NaN-aware local mean and variance using uniform_filter."""
-    from scipy.ndimage import uniform_filter
+    uniform_filter = _require_scipy_ndimage().uniform_filter
 
     n_area = float(window_size * window_size)
     valid_f = valid.astype(np.float64)
@@ -470,7 +386,7 @@ def _directional_lee_stats(
     masks rather than full SNAP-style 3x3 sub-block gradient analysis with
     edge-aligned directional windows.
     """
-    from scipy.ndimage import correlate
+    correlate = _require_scipy_ndimage().correlate
 
     half = window_size // 2
     yy, xx = np.mgrid[-half : half + 1, -half : half + 1]
@@ -517,7 +433,6 @@ def _speckle_filter_2d(
     """Apply a single-band 2D speckle filter in linear power domain."""
     import warnings
     from numpy.lib.stride_tricks import sliding_window_view
-    from scipy.ndimage import median_filter
 
     arr = band_arr.astype(np.float64, copy=False)
     if is_db:
@@ -533,6 +448,7 @@ def _speckle_filter_2d(
         filtered = mean_x
     elif method == "median":
         if np.all(work_valid):
+            median_filter = _require_scipy_ndimage().median_filter
             filtered = median_filter(work, size=window_size, mode="nearest")
         else:
             pad = window_size // 2
@@ -1015,8 +931,6 @@ def detect_sar_flood(
         ``threshold_used``, ``flood_pixels``, ``valid_pixels``, ``flood_fraction``,
         ``flood_area_m2``, and ``permanent_water_excluded_pixels``.
     """
-    from scipy.ndimage import label as ndimage_label
-
     method_norm = str(method).strip().lower()
     if method_norm not in FLOOD_METHODS:
         raise ValueError(
@@ -1069,20 +983,28 @@ def detect_sar_flood(
         os.path.normcase(str(Path(os.fspath(p)).resolve()))
         for p in input_paths_to_protect
     }
+    _, pinned_out = pin_destination_path(output_path)
     out_resolved = os.path.normcase(str(Path(os.fspath(output_path)).resolve()))
     if out_resolved in protected_resolved:
         raise ValueError(
             f"output_path '{os.fspath(output_path)}' would overwrite an input raster."
         )
+    validate_destination_path(pinned_out)
     if vector_output_path is not None:
+        _, pinned_vec = pin_destination_path(vector_output_path)
         vec_resolved = os.path.normcase(
             str(Path(os.fspath(vector_output_path)).resolve())
         )
-        if vec_resolved in protected_resolved or vec_resolved == out_resolved:
+        if (
+            vec_resolved in protected_resolved
+            or vec_resolved == out_resolved
+            or os.path.normcase(pinned_vec) == os.path.normcase(pinned_out)
+        ):
             raise ValueError(
                 f"vector_output_path '{os.fspath(vector_output_path)}' collides with "
                 "an input or raster output path."
             )
+        validate_destination_path(pinned_vec, check_sidecars=False)
         _check_vector_export_available()
 
     def _load_db(
@@ -1211,6 +1133,7 @@ def detect_sar_flood(
         flood &= ~perm_water
 
     if min_area_pixels > 1:
+        ndimage_label = _require_scipy_ndimage().label
         labeled, num_features = ndimage_label(
             flood, structure=np.ones((3, 3), dtype=int)
         )
@@ -1223,9 +1146,6 @@ def detect_sar_flood(
     out_mask = np.full(flood.shape, 255, dtype=np.uint8)
     out_mask[valid] = 0
     out_mask[flood] = 1
-    out_written = _write_geotiff(
-        output_path, out_mask, ref_profile, dtype="uint8", nodata=255
-    )
 
     vec_written: Optional[str] = None
     if vector_output_path is not None:
@@ -1251,16 +1171,11 @@ def detect_sar_flood(
                 {"flood": np.empty(0, dtype=np.int64)},
                 geometry=gpd.GeoSeries([], dtype="geometry", crs=ref_profile["_crs"]),
             )
-        vec_out_str = os.fspath(vector_output_path)
-        vec_dir = os.path.dirname(os.path.abspath(vec_out_str))
-        if vec_dir:
-            os.makedirs(vec_dir, exist_ok=True)
-        ext = os.path.splitext(vec_out_str)[1].lower()
-        if ext in (".parquet", ".geoparquet", ".pq"):
-            gdf.to_parquet(vec_out_str)
-        else:
-            gdf.to_file(vec_out_str)
-        vec_written = vec_out_str
+        vec_written = _write_vector_atomic(gdf, vector_output_path)
+
+    out_written = _write_geotiff(
+        output_path, out_mask, ref_profile, dtype="uint8", nodata=255
+    )
 
     flood_pixels = int(np.sum(flood))
     valid_pixels = int(np.sum(valid))

@@ -427,7 +427,7 @@ def test_interpolate_temporal_stack_cloud_gaps_and_ordering(tmp_path):
         interpolate_temporal_stack([p0, p1], str(tmp_path / "bad"), dates=[0, 0])
 
 
-def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
+def test_sar_and_temporal_validation_and_edge_cases(tmp_path, monkeypatch):
     """Cover transform, unit conversion, Otsu, numeric stability, and windowing edge cases."""
     from rasterio.transform import Affine
     import geoai.tools.timeseries as ts_mod
@@ -605,7 +605,7 @@ def test_sar_and_temporal_review_edge_cases(tmp_path, monkeypatch):
         )
 
 
-def test_sar_and_temporal_round2_fixes(tmp_path):
+def test_sar_and_temporal_dtype_and_alignment_safeguards(tmp_path):
     """Cover rotated DEM spacing, atomic writes, uint32 nodata, scale/offset, and sub-second parsing."""
     from rasterio.transform import Affine
 
@@ -749,7 +749,7 @@ def test_sar_and_temporal_round2_fixes(tmp_path):
         assert s_1.read(1)[0, 0] == pytest.approx(0.4875, abs=1e-5)
 
 
-def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
+def test_temporal_timestamp_precision_and_atomic_publication(tmp_path, monkeypatch):
     """Cover 7-digit fractions, 11us limits, subnormals, float32 overflow, .msk, and KeyboardInterrupt rollback."""
     # 1. 7-digit fractional seconds within the same second stay distinct
     s_am = _write_tif(
@@ -857,18 +857,24 @@ def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
         assert de1.read(1)[0, 0] == pytest.approx(10.0)
         assert np.isnan(de2.read(1)[0, 0])
 
-    # 5. Stale .msk and .aux.xml sidecars at destination raise ValueError
+    # 5. Stale regular .msk/.aux.xml sidecars are cleaned on re-run;
+    #    directory sidecars still raise ValueError
     msk_dir = tmp_path / "msk_dir"
     msk_dir.mkdir()
-    (msk_dir / "us0_filled.tif.msk").write_text("dummy", encoding="utf-8")
-    with pytest.raises(ValueError, match="sidecar"):
-        interpolate_temporal_stack([t_0, t_2], str(msk_dir), dates=[0, 1])
+    stale_msk = msk_dir / "us0_filled.tif.msk"
+    stale_msk.write_text("dummy", encoding="utf-8")
+    stale_aux = msk_dir / "us0_filled.tif.aux.xml"
+    stale_aux.write_text("<PAMDataset/>", encoding="utf-8")
+    outs_clean_sc = interpolate_temporal_stack([t_0, t_2], str(msk_dir), dates=[0, 1])
+    assert len(outs_clean_sc) == 2
+    assert not stale_msk.exists()
+    assert not stale_aux.exists()
 
-    aux_dir = tmp_path / "aux_dir"
-    aux_dir.mkdir()
-    (aux_dir / "us0_filled.tif.aux.xml").write_text("<PAMDataset/>", encoding="utf-8")
+    bad_sc_dir = tmp_path / "bad_sc_dir"
+    bad_sc_dir.mkdir()
+    (bad_sc_dir / "us0_filled.tif.aux.xml").mkdir()
     with pytest.raises(ValueError, match="sidecar"):
-        interpolate_temporal_stack([t_0, t_2], str(aux_dir), dates=[0, 1])
+        interpolate_temporal_stack([t_0, t_2], str(bad_sc_dir), dates=[0, 1])
 
     # 6. KeyboardInterrupt mid-commit rolls back existing outputs cleanly
     ki_dir = tmp_path / "ki_dir"
@@ -1070,9 +1076,10 @@ def test_dem_void_slope_cleanup_marker_concurrency_and_perms(tmp_path, monkeypat
     assert not os.path.exists(missing_vec_out)
 
 
-def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
-    """Cover SAR sidecar guards, 1x1 DEM slope, dir lock, atomic marker, and POSIX mode."""
-    # 1. detect_sar_flood rejects stale .msk/.ovr sidecars & leaves existing output intact
+def test_sidecar_cleanup_1x1_dem_marker_and_posix_permissions(tmp_path, monkeypatch):
+    """Cover sidecar cleanup, 1x1 DEM slope, temp locks, atomic marker, vector write, and POSIX mode."""
+    # 1. detect_sar_flood cleans stale regular .msk/.ovr/.aux.xml sidecars on re-run,
+    #    while rejecting directory sidecars without overwriting the existing output
     sar_2x2 = _write_tif(
         tmp_path / "sar_2x2.tif",
         db_to_linear(np.full((2, 2), -22.0, dtype=np.float32)).astype(np.float32),
@@ -1081,6 +1088,27 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     _write_tif(existing_flood, np.full((2, 2), 9, dtype=np.uint8))
     msk_sidecar = tmp_path / "flood_existing.tif.msk"
     msk_sidecar.write_text("stale", encoding="utf-8")
+    aux_sidecar = tmp_path / "flood_existing.tif.aux.xml"
+    aux_sidecar.write_text("<PAMDataset/>", encoding="utf-8")
+    ovr_sidecar = tmp_path / "flood_existing.tif.ovr"
+    ovr_sidecar.write_text("stale", encoding="utf-8")
+    detect_sar_flood(
+        sar_2x2,
+        str(existing_flood),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+    )
+    assert not msk_sidecar.exists()
+    assert not aux_sidecar.exists()
+    assert not ovr_sidecar.exists()
+    assert not any(p.name.startswith(".geoai_lock_") for p in tmp_path.iterdir())
+    with rasterio.open(existing_flood) as src:
+        assert int(src.read(1)[0, 0]) == 1
+
+    _write_tif(existing_flood, np.full((2, 2), 9, dtype=np.uint8))
+    dir_sidecar = tmp_path / "flood_existing.tif.msk"
+    dir_sidecar.mkdir()
     with pytest.raises(ValueError, match="sidecar"):
         detect_sar_flood(
             sar_2x2,
@@ -1091,19 +1119,7 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         )
     with rasterio.open(existing_flood) as src:
         assert int(src.read(1)[0, 0]) == 9
-    msk_sidecar.unlink()
-
-    ovr_sidecar = tmp_path / "flood_existing.tif.ovr"
-    ovr_sidecar.write_text("stale", encoding="utf-8")
-    with pytest.raises(ValueError, match="sidecar"):
-        detect_sar_flood(
-            sar_2x2,
-            str(existing_flood),
-            method="threshold",
-            threshold=-15.0,
-            speckle_method=None,
-        )
-    ovr_sidecar.unlink()
+    dir_sidecar.rmdir()
 
     # 2. 1x1 aligned DEM has undefined slope (excluded by default, kept when disabled)
     sar_1x1 = _write_tif(
@@ -1132,15 +1148,22 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     )
     assert res_1x1_keep["flood_pixels"] == 1
 
-    # 3. interpolate_temporal_stack rejects .ovr/.OVR sidecars & creates dir lock
+    # 3. interpolate_temporal_stack cleans regular .ovr/.OVR sidecars & keeps locks out of output_dir
     t0 = _write_tif(tmp_path / "m0.tif", np.array([[10.0]], dtype=np.float32))
     t1 = _write_tif(tmp_path / "m1.tif", np.array([[30.0]], dtype=np.float32))
     for idx, ext_case in enumerate((".ovr", ".OVR")):
         side_dir = tmp_path / f"side_{idx}"
         side_dir.mkdir()
-        (side_dir / f"m0_filled.tif{ext_case}").write_text("stale", encoding="utf-8")
+        stale_ovr = side_dir / f"m0_filled.tif{ext_case}"
+        stale_ovr.write_text("stale", encoding="utf-8")
+        interpolate_temporal_stack([t0, t1], str(side_dir), dates=[0, 1])
+        assert not stale_ovr.exists()
+        assert not any(p.name.startswith(".geoai_lock_") for p in side_dir.iterdir())
+        bad_dir = tmp_path / f"side_dir_{idx}"
+        bad_dir.mkdir()
+        (bad_dir / f"m0_filled.tif{ext_case}").mkdir()
         with pytest.raises(ValueError, match="sidecar"):
-            interpolate_temporal_stack([t0, t1], str(side_dir), dates=[0, 1])
+            interpolate_temporal_stack([t0, t1], str(bad_dir), dates=[0, 1])
 
     # 4. Provisional marker fsync failure rolls back and leaves no .committed marker
     fsync_dir = tmp_path / "fsync_dir"
@@ -1158,10 +1181,7 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         interpolate_temporal_stack([t0, t1], str(fsync_dir), dates=[0, 1])
     monkeypatch.undo()
 
-    assert any(
-        p.name.startswith(".geoai_lock_") and p.name.endswith(".lock")
-        for p in fsync_dir.iterdir()
-    )
+    assert not any(p.name.startswith(".geoai_lock_") for p in fsync_dir.iterdir())
     with rasterio.open(fx0) as s0, rasterio.open(fx1) as s1:
         assert float(s0.read(1)[0, 0]) == pytest.approx(77.0)
         assert float(s1.read(1)[0, 0]) == pytest.approx(88.0)
@@ -1405,3 +1425,78 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     assert len(outs_rec) == 2
     assert os.path.isfile(kept_bak_tif)
     assert (rec_bak / ".committed").is_file()
+
+
+def test_lock_timeout_atomic_vector_and_scipy_guard(tmp_path, monkeypatch):
+    """Cover lock contention timeout, vector-before-raster atomicity, and scipy error."""
+    import errno
+    import geopandas as gpd
+    from geoai.tools._io import publish_locks
+    from geoai.tools.sar import _require_scipy_ndimage
+
+    # 1. publish_locks raises TimeoutError instead of hanging under persistent contention
+    target = str(tmp_path / "lock_target.tif")
+    if os.name == "nt":
+        import msvcrt
+
+        def _always_busy(*_args, **_kwargs):
+            raise OSError(errno.EACCES, "busy")
+
+        monkeypatch.setattr(msvcrt, "locking", _always_busy)
+    else:
+        import fcntl
+
+        def _always_busy(*_args, **_kwargs):
+            raise OSError(errno.EAGAIN, "busy")
+
+        monkeypatch.setattr(fcntl, "flock", _always_busy)
+
+    with pytest.raises(TimeoutError, match="Timed out"):
+        with publish_locks([target], timeout=0.05):
+            pass
+    monkeypatch.undo()
+
+    # 2. Vector export writes atomically before raster mask; vector error aborts raster
+    sar_vec_in = _write_tif(
+        tmp_path / "sar_vec_in.tif",
+        db_to_linear(np.full((4, 4), -22.0, dtype=np.float32)).astype(np.float32),
+    )
+    vec_out = tmp_path / "flood_polys.geojson"
+    ras_out = tmp_path / "flood_ras.tif"
+
+    def _fail_to_file(self, *_args, **_kwargs):
+        raise IOError("simulated vector failure")
+
+    monkeypatch.setattr(gpd.GeoDataFrame, "to_file", _fail_to_file)
+    with pytest.raises(IOError, match="simulated vector failure"):
+        detect_sar_flood(
+            sar_vec_in,
+            str(ras_out),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+            vector_output_path=str(vec_out),
+        )
+    monkeypatch.undo()
+    assert not vec_out.exists()
+    assert not ras_out.exists()
+
+    res_vec = detect_sar_flood(
+        sar_vec_in,
+        str(ras_out),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        vector_output_path=str(vec_out),
+    )
+    assert res_vec["vector_output_path"] == str(vec_out)
+    assert vec_out.is_file()
+    assert ras_out.is_file()
+    assert len(gpd.read_file(vec_out)) == 1
+    assert not any(p.name.startswith(".geoai_lock_") for p in tmp_path.iterdir())
+
+    # 3. Missing scipy raises clear ImportError with install guidance
+    monkeypatch.setitem(sys.modules, "scipy.ndimage", None)
+    with pytest.raises(ImportError, match="pip install scipy"):
+        _require_scipy_ndimage()
+    monkeypatch.undo()

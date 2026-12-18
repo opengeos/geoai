@@ -71,6 +71,7 @@ _SUBMODULE_REQUIRED_DEPS = {
     "cloudmask": ("numpy",),
     "sr": ("torch", "omegaconf", "rasterio", "requests"),
     "timeseries": ("numpy",),
+    # Core conversions/indices require numpy only; scipy & rasterio are lazy-imported where used.
     "sar": ("numpy",),
 }
 

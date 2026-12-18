@@ -1481,35 +1481,71 @@ def _interpolate_stack_along_time(
         cur_next = np.where(valid[ti], ti, cur_next)
         next_idx[ti] = cur_next
 
-    yy = np.broadcast_to(np.arange(height)[:, None], (height, width))
-    xx = np.broadcast_to(np.arange(width)[None, :], (height, width))
-
     is_micros = np.issubdtype(t_vals.dtype, np.integer)
     limit_days = float(max_gap_days) if max_gap_days is not None else None
     t_half = None if is_micros else (t_vals * 0.5)
     half_limit = (limit_days * 0.5) if limit_days is not None else None
 
-    def _float_gap_ok(num_diff: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        """Check ``0 <= diff <= limit`` using unscaled diff unless it overflows."""
-        overflow = ~np.isfinite(num_diff)
+    def _pos_gap_ok(hi: Any, lo: Any) -> np.ndarray:
+        """Check ``t_vals[hi] - t_vals[lo] <= limit_days`` without float overflow."""
+        shape = np.shape(hi) if np.ndim(hi) > 0 else np.shape(lo)
+        if limit_days is None:
+            return np.ones(shape, dtype=bool)
+        if is_micros:
+            dt_us = t_vals[hi] - t_vals[lo]
+            return (dt_us.astype(np.float64) / 86_400_000_000.0) <= limit_days
+        with np.errstate(over="ignore"):
+            diff = t_vals[hi] - t_vals[lo]
+        overflow = ~np.isfinite(diff)
         if not np.any(overflow):
-            return (
-                (num_diff <= limit_days)
-                if limit_days is not None
-                else np.ones(num_diff.shape, dtype=bool)
-            )
-        ok = np.zeros(num_diff.shape, dtype=bool)
-        if np.any(~overflow):
-            ok[~overflow] = (
-                num_diff[~overflow] <= limit_days if limit_days is not None else True
-            )
-        half_diff = (a[overflow] * 0.5) - (b[overflow] * 0.5)
-        ok[overflow] = (
-            np.isfinite(half_diff) & (half_diff <= half_limit)
-            if half_limit is not None
-            else np.isfinite(half_diff)
-        )
+            return diff <= limit_days
+        ok = np.empty(shape, dtype=bool)
+        ok[~overflow] = diff[~overflow] <= limit_days
+        half_diff = np.asarray(t_half[hi] - t_half[lo])[overflow]
+        ok[overflow] = np.isfinite(half_diff) & (half_diff <= half_limit)
         return ok
+
+    def _linear_weight(ti_idx: int, pm: np.ndarray, nm: np.ndarray) -> np.ndarray:
+        """Compute normalized linear weights ``(t[ti] - t[pm]) / (t[nm] - t[pm])``."""
+        if is_micros:
+            dt_us = (t_vals[nm] - t_vals[pm]).astype(np.float64)
+            return (t_vals[ti_idx] - t_vals[pm]).astype(np.float64) / dt_us
+        with np.errstate(over="ignore"):
+            dt_raw = t_vals[nm] - t_vals[pm]
+        ov = ~np.isfinite(dt_raw)
+        w = np.empty(dt_raw.shape, dtype=np.float64)
+        if np.any(~ov):
+            w[~ov] = (t_vals[ti_idx] - t_vals[pm[~ov]]) / dt_raw[~ov]
+        if np.any(ov):
+            w[ov] = (t_half[ti_idx] - t_half[pm[ov]]) / (
+                t_half[nm[ov]] - t_half[pm[ov]]
+            )
+        return w
+
+    def _nearest_is_next(ti_idx: int, pm: np.ndarray, nm: np.ndarray) -> np.ndarray:
+        """Return True where ``nm`` is strictly closer to ``ti_idx`` than ``pm``."""
+        if is_micros:
+            return (t_vals[nm] - t_vals[ti_idx]) < (t_vals[ti_idx] - t_vals[pm])
+        with np.errstate(over="ignore"):
+            dp = t_vals[ti_idx] - t_vals[pm]
+            dn = t_vals[nm] - t_vals[ti_idx]
+        ov = (~np.isfinite(dp)) | (~np.isfinite(dn))
+        if not np.any(ov):
+            return dn < dp
+        dp_cmp = np.where(ov, t_half[ti_idx] - t_half[pm], dp)
+        dn_cmp = np.where(ov, t_half[nm] - t_half[ti_idx], dn)
+        return dn_cmp < dp_cmp
+
+    def _apply_extrapolate(
+        ti_idx: int, mask_2d: np.ndarray, idx_2d: np.ndarray, from_prev: bool
+    ) -> None:
+        if not np.any(mask_2d):
+            return
+        ey, ex = np.nonzero(mask_2d)
+        src_idx = idx_2d[ey, ex]
+        ok = _pos_gap_ok(ti_idx, src_idx) if from_prev else _pos_gap_ok(src_idx, ti_idx)
+        if np.any(ok):
+            out[ti_idx, ey[ok], ex[ok]] = stack[src_idx[ok], ey[ok], ex[ok]]
 
     for ti in range(t_len):
         missing = ~valid[ti]
@@ -1521,137 +1557,35 @@ def _interpolate_stack_along_time(
         has_next = ni >= 0
         both = missing & has_prev & has_next
 
-        if method == "linear":
-            if np.any(both):
-                p_sel = np.maximum(pi, 0)
-                n_sel = np.maximum(ni, 0)
-                if is_micros:
-                    dt_us = t_vals[n_sel] - t_vals[p_sel]
-                    gap_ok = dt_us > 0
-                    if limit_days is not None:
-                        gap_ok &= (
-                            dt_us.astype(np.float64) / 86_400_000_000.0
-                        ) <= limit_days
-                else:
-                    with np.errstate(over="ignore"):
-                        dt_raw = t_vals[n_sel] - t_vals[p_sel]
-                    overflow = ~np.isfinite(dt_raw)
-                    half_dt = t_half[n_sel] - t_half[p_sel]
-                    pos_dt = np.where(overflow, half_dt > 0.0, dt_raw > 0.0)
-                    gap_ok = pos_dt & _float_gap_ok(
-                        dt_raw, t_vals[n_sel], t_vals[p_sel]
-                    )
-                fill_mask = both & gap_ok
-                if np.any(fill_mask):
-                    if is_micros:
-                        w = (t_vals[ti] - t_vals[p_sel[fill_mask]]).astype(
-                            np.float64
-                        ) / dt_us[fill_mask].astype(np.float64)
-                    else:
-                        pm = p_sel[fill_mask]
-                        nm = n_sel[fill_mask]
-                        dt_m = dt_raw[fill_mask]
-                        ov_m = ~np.isfinite(dt_m)
-                        w = np.empty(dt_m.shape, dtype=np.float64)
-                        if np.any(~ov_m):
-                            w[~ov_m] = (t_vals[ti] - t_vals[pm[~ov_m]]) / dt_m[~ov_m]
-                        if np.any(ov_m):
-                            w[ov_m] = (t_half[ti] - t_half[pm[ov_m]]) / (
-                                t_half[nm[ov_m]] - t_half[pm[ov_m]]
-                            )
-                    vp64 = stack[p_sel[fill_mask], yy[fill_mask], xx[fill_mask]].astype(
-                        np.float64
-                    )
-                    vn64 = stack[n_sel[fill_mask], yy[fill_mask], xx[fill_mask]].astype(
-                        np.float64
-                    )
-                    out[ti, fill_mask] = (vp64 + w * (vn64 - vp64)).astype(out.dtype)
-        else:  # nearest
-            if np.any(both):
-                p_sel = np.maximum(pi, 0)
-                n_sel = np.maximum(ni, 0)
-                if is_micros:
-                    dp = t_vals[ti] - t_vals[p_sel]
-                    dn = t_vals[n_sel] - t_vals[ti]
-                    choose_next = dn < dp
-                    chosen_idx = np.where(choose_next, n_sel, p_sel)
-                    chosen_dist = np.where(choose_next, dn, dp)
-                    gap_ok = (
-                        (chosen_dist.astype(np.float64) / 86_400_000_000.0)
-                        <= limit_days
-                        if limit_days is not None
-                        else np.ones(chosen_dist.shape, dtype=bool)
-                    )
-                else:
-                    with np.errstate(over="ignore"):
-                        dp_raw = t_vals[ti] - t_vals[p_sel]
-                        dn_raw = t_vals[n_sel] - t_vals[ti]
-                    ov_pair = (~np.isfinite(dp_raw)) | (~np.isfinite(dn_raw))
-                    dp_cmp = np.where(ov_pair, t_half[ti] - t_half[p_sel], dp_raw)
-                    dn_cmp = np.where(ov_pair, t_half[n_sel] - t_half[ti], dn_raw)
-                    choose_next = dn_cmp < dp_cmp
-                    chosen_idx = np.where(choose_next, n_sel, p_sel)
-                    chosen_hi = np.where(choose_next, t_vals[chosen_idx], t_vals[ti])
-                    chosen_lo = np.where(choose_next, t_vals[ti], t_vals[chosen_idx])
-                    with np.errstate(over="ignore"):
-                        chosen_diff = chosen_hi - chosen_lo
-                    gap_ok = _float_gap_ok(chosen_diff, chosen_hi, chosen_lo)
-                fill_mask = both & gap_ok
-                if np.any(fill_mask):
-                    out[ti, fill_mask] = stack[
-                        chosen_idx[fill_mask], yy[fill_mask], xx[fill_mask]
+        if np.any(both):
+            by, bx = np.nonzero(both)
+            p_b = pi[by, bx]
+            n_b = ni[by, bx]
+            if method == "linear":
+                gap_ok = _pos_gap_ok(n_b, p_b)
+                if np.any(gap_ok):
+                    fy, fx = by[gap_ok], bx[gap_ok]
+                    pm, nm = p_b[gap_ok], n_b[gap_ok]
+                    w = _linear_weight(ti, pm, nm)
+                    vp64 = stack[pm, fy, fx].astype(np.float64)
+                    vn64 = stack[nm, fy, fx].astype(np.float64)
+                    out[ti, fy, fx] = (vp64 + w * (vn64 - vp64)).astype(out.dtype)
+            else:  # nearest
+                choose_next = _nearest_is_next(ti, p_b, n_b)
+                chosen_b = np.where(choose_next, n_b, p_b)
+                hi_b = np.where(choose_next, chosen_b, ti)
+                lo_b = np.where(choose_next, ti, chosen_b)
+                gap_ok = _pos_gap_ok(hi_b, lo_b)
+                if np.any(gap_ok):
+                    out[ti, by[gap_ok], bx[gap_ok]] = stack[
+                        chosen_b[gap_ok], by[gap_ok], bx[gap_ok]
                     ]
 
         if extrapolate:
-            only_prev = missing & has_prev & (~has_next)
-            if np.any(only_prev):
-                if is_micros:
-                    dist_p_days = (t_vals[ti] - t_vals[pi[only_prev]]).astype(
-                        np.float64
-                    ) / 86_400_000_000.0
-                    if limit_days is not None:
-                        mask_p = np.zeros_like(only_prev)
-                        mask_p[only_prev] = dist_p_days <= limit_days
-                    else:
-                        mask_p = only_prev
-                else:
-                    if limit_days is not None:
-                        p_idx = pi[only_prev]
-                        t_ti = np.full(p_idx.shape, t_vals[ti], dtype=np.float64)
-                        with np.errstate(over="ignore"):
-                            diff_p = t_ti - t_vals[p_idx]
-                        ok_p = _float_gap_ok(diff_p, t_ti, t_vals[p_idx])
-                        mask_p = np.zeros_like(only_prev)
-                        mask_p[only_prev] = ok_p
-                    else:
-                        mask_p = only_prev
-                if np.any(mask_p):
-                    out[ti, mask_p] = stack[pi[mask_p], yy[mask_p], xx[mask_p]]
-
-            only_next = missing & has_next & (~has_prev)
-            if np.any(only_next):
-                if is_micros:
-                    dist_n_days = (t_vals[ni[only_next]] - t_vals[ti]).astype(
-                        np.float64
-                    ) / 86_400_000_000.0
-                    if limit_days is not None:
-                        mask_n = np.zeros_like(only_next)
-                        mask_n[only_next] = dist_n_days <= limit_days
-                    else:
-                        mask_n = only_next
-                else:
-                    if limit_days is not None:
-                        n_idx = ni[only_next]
-                        t_ti = np.full(n_idx.shape, t_vals[ti], dtype=np.float64)
-                        with np.errstate(over="ignore"):
-                            diff_n = t_vals[n_idx] - t_ti
-                        ok_n = _float_gap_ok(diff_n, t_vals[n_idx], t_ti)
-                        mask_n = np.zeros_like(only_next)
-                        mask_n[only_next] = ok_n
-                    else:
-                        mask_n = only_next
-                if np.any(mask_n):
-                    out[ti, mask_n] = stack[ni[mask_n], yy[mask_n], xx[mask_n]]
+            _apply_extrapolate(ti, missing & has_prev & (~has_next), pi, from_prev=True)
+            _apply_extrapolate(
+                ti, missing & has_next & (~has_prev), ni, from_prev=False
+            )
 
     return out
 
@@ -1745,55 +1679,28 @@ def _validate_output_destinations(
     input_resolved: set,
     output_dir: str,
 ) -> None:
-    """Validate destination paths against symlinks, dirs, inputs, and GDAL sidecars."""
+    """Validate destination paths against containment, links, dirs, and inputs."""
+    from ._io import validate_destination_path
+
     out_dir_abs = os.path.normcase(os.path.abspath(output_dir))
     for out_file in out_paths:
         if os.path.normcase(os.path.dirname(os.path.abspath(out_file))) != out_dir_abs:
             raise ValueError(
                 f"Output path '{out_file}' escapes output_dir '{output_dir}'."
             )
-        base_lower = os.path.basename(out_file).lower()
-        if base_lower in (".", "..") or base_lower.startswith(
-            (".geoai_bak_", ".geoai_stage_", ".geoai_lock_")
-        ):
-            raise ValueError(
-                f"Output filename '{os.path.basename(out_file)}' conflicts with a "
-                "reserved internal name."
-            )
-        try:
-            dst_stat = os.lstat(out_file)
-        except FileNotFoundError:
-            dst_stat = None
-        if dst_stat is not None:
-            if stat.S_ISLNK(dst_stat.st_mode):
-                raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
-            if stat.S_ISDIR(dst_stat.st_mode):
-                raise IsADirectoryError(
-                    f"Output path '{out_file}' is an existing directory."
-                )
+        validate_destination_path(out_file)
         if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
             raise ValueError(
                 f"Output path '{out_file}' would overwrite an input file. "
                 "Specify a separate output_dir or non-colliding suffix."
             )
-        if dst_stat is not None:
+        if os.path.lexists(out_file):
             for inp in all_inputs:
                 if os.path.lexists(inp) and os.path.samefile(out_file, inp):
                     raise ValueError(
                         f"Output path '{out_file}' would overwrite input '{inp}'. "
                         "Specify a separate output_dir or non-colliding suffix."
                     )
-        for sidecar_ext in (".msk", ".aux.xml", ".ovr", ".OVR"):
-            sidecar_path = f"{out_file}{sidecar_ext}"
-            try:
-                os.lstat(sidecar_path)
-            except FileNotFoundError:
-                continue
-            raise ValueError(
-                f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
-                f"overviews, or georeferencing of replaced output '{out_file}'. "
-                "Remove it or choose a different output_dir."
-            )
 
 
 def interpolate_temporal_stack(
@@ -1850,11 +1757,16 @@ def interpolate_temporal_stack(
     Note:
         Input rasters and cloud masks must remain unmodified for the duration of
         the call. Publication coordinates via per-destination ``0o600`` lock
-        files inside ``output_dir``.
+        files inside the system temporary directory.
     """
     from rasterio.windows import Window
 
-    from .sar import _create_temp_path, _preserve_existing_mode, _publish_locks
+    from ._io import (
+        create_temp_path,
+        preserve_existing_mode,
+        publish_locks,
+        remove_stale_sidecars,
+    )
 
     check_rasterio_available()
 
@@ -2015,7 +1927,7 @@ def interpolate_temporal_stack(
                     "compress": "lzw",
                     "nodata": np.nan,
                 }
-            tmp_file = _create_temp_path(stage_dir, f".tmp_{orig_idx:04d}_", ".tif")
+            tmp_file = create_temp_path(stage_dir, f".tmp_{orig_idx:04d}_", ".tif")
             tmp_paths.append(tmp_file)
             with rasterio.open(tmp_file, "w", **profile):
                 pass
@@ -2145,7 +2057,7 @@ def interpolate_temporal_stack(
                                         filled_win[si], indexes=band_pos, window=win
                                     )
 
-        with _publish_locks(pinned_out_paths):
+        with publish_locks(pinned_out_paths):
             _validate_output_destinations(
                 pinned_out_paths, all_inputs, input_resolved, real_output_dir
             )
@@ -2164,7 +2076,7 @@ def interpolate_temporal_stack(
                 for idx_commit, (tmp_file, out_file) in enumerate(
                     zip(tmp_paths, pinned_out_paths)
                 ):
-                    _preserve_existing_mode(tmp_file, out_file)
+                    preserve_existing_mode(tmp_file, out_file)
                     bak_file: Optional[str] = None
                     if os.path.lexists(out_file):
                         if bak_dir is None:
@@ -2191,7 +2103,7 @@ def interpolate_temporal_stack(
                         for rec in commit_records
                         if rec["bak"] is not None
                     ]
-                    tmp_marker = _create_temp_path(bak_dir, ".committing_", ".tmp")
+                    tmp_marker = create_temp_path(bak_dir, ".committing_", ".tmp")
                     mfd = os.open(
                         tmp_marker,
                         os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
@@ -2284,6 +2196,10 @@ def interpolate_temporal_stack(
                             f"Commit failed ({exc}); {'; '.join(parts)}"
                         ) from exc
                 raise
+
+            if commit_succeeded:
+                for out_file in pinned_out_paths:
+                    remove_stale_sidecars(out_file)
 
             if commit_succeeded and bak_dir is not None:
                 try:
