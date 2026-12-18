@@ -32,6 +32,44 @@ def _load_mask_array(
     return np.asanyarray(mask)
 
 
+def _check_raster_alignment(
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    *,
+    require_crs: bool = True,
+) -> None:
+    """Validate alignment for raster paths, optionally allowing a missing CRS.
+
+    When ``require_crs`` is false and either raster has no CRS, both the CRS and
+    transform checks are skipped so un-georeferenced masks retain legacy scoring.
+    """
+    if not (
+        isinstance(ground_truth, (str, os.PathLike))
+        and isinstance(prediction, (str, os.PathLike))
+    ):
+        return
+
+    with (
+        rasterio.open(ground_truth) as gt_src,
+        rasterio.open(prediction) as pred_src,
+    ):
+        if not require_crs and (gt_src.crs is None or pred_src.crs is None):
+            return
+        if gt_src.crs != pred_src.crs:
+            raise ValueError(
+                f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
+            )
+        if not np.allclose(
+            tuple(gt_src.transform)[:6],
+            tuple(pred_src.transform)[:6],
+            rtol=0.0,
+            atol=1e-6,
+        ):
+            raise ValueError(
+                f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
+            )
+
+
 def _extract_unmasked_pair(
     ground_truth: np.ndarray,
     prediction: np.ndarray,
@@ -56,8 +94,8 @@ def _extract_unmasked_pair(
 
 
 def calc_iou(
-    ground_truth: Union[str, np.ndarray, torch.Tensor],
-    prediction: Union[str, np.ndarray, torch.Tensor],
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
     num_classes: Optional[int] = None,
     ignore_index: Optional[int] = None,
     smooth: float = 1e-6,
@@ -71,12 +109,14 @@ def calc_iou(
     or file paths to raster files.
 
     Args:
-        ground_truth (Union[str, np.ndarray, torch.Tensor]): Ground truth segmentation mask.
-            Can be a file path (str) to a raster file, numpy array, or PyTorch tensor.
+        ground_truth (Union[str, os.PathLike, np.ndarray, torch.Tensor]): Ground truth
+            segmentation mask. Can be a file path (str or os.PathLike) to a raster
+            file, numpy array, or PyTorch tensor.
             For binary segmentation: shape (H, W) with values {0, 1}.
             For multi-class segmentation: shape (H, W) with class indices.
-        prediction (Union[str, np.ndarray, torch.Tensor]): Predicted segmentation mask.
-            Can be a file path (str) to a raster file, numpy array, or PyTorch tensor.
+        prediction (Union[str, os.PathLike, np.ndarray, torch.Tensor]): Predicted
+            segmentation mask. Can be a file path (str or os.PathLike) to a raster
+            file, numpy array, or PyTorch tensor.
             Should have the same shape and format as ground_truth.
         num_classes (Optional[int], optional): Number of classes for multi-class segmentation.
             If None, assumes binary segmentation. Defaults to None.
@@ -90,6 +130,10 @@ def calc_iou(
     Returns:
         Union[float, np.ndarray]: For binary segmentation, returns a single float IoU score.
             For multi-class segmentation, returns an array of IoU scores for each class.
+
+    Raises:
+        ValueError: If both raster paths are georeferenced and have mismatched CRS or
+            transforms.
 
     Examples:
         >>> # Binary segmentation with arrays
@@ -118,6 +162,8 @@ def calc_iou(
         >>> print(f"Mean IoU: {np.nanmean(iou):.4f}")
         Mean IoU: 0.7500
     """
+    _check_raster_alignment(ground_truth, prediction, require_crs=False)
+
     # Load from file/tensor/array
     ground_truth = _load_mask_array(ground_truth, band=band)
     prediction = _load_mask_array(prediction, band=band)
@@ -180,8 +226,8 @@ def calc_iou(
 
 
 def calc_f1_score(
-    ground_truth: Union[str, np.ndarray, torch.Tensor],
-    prediction: Union[str, np.ndarray, torch.Tensor],
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
     num_classes: Optional[int] = None,
     ignore_index: Optional[int] = None,
     smooth: float = 1e-6,
@@ -198,12 +244,14 @@ def calc_f1_score(
     numpy arrays, PyTorch tensors, or file paths to raster files.
 
     Args:
-        ground_truth (Union[str, np.ndarray, torch.Tensor]): Ground truth segmentation mask.
-            Can be a file path (str) to a raster file, numpy array, or PyTorch tensor.
+        ground_truth (Union[str, os.PathLike, np.ndarray, torch.Tensor]): Ground truth
+            segmentation mask. Can be a file path (str or os.PathLike) to a raster
+            file, numpy array, or PyTorch tensor.
             For binary segmentation: shape (H, W) with values {0, 1}.
             For multi-class segmentation: shape (H, W) with class indices.
-        prediction (Union[str, np.ndarray, torch.Tensor]): Predicted segmentation mask.
-            Can be a file path (str) to a raster file, numpy array, or PyTorch tensor.
+        prediction (Union[str, os.PathLike, np.ndarray, torch.Tensor]): Predicted
+            segmentation mask. Can be a file path (str or os.PathLike) to a raster
+            file, numpy array, or PyTorch tensor.
             Should have the same shape and format as ground_truth.
         num_classes (Optional[int], optional): Number of classes for multi-class segmentation.
             If None, assumes binary segmentation. Defaults to None.
@@ -217,6 +265,10 @@ def calc_f1_score(
     Returns:
         Union[float, np.ndarray]: For binary segmentation, returns a single float F1 score.
             For multi-class segmentation, returns an array of F1 scores for each class.
+
+    Raises:
+        ValueError: If both raster paths are georeferenced and have mismatched CRS or
+            transforms.
 
     Examples:
         >>> # Binary segmentation with arrays
@@ -245,6 +297,8 @@ def calc_f1_score(
         >>> print(f"Mean F1: {np.nanmean(f1):.4f}")
         Mean F1: 0.7302
     """
+    _check_raster_alignment(ground_truth, prediction, require_crs=False)
+
     # Load from file/tensor/array
     ground_truth = _load_mask_array(ground_truth, band=band)
     prediction = _load_mask_array(prediction, band=band)
@@ -309,8 +363,8 @@ def calc_f1_score(
 
 
 def calc_segmentation_metrics(
-    ground_truth: Union[str, np.ndarray, torch.Tensor],
-    prediction: Union[str, np.ndarray, torch.Tensor],
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
     num_classes: Optional[int] = None,
     ignore_index: Optional[int] = None,
     smooth: float = 1e-6,
@@ -326,12 +380,14 @@ def calc_segmentation_metrics(
     or file paths to raster files.
 
     Args:
-        ground_truth (Union[str, np.ndarray, torch.Tensor]): Ground truth segmentation mask.
-            Can be a file path (str) to a raster file, numpy array, or PyTorch tensor.
+        ground_truth (Union[str, os.PathLike, np.ndarray, torch.Tensor]): Ground truth
+            segmentation mask. Can be a file path (str or os.PathLike) to a raster
+            file, numpy array, or PyTorch tensor.
             For binary segmentation: shape (H, W) with values {0, 1}.
             For multi-class segmentation: shape (H, W) with class indices.
-        prediction (Union[str, np.ndarray, torch.Tensor]): Predicted segmentation mask.
-            Can be a file path (str) to a raster file, numpy array, or PyTorch tensor.
+        prediction (Union[str, os.PathLike, np.ndarray, torch.Tensor]): Predicted
+            segmentation mask. Can be a file path (str or os.PathLike) to a raster
+            file, numpy array, or PyTorch tensor.
             Should have the same shape and format as ground_truth.
         num_classes (Optional[int], optional): Number of classes for multi-class segmentation.
             If None, assumes binary segmentation. Defaults to None.
@@ -351,6 +407,10 @@ def calc_segmentation_metrics(
             For multi-class segmentation, values are numpy arrays with per-class scores.
             Also includes "mean_iou" and "mean_f1" for multi-class segmentation
             (mean computed over valid classes, ignoring NaN values).
+
+    Raises:
+        ValueError: If both raster paths are georeferenced and have mismatched CRS or
+            transforms.
 
     Examples:
         >>> # Binary segmentation with arrays
@@ -390,6 +450,11 @@ def calc_segmentation_metrics(
         Mean IoU: 0.6111
         Mean F1: 0.7302
     """
+    if "iou" in metrics or "f1" in metrics:
+        _check_raster_alignment(ground_truth, prediction, require_crs=False)
+        ground_truth = _load_mask_array(ground_truth, band=band)
+        prediction = _load_mask_array(prediction, band=band)
+
     results = {}
 
     # Calculate IoU if requested
@@ -697,6 +762,7 @@ def compute_confusion_matrix_report(
         ``boundary_f1``, ``boundary_iou``, ``mean_boundary_f1``,
         ``mean_boundary_iou``, ``ece``, and ``per_class``.
     """
+    _check_raster_alignment(ground_truth, prediction)
     if isinstance(ground_truth, (str, os.PathLike)) and isinstance(
         prediction, (str, os.PathLike)
     ):
@@ -704,19 +770,6 @@ def compute_confusion_matrix_report(
             rasterio.open(ground_truth) as gt_src,
             rasterio.open(prediction) as pred_src,
         ):
-            if gt_src.crs != pred_src.crs:
-                raise ValueError(
-                    f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
-                )
-            if not np.allclose(
-                tuple(gt_src.transform)[:6],
-                tuple(pred_src.transform)[:6],
-                rtol=0.0,
-                atol=1e-6,
-            ):
-                raise ValueError(
-                    f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
-                )
             gt = gt_src.read(band, masked=True)
             pred = pred_src.read(band, masked=True)
     else:
