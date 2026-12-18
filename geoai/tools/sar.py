@@ -14,7 +14,7 @@ import math
 import os
 from numbers import Integral
 from pathlib import Path
-import tempfile
+import secrets
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -139,6 +139,24 @@ def _check_aligned_profiles(
             raise ValueError(f"Transform mismatch for '{other_name}': {to} != {tr}.")
 
 
+def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
+    """Atomically reserve a unique temp path respecting the process umask."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    for _ in range(32):
+        candidate = os.path.join(
+            directory, f"{prefix}{secrets.token_hex(8)}{suffix}"
+        )
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise RuntimeError(
+        f"Could not create a unique temporary file in '{directory}'."
+    )
+
+
 def _write_geotiff(
     output_path: _PathLike,
     data: np.ndarray,
@@ -164,16 +182,13 @@ def _write_geotiff(
         "compress": "lzw",
         "nodata": nodata,
     }
-    tmp_fd, tmp_path = tempfile.mkstemp(
-        dir=out_dir or ".", prefix=".tmp_geoai_", suffix=".tif"
-    )
-    os.close(tmp_fd)
+    tmp_path = _create_temp_path(out_dir or ".", ".tmp_geoai_", ".tif")
     try:
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
         os.replace(tmp_path, out_str)
-    except Exception:
-        if os.path.exists(tmp_path):
+    except BaseException:
+        if os.path.lexists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
@@ -684,6 +699,41 @@ def _pixel_area_m2(profile: Dict[str, Any]) -> Optional[float]:
     return None
 
 
+def _nan_gradient_axis0(arr: np.ndarray, spacing: float) -> np.ndarray:
+    """Compute NaN-aware gradient along axis 0 using one-sided differences at void edges."""
+    n = arr.shape[0]
+    finite = np.isfinite(arr)
+    grad = np.full(arr.shape, np.nan, dtype=np.float64)
+    if n < 2:
+        grad[finite] = 0.0
+        return grad
+
+    m0 = finite[0] & finite[1]
+    if np.any(m0):
+        grad[0, m0] = (arr[1, m0] - arr[0, m0]) / spacing
+
+    mn = finite[-2] & finite[-1]
+    if np.any(mn):
+        grad[-1, mn] = (arr[-1, mn] - arr[-2, mn]) / spacing
+
+    if n > 2:
+        mid = finite[1:-1]
+        prev_ok = finite[:-2]
+        next_ok = finite[2:]
+        both = mid & prev_ok & next_ok
+        fwd = mid & (~prev_ok) & next_ok
+        bwd = mid & prev_ok & (~next_ok)
+
+        g_mid = grad[1:-1]
+        if np.any(both):
+            g_mid[both] = (arr[2:][both] - arr[:-2][both]) / (2.0 * spacing)
+        if np.any(fwd):
+            g_mid[fwd] = (arr[2:][fwd] - arr[1:-1][fwd]) / spacing
+        if np.any(bwd):
+            g_mid[bwd] = (arr[1:-1][bwd] - arr[:-2][bwd]) / spacing
+    return grad
+
+
 def _compute_slope_deg(
     dem_arr: np.ndarray, dem_valid: np.ndarray, profile: Dict[str, Any]
 ) -> np.ndarray:
@@ -704,7 +754,8 @@ def _compute_slope_deg(
         dy_m = float(abs(res_y))
         dx_m = float(abs(res_x))
     work = np.where(dem_valid, dem_arr, np.nan)
-    dz_dy, dz_dx = np.gradient(work, dy_m, dx_m)
+    dz_dy = _nan_gradient_axis0(work, dy_m)
+    dz_dx = _nan_gradient_axis0(work.T, dx_m).T
     grad_mag = np.hypot(dz_dx, dz_dy)
     return np.degrees(np.arctan(grad_mag))
 
@@ -723,6 +774,7 @@ def detect_sar_flood(
     enl: float = 4.0,
     dem_path: Optional[_PathLike] = None,
     max_slope_deg: float = 10.0,
+    exclude_dem_nodata: bool = True,
     permanent_water_path: Optional[_PathLike] = None,
     min_area_pixels: int = 0,
     vector_output_path: Optional[_PathLike] = None,
@@ -763,11 +815,17 @@ def detect_sar_flood(
             (``'lee'``, ``'refined_lee'``, ``'median'``, ``'boxcar'``, or ``None``).
         speckle_window: Odd filter window size ``>= 3``. Defaults to ``5``.
         enl: Equivalent Number of Looks for Lee filters. Defaults to ``4.0``.
-        dem_path: Optional aligned DEM GeoTIFF (elevations in metres); pixels
-            with finite slope steeper than ``max_slope_deg`` are excluded to
-            suppress radar shadow false positives (DEM NoData pixels remain
-            unmasked by the slope filter).
-        max_slope_deg: Maximum allowed slope in degrees when ``dem_path`` is set.
+        dem_path: Optional aligned DEM GeoTIFF (elevations in metres); slope is
+            computed using one-sided differences adjacent to DEM voids, and
+            pixels steeper than ``max_slope_deg`` are excluded to suppress
+            radar shadow false positives.
+        max_slope_deg: Maximum allowed slope in degrees (``>= 0``) when
+            ``dem_path`` is set. Defaults to ``10.0``.
+        exclude_dem_nodata: When ``True`` (default), pixels where DEM slope
+            is non-finite (missing DEM data or isolated valid pixels with no
+            finite neighbor along an axis) are conservatively excluded from
+            flood candidates. Set ``False`` to keep flood candidates where DEM
+            slope is undefined.
         permanent_water_path: Optional aligned binary mask GeoTIFF (``> 0``) of
             permanent water to exclude from new flood extent.
         min_area_pixels: Remove connected flood patches smaller than this pixel
@@ -799,6 +857,15 @@ def detect_sar_flood(
         )
     if threshold is not None and not np.isfinite(float(threshold)):
         raise ValueError(f"threshold must be finite, got {threshold!r}.")
+    if (
+        isinstance(max_slope_deg, bool)
+        or not isinstance(max_slope_deg, (int, float, np.number))
+        or not np.isfinite(float(max_slope_deg))
+        or float(max_slope_deg) < 0.0
+    ):
+        raise ValueError(
+            f"max_slope_deg must be finite and >= 0, got {max_slope_deg!r}."
+        )
     sm_norm: Optional[str] = None
     if speckle_method is not None:
         sm_norm = _validate_speckle_params(speckle_method, speckle_window, enl)
@@ -948,7 +1015,10 @@ def detect_sar_flood(
         dem_3d, dem_v, dem_prof = _read_raster_bands(dem_path, bands=[1])
         _check_aligned_profiles(ref_profile, dem_prof, os.fspath(dem_path))
         slope_deg = _compute_slope_deg(dem_3d[0], dem_v[0], dem_prof)
-        slope_ok = (~np.isfinite(slope_deg)) | (slope_deg <= float(max_slope_deg))
+        if exclude_dem_nodata:
+            slope_ok = np.isfinite(slope_deg) & (slope_deg <= float(max_slope_deg))
+        else:
+            slope_ok = (~np.isfinite(slope_deg)) | (slope_deg <= float(max_slope_deg))
         flood &= slope_ok
 
     perm_excluded = 0

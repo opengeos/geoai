@@ -11,13 +11,18 @@ Supports Sentinel-2, Landsat, NAIP, and any other GeoTIFF-based imagery
 with consistent spatial reference and resolution.
 """
 
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
+import errno
+import hashlib
 import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
@@ -1612,6 +1617,158 @@ def _interpolate_stack_along_time(
     return out
 
 
+_PUBLISH_LOCKS_GUARD = threading.Lock()
+_PUBLISH_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
+    """Atomically reserve a unique temp path respecting the process umask."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    for _ in range(32):
+        candidate = os.path.join(
+            directory, f"{prefix}{secrets.token_hex(8)}{suffix}"
+        )
+        try:
+            fd = os.open(candidate, flags, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise RuntimeError(
+        f"Could not create a unique temporary file in '{directory}'."
+    )
+
+
+@contextmanager
+def _publish_lock(output_dir: str):
+    """Serialize publication into *output_dir* across threads and processes."""
+    canon_dir = os.path.normcase(os.path.realpath(output_dir))
+    lock_hash = hashlib.sha256(canon_dir.encode("utf-8")).hexdigest()[:24]
+    with _PUBLISH_LOCKS_GUARD:
+        thread_lock = _PUBLISH_THREAD_LOCKS.get(canon_dir)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _PUBLISH_THREAD_LOCKS[canon_dir] = thread_lock
+
+    while not thread_lock.acquire(timeout=0.1):
+        pass
+    fd: Optional[int] = None
+    try:
+        lock_prefix = (
+            f".geoai_ts_pub_{os.getuid()}_{lock_hash}"
+            if hasattr(os, "getuid")
+            else f".geoai_ts_pub_{lock_hash}"
+        )
+        lock_path = os.path.join(tempfile.gettempdir(), f"{lock_prefix}.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        elif os.name == "nt":
+            import msvcrt
+
+            if os.fstat(fd).st_size < 1:
+                os.write(fd, b"\0")
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as lock_err:
+                    if lock_err.errno in (
+                        errno.EACCES,
+                        errno.EAGAIN,
+                        errno.EDEADLK,
+                    ):
+                        time.sleep(0.01)
+                    else:
+                        raise
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if os.name == "posix":
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        thread_lock.release()
+
+
+def _cleanup_committed_backups(output_dir: str) -> None:
+    """Best-effort sweep of backup directories whose stack commit already succeeded."""
+    if not os.path.isdir(output_dir):
+        return
+    try:
+        entries = list(os.scandir(output_dir))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(".geoai_bak_"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        marker = os.path.join(entry.path, ".committed")
+        if not os.path.lexists(marker):
+            continue
+        try:
+            for item in os.scandir(entry.path):
+                if item.name == ".committed":
+                    continue
+                os.remove(item.path)
+            os.remove(marker)
+            os.rmdir(entry.path)
+        except OSError:
+            pass
+
+
+def _validate_output_destinations(
+    out_paths: Sequence[str], all_inputs: Sequence[str], input_resolved: set
+) -> None:
+    """Validate destination paths against symlinks, dirs, inputs, and GDAL sidecars."""
+    for out_file in out_paths:
+        if os.path.islink(out_file):
+            raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
+        if os.path.isdir(out_file):
+            raise IsADirectoryError(
+                f"Output path '{out_file}' is an existing directory."
+            )
+        if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
+            raise ValueError(
+                f"Output path '{out_file}' would overwrite an input file. "
+                "Specify a separate output_dir or non-colliding suffix."
+            )
+        if os.path.lexists(out_file):
+            for inp in all_inputs:
+                if os.path.lexists(inp) and os.path.samefile(out_file, inp):
+                    raise ValueError(
+                        f"Output path '{out_file}' would overwrite input '{inp}'. "
+                        "Specify a separate output_dir or non-colliding suffix."
+                    )
+        for sidecar_ext in (".msk", ".aux.xml"):
+            sidecar_path = f"{out_file}{sidecar_ext}"
+            if os.path.lexists(sidecar_path):
+                raise ValueError(
+                    f"Existing GDAL sidecar '{sidecar_path}' could alter masking or "
+                    f"georeferencing of replaced output '{out_file}'. Remove it or "
+                    "choose a different output_dir."
+                )
+
+
 def interpolate_temporal_stack(
     input_paths: List[str],
     output_dir: str,
@@ -1770,33 +1927,7 @@ def interpolate_temporal_stack(
     if mask_sorted is not None:
         all_inputs.extend(mask_sorted)
     input_resolved = {os.path.normcase(str(Path(p).resolve())) for p in all_inputs}
-    for out_file in out_paths:
-        if os.path.islink(out_file):
-            raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
-        if os.path.isdir(out_file):
-            raise IsADirectoryError(
-                f"Output path '{out_file}' is an existing directory."
-            )
-        if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
-            raise ValueError(
-                f"Output path '{out_file}' would overwrite an input file. "
-                "Specify a separate output_dir or non-colliding suffix."
-            )
-        if os.path.lexists(out_file):
-            for inp in all_inputs:
-                if os.path.lexists(inp) and os.path.samefile(out_file, inp):
-                    raise ValueError(
-                        f"Output path '{out_file}' would overwrite input '{inp}'. "
-                        "Specify a separate output_dir or non-colliding suffix."
-                    )
-        for sidecar_ext in (".msk", ".aux.xml"):
-            sidecar_path = f"{out_file}{sidecar_ext}"
-            if os.path.lexists(sidecar_path):
-                raise ValueError(
-                    f"Existing GDAL sidecar '{sidecar_path}' could alter masking or "
-                    f"georeferencing of replaced output '{out_file}'. Remove it or "
-                    "choose a different output_dir."
-                )
+    _validate_output_destinations(out_paths, all_inputs, input_resolved)
 
     if verbose:
         logger.info(
@@ -1822,10 +1953,9 @@ def interpolate_temporal_stack(
                     "compress": "lzw",
                     "nodata": np.nan,
                 }
-            tmp_fd, tmp_file = tempfile.mkstemp(
-                dir=output_dir, prefix=f".tmp_{orig_idx:04d}_", suffix=".tif"
+            tmp_file = _create_temp_path(
+                output_dir, f".tmp_{orig_idx:04d}_", ".tif"
             )
-            os.close(tmp_fd)
             tmp_paths.append(tmp_file)
             with rasterio.open(tmp_file, "w", **profile):
                 pass
@@ -1943,43 +2073,56 @@ def interpolate_temporal_stack(
                                         filled_win[si], indexes=band_pos, window=win
                                     )
 
-        commit_records: List[Dict[str, Any]] = []
-        commit_succeeded = False
-        try:
-            for idx_commit, (tmp_file, out_file) in enumerate(
-                zip(tmp_paths, out_paths)
-            ):
-                bak_file: Optional[str] = None
-                if os.path.lexists(out_file):
-                    bak_fd, bak_file = tempfile.mkstemp(
-                        dir=output_dir, prefix=f".bak_{idx_commit:04d}_", suffix=".tif"
-                    )
-                    os.close(bak_fd)
-                rec: Dict[str, Any] = {
-                    "out": out_file,
-                    "tmp": tmp_file,
-                    "bak": bak_file,
-                    "moved_orig": False,
-                    "installed_new": False,
-                }
-                commit_records.append(rec)
-                if bak_file is not None:
-                    os.replace(out_file, bak_file)
-                    rec["moved_orig"] = True
-                os.replace(tmp_file, out_file)
-                rec["installed_new"] = True
-            commit_succeeded = True
-        except BaseException as exc:
-            failed_restores: List[str] = []
-            for rec in reversed(commit_records):
-                out_f = rec["out"]
-                bak_f = rec["bak"]
-                # Rely solely on move state + filesystem state so interrupts never discard a moved original
-                moved_original = bak_f is not None and (
-                    rec["moved_orig"] or not os.path.lexists(out_f)
-                )
-                if moved_original:
-                    if os.path.lexists(bak_f):
+        with _publish_lock(output_dir):
+            _cleanup_committed_backups(output_dir)
+            _validate_output_destinations(out_paths, all_inputs, input_resolved)
+
+            commit_records: List[Dict[str, Any]] = []
+            bak_dir: Optional[str] = None
+            committed_marker: Optional[str] = None
+            commit_succeeded = False
+            try:
+                for idx_commit, (tmp_file, out_file) in enumerate(
+                    zip(tmp_paths, out_paths)
+                ):
+                    bak_file: Optional[str] = None
+                    if os.path.lexists(out_file):
+                        if bak_dir is None:
+                            bak_dir = tempfile.mkdtemp(
+                                dir=output_dir, prefix=".geoai_bak_"
+                            )
+                        bak_file = os.path.join(bak_dir, f"{idx_commit:04d}.tif")
+                    rec: Dict[str, Any] = {
+                        "out": out_file,
+                        "tmp": tmp_file,
+                        "bak": bak_file,
+                        "moved_orig": False,
+                        "installed_new": False,
+                    }
+                    commit_records.append(rec)
+                    if bak_file is not None:
+                        os.replace(out_file, bak_file)
+                        rec["moved_orig"] = True
+                    os.replace(tmp_file, out_file)
+                    rec["installed_new"] = True
+                if bak_dir is not None:
+                    committed_marker = os.path.join(bak_dir, ".committed")
+                    with open(committed_marker, "w", encoding="utf-8") as mf:
+                        mf.write("committed\n")
+                        mf.flush()
+                        os.fsync(mf.fileno())
+                commit_succeeded = True
+            except BaseException as exc:
+                if committed_marker is not None and os.path.lexists(committed_marker):
+                    try:
+                        os.remove(committed_marker)
+                    except OSError:
+                        pass
+                failed_restores: List[str] = []
+                for rec in reversed(commit_records):
+                    out_f = rec["out"]
+                    bak_f = rec["bak"]
+                    if bak_f is not None and os.path.lexists(bak_f):
                         try:
                             os.replace(bak_f, out_f)
                         except OSError as restore_err:
@@ -1990,39 +2133,56 @@ def interpolate_temporal_stack(
                                 restore_err,
                             )
                             failed_restores.append(bak_f)
-                else:
-                    if bak_f is not None and os.path.lexists(bak_f):
-                        # Unused 0-byte mkstemp placeholder (original was never moved)
+                    elif bak_f is None and (
+                        rec["installed_new"]
+                        or (not os.path.lexists(rec["tmp"]) and os.path.lexists(out_f))
+                    ):
                         try:
-                            os.remove(bak_f)
+                            os.remove(out_f)
                         except OSError:
                             pass
-                    if (
-                        rec["installed_new"] or os.path.lexists(out_f)
-                    ) and bak_f is None:
-                        if os.path.lexists(out_f):
-                            try:
-                                os.remove(out_f)
-                            except OSError:
-                                pass
-            if failed_restores:
-                logger.error(
-                    "Unrestored backups preserved on disk: %s", failed_restores
-                )
-                if isinstance(exc, Exception):
-                    raise RuntimeError(
-                        f"Commit failed ({exc}); unrestored backups preserved at: {failed_restores}"
-                    ) from exc
-            raise
-        finally:
-            if commit_succeeded:
-                for rec in commit_records:
-                    bak_f = rec["bak"]
-                    if bak_f is not None and os.path.lexists(bak_f):
-                        try:
+                if bak_dir is not None and not failed_restores:
+                    try:
+                        os.rmdir(bak_dir)
+                    except OSError:
+                        pass
+                if failed_restores:
+                    logger.error(
+                        "Unrestored backups preserved on disk: %s", failed_restores
+                    )
+                    if isinstance(exc, Exception):
+                        raise RuntimeError(
+                            f"Commit failed ({exc}); unrestored backups preserved at: {failed_restores}"
+                        ) from exc
+                raise
+
+            if commit_succeeded and bak_dir is not None:
+                try:
+                    for rec in commit_records:
+                        bak_f = rec["bak"]
+                        if bak_f is not None and os.path.lexists(bak_f):
                             os.remove(bak_f)
-                        except OSError:
-                            pass
+                    if committed_marker is not None and os.path.lexists(
+                        committed_marker
+                    ):
+                        os.remove(committed_marker)
+                    if os.path.isdir(bak_dir):
+                        os.rmdir(bak_dir)
+                except BaseException as cleanup_exc:
+                    logger.warning(
+                        "Outputs were committed, but cleanup of backup directory "
+                        "'%s' (marker '%s') was interrupted: %s",
+                        bak_dir,
+                        committed_marker,
+                        cleanup_exc,
+                    )
+                    if hasattr(cleanup_exc, "add_note"):
+                        cleanup_exc.add_note(
+                            f"geoai committed outputs successfully; backup cleanup "
+                            f"interrupted (marker preserved at '{committed_marker}' "
+                            f"inside '{bak_dir}')."
+                        )
+                    raise
     except BaseException:
         for tmp_file in tmp_paths:
             if os.path.lexists(tmp_file):

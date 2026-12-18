@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -865,3 +867,157 @@ def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
     with rasterio.open(ex_0) as k0, rasterio.open(ex_1) as k1:
         assert k0.read(1)[0, 0] == pytest.approx(77.0)
         assert k1.read(1)[0, 0] == pytest.approx(88.0)
+
+
+def test_dem_void_slope_cleanup_marker_concurrency_and_perms(tmp_path, monkeypatch):
+    """Cover DEM NoData slope edges, .committed cleanup notes, lock serialization, and POSIX mode."""
+    # 1. NaN-aware DEM slope near NoData void & exclude_dem_nodata flag + validation
+    h, w = 12, 12
+    sar_db = np.full((h, w), -9.0, dtype=np.float32)
+    sar_db[2:5, 2:5] = -22.0  # Flat floodplain (9 pixels)
+    sar_db[7:9, 2:6] = -22.0  # Steep cliff edge (row 8 borders DEM NoData at row 9)
+    sar_db[10, 8] = -22.0  # Dark target inside DEM NoData void
+
+    dem = np.zeros((h, w), dtype=np.float32)
+    dem[8, :] = 20.0  # Steep 63.4 deg slope between row 7 (0m) and row 8 (20m)
+    dem[9:, :] = -9999.0  # DEM NoData starting right after row 8
+
+    sar_tif = _write_tif(
+        tmp_path / "void_sar.tif", db_to_linear(sar_db).astype(np.float32)
+    )
+    dem_tif = _write_tif(tmp_path / "void_dem.tif", dem, nodata=-9999.0)
+
+    res_excl = detect_sar_flood(
+        sar_tif,
+        str(tmp_path / "void_excl.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        dem_path=dem_tif,
+        max_slope_deg=10.0,
+        exclude_dem_nodata=True,
+    )
+    assert res_excl["flood_pixels"] == 9
+
+    res_keep = detect_sar_flood(
+        sar_tif,
+        str(tmp_path / "void_keep.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        dem_path=dem_tif,
+        max_slope_deg=10.0,
+        exclude_dem_nodata=False,
+    )
+    # Row 8 cliff edge is still excluded via one-sided slope; void pixel (10, 8) is kept
+    assert res_keep["flood_pixels"] == 10
+
+    for bad_slope in (-1.0, float("nan"), True):
+        with pytest.raises(ValueError, match="max_slope_deg"):
+            detect_sar_flood(
+                sar_tif,
+                str(tmp_path / "bad_slope.tif"),
+                method="threshold",
+                threshold=-15.0,
+                speckle_method=None,
+                dem_path=dem_tif,
+                max_slope_deg=bad_slope,
+            )
+
+    # 2. Interrupt during post-commit backup cleanup preserves .committed & adds note
+    t_0 = _write_tif(tmp_path / "c0.tif", np.array([[10.0]], dtype=np.float32))
+    t_1 = _write_tif(tmp_path / "c1.tif", np.array([[30.0]], dtype=np.float32))
+    clean_dir = tmp_path / "ki_cleanup_dir"
+    clean_dir.mkdir()
+    ex_0 = clean_dir / "c0_filled.tif"
+    ex_1 = clean_dir / "c1_filled.tif"
+    _write_tif(ex_0, np.array([[77.0]], dtype=np.float32))
+    _write_tif(ex_1, np.array([[88.0]], dtype=np.float32))
+
+    real_remove = os.remove
+
+    def _interrupt_bak_cleanup(path, *args, **kwargs):
+        p_str = os.fspath(path)
+        if ".geoai_bak_" in p_str and p_str.endswith(".tif"):
+            raise KeyboardInterrupt("simulated cleanup interrupt")
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", _interrupt_bak_cleanup)
+    with pytest.raises(KeyboardInterrupt) as exc_info:
+        interpolate_temporal_stack([t_0, t_1], str(clean_dir), dates=[0, 1])
+    monkeypatch.undo()
+
+    notes = " ".join(getattr(exc_info.value, "__notes__", []))
+    assert "committed outputs" in notes
+    with rasterio.open(ex_0) as o0, rasterio.open(ex_1) as o1:
+        assert o0.read(1)[0, 0] == pytest.approx(10.0)
+        assert o1.read(1)[0, 0] == pytest.approx(30.0)
+    bak_dirs = [
+        d for d in clean_dir.iterdir() if d.is_dir() and d.name.startswith(".geoai_bak_")
+    ]
+    assert len(bak_dirs) == 1
+    assert (bak_dirs[0] / ".committed").is_file()
+
+    # Subsequent run automatically sweeps committed backup directory
+    interpolate_temporal_stack([t_0, t_1], str(clean_dir), dates=[0, 1])
+    assert not any(
+        d.name.startswith(".geoai_bak_") for d in clean_dir.iterdir()
+    )
+
+    # 3. Concurrent publications to shared destination names never mix generations
+    src_a = tmp_path / "src_a"
+    src_b = tmp_path / "src_b"
+    conc_out = tmp_path / "conc_out"
+    src_a.mkdir()
+    src_b.mkdir()
+    a0 = _write_tif(src_a / "scene0.tif", np.array([[10.0]], dtype=np.float32))
+    a1 = _write_tif(src_a / "scene1.tif", np.array([[10.0]], dtype=np.float32))
+    b0 = _write_tif(src_b / "scene0.tif", np.array([[90.0]], dtype=np.float32))
+    b1 = _write_tif(src_b / "scene1.tif", np.array([[90.0]], dtype=np.float32))
+
+    real_replace = os.replace
+
+    def _slow_replace(src, dst):
+        res = real_replace(src, dst)
+        if os.path.basename(os.fspath(src)).startswith(".tmp_0000_"):
+            time.sleep(0.05)
+        return res
+
+    monkeypatch.setattr(os, "replace", _slow_replace)
+    start_barrier = threading.Barrier(2)
+    errors = []
+
+    def _worker(paths):
+        try:
+            start_barrier.wait(timeout=5.0)
+            interpolate_temporal_stack(paths, str(conc_out), dates=[0, 1])
+        except BaseException as err:  # pragma: no cover
+            errors.append(err)
+
+    th1 = threading.Thread(target=_worker, args=([a0, a1],))
+    th2 = threading.Thread(target=_worker, args=([b0, b1],))
+    th1.start()
+    th2.start()
+    th1.join(timeout=30.0)
+    th2.join(timeout=30.0)
+    monkeypatch.undo()
+
+    assert not errors
+    with (
+        rasterio.open(conc_out / "scene0_filled.tif") as cs0,
+        rasterio.open(conc_out / "scene1_filled.tif") as cs1,
+    ):
+        v0 = float(cs0.read(1)[0, 0])
+        v1 = float(cs1.read(1)[0, 0])
+        assert v0 == pytest.approx(v1)
+        assert v0 in (pytest.approx(10.0), pytest.approx(90.0))
+
+    # 4. POSIX outputs follow process umask rather than restrictive 0o600
+    if os.name == "posix":
+        cur_umask = os.umask(0o022)
+        os.umask(cur_umask)
+        expected_mode = 0o666 & ~cur_umask
+        assert (os.stat(tmp_path / "void_excl.tif").st_mode & 0o777) == expected_mode
+        assert (
+            os.stat(conc_out / "scene0_filled.tif").st_mode & 0o777
+        ) == expected_mode
