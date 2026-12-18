@@ -1435,9 +1435,7 @@ def _interpolate_stack_along_time(
     is_micros = np.issubdtype(t_vals.dtype, np.integer)
     if is_micros:
         limit_us = (
-            float(max_gap_days) * 86_400_000_000.0
-            if max_gap_days is not None
-            else None
+            float(max_gap_days) * 86_400_000_000.0 if max_gap_days is not None else None
         )
     else:
         # Halve float timestamps to prevent overflow on extreme spans like [-1e308, 0, 1e308]
@@ -1475,9 +1473,7 @@ def _interpolate_stack_along_time(
                             np.float64
                         ) / dt_us[fill_mask].astype(np.float64)
                     else:
-                        w = (t_half[ti] - t_half[p_sel[fill_mask]]) / half_dt[
-                            fill_mask
-                        ]
+                        w = (t_half[ti] - t_half[p_sel[fill_mask]]) / half_dt[fill_mask]
                     vp64 = stack[p_sel[fill_mask], yy[fill_mask], xx[fill_mask]].astype(
                         np.float64
                     )
@@ -1691,7 +1687,9 @@ def interpolate_temporal_stack(
     paths_sorted = [input_paths[int(i)] for i in order]
 
     # Build collision-free output paths (case-insensitive) and reject overwrites upfront
-    lower_stems = [os.path.splitext(os.path.basename(p))[0].lower() for p in input_paths]
+    lower_stems = [
+        os.path.splitext(os.path.basename(p))[0].lower() for p in input_paths
+    ]
     has_dup_stems = len(set(lower_stems)) != len(lower_stems)
     out_paths: List[str] = []
     for orig_idx, in_path in enumerate(input_paths):
@@ -1706,12 +1704,12 @@ def interpolate_temporal_stack(
         for orig_idx, in_path in enumerate(input_paths):
             stem, ext = os.path.splitext(os.path.basename(in_path))
             out_paths.append(
-                os.path.join(output_dir, f"{orig_idx:04d}_{stem}{suffix}{ext or '.tif'}")
+                os.path.join(
+                    output_dir, f"{orig_idx:04d}_{stem}{suffix}{ext or '.tif'}"
+                )
             )
 
-    input_resolved = {
-        os.path.normcase(str(Path(p).resolve())) for p in input_paths
-    }
+    input_resolved = {os.path.normcase(str(Path(p).resolve())) for p in input_paths}
     if mask_sorted is not None:
         input_resolved.update(
             os.path.normcase(str(Path(m).resolve())) for m in mask_sorted
@@ -1863,7 +1861,9 @@ def interpolate_temporal_stack(
 
         backups: List[Tuple[str, Optional[str]]] = []
         try:
-            for idx_commit, (tmp_file, out_file) in enumerate(zip(tmp_paths, out_paths)):
+            for idx_commit, (tmp_file, out_file) in enumerate(
+                zip(tmp_paths, out_paths)
+            ):
                 bak_file: Optional[str] = None
                 if os.path.exists(out_file):
                     bak_fd, bak_file = tempfile.mkstemp(

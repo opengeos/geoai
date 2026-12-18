@@ -658,7 +658,9 @@ def test_sar_and_temporal_round2_fixes(tmp_path):
     atomic_dir.mkdir()
     existing_out = atomic_dir / "scene_filled.tif"
     _write_tif(existing_out, np.array([[99.0]], dtype=np.float32))
-    (atomic_dir / "second_filled.tif").mkdir()  # directory collision triggers write failure
+    (
+        atomic_dir / "second_filled.tif"
+    ).mkdir()  # directory collision triggers write failure
     s_two = _write_tif(d2 / "second.tif", np.array([[5.0]], dtype=np.float32))
     with pytest.raises(Exception):
         interpolate_temporal_stack([c_low, s_two], str(atomic_dir), dates=[0, 1])
