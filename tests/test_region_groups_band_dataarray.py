@@ -1,0 +1,37 @@
+"""region_groups accepts a single-band DataArray straight from open_rasterio."""
+
+import numpy as np
+import rasterio
+import rioxarray
+from rasterio.transform import from_origin
+
+from geoai.utils.geometry import region_groups
+
+
+def test_single_band_dataarray_matches_file_path(tmp_path):
+    arr = np.zeros((40, 40), dtype=np.uint8)
+    arr[2:12, 2:12] = 1
+    arr[20:35, 20:35] = 1
+    path = tmp_path / "mask.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=40,
+        height=40,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 1, 1),
+    ) as dst:
+        dst.write(arr, 1)
+
+    da = rioxarray.open_rasterio(path)
+    assert da.shape == (1, 40, 40)
+
+    labels_da, df_da = region_groups(da, properties=["label", "area"])
+    labels_path, df_path = region_groups(str(path), properties=["label", "area"])
+
+    assert labels_da.shape == (40, 40)
+    np.testing.assert_array_equal(labels_da.values, labels_path.values)
+    assert df_da["area"].tolist() == df_path["area"].tolist() == [100.0, 225.0]
