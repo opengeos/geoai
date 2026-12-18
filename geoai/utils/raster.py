@@ -900,12 +900,14 @@ def _cell_count(start: float, stop: float, res: float) -> int:
 
     Rounds to the nearest whole number only when the gap is within the
     floating-point error of the subtraction and division, and floors otherwise.
+    If that error reaches half a cell, noise can't be told apart from a real
+    remainder, so it floors as well.
     """
     res = abs(res)
-    n = (stop - start) / res
+    n = abs(stop - start) / res
     nearest = round(n)
     tol = 4 * (math.ulp(start) + math.ulp(stop)) / res + 4 * math.ulp(n)
-    if abs(n - nearest) <= tol:
+    if tol < 0.5 and abs(n - nearest) <= tol:
         return int(nearest)
     return math.floor(n)
 
