@@ -622,5 +622,42 @@ class TestGetChangeConfidenceThreshold(unittest.TestCase):
         self.assertEqual(detector._get_change_confidence_threshold(), 145.0)
 
 
+class TestTorchJitScriptShim(unittest.TestCase):
+    def test_installs_noop_script_when_missing(self):
+        import sys
+        import types
+        from geoai.change_detection import _ensure_torch_jit_script
+
+        fake_jit = types.SimpleNamespace()
+        fake_torch = types.ModuleType("torch")
+        fake_torch.jit = fake_jit
+
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            _ensure_torch_jit_script()
+
+        self.assertTrue(hasattr(fake_jit, "script"))
+
+        def sample(x):
+            return x + 1
+
+        self.assertIs(fake_jit.script(sample), sample)
+        self.assertIs(fake_jit.script()(sample), sample)
+
+    def test_preserves_existing_torch_jit_script(self):
+        import sys
+        import types
+        from geoai.change_detection import _ensure_torch_jit_script
+
+        existing = object()
+        fake_jit = types.SimpleNamespace(script=existing)
+        fake_torch = types.ModuleType("torch")
+        fake_torch.jit = fake_jit
+
+        with patch.dict(sys.modules, {"torch": fake_torch}):
+            _ensure_torch_jit_script()
+
+        self.assertIs(fake_jit.script, existing)
+
+
 if __name__ == "__main__":
     unittest.main()
