@@ -15,6 +15,7 @@ import os
 from numbers import Integral
 from pathlib import Path
 import secrets
+import stat
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -151,6 +152,27 @@ def _check_aligned_profiles(
             raise ValueError(f"Transform mismatch for '{other_name}': {to} != {tr}.")
 
 
+_GDAL_SIDECAR_EXTS = (".msk", ".aux.xml", ".ovr", ".OVR")
+
+
+def _preserve_existing_mode(tmp_path: str, existing_path: str) -> None:
+    """Preserve restrictive POSIX permission bits when overwriting an existing file."""
+    if (
+        os.name != "posix"
+        or not os.path.lexists(existing_path)
+        or os.path.islink(existing_path)
+    ):
+        return
+    try:
+        existing_mode = stat.S_IMODE(os.lstat(existing_path).st_mode)
+        tmp_mode = stat.S_IMODE(os.lstat(tmp_path).st_mode)
+        tighter_mode = tmp_mode & existing_mode
+        if tighter_mode != tmp_mode:
+            os.chmod(tmp_path, tighter_mode)
+    except OSError:
+        pass
+
+
 def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
     """Atomically reserve a unique temp path respecting the process umask."""
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
@@ -175,6 +197,14 @@ def _write_geotiff(
     """Write a 2D or 3D (C, H, W) array atomically to GeoTIFF."""
     _check_rasterio_available()
     out_str = os.fspath(output_path)
+    for sidecar_ext in _GDAL_SIDECAR_EXTS:
+        sidecar_path = f"{out_str}{sidecar_ext}"
+        if os.path.lexists(sidecar_path):
+            raise ValueError(
+                f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
+                f"overviews, or georeferencing of replaced output '{out_str}'. "
+                "Remove it or choose a different output path."
+            )
     out_dir = os.path.dirname(os.path.abspath(out_str))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -194,6 +224,7 @@ def _write_geotiff(
     try:
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
+        _preserve_existing_mode(tmp_path, out_str)
         os.replace(tmp_path, out_str)
     except BaseException:
         if os.path.lexists(tmp_path):
@@ -720,7 +751,6 @@ def _nan_gradient_axis0(arr: np.ndarray, spacing: float) -> np.ndarray:
     finite = np.isfinite(arr)
     grad = np.full(arr.shape, np.nan, dtype=np.float64)
     if n < 2:
-        grad[finite] = 0.0
         return grad
 
     m0 = finite[0] & finite[1]

@@ -1068,3 +1068,152 @@ def test_dem_void_slope_cleanup_marker_concurrency_and_perms(tmp_path, monkeypat
     monkeypatch.undo()
     assert "pip install" in str(gpd_exc.value)
     assert not os.path.exists(missing_vec_out)
+
+
+def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
+    """Cover SAR sidecar guards, 1x1 DEM slope, dir lock, atomic marker, and POSIX mode."""
+    # 1. detect_sar_flood rejects stale .msk/.ovr sidecars & leaves existing output intact
+    sar_2x2 = _write_tif(
+        tmp_path / "sar_2x2.tif",
+        db_to_linear(np.full((2, 2), -22.0, dtype=np.float32)).astype(np.float32),
+    )
+    existing_flood = tmp_path / "flood_existing.tif"
+    _write_tif(existing_flood, np.full((2, 2), 9, dtype=np.uint8))
+    msk_sidecar = tmp_path / "flood_existing.tif.msk"
+    msk_sidecar.write_text("stale", encoding="utf-8")
+    with pytest.raises(ValueError, match="sidecar"):
+        detect_sar_flood(
+            sar_2x2,
+            str(existing_flood),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+        )
+    with rasterio.open(existing_flood) as src:
+        assert int(src.read(1)[0, 0]) == 9
+    msk_sidecar.unlink()
+
+    ovr_sidecar = tmp_path / "flood_existing.tif.ovr"
+    ovr_sidecar.write_text("stale", encoding="utf-8")
+    with pytest.raises(ValueError, match="sidecar"):
+        detect_sar_flood(
+            sar_2x2,
+            str(existing_flood),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+        )
+    ovr_sidecar.unlink()
+
+    # 2. 1x1 aligned DEM has undefined slope (excluded by default, kept when disabled)
+    sar_1x1 = _write_tif(
+        tmp_path / "sar_1x1.tif",
+        db_to_linear(np.array([[-22.0]], dtype=np.float32)).astype(np.float32),
+    )
+    dem_1x1 = _write_tif(tmp_path / "dem_1x1.tif", np.array([[50.0]], dtype=np.float32))
+    res_1x1_excl = detect_sar_flood(
+        sar_1x1,
+        str(tmp_path / "out_1x1_excl.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        dem_path=dem_1x1,
+        exclude_dem_nodata=True,
+    )
+    assert res_1x1_excl["flood_pixels"] == 0
+    res_1x1_keep = detect_sar_flood(
+        sar_1x1,
+        str(tmp_path / "out_1x1_keep.tif"),
+        method="threshold",
+        threshold=-15.0,
+        speckle_method=None,
+        dem_path=dem_1x1,
+        exclude_dem_nodata=False,
+    )
+    assert res_1x1_keep["flood_pixels"] == 1
+
+    # 3. interpolate_temporal_stack rejects .ovr/.OVR sidecars & creates dir lock
+    t0 = _write_tif(tmp_path / "m0.tif", np.array([[10.0]], dtype=np.float32))
+    t1 = _write_tif(tmp_path / "m1.tif", np.array([[30.0]], dtype=np.float32))
+    for idx, ext_case in enumerate((".ovr", ".OVR")):
+        side_dir = tmp_path / f"side_{idx}"
+        side_dir.mkdir()
+        (side_dir / f"m0_filled.tif{ext_case}").write_text("stale", encoding="utf-8")
+        with pytest.raises(ValueError, match="sidecar"):
+            interpolate_temporal_stack([t0, t1], str(side_dir), dates=[0, 1])
+
+    # 4. Provisional marker fsync failure rolls back and leaves no .committed marker
+    fsync_dir = tmp_path / "fsync_dir"
+    fsync_dir.mkdir()
+    fx0 = fsync_dir / "m0_filled.tif"
+    fx1 = fsync_dir / "m1_filled.tif"
+    _write_tif(fx0, np.array([[77.0]], dtype=np.float32))
+    _write_tif(fx1, np.array([[88.0]], dtype=np.float32))
+
+    def _fail_fsync(_fd):
+        raise OSError("simulated fsync error")
+
+    monkeypatch.setattr(os, "fsync", _fail_fsync)
+    with pytest.raises(OSError, match="fsync"):
+        interpolate_temporal_stack([t0, t1], str(fsync_dir), dates=[0, 1])
+    monkeypatch.undo()
+
+    assert (fsync_dir / ".geoai_ts_publish.lock").exists()
+    with rasterio.open(fx0) as s0, rasterio.open(fx1) as s1:
+        assert float(s0.read(1)[0, 0]) == pytest.approx(77.0)
+        assert float(s1.read(1)[0, 0]) == pytest.approx(88.0)
+    assert not any(
+        (d / ".committed").exists() for d in fsync_dir.iterdir() if d.is_dir()
+    )
+
+    # 5. Cleanup PermissionError still returns paths; next sweep preserves unrelated file
+    perm_dir = tmp_path / "perm_cleanup_dir"
+    perm_dir.mkdir()
+    px0 = perm_dir / "m0_filled.tif"
+    px1 = perm_dir / "m1_filled.tif"
+    _write_tif(px0, np.array([[55.0]], dtype=np.float32))
+    _write_tif(px1, np.array([[66.0]], dtype=np.float32))
+
+    real_remove = os.remove
+
+    def _deny_bak_remove(path, *args, **kwargs):
+        p_str = os.fspath(path)
+        if ".geoai_bak_" in p_str and p_str.endswith(".tif"):
+            raise PermissionError("simulated cleanup denial")
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", _deny_bak_remove)
+    outs = interpolate_temporal_stack([t0, t1], str(perm_dir), dates=[0, 1])
+    monkeypatch.undo()
+
+    assert outs == [str(px0), str(px1)]
+    with rasterio.open(px0) as p0_src, rasterio.open(px1) as p1_src:
+        assert float(p0_src.read(1)[0, 0]) == pytest.approx(10.0)
+        assert float(p1_src.read(1)[0, 0]) == pytest.approx(30.0)
+    bak_dirs = [
+        d for d in perm_dir.iterdir() if d.is_dir() and d.name.startswith(".geoai_bak_")
+    ]
+    assert len(bak_dirs) == 1
+    assert (bak_dirs[0] / ".committed").is_file()
+    unrelated = bak_dirs[0] / "keep_me.txt"
+    unrelated.write_text("unrelated", encoding="utf-8")
+
+    interpolate_temporal_stack([t0, t1], str(perm_dir), dates=[0, 1])
+    assert unrelated.is_file()
+    assert not (bak_dirs[0] / ".committed").exists()
+
+    # 6. Restrictive POSIX 0o600 destination permissions preserved on overwrite
+    if os.name == "posix":
+        os.chmod(existing_flood, 0o600)
+        detect_sar_flood(
+            sar_2x2,
+            str(existing_flood),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+        )
+        assert (os.stat(existing_flood).st_mode & 0o777) == 0o600
+
+        os.chmod(px0, 0o600)
+        interpolate_temporal_stack([t0, t1], str(perm_dir), dates=[0, 1])
+        assert (os.stat(px0).st_mode & 0o777) == 0o600

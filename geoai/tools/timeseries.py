@@ -14,6 +14,7 @@ with consistent spatial reference and resolution.
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import errno
+import json
 import logging
 import math
 import os
@@ -1620,18 +1621,19 @@ _PUBLISH_THREAD_LOCK = threading.Lock()
 
 
 @contextmanager
-def _publish_lock():
-    """Serialize temporal stack publication across threads and processes."""
+def _publish_lock(output_dir: str):
+    """Serialize publication into *output_dir* across threads and processes."""
     with _PUBLISH_THREAD_LOCK:
         fd: Optional[int] = None
         try:
-            lock_name = (
-                f".geoai_ts_publish_{os.getuid()}.lock"
-                if hasattr(os, "getuid")
-                else ".geoai_ts_publish.lock"
+            lock_path = os.path.join(output_dir, ".geoai_ts_publish.lock")
+            if os.path.islink(lock_path):
+                raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
+            fd = os.open(
+                lock_path,
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
             )
-            lock_path = os.path.join(tempfile.gettempdir(), lock_name)
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
             if os.name == "posix":
                 import fcntl
 
@@ -1677,7 +1679,7 @@ def _publish_lock():
 
 
 def _cleanup_committed_backups(output_dir: str) -> None:
-    """Best-effort sweep of backup directories whose stack commit already succeeded."""
+    """Best-effort sweep of backup files recorded by a previously committed stack."""
     if not os.path.isdir(output_dir):
         return
     try:
@@ -1693,13 +1695,34 @@ def _cleanup_committed_backups(output_dir: str) -> None:
         except OSError:
             continue
         marker = os.path.join(entry.path, ".committed")
-        if not os.path.lexists(marker):
+        if not os.path.lexists(marker) or os.path.islink(marker):
             continue
         try:
-            for item in os.scandir(entry.path):
-                if item.name == ".committed":
+            mfd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(mfd, "r", encoding="utf-8") as mf:
+                data = json.load(mf)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        files = data.get("files")
+        if not isinstance(files, list):
+            continue
+        try:
+            for name in files:
+                if (
+                    not isinstance(name, str)
+                    or name in ("", ".", "..", ".committed")
+                    or name != os.path.basename(name)
+                ):
                     continue
-                os.remove(item.path)
+                target = os.path.join(entry.path, name)
+                if (
+                    os.path.lexists(target)
+                    and not os.path.islink(target)
+                    and os.path.isfile(target)
+                ):
+                    os.remove(target)
             os.remove(marker)
             os.rmdir(entry.path)
         except OSError:
@@ -1729,13 +1752,13 @@ def _validate_output_destinations(
                         f"Output path '{out_file}' would overwrite input '{inp}'. "
                         "Specify a separate output_dir or non-colliding suffix."
                     )
-        for sidecar_ext in (".msk", ".aux.xml"):
+        for sidecar_ext in (".msk", ".aux.xml", ".ovr", ".OVR"):
             sidecar_path = f"{out_file}{sidecar_ext}"
             if os.path.lexists(sidecar_path):
                 raise ValueError(
-                    f"Existing GDAL sidecar '{sidecar_path}' could alter masking or "
-                    f"georeferencing of replaced output '{out_file}'. Remove it or "
-                    "choose a different output_dir."
+                    f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
+                    f"overviews, or georeferencing of replaced output '{out_file}'. "
+                    "Remove it or choose a different output_dir."
                 )
 
 
@@ -1789,10 +1812,14 @@ def interpolate_temporal_stack(
     Raises:
         ValueError: On invalid arguments, misaligned rasters, duplicate dates,
             or output paths that would overwrite an input file.
+
+    Note:
+        Input rasters and cloud masks must remain unmodified for the duration of
+        the call.
     """
     from rasterio.windows import Window
 
-    from .sar import _create_temp_path
+    from .sar import _create_temp_path, _preserve_existing_mode
 
     check_rasterio_available()
 
@@ -2046,18 +2073,20 @@ def interpolate_temporal_stack(
                                         filled_win[si], indexes=band_pos, window=win
                                     )
 
-        with _publish_lock():
-            _cleanup_committed_backups(output_dir)
+        with _publish_lock(output_dir):
             _validate_output_destinations(out_paths, all_inputs, input_resolved)
+            _cleanup_committed_backups(output_dir)
 
             commit_records: List[Dict[str, Any]] = []
             bak_dir: Optional[str] = None
+            tmp_marker: Optional[str] = None
             committed_marker: Optional[str] = None
             commit_succeeded = False
             try:
                 for idx_commit, (tmp_file, out_file) in enumerate(
                     zip(tmp_paths, out_paths)
                 ):
+                    _preserve_existing_mode(tmp_file, out_file)
                     bak_file: Optional[str] = None
                     if os.path.lexists(out_file):
                         if bak_dir is None:
@@ -2079,16 +2108,29 @@ def interpolate_temporal_stack(
                     os.replace(tmp_file, out_file)
                     rec["installed_new"] = True
                 if bak_dir is not None:
-                    committed_marker = os.path.join(bak_dir, ".committed")
-                    with open(committed_marker, "w", encoding="utf-8") as mf:
-                        mf.write("committed\n")
+                    bak_names = [
+                        os.path.basename(rec["bak"])
+                        for rec in commit_records
+                        if rec["bak"] is not None
+                    ]
+                    tmp_marker = _create_temp_path(bak_dir, ".committing_", ".tmp")
+                    mfd = os.open(
+                        tmp_marker,
+                        os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    with os.fdopen(mfd, "w", encoding="utf-8") as mf:
+                        json.dump({"files": bak_names}, mf)
+                        mf.write("\n")
                         mf.flush()
                         os.fsync(mf.fileno())
+                    committed_marker = os.path.join(bak_dir, ".committed")
+                    os.replace(tmp_marker, committed_marker)
+                    tmp_marker = None
                 commit_succeeded = True
             except BaseException as exc:
-                if committed_marker is not None and os.path.lexists(committed_marker):
+                if tmp_marker is not None and os.path.lexists(tmp_marker):
                     try:
-                        os.remove(committed_marker)
+                        os.remove(tmp_marker)
                     except OSError:
                         pass
                 failed_restores: List[str] = []
@@ -2141,6 +2183,14 @@ def interpolate_temporal_stack(
                         os.remove(committed_marker)
                     if os.path.isdir(bak_dir):
                         os.rmdir(bak_dir)
+                except OSError as cleanup_err:
+                    logger.warning(
+                        "Outputs were committed, but cleanup of backup directory "
+                        "'%s' (marker '%s') failed: %s",
+                        bak_dir,
+                        committed_marker,
+                        cleanup_err,
+                    )
                 except BaseException as cleanup_exc:
                     logger.warning(
                         "Outputs were committed, but cleanup of backup directory "
