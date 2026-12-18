@@ -1993,7 +1993,9 @@ def interpolate_temporal_stack(
                             os.remove(bak_f)
                         except OSError:
                             pass
-                    if (rec["installed_new"] or os.path.lexists(out_f)) and bak_f is None:
+                    if (
+                        rec["installed_new"] or os.path.lexists(out_f)
+                    ) and bak_f is None:
                         if os.path.lexists(out_f):
                             try:
                                 os.remove(out_f)

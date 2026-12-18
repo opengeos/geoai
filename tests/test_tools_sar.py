@@ -752,9 +752,7 @@ def test_temporal_round3_precision_and_atomic_safety(tmp_path, monkeypatch):
         max_gap_days=11.0 / 86_400_000_000.0,
     )
     with rasterio.open(outs_us[1]) as dus:
-        assert dus.read(1)[0, 0] == pytest.approx(
-            10.0 + 20.0 * 5.0 / 11.0, abs=1e-4
-        )
+        assert dus.read(1)[0, 0] == pytest.approx(10.0 + 20.0 * 5.0 / 11.0, abs=1e-4)
     outs_us_over = interpolate_temporal_stack(
         [t_0, t_1, t_2],
         str(tmp_path / "us_over"),
