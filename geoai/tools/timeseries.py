@@ -20,6 +20,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -1698,7 +1699,15 @@ def _cleanup_committed_backups(output_dir: str) -> None:
         if not os.path.lexists(marker) or os.path.islink(marker):
             continue
         try:
-            mfd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            mfd = os.open(
+                marker,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+            )
+            if not stat.S_ISREG(os.fstat(mfd).st_mode):
+                os.close(mfd)
+                continue
             with os.fdopen(mfd, "r", encoding="utf-8") as mf:
                 data = json.load(mf)
         except (OSError, ValueError):
@@ -1815,7 +1824,9 @@ def interpolate_temporal_stack(
 
     Note:
         Input rasters and cloud masks must remain unmodified for the duration of
-        the call.
+        the call. Publication coordinates via a ``0o600`` lock file inside
+        ``output_dir``, so on POSIX systems ``output_dir`` should be owned by a
+        single user.
     """
     from rasterio.windows import Window
 
@@ -1954,6 +1965,7 @@ def interpolate_temporal_stack(
                 }
             tmp_file = _create_temp_path(output_dir, f".tmp_{orig_idx:04d}_", ".tif")
             tmp_paths.append(tmp_file)
+            _preserve_existing_mode(tmp_file, out_paths[orig_idx])
             with rasterio.open(tmp_file, "w", **profile):
                 pass
 
@@ -2004,11 +2016,20 @@ def interpolate_temporal_stack(
                         gap_win = np.zeros((num_scenes, win_h, win_w), dtype=bool)
                         for si, mpath in enumerate(mask_sorted):
                             if mask_handles is not None:
-                                m_arr = mask_handles[si].read(1, window=win)
+                                msrc = mask_handles[si]
+                                m_arr = msrc.read(1, window=win)
+                                m_valid = msrc.read_masks(1, window=win) > 0
+                                m_nd = msrc.nodata
                             else:
                                 with rasterio.open(mpath) as msrc:
                                     m_arr = msrc.read(1, window=win)
-                            gap_win[si] = (
+                                    m_valid = msrc.read_masks(1, window=win) > 0
+                                    m_nd = msrc.nodata
+                            if m_nd is not None:
+                                m_valid &= ~_nodata_mask(m_arr, m_nd)
+                            if np.issubdtype(m_arr.dtype, np.floating):
+                                m_valid &= np.isfinite(m_arr)
+                            gap_win[si] = (~m_valid) | (
                                 (m_arr > 0)
                                 if mask_type_norm == "cloud"
                                 else (m_arr == 0)
@@ -2128,6 +2149,21 @@ def interpolate_temporal_stack(
                     tmp_marker = None
                 commit_succeeded = True
             except BaseException as exc:
+                if committed_marker is not None and os.path.lexists(committed_marker):
+                    logger.warning(
+                        "Outputs were committed, but post-commit step in '%s' "
+                        "(marker '%s') was interrupted: %s",
+                        bak_dir,
+                        committed_marker,
+                        exc,
+                    )
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(
+                            f"geoai committed outputs successfully; backup cleanup "
+                            f"interrupted (marker preserved at '{committed_marker}' "
+                            f"inside '{bak_dir}')."
+                        )
+                    raise
                 if tmp_marker is not None and os.path.lexists(tmp_marker):
                     try:
                         os.remove(tmp_marker)

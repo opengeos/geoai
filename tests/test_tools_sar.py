@@ -1214,6 +1214,47 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         )
         assert (os.stat(existing_flood).st_mode & 0o777) == 0o600
 
+        def _fail_chmod(_path, _mode):
+            raise PermissionError("simulated chmod failure")
+
+        monkeypatch.setattr(os, "chmod", _fail_chmod)
+        with pytest.raises(PermissionError):
+            detect_sar_flood(
+                sar_2x2,
+                str(existing_flood),
+                method="threshold",
+                threshold=-15.0,
+                speckle_method=None,
+            )
+        monkeypatch.undo()
+        assert (os.stat(existing_flood).st_mode & 0o777) == 0o600
+
         os.chmod(px0, 0o600)
         interpolate_temporal_stack([t0, t1], str(perm_dir), dates=[0, 1])
         assert (os.stat(px0).st_mode & 0o777) == 0o600
+
+    # 7. Clear-mask NoData pixel (255 != 0) still marks a temporal gap
+    t_mid = _write_tif(tmp_path / "m_mid.tif", np.array([[99.0]], dtype=np.float32))
+    cm_ok = _write_tif(
+        tmp_path / "cm_ok.tif", np.array([[1]], dtype=np.uint8), nodata=255
+    )
+    cm_nd = _write_tif(
+        tmp_path / "cm_nd.tif", np.array([[255]], dtype=np.uint8), nodata=255
+    )
+    outs_mnd = interpolate_temporal_stack(
+        [t0, t_mid, t1],
+        str(tmp_path / "mask_nodata_out"),
+        dates=[0, 1, 2],
+        cloud_mask_paths=[cm_ok, cm_nd, cm_ok],
+        mask_type="clear",
+    )
+    with rasterio.open(outs_mnd[1]) as sm:
+        assert float(sm.read(1)[0, 0]) == pytest.approx(20.0)
+
+    # 8. Invalid max_flood_db validates up-front before touching input rasters
+    with pytest.raises(ValueError, match="max_flood_db"):
+        detect_sar_flood(
+            str(tmp_path / "does_not_exist.tif"),
+            str(tmp_path / "never_written.tif"),
+            max_flood_db=float("nan"),
+        )

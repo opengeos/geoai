@@ -164,13 +164,14 @@ def _preserve_existing_mode(tmp_path: str, existing_path: str) -> None:
     ):
         return
     try:
-        existing_mode = stat.S_IMODE(os.lstat(existing_path).st_mode)
-        tmp_mode = stat.S_IMODE(os.lstat(tmp_path).st_mode)
-        tighter_mode = tmp_mode & existing_mode
-        if tighter_mode != tmp_mode:
-            os.chmod(tmp_path, tighter_mode)
-    except OSError:
-        pass
+        existing_stat = os.lstat(existing_path)
+    except FileNotFoundError:
+        return
+    existing_mode = stat.S_IMODE(existing_stat.st_mode)
+    tmp_mode = stat.S_IMODE(os.lstat(tmp_path).st_mode)
+    tighter_mode = tmp_mode & existing_mode
+    if tighter_mode != tmp_mode:
+        os.chmod(tmp_path, tighter_mode)
 
 
 def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
@@ -222,6 +223,7 @@ def _write_geotiff(
     }
     tmp_path = _create_temp_path(out_dir or ".", ".tmp_geoai_", ".tif")
     try:
+        _preserve_existing_mode(tmp_path, out_str)
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
         _preserve_existing_mode(tmp_path, out_str)
@@ -909,6 +911,12 @@ def detect_sar_flood(
         )
     if threshold is not None and not np.isfinite(float(threshold)):
         raise ValueError(f"threshold must be finite, got {threshold!r}.")
+    if max_flood_db is not None and (
+        isinstance(max_flood_db, bool)
+        or not isinstance(max_flood_db, (int, float, np.number))
+        or not np.isfinite(float(max_flood_db))
+    ):
+        raise ValueError(f"max_flood_db must be finite, got {max_flood_db!r}.")
     if (
         isinstance(max_slope_deg, bool)
         or not isinstance(max_slope_deg, (int, float, np.number))
@@ -1061,8 +1069,6 @@ def detect_sar_flood(
     if pre_paths and threshold is None:
         flood &= signal < 0.0
     if max_flood_db is not None:
-        if not np.isfinite(float(max_flood_db)):
-            raise ValueError(f"max_flood_db must be finite, got {max_flood_db!r}.")
         flood &= during_db <= float(max_flood_db)
 
     if dem_path is not None:
