@@ -14,16 +14,16 @@ with consistent spatial reference and resolution.
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import errno
-import hashlib
 import logging
 import os
 from pathlib import Path
 import re
-import secrets
 import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+from .sar import _create_temp_path
 
 logger = logging.getLogger(__name__)
 
@@ -1617,89 +1617,64 @@ def _interpolate_stack_along_time(
     return out
 
 
-_PUBLISH_LOCKS_GUARD = threading.Lock()
-_PUBLISH_THREAD_LOCKS: Dict[str, threading.Lock] = {}
-
-
-def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
-    """Atomically reserve a unique temp path respecting the process umask."""
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    for _ in range(32):
-        candidate = os.path.join(directory, f"{prefix}{secrets.token_hex(8)}{suffix}")
-        try:
-            fd = os.open(candidate, flags, 0o666)
-        except FileExistsError:
-            continue
-        os.close(fd)
-        return candidate
-    raise RuntimeError(f"Could not create a unique temporary file in '{directory}'.")
+_PUBLISH_THREAD_LOCK = threading.Lock()
 
 
 @contextmanager
-def _publish_lock(output_dir: str):
-    """Serialize publication into *output_dir* across threads and processes."""
-    canon_dir = os.path.normcase(os.path.realpath(output_dir))
-    lock_hash = hashlib.sha256(canon_dir.encode("utf-8")).hexdigest()[:24]
-    with _PUBLISH_LOCKS_GUARD:
-        thread_lock = _PUBLISH_THREAD_LOCKS.get(canon_dir)
-        if thread_lock is None:
-            thread_lock = threading.Lock()
-            _PUBLISH_THREAD_LOCKS[canon_dir] = thread_lock
+def _publish_lock():
+    """Serialize temporal stack publication across threads and processes."""
+    with _PUBLISH_THREAD_LOCK:
+        fd: Optional[int] = None
+        try:
+            lock_name = (
+                f".geoai_ts_publish_{os.getuid()}.lock"
+                if hasattr(os, "getuid")
+                else ".geoai_ts_publish.lock"
+            )
+            lock_path = os.path.join(tempfile.gettempdir(), lock_name)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "posix":
+                import fcntl
 
-    while not thread_lock.acquire(timeout=0.1):
-        pass
-    fd: Optional[int] = None
-    try:
-        lock_prefix = (
-            f".geoai_ts_pub_{os.getuid()}_{lock_hash}"
-            if hasattr(os, "getuid")
-            else f".geoai_ts_pub_{lock_hash}"
-        )
-        lock_path = os.path.join(tempfile.gettempdir(), f"{lock_prefix}.lock")
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        if os.name == "posix":
-            import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            elif os.name == "nt":
+                import msvcrt
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        elif os.name == "nt":
-            import msvcrt
-
-            if os.fstat(fd).st_size < 1:
-                os.write(fd, b"\0")
-            while True:
+                if os.fstat(fd).st_size < 1:
+                    os.write(fd, b"\0")
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as lock_err:
+                        if lock_err.errno in (
+                            errno.EACCES,
+                            errno.EAGAIN,
+                            errno.EDEADLK,
+                        ):
+                            time.sleep(0.01)
+                        else:
+                            raise
+            yield
+        finally:
+            if fd is not None:
                 try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as lock_err:
-                    if lock_err.errno in (
-                        errno.EACCES,
-                        errno.EAGAIN,
-                        errno.EDEADLK,
-                    ):
-                        time.sleep(0.01)
-                    else:
-                        raise
-        yield
-    finally:
-        if fd is not None:
-            try:
-                if os.name == "posix":
-                    import fcntl
+                    if os.name == "posix":
+                        import fcntl
 
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                elif os.name == "nt":
-                    import msvcrt
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif os.name == "nt":
+                        import msvcrt
 
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        thread_lock.release()
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def _cleanup_committed_backups(output_dir: str) -> None:
@@ -2067,7 +2042,7 @@ def interpolate_temporal_stack(
                                         filled_win[si], indexes=band_pos, window=win
                                     )
 
-        with _publish_lock(output_dir):
+        with _publish_lock():
             _cleanup_committed_backups(output_dir)
             _validate_output_destinations(out_paths, all_inputs, input_resolved)
 

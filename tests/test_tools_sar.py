@@ -1021,3 +1021,20 @@ def test_dem_void_slope_cleanup_marker_concurrency_and_perms(tmp_path, monkeypat
         assert (
             os.stat(conc_out / "scene0_filled.tif").st_mode & 0o777
         ) == expected_mode
+
+    # 5. Missing geopandas fails up-front before writing raster output
+    missing_vec_out = tmp_path / "no_gpd_raster.tif"
+    missing_vec_geojson = tmp_path / "no_gpd_vec.geojson"
+    monkeypatch.setitem(sys.modules, "geopandas", None)
+    with pytest.raises(ImportError, match="geopandas") as gpd_exc:
+        detect_sar_flood(
+            sar_tif,
+            str(missing_vec_out),
+            method="threshold",
+            threshold=-15.0,
+            speckle_method=None,
+            vector_output_path=str(missing_vec_geojson),
+        )
+    monkeypatch.undo()
+    assert "pip install" in str(gpd_exc.value)
+    assert not os.path.exists(missing_vec_out)

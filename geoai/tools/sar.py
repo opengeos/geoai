@@ -55,6 +55,18 @@ def _check_rasterio_available() -> None:
         )
 
 
+def _check_vector_export_available() -> None:
+    """Ensure optional geopandas and shapely packages are available for vector export."""
+    try:
+        import geopandas  # noqa: F401
+        import shapely.geometry  # noqa: F401
+    except ImportError as exc:
+        raise ImportError(
+            "Vector export (vector_output_path) requires 'geopandas' and 'shapely'. "
+            "Install them with: pip install geopandas shapely"
+        ) from exc
+
+
 def _nodata_mask(arr: np.ndarray, nodata: Optional[float]) -> np.ndarray:
     """Return a boolean mask where elements equal *nodata*, handling NaN safely."""
     if nodata is None:
@@ -301,7 +313,12 @@ def _local_valid_stats(
 def _directional_lee_stats(
     arr: np.ndarray, valid: np.ndarray, window_size: int
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Select minimum-variance directional sub-window stats per pixel (Refined Lee)."""
+    """Select minimum-variance stats across 8 directional half-plane sub-windows.
+
+    This is a simplified Refined Lee approximation using oriented half-plane
+    masks rather than full SNAP-style 3x3 sub-block gradient analysis with
+    edge-aligned directional windows.
+    """
     from scipy.ndimage import correlate
 
     half = window_size // 2
@@ -455,7 +472,9 @@ def speckle_filter(
     Args:
         image: 2D ``(H, W)`` or 3D ``(C, H, W)`` NumPy array, or path to a GeoTIFF.
         method: Filter algorithm: ``'lee'`` (default), ``'refined_lee'``,
-            ``'median'``, or ``'boxcar'``.
+            ``'median'``, or ``'boxcar'``. Note that ``'refined_lee'`` uses a
+            simplified 8-direction minimum-variance half-plane approximation and
+            results may differ from SNAP's Refined Lee implementation.
         window_size: Odd spatial window size ``>= 3``. Defaults to ``5``.
         enl: Equivalent Number of Looks used to estimate speckle variance in Lee
             filters (typical Sentinel-1 IW GRD/RTC is ~4.4). Defaults to ``4.0``.
@@ -809,6 +828,9 @@ def detect_sar_flood(
         is_db: Set ``True`` if input GeoTIFFs are already in decibels (dB).
         speckle_method: Optional speckle filter applied before dB conversion
             (``'lee'``, ``'refined_lee'``, ``'median'``, ``'boxcar'``, or ``None``).
+            Note that ``'refined_lee'`` uses a simplified 8-direction
+            minimum-variance half-plane approximation (results may differ from
+            SNAP's Refined Lee implementation).
         speckle_window: Odd filter window size ``>= 3``. Defaults to ``5``.
         enl: Equivalent Number of Looks for Lee filters. Defaults to ``4.0``.
         dem_path: Optional aligned DEM GeoTIFF (elevations in metres); slope is
@@ -898,6 +920,7 @@ def detect_sar_flood(
                 f"vector_output_path '{os.fspath(vector_output_path)}' collides with "
                 "an input or raster output path."
             )
+        _check_vector_export_available()
 
     def _load_db(
         path: _PathLike, ref_prof: Optional[Dict[str, Any]]
