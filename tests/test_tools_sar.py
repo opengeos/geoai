@@ -1331,3 +1331,60 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="partially installed outputs"):
         interpolate_temporal_stack([t0, t1], str(rb_fail_dir), dates=[0, 1])
     monkeypatch.undo()
+
+    # 11. Offset-bearing ISO filenames sort by UTC instant & reject mixed naive/aware
+    iso_a = _write_tif(
+        tmp_path / "scene_2025-01-01T08-00-00+02-00.tif",
+        np.array([[10.0]], dtype=np.float32),
+    )
+    iso_b = _write_tif(
+        tmp_path / "scene_2025-01-01T07-00-00+00-00.tif",
+        np.array([[np.nan]], dtype=np.float32),
+    )
+    iso_c = _write_tif(
+        tmp_path / "scene_2025-01-01T09-00-00+01-00.tif",
+        np.array([[30.0]], dtype=np.float32),
+    )
+    outs_iso = interpolate_temporal_stack(
+        [iso_b, iso_c, iso_a], str(tmp_path / "iso_tz_out")
+    )
+    with rasterio.open(outs_iso[0]) as sb:
+        assert float(sb.read(1)[0, 0]) == pytest.approx(20.0)
+
+    naive_s = _write_tif(
+        tmp_path / "scene_2025-01-01T06-30-00.tif",
+        np.array([[15.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="Cannot mix timezone-naive"):
+        interpolate_temporal_stack(
+            [iso_a, naive_s], str(tmp_path / "iso_mix_out")
+        )
+
+    # 12. Case-insensitive reserved lock name and active recovery-input preservation
+    lock_src_upper = tmp_path / "lock_src_upper"
+    lock_src_upper.mkdir()
+    upper_lock_tif = _write_tif(
+        lock_src_upper / ".GEOAI_TS_PUBLISH.LOCK",
+        np.array([[10.0]], dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="reserved internal name"):
+        interpolate_temporal_stack(
+            [upper_lock_tif, t1],
+            str(tmp_path / "lock_upper_collide"),
+            dates=[0, 1],
+            suffix="",
+        )
+
+    rec_dir = tmp_path / "rec_dir"
+    rec_bak = rec_dir / ".geoai_bak_retained"
+    rec_bak.mkdir(parents=True)
+    kept_bak_tif = _write_tif(
+        rec_bak / "0000.tif", np.array([[12.0]], dtype=np.float32)
+    )
+    (rec_bak / ".committed").write_text('{"files": ["0000.tif"]}\n', encoding="utf-8")
+    outs_rec = interpolate_temporal_stack(
+        [kept_bak_tif, t1], str(rec_dir), dates=[0, 1], suffix="_rec"
+    )
+    assert len(outs_rec) == 2
+    assert os.path.isfile(kept_bak_tif)
+    assert (rec_bak / ".committed").is_file()

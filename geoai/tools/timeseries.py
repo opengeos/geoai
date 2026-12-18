@@ -11,9 +11,8 @@ Supports Sentinel-2, Landsat, NAIP, and any other GeoTIFF-based imagery
 with consistent spatial reference and resolution.
 """
 
-from contextlib import contextmanager, ExitStack
+from contextlib import ExitStack
 from datetime import datetime, timezone
-import errno
 import json
 import logging
 import math
@@ -22,8 +21,6 @@ from pathlib import Path
 import re
 import stat
 import tempfile
-import threading
-import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
@@ -1317,34 +1314,60 @@ def calculate_temporal_statistics(
     return output_path
 
 
+def _normalize_tz_suffix(tz: Optional[str]) -> str:
+    """Normalize an ISO timezone suffix (Z, +/-HHMM, +/-HH-MM, +/-HH:MM)."""
+    if not tz:
+        return ""
+    if tz.upper() == "Z":
+        return "+00:00"
+    sign = tz[0]
+    rest = tz[1:].replace("-", ":")
+    if ":" in rest:
+        return f"{sign}{rest}"
+    if len(rest) == 4:
+        return f"{sign}{rest[:2]}:{rest[2:]}"
+    return f"{sign}{rest}:00" if len(rest) == 2 else ""
+
+
 def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
-    """Extract datetime (preserving up to microsecond precision) or date."""
+    """Extract datetime (preserving up to microsecond precision and UTC offsets) or date."""
     basename = os.path.basename(path)
-    m_s2 = re.search(r"(\d{8}T\d{6}(?:\.\d+)?)", basename)
+    m_s2 = re.search(
+        r"(\d{8}T\d{6}(?:\.\d+)?)(Z(?![A-Za-z0-9])|[+-]\d{2}[:-]?\d{2}(?![0-9]))?",
+        basename,
+    )
     if m_s2:
         token = m_s2.group(1)
+        tz_norm = _normalize_tz_suffix(m_s2.group(2))
         if "." in token:
             whole, frac = token.split(".", 1)
-            token = f"{whole}.{frac[:6]}"
-            fmt = "%Y%m%dT%H%M%S.%f"
+            frac_part = f".{frac[:6]}"
         else:
-            fmt = "%Y%m%dT%H%M%S"
+            whole = token
+            frac_part = ""
+        iso_str = (
+            f"{whole[:4]}-{whole[4:6]}-{whole[6:8]}T"
+            f"{whole[9:11]}:{whole[11:13]}:{whole[13:15]}{frac_part}{tz_norm}"
+        )
         try:
-            return datetime.strptime(token, fmt)
+            return datetime.fromisoformat(iso_str)
         except ValueError:
             pass
     m_iso = re.search(
-        r"(\d{4}-\d{2}-\d{2}[T_ ]\d{2}[:-]\d{2}[:-]\d{2}(?:\.\d+)?)", basename
+        r"(\d{4}-\d{2}-\d{2}[T_ ]\d{2}[:-]\d{2}[:-]\d{2}(?:\.\d+)?)"
+        r"(Z(?![A-Za-z0-9])|[+-]\d{2}[:-]?\d{2}(?![0-9]))?",
+        basename,
     )
     if m_iso:
         token = m_iso.group(1).replace("_", "T").replace(" ", "T")
+        tz_norm = _normalize_tz_suffix(m_iso.group(2))
         date_part, time_part = token.split("T", 1)
         time_part = time_part.replace("-", ":")
         if "." in time_part:
             t_whole, t_frac = time_part.split(".", 1)
             time_part = f"{t_whole}.{t_frac[:6]}"
         try:
-            return datetime.fromisoformat(f"{date_part}T{time_part}")
+            return datetime.fromisoformat(f"{date_part}T{time_part}{tz_norm}")
         except ValueError:
             pass
     return extract_dates_from_filenames([path])[0]
@@ -1618,68 +1641,9 @@ def _interpolate_stack_along_time(
     return out
 
 
-_PUBLISH_THREAD_LOCK = threading.Lock()
-
-
-@contextmanager
-def _publish_lock(output_dir: str):
-    """Serialize publication into *output_dir* across threads and processes."""
-    with _PUBLISH_THREAD_LOCK:
-        fd: Optional[int] = None
-        try:
-            lock_path = os.path.join(output_dir, ".geoai_ts_publish.lock")
-            if os.path.islink(lock_path):
-                raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
-            fd = os.open(
-                lock_path,
-                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            if os.name == "posix":
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            elif os.name == "nt":
-                import msvcrt
-
-                if os.fstat(fd).st_size < 1:
-                    os.write(fd, b"\0")
-                while True:
-                    try:
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError as lock_err:
-                        if lock_err.errno in (
-                            errno.EACCES,
-                            errno.EAGAIN,
-                            errno.EDEADLK,
-                        ):
-                            time.sleep(0.01)
-                        else:
-                            raise
-            yield
-        finally:
-            if fd is not None:
-                try:
-                    if os.name == "posix":
-                        import fcntl
-
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    elif os.name == "nt":
-                        import msvcrt
-
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-
-def _cleanup_committed_backups(output_dir: str) -> None:
+def _cleanup_committed_backups(
+    output_dir: str, exclude_resolved: Optional[set] = None
+) -> None:
     """Best-effort sweep of backup files recorded by a previously committed stack."""
     if not os.path.isdir(output_dir):
         return
@@ -1718,6 +1682,7 @@ def _cleanup_committed_backups(output_dir: str) -> None:
         if not isinstance(files, list):
             continue
         try:
+            skipped = False
             for name in files:
                 if (
                     not isinstance(name, str)
@@ -1727,13 +1692,22 @@ def _cleanup_committed_backups(output_dir: str) -> None:
                     continue
                 target = os.path.join(entry.path, name)
                 if (
+                    exclude_resolved is not None
+                    and os.path.lexists(target)
+                    and os.path.normcase(str(Path(target).resolve()))
+                    in exclude_resolved
+                ):
+                    skipped = True
+                    continue
+                if (
                     os.path.lexists(target)
                     and not os.path.islink(target)
                     and os.path.isfile(target)
                 ):
                     os.remove(target)
-            os.remove(marker)
-            os.rmdir(entry.path)
+            if not skipped:
+                os.remove(marker)
+                os.rmdir(entry.path)
         except OSError:
             pass
 
@@ -1751,12 +1725,13 @@ def _validate_output_destinations(
             raise ValueError(
                 f"Output path '{out_file}' escapes output_dir '{output_dir}'."
             )
-        base_name = os.path.basename(out_file)
-        if base_name in (".", "..", ".geoai_ts_publish.lock") or base_name.startswith(
+        base_lower = os.path.basename(out_file).lower()
+        if base_lower in (".", "..", ".geoai_ts_publish.lock") or base_lower.startswith(
             (".geoai_bak_", ".geoai_stage_")
         ):
             raise ValueError(
-                f"Output filename '{base_name}' conflicts with a reserved internal name."
+                f"Output filename '{os.path.basename(out_file)}' conflicts with a "
+                "reserved internal name."
             )
         if os.path.islink(out_file):
             raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
@@ -1845,7 +1820,7 @@ def interpolate_temporal_stack(
     """
     from rasterio.windows import Window
 
-    from .sar import _create_temp_path, _preserve_existing_mode
+    from .sar import _create_temp_path, _preserve_existing_mode, _publish_lock
 
     check_rasterio_available()
 
@@ -2136,7 +2111,7 @@ def interpolate_temporal_stack(
             _validate_output_destinations(
                 out_paths, all_inputs, input_resolved, output_dir
             )
-            _cleanup_committed_backups(output_dir)
+            _cleanup_committed_backups(output_dir, exclude_resolved=input_resolved)
 
             commit_records: List[Dict[str, Any]] = []
             bak_dir: Optional[str] = None
