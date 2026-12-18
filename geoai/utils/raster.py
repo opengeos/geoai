@@ -895,6 +895,15 @@ def raster_to_vector_batch(
     return None
 
 
+def _cell_count(extent: float, res: float) -> int:
+    """Number of whole cells of size ``res`` in ``extent``, ignoring float noise."""
+    n = extent / abs(res)
+    nearest = round(n)
+    if math.isclose(n, nearest, rel_tol=1e-9, abs_tol=1e-9):
+        return int(nearest)
+    return math.floor(n)
+
+
 def vector_to_raster(
     vector_path: Union[str, gpd.GeoDataFrame],
     output_path: Optional[str] = None,
@@ -999,8 +1008,8 @@ def vector_to_raster(
                 bottom,
                 right,
                 top,
-                int((right - left) / x_res),
-                int((top - bottom) / abs(y_res)),
+                _cell_count(right - left, x_res),
+                _cell_count(top - bottom, y_res),
             )
 
         if output_shape is None:
@@ -1017,8 +1026,8 @@ def vector_to_raster(
                 x_res, y_res = pixel_size
 
             left, bottom, right, top = bounds
-            width = int((right - left) / x_res)
-            height = int((top - bottom) / abs(y_res))
+            width = _cell_count(right - left, x_res)
+            height = _cell_count(top - bottom, y_res)
             output_shape = (height, width)
 
     # Ensure CRS is set
