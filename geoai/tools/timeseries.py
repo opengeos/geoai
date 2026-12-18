@@ -1382,9 +1382,9 @@ def _interpolate_stack_along_time(
         cur_next = np.where(valid[ti], ti, cur_next)
         next_idx[ti] = cur_next
 
-    yy, xx = np.broadcast_to(np.arange(height)[:, None], (height, width)), np.broadcast_to(
-        np.arange(width)[None, :], (height, width)
-    )
+    yy, xx = np.broadcast_to(
+        np.arange(height)[:, None], (height, width)
+    ), np.broadcast_to(np.arange(width)[None, :], (height, width))
     t_limit = float(max_gap_days) if max_gap_days is not None else None
 
     for ti in range(t_len):
@@ -1538,9 +1538,7 @@ def interpolate_temporal_stack(
     else:
         for b in bands:
             if b < 1 or b > num_bands_total:
-                raise ValueError(
-                    f"Band index {b} out of range [1, {num_bands_total}]."
-                )
+                raise ValueError(f"Band index {b} out of range [1, {num_bands_total}].")
 
     t_vals = _parse_temporal_positions(input_paths, dates)
     order = np.argsort(t_vals, kind="mergesort")
@@ -1571,9 +1569,7 @@ def interpolate_temporal_stack(
         for si, mpath in enumerate(mask_sorted):
             with rasterio.open(mpath) as msrc:
                 m_arr = msrc.read(1)
-            gap_masks[si] = (
-                (m_arr > 0) if mask_type_norm == "cloud" else (m_arr == 0)
-            )
+            gap_masks[si] = (m_arr > 0) if mask_type_norm == "cloud" else (m_arr == 0)
 
     if verbose:
         logger.info(

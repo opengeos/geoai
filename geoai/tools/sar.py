@@ -122,9 +122,7 @@ def _check_aligned_profiles(
         )
     res_o, res_r = other_profile["_res"], ref_profile["_res"]
     if abs(res_o[0] - res_r[0]) > tolerance or abs(res_o[1] - res_r[1]) > tolerance:
-        raise ValueError(
-            f"Resolution mismatch for '{other_name}': {res_o} != {res_r}."
-        )
+        raise ValueError(f"Resolution mismatch for '{other_name}': {res_o} != {res_r}.")
     bo, br = other_profile["_bounds"], ref_profile["_bounds"]
     if (
         abs(bo.left - br.left) > tolerance
@@ -507,9 +505,7 @@ def calculate_sar_indices(
     """
     idx_norm = str(index).strip().lower()
     if idx_norm not in SAR_INDICES:
-        raise ValueError(
-            f"Unsupported SAR index '{index}'. Choose from {SAR_INDICES}."
-        )
+        raise ValueError(f"Unsupported SAR index '{index}'. Choose from {SAR_INDICES}.")
 
     profile: Optional[Dict[str, Any]] = None
     vv_is_path = isinstance(vv, (str, os.PathLike))
@@ -563,13 +559,19 @@ def calculate_sar_indices(
         valid &= (~_nodata_mask(vv_arr, nodata)) & (~_nodata_mask(vh_arr, nodata))
 
     if is_db:
-        vv_lin = np.asarray(db_to_linear(np.where(valid, vv_arr, np.nan)), dtype=np.float64)
-        vh_lin = np.asarray(db_to_linear(np.where(valid, vh_arr, np.nan)), dtype=np.float64)
+        vv_lin = np.asarray(
+            db_to_linear(np.where(valid, vv_arr, np.nan)), dtype=np.float64
+        )
+        vh_lin = np.asarray(
+            db_to_linear(np.where(valid, vh_arr, np.nan)), dtype=np.float64
+        )
     else:
         vv_lin = vv_arr
         vh_lin = vh_arr
 
-    valid &= np.isfinite(vv_lin) & np.isfinite(vh_lin) & (vv_lin >= 0.0) & (vh_lin >= 0.0)
+    valid &= (
+        np.isfinite(vv_lin) & np.isfinite(vh_lin) & (vv_lin >= 0.0) & (vh_lin >= 0.0)
+    )
     out = np.full(vv_lin.shape, np.nan, dtype=np.float64)
 
     if idx_norm == "vv_vh_ratio":
@@ -741,7 +743,9 @@ def detect_sar_flood(
     if threshold is not None and not np.isfinite(float(threshold)):
         raise ValueError(f"threshold must be finite, got {threshold!r}.")
 
-    def _load_db(path: _PathLike, ref_prof: Optional[Dict[str, Any]]) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    def _load_db(
+        path: _PathLike, ref_prof: Optional[Dict[str, Any]]
+    ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
         arr_3d, val_3d, prof = _read_raster_bands(path, bands=[band])
         if ref_prof is not None:
             _check_aligned_profiles(ref_prof, prof, os.fspath(path))
@@ -775,7 +779,9 @@ def detect_sar_flood(
         if is_db:
             db = np.where(val2d, arr2d, np.nan)
         else:
-            db = np.asarray(linear_to_db(np.where(val2d, arr2d, np.nan)), dtype=np.float64)
+            db = np.asarray(
+                linear_to_db(np.where(val2d, arr2d, np.nan)), dtype=np.float64
+            )
             val2d &= np.isfinite(db)
         return db, val2d, prof
 
@@ -834,14 +840,18 @@ def detect_sar_flood(
 
     if effective_method == "threshold":
         if threshold is None:
-            raise ValueError("Method 'threshold' requires an explicit `threshold` value.")
+            raise ValueError(
+                "Method 'threshold' requires an explicit `threshold` value."
+            )
         thr_used = float(threshold)
     elif effective_method == "log_ratio":
         thr_used = float(threshold) if threshold is not None else -3.0
     elif effective_method == "zscore":
         thr_used = float(threshold) if threshold is not None else -2.0
     else:  # otsu
-        thr_used = _otsu_threshold(signal[valid]) if threshold is None else float(threshold)
+        thr_used = (
+            _otsu_threshold(signal[valid]) if threshold is None else float(threshold)
+        )
 
     flood = valid & (signal <= thr_used)
     if max_flood_db is not None:
@@ -865,7 +875,9 @@ def detect_sar_flood(
         flood &= ~perm_water
 
     if min_area_pixels > 1:
-        labeled, num_features = ndimage_label(flood, structure=np.ones((3, 3), dtype=int))
+        labeled, num_features = ndimage_label(
+            flood, structure=np.ones((3, 3), dtype=int)
+        )
         if num_features > 0:
             sizes = np.bincount(labeled.ravel())
             keep = sizes >= int(min_area_pixels)

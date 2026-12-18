@@ -114,9 +114,13 @@ def test_speckle_filter_3d_db_and_geotiff_roundtrip(tmp_path):
     assert out_3d.shape == (2, 16, 16)
     assert float(np.std(out_3d[0, 2:-2, 2:-2])) < float(np.std(arr_db[0, 2:-2, 2:-2]))
 
-    in_tif = _write_tif(tmp_path / "sar_in.tif", db_to_linear(arr_db).astype(np.float32))
+    in_tif = _write_tif(
+        tmp_path / "sar_in.tif", db_to_linear(arr_db).astype(np.float32)
+    )
     out_tif = str(tmp_path / "sar_lee.tif")
-    res_path = speckle_filter(in_tif, method="refined_lee", window_size=5, output_path=out_tif)
+    res_path = speckle_filter(
+        in_tif, method="refined_lee", window_size=5, output_path=out_tif
+    )
     assert res_path == out_tif
     with rasterio.open(out_tif) as src:
         assert src.count == 2
@@ -149,7 +153,9 @@ def test_calculate_sar_indices_arrays_and_rasters(tmp_path):
     assert rvi[0, 1] == pytest.approx(2.0)
 
     # dB inputs converted automatically
-    rvi_db = calculate_sar_indices(linear_to_db(vv[:1, :]), linear_to_db(vh[:1, :]), index="rvi", is_db=True)
+    rvi_db = calculate_sar_indices(
+        linear_to_db(vv[:1, :]), linear_to_db(vh[:1, :]), index="rvi", is_db=True
+    )
     assert rvi_db[0, 0] == pytest.approx(0.8, abs=1e-5)
 
     # Multi-band GeoTIFF and single-band GeoTIFF pair
@@ -195,7 +201,9 @@ def test_detect_sar_flood_single_bitemporal_and_baseline_modes(tmp_path):
     perm = np.zeros((h, w), dtype=np.uint8)
     perm[2:6, :] = 1
 
-    during_tif = _write_tif(tmp_path / "during.tif", db_to_linear(during_db).astype(np.float32))
+    during_tif = _write_tif(
+        tmp_path / "during.tif", db_to_linear(during_db).astype(np.float32)
+    )
     pre_tif = _write_tif(tmp_path / "pre.tif", db_to_linear(pre_db).astype(np.float32))
     dem_tif = _write_tif(tmp_path / "dem.tif", dem)
     perm_tif = _write_tif(tmp_path / "perm.tif", perm)
@@ -236,7 +244,11 @@ def test_detect_sar_flood_single_bitemporal_and_baseline_modes(tmp_path):
     b3 = (pre_db + rng.normal(0.0, 0.3, size=(h, w))).astype(np.float32)
     # Partial NoData on b1 away from flood region (also overlaps top corner)
     b1[0:4, 0:4] = -9999.0
-    t_b1 = _write_tif(tmp_path / "b1.tif", db_to_linear(b1, nodata=-9999.0).astype(np.float32), nodata=np.nan)
+    t_b1 = _write_tif(
+        tmp_path / "b1.tif",
+        db_to_linear(b1, nodata=-9999.0).astype(np.float32),
+        nodata=np.nan,
+    )
     t_b2 = _write_tif(tmp_path / "b2.tif", db_to_linear(b2).astype(np.float32))
     t_b3 = _write_tif(tmp_path / "b3.tif", db_to_linear(b3).astype(np.float32))
 
@@ -257,7 +269,9 @@ def test_detect_sar_flood_single_bitemporal_and_baseline_modes(tmp_path):
     assert res_z["flood_pixels"] == 12 * 16
 
     # Empty flood mask with vector export succeeds cleanly
-    dry_tif = _write_tif(tmp_path / "dry.tif", db_to_linear(pre_db * 0.0 - 9.0).astype(np.float32))
+    dry_tif = _write_tif(
+        tmp_path / "dry.tif", db_to_linear(pre_db * 0.0 - 9.0).astype(np.float32)
+    )
     empty_vec = str(tmp_path / "empty_flood.geojson")
     res_empty = detect_sar_flood(
         dry_tif,
@@ -318,7 +332,11 @@ def test_interpolate_temporal_stack_cloud_gaps_and_ordering(tmp_path):
     assert len(outs) == 4
     assert "20250131" in os.path.basename(outs[0])
     assert "20250101" in os.path.basename(outs[1])
-    with rasterio.open(outs[2]) as s1, rasterio.open(outs[3]) as s2, rasterio.open(outs[1]) as s0:
+    with (
+        rasterio.open(outs[2]) as s1,
+        rasterio.open(outs[3]) as s2,
+        rasterio.open(outs[1]) as s0,
+    ):
         a1, a2, a0 = s1.read(1), s2.read(1), s0.read(1)
         assert a1[2, 2] == pytest.approx(20.0, abs=1e-4)
         assert a2[2, 2] == pytest.approx(30.0, abs=1e-4)
