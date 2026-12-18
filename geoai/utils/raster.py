@@ -29,6 +29,7 @@ import xarray as xr
 from rasterio import features
 from rasterio.plot import show
 from rasterio.windows import Window
+from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, box, shape
 from ..progress import tqdm
 
@@ -1339,12 +1340,12 @@ def masks_to_vector(
 
             # Trace pixel edges (not pixel centres) so footprints cover whole
             # pixels. Keep only the outer ring, as RETR_EXTERNAL did before.
-            sub_transform = transform * rasterio.Affine.translation(x0, y0)
+            # Work in full-image pixel coordinates and apply the affine last.
             for geom, _ in features.shapes(
                 building_mask,
                 mask=building_mask.astype(bool),
                 connectivity=8,
-                transform=sub_transform,
+                transform=rasterio.Affine.translation(x0, y0),
             ):
                 try:
                     shapely_poly = Polygon(shape(geom).exterior)
@@ -1354,9 +1355,19 @@ def masks_to_vector(
                         len(shapely_poly.exterior.coords) > 50
                         and simplify_tolerance > 0
                     ):
-                        shapely_poly = shapely_poly.simplify(
-                            simplify_tolerance * abs(transform.a)
-                        )
+                        shapely_poly = shapely_poly.simplify(simplify_tolerance)
+
+                    shapely_poly = affine_transform(
+                        shapely_poly,
+                        [
+                            transform.a,
+                            transform.b,
+                            transform.d,
+                            transform.e,
+                            transform.c,
+                            transform.f,
+                        ],
+                    )
 
                     if shapely_poly.is_valid and shapely_poly.area > 0:
                         all_polygons.append(shapely_poly)
