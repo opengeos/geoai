@@ -1158,7 +1158,10 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         interpolate_temporal_stack([t0, t1], str(fsync_dir), dates=[0, 1])
     monkeypatch.undo()
 
-    assert (fsync_dir / ".geoai_ts_publish.lock").exists()
+    assert any(
+        p.name.startswith(".geoai_lock_") and p.name.endswith(".lock")
+        for p in fsync_dir.iterdir()
+    )
     with rasterio.open(fx0) as s0, rasterio.open(fx1) as s1:
         assert float(s0.read(1)[0, 0]) == pytest.approx(77.0)
         assert float(s1.read(1)[0, 0]) == pytest.approx(88.0)
@@ -1298,7 +1301,7 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     lock_src_dir = tmp_path / "lock_src"
     lock_src_dir.mkdir()
     lock_named_tif = _write_tif(
-        lock_src_dir / ".geoai_ts_publish.lock",
+        lock_src_dir / ".geoai_lock_reserved.lock",
         np.array([[10.0]], dtype=np.float32),
     )
     with pytest.raises(ValueError, match="reserved internal name"):
@@ -1362,7 +1365,7 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
     lock_src_upper = tmp_path / "lock_src_upper"
     lock_src_upper.mkdir()
     upper_lock_tif = _write_tif(
-        lock_src_upper / ".GEOAI_TS_PUBLISH.LOCK",
+        lock_src_upper / ".GEOAI_LOCK_RESERVED.LOCK",
         np.array([[10.0]], dtype=np.float32),
     )
     with pytest.raises(ValueError, match="reserved internal name"):
@@ -1373,6 +1376,18 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
             suffix="",
         )
 
+    # 13. Invalid UTC offsets (+0099, +2500) raise ValueError without fallback
+    for bad_tz in ("+0099", "+2500"):
+        bad_tz_tif = _write_tif(
+            tmp_path / f"S2_20250101T080000{bad_tz}.tif",
+            np.array([[10.0]], dtype=np.float32),
+        )
+        with pytest.raises(ValueError, match="Invalid UTC offset"):
+            interpolate_temporal_stack(
+                [bad_tz_tif, iso_a], str(tmp_path / f"bad_tz_{bad_tz[1:]}")
+            )
+
+    # 14. Active recovery-input preservation (including samefile aliases)
     rec_dir = tmp_path / "rec_dir"
     rec_bak = rec_dir / ".geoai_bak_retained"
     rec_bak.mkdir(parents=True)
@@ -1380,8 +1395,12 @@ def test_coderabbit_sidecars_1x1_dem_marker_and_perms(tmp_path, monkeypatch):
         rec_bak / "0000.tif", np.array([[12.0]], dtype=np.float32)
     )
     (rec_bak / ".committed").write_text('{"files": ["0000.tif"]}\n', encoding="utf-8")
+    alias_dir = tmp_path / "rec_alias_dir"
+    alias_dir.mkdir()
+    alias_tif = alias_dir / "alias.TIF"
+    os.link(kept_bak_tif, alias_tif)
     outs_rec = interpolate_temporal_stack(
-        [kept_bak_tif, t1], str(rec_dir), dates=[0, 1], suffix="_rec"
+        [str(alias_tif), t1], str(rec_dir), dates=[0, 1], suffix="_rec"
     )
     assert len(outs_rec) == 2
     assert os.path.isfile(kept_bak_tif)

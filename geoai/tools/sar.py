@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+import hashlib
 import logging
 import math
 import os
@@ -162,15 +163,13 @@ _GDAL_SIDECAR_EXTS = (".msk", ".aux.xml", ".ovr", ".OVR")
 
 def _preserve_existing_mode(tmp_path: str, existing_path: str) -> None:
     """Preserve restrictive POSIX permission bits when overwriting an existing file."""
-    if (
-        os.name != "posix"
-        or not os.path.lexists(existing_path)
-        or os.path.islink(existing_path)
-    ):
+    if os.name != "posix":
         return
     try:
         existing_stat = os.lstat(existing_path)
     except FileNotFoundError:
+        return
+    if stat.S_ISLNK(existing_stat.st_mode):
         return
     existing_mode = stat.S_IMODE(existing_stat.st_mode)
     tmp_mode = stat.S_IMODE(os.lstat(tmp_path).st_mode)
@@ -193,49 +192,70 @@ def _create_temp_path(directory: str, prefix: str, suffix: str) -> str:
     raise RuntimeError(f"Could not create a unique temporary file in '{directory}'.")
 
 
+def _pin_destination_path(path: _PathLike) -> Tuple[str, str]:
+    """Resolve parent symlinks without lexical collapse and return (parent, pinned)."""
+    raw = os.fspath(path)
+    parent_raw, name = os.path.split(raw)
+    if not name or name in (".", ".."):
+        raise ValueError(f"Output path '{raw}' does not name a valid file.")
+    real_parent = os.path.realpath(parent_raw or ".")
+    return real_parent, os.path.join(real_parent, name)
+
+
+def _destination_lock_path(pinned_path: str) -> str:
+    """Return a deterministic per-destination lock path inside the pinned directory."""
+    parent = os.path.dirname(pinned_path)
+    digest = hashlib.sha256(
+        os.path.basename(pinned_path).lower().encode("utf-8")
+    ).hexdigest()[:16]
+    return os.path.join(parent, f".geoai_lock_{digest}.lock")
+
+
 _PUBLISH_THREAD_LOCK = threading.Lock()
 
 
 @contextmanager
-def _publish_lock(output_dir: str):
-    """Serialize publication into *output_dir* across threads and processes."""
+def _publish_locks(pinned_paths: Sequence[str]):
+    """Serialize publication across threads and processes per destination file."""
+    lock_paths = sorted({_destination_lock_path(p) for p in pinned_paths})
     with _PUBLISH_THREAD_LOCK:
-        fd: Optional[int] = None
+        fds: List[int] = []
         try:
-            lock_path = os.path.join(output_dir, ".geoai_ts_publish.lock")
-            if os.path.islink(lock_path):
-                raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
-            fd = os.open(
-                lock_path,
-                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            if os.name == "posix":
-                import fcntl
+            for lock_path in lock_paths:
+                if os.path.islink(lock_path):
+                    raise ValueError(f"Lock path '{lock_path}' cannot be a symlink.")
+                fd = os.open(
+                    lock_path,
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                fds.append(fd)
+                if os.name == "posix":
+                    import fcntl
 
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            elif os.name == "nt":
-                import msvcrt
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                elif os.name == "nt":
+                    import msvcrt
 
-                if os.fstat(fd).st_size < 1:
-                    os.write(fd, b"\0")
-                while True:
-                    try:
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError as lock_err:
-                        if lock_err.errno in (
-                            errno.EACCES,
-                            errno.EAGAIN,
-                            errno.EDEADLK,
-                        ):
-                            time.sleep(0.01)
-                        else:
-                            raise
+                    if os.fstat(fd).st_size < 1:
+                        os.write(fd, b"\0")
+                    while True:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as lock_err:
+                            if lock_err.errno in (
+                                errno.EACCES,
+                                errno.EAGAIN,
+                                errno.EDEADLK,
+                            ):
+                                time.sleep(0.01)
+                            else:
+                                raise
             yield
         finally:
-            if fd is not None:
+            for fd in reversed(fds):
                 try:
                     if os.name == "posix":
                         import fcntl
@@ -254,28 +274,38 @@ def _publish_lock(output_dir: str):
                     pass
 
 
-def _validate_geotiff_destination(out_str: str) -> None:
+def _validate_geotiff_destination(pinned_out: str) -> None:
     """Validate destination path against reserved names, links, dirs, and sidecars."""
-    base_lower = os.path.basename(out_str).lower()
-    if base_lower in (".", "..", ".geoai_ts_publish.lock") or base_lower.startswith(
-        (".geoai_bak_", ".geoai_stage_")
+    base_lower = os.path.basename(pinned_out).lower()
+    if base_lower in (".", "..") or base_lower.startswith(
+        (".geoai_bak_", ".geoai_stage_", ".geoai_lock_")
     ):
         raise ValueError(
-            f"Output filename '{os.path.basename(out_str)}' conflicts with a "
+            f"Output filename '{os.path.basename(pinned_out)}' conflicts with a "
             "reserved internal name."
         )
-    if os.path.islink(out_str):
-        raise ValueError(f"Output path '{out_str}' cannot be a symlink.")
-    if os.path.isdir(out_str):
-        raise IsADirectoryError(f"Output path '{out_str}' is an existing directory.")
-    for sidecar_ext in _GDAL_SIDECAR_EXTS:
-        sidecar_path = f"{out_str}{sidecar_ext}"
-        if os.path.lexists(sidecar_path):
-            raise ValueError(
-                f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
-                f"overviews, or georeferencing of replaced output '{out_str}'. "
-                "Remove it or choose a different output path."
+    try:
+        dst_stat = os.lstat(pinned_out)
+    except FileNotFoundError:
+        dst_stat = None
+    if dst_stat is not None:
+        if stat.S_ISLNK(dst_stat.st_mode):
+            raise ValueError(f"Output path '{pinned_out}' cannot be a symlink.")
+        if stat.S_ISDIR(dst_stat.st_mode):
+            raise IsADirectoryError(
+                f"Output path '{pinned_out}' is an existing directory."
             )
+    for sidecar_ext in _GDAL_SIDECAR_EXTS:
+        sidecar_path = f"{pinned_out}{sidecar_ext}"
+        try:
+            os.lstat(sidecar_path)
+        except FileNotFoundError:
+            continue
+        raise ValueError(
+            f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
+            f"overviews, or georeferencing of replaced output '{pinned_out}'. "
+            "Remove it or choose a different output path."
+        )
 
 
 def _write_geotiff(
@@ -288,10 +318,9 @@ def _write_geotiff(
     """Write a 2D or 3D (C, H, W) array atomically to GeoTIFF."""
     _check_rasterio_available()
     out_str = os.fspath(output_path)
-    _validate_geotiff_destination(out_str)
-    out_dir = os.path.dirname(os.path.abspath(out_str))
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+    real_parent, pinned_out = _pin_destination_path(out_str)
+    _validate_geotiff_destination(pinned_out)
+    os.makedirs(real_parent, exist_ok=True)
     arr = data[np.newaxis, :, :] if data.ndim == 2 else data
     profile = {
         "driver": "GTiff",
@@ -304,16 +333,16 @@ def _write_geotiff(
         "compress": "lzw",
         "nodata": nodata,
     }
-    stage_dir = tempfile.mkdtemp(dir=out_dir or ".", prefix=".geoai_stage_")
+    stage_dir = tempfile.mkdtemp(dir=real_parent, prefix=".geoai_stage_")
     tmp_path: Optional[str] = None
     try:
         tmp_path = _create_temp_path(stage_dir, ".tmp_geoai_", ".tif")
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.write(arr.astype(dtype, copy=False))
-        with _publish_lock(out_dir or "."):
-            _validate_geotiff_destination(out_str)
-            _preserve_existing_mode(tmp_path, out_str)
-            os.replace(tmp_path, out_str)
+        with _publish_locks([pinned_out]):
+            _validate_geotiff_destination(pinned_out)
+            _preserve_existing_mode(tmp_path, pinned_out)
+            os.replace(tmp_path, pinned_out)
     finally:
         if tmp_path is not None and os.path.lexists(tmp_path):
             try:

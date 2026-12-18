@@ -1314,8 +1314,8 @@ def calculate_temporal_statistics(
     return output_path
 
 
-def _normalize_tz_suffix(tz: Optional[str]) -> str:
-    """Normalize an ISO timezone suffix (Z, +/-HHMM, +/-HH-MM, +/-HH:MM)."""
+def _normalize_tz_suffix(tz: Optional[str], basename: str) -> str:
+    """Normalize and validate an ISO timezone suffix (Z, +/-HHMM, +/-HH-MM)."""
     if not tz:
         return ""
     if tz.upper() == "Z":
@@ -1323,10 +1323,21 @@ def _normalize_tz_suffix(tz: Optional[str]) -> str:
     sign = tz[0]
     rest = tz[1:].replace("-", ":")
     if ":" in rest:
-        return f"{sign}{rest}"
-    if len(rest) == 4:
-        return f"{sign}{rest[:2]}:{rest[2:]}"
-    return f"{sign}{rest}:00" if len(rest) == 2 else ""
+        hh_s, mm_s = rest.split(":", 1)
+    elif len(rest) == 4:
+        hh_s, mm_s = rest[:2], rest[2:]
+    elif len(rest) == 2:
+        hh_s, mm_s = rest, "00"
+    else:
+        raise ValueError(f"Invalid UTC offset {tz!r} in filename '{basename}'.")
+    hh = int(hh_s)
+    mm = int(mm_s)
+    if hh < 0 or hh > 23 or mm < 0 or mm > 59:
+        raise ValueError(
+            f"Invalid UTC offset {tz!r} in filename '{basename}' "
+            "(expected hours 00..23 and minutes 00..59)."
+        )
+    return f"{sign}{hh:02d}:{mm:02d}"
 
 
 def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
@@ -1338,7 +1349,8 @@ def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
     )
     if m_s2:
         token = m_s2.group(1)
-        tz_norm = _normalize_tz_suffix(m_s2.group(2))
+        tz_raw = m_s2.group(2)
+        tz_norm = _normalize_tz_suffix(tz_raw, basename)
         if "." in token:
             whole, frac = token.split(".", 1)
             frac_part = f".{frac[:6]}"
@@ -1352,7 +1364,8 @@ def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
         try:
             return datetime.fromisoformat(iso_str)
         except ValueError:
-            pass
+            if tz_raw:
+                raise
     m_iso = re.search(
         r"(\d{4}-\d{2}-\d{2}[T_ ]\d{2}[:-]\d{2}[:-]\d{2}(?:\.\d+)?)"
         r"(Z(?![A-Za-z0-9])|[+-]\d{2}[:-]?\d{2}(?![0-9]))?",
@@ -1360,7 +1373,8 @@ def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
     )
     if m_iso:
         token = m_iso.group(1).replace("_", "T").replace(" ", "T")
-        tz_norm = _normalize_tz_suffix(m_iso.group(2))
+        tz_raw = m_iso.group(2)
+        tz_norm = _normalize_tz_suffix(tz_raw, basename)
         date_part, time_part = token.split("T", 1)
         time_part = time_part.replace("-", ":")
         if "." in time_part:
@@ -1369,7 +1383,8 @@ def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
         try:
             return datetime.fromisoformat(f"{date_part}T{time_part}{tz_norm}")
         except ValueError:
-            pass
+            if tz_raw:
+                raise
     return extract_dates_from_filenames([path])[0]
 
 
@@ -1642,7 +1657,9 @@ def _interpolate_stack_along_time(
 
 
 def _cleanup_committed_backups(
-    output_dir: str, exclude_resolved: Optional[set] = None
+    output_dir: str,
+    exclude_inputs: Sequence[str] = (),
+    exclude_resolved: Optional[set] = None,
 ) -> None:
     """Best-effort sweep of backup files recorded by a previously committed stack."""
     if not os.path.isdir(output_dir):
@@ -1691,12 +1708,22 @@ def _cleanup_committed_backups(
                 ):
                     continue
                 target = os.path.join(entry.path, name)
-                if (
-                    exclude_resolved is not None
-                    and os.path.lexists(target)
-                    and os.path.normcase(str(Path(target).resolve()))
-                    in exclude_resolved
-                ):
+                is_excluded = False
+                if exclude_resolved is not None and os.path.lexists(target):
+                    if (
+                        os.path.normcase(str(Path(target).resolve()))
+                        in exclude_resolved
+                    ):
+                        is_excluded = True
+                if not is_excluded and exclude_inputs and os.path.lexists(target):
+                    for inp in exclude_inputs:
+                        try:
+                            if os.path.lexists(inp) and os.path.samefile(target, inp):
+                                is_excluded = True
+                                break
+                        except OSError:
+                            continue
+                if is_excluded:
                     skipped = True
                     continue
                 if (
@@ -1726,25 +1753,30 @@ def _validate_output_destinations(
                 f"Output path '{out_file}' escapes output_dir '{output_dir}'."
             )
         base_lower = os.path.basename(out_file).lower()
-        if base_lower in (".", "..", ".geoai_ts_publish.lock") or base_lower.startswith(
-            (".geoai_bak_", ".geoai_stage_")
+        if base_lower in (".", "..") or base_lower.startswith(
+            (".geoai_bak_", ".geoai_stage_", ".geoai_lock_")
         ):
             raise ValueError(
                 f"Output filename '{os.path.basename(out_file)}' conflicts with a "
                 "reserved internal name."
             )
-        if os.path.islink(out_file):
-            raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
-        if os.path.isdir(out_file):
-            raise IsADirectoryError(
-                f"Output path '{out_file}' is an existing directory."
-            )
+        try:
+            dst_stat = os.lstat(out_file)
+        except FileNotFoundError:
+            dst_stat = None
+        if dst_stat is not None:
+            if stat.S_ISLNK(dst_stat.st_mode):
+                raise ValueError(f"Output path '{out_file}' cannot be a symlink.")
+            if stat.S_ISDIR(dst_stat.st_mode):
+                raise IsADirectoryError(
+                    f"Output path '{out_file}' is an existing directory."
+                )
         if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
             raise ValueError(
                 f"Output path '{out_file}' would overwrite an input file. "
                 "Specify a separate output_dir or non-colliding suffix."
             )
-        if os.path.lexists(out_file):
+        if dst_stat is not None:
             for inp in all_inputs:
                 if os.path.lexists(inp) and os.path.samefile(out_file, inp):
                     raise ValueError(
@@ -1753,12 +1785,15 @@ def _validate_output_destinations(
                     )
         for sidecar_ext in (".msk", ".aux.xml", ".ovr", ".OVR"):
             sidecar_path = f"{out_file}{sidecar_ext}"
-            if os.path.lexists(sidecar_path):
-                raise ValueError(
-                    f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
-                    f"overviews, or georeferencing of replaced output '{out_file}'. "
-                    "Remove it or choose a different output_dir."
-                )
+            try:
+                os.lstat(sidecar_path)
+            except FileNotFoundError:
+                continue
+            raise ValueError(
+                f"Existing GDAL sidecar '{sidecar_path}' could alter masking, "
+                f"overviews, or georeferencing of replaced output '{out_file}'. "
+                "Remove it or choose a different output_dir."
+            )
 
 
 def interpolate_temporal_stack(
@@ -1814,13 +1849,12 @@ def interpolate_temporal_stack(
 
     Note:
         Input rasters and cloud masks must remain unmodified for the duration of
-        the call. Publication coordinates via a ``0o600`` lock file inside
-        ``output_dir``, so on POSIX systems ``output_dir`` should be owned by a
-        single user.
+        the call. Publication coordinates via per-destination ``0o600`` lock
+        files inside ``output_dir``.
     """
     from rasterio.windows import Window
 
-    from .sar import _create_temp_path, _preserve_existing_mode, _publish_lock
+    from .sar import _create_temp_path, _preserve_existing_mode, _publish_locks
 
     check_rasterio_available()
 
@@ -1961,7 +1995,11 @@ def interpolate_temporal_stack(
         )
 
     os.makedirs(output_dir, exist_ok=True)
-    stage_dir = tempfile.mkdtemp(dir=output_dir, prefix=".geoai_stage_")
+    real_output_dir = os.path.realpath(output_dir)
+    pinned_out_paths = [
+        os.path.join(real_output_dir, os.path.basename(p)) for p in out_paths
+    ]
+    stage_dir = tempfile.mkdtemp(dir=real_output_dir, prefix=".geoai_stage_")
     tmp_paths: List[str] = []
     try:
         for orig_idx, in_path in enumerate(input_paths):
@@ -2107,11 +2145,15 @@ def interpolate_temporal_stack(
                                         filled_win[si], indexes=band_pos, window=win
                                     )
 
-        with _publish_lock(output_dir):
+        with _publish_locks(pinned_out_paths):
             _validate_output_destinations(
-                out_paths, all_inputs, input_resolved, output_dir
+                pinned_out_paths, all_inputs, input_resolved, real_output_dir
             )
-            _cleanup_committed_backups(output_dir, exclude_resolved=input_resolved)
+            _cleanup_committed_backups(
+                real_output_dir,
+                exclude_inputs=all_inputs,
+                exclude_resolved=input_resolved,
+            )
 
             commit_records: List[Dict[str, Any]] = []
             bak_dir: Optional[str] = None
@@ -2120,14 +2162,14 @@ def interpolate_temporal_stack(
             commit_succeeded = False
             try:
                 for idx_commit, (tmp_file, out_file) in enumerate(
-                    zip(tmp_paths, out_paths)
+                    zip(tmp_paths, pinned_out_paths)
                 ):
                     _preserve_existing_mode(tmp_file, out_file)
                     bak_file: Optional[str] = None
                     if os.path.lexists(out_file):
                         if bak_dir is None:
                             bak_dir = tempfile.mkdtemp(
-                                dir=output_dir, prefix=".geoai_bak_"
+                                dir=real_output_dir, prefix=".geoai_bak_"
                             )
                         bak_file = os.path.join(bak_dir, f"{idx_commit:04d}.tif")
                     rec: Dict[str, Any] = {
