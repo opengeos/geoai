@@ -1747,10 +1747,7 @@ def _validate_output_destinations(
     """Validate destination paths against symlinks, dirs, inputs, and GDAL sidecars."""
     out_dir_abs = os.path.normcase(os.path.abspath(output_dir))
     for out_file in out_paths:
-        if (
-            os.path.normcase(os.path.dirname(os.path.abspath(out_file)))
-            != out_dir_abs
-        ):
+        if os.path.normcase(os.path.dirname(os.path.abspath(out_file))) != out_dir_abs:
             raise ValueError(
                 f"Output path '{out_file}' escapes output_dir '{output_dir}'."
             )
