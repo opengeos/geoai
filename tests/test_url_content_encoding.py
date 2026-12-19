@@ -50,10 +50,7 @@ class TestGzipEncodedUrlSource(unittest.TestCase):
 
         model.predict(self.url)
 
-        self.assertIn(
-            (3, 6, 8),
-            [getattr(arg, "shape", None) for arg in model._predict_single.call_args[0]],
-        )
+        self.assertEqual(model._predict_single.call_args[0][0].shape, (3, 6, 8))
 
     def test_auto_predict_detection(self, _get):
         model = auto.AutoGeoModel.__new__(auto.AutoGeoModel)
