@@ -36,6 +36,16 @@ __all__ = [
 ]
 
 
+_PARQUET_EXTENSIONS = (".parquet", ".pq", ".geoparquet")
+
+
+def _read_vector_file(vector_path: str) -> gpd.GeoDataFrame:
+    """Read a vector dataset, routing GeoParquet extensions to ``gpd.read_parquet``."""
+    if os.fspath(vector_path).lower().endswith(_PARQUET_EXTENSIONS):
+        return gpd.read_parquet(vector_path)
+    return gpd.read_file(vector_path)
+
+
 def get_vector_info(vector_path: str) -> Optional[Dict[str, Any]]:
     """Display basic information about a vector dataset using GeoPandas.
 
@@ -46,21 +56,19 @@ def get_vector_info(vector_path: str) -> Optional[Dict[str, Any]]:
         dict: Dictionary containing the basic information about the vector dataset
     """
     # Open the vector dataset
-    gdf = (
-        gpd.read_parquet(vector_path)
-        if vector_path.lower().endswith((".parquet", ".pq", ".geoparquet"))
-        else gpd.read_file(vector_path)
-    )
+    gdf = _read_vector_file(vector_path)
 
     # Get basic metadata
+    geom_col = gdf.geometry.name
+    attribute_names = [col for col in gdf.columns if col != geom_col]
     info = {
         "file_path": vector_path,
         "driver": os.path.splitext(vector_path)[1][1:].upper(),  # Format from extension
         "feature_count": len(gdf),
         "crs": str(gdf.crs),
         "geometry_type": str(gdf.geom_type.value_counts().to_dict()),
-        "attribute_count": len(gdf.columns) - 1,  # Subtract the geometry column
-        "attribute_names": list(gdf.columns[gdf.columns != "geometry"]),
+        "attribute_count": len(attribute_names),
+        "attribute_names": attribute_names,
         "bounds": gdf.total_bounds.tolist(),
     }
 
@@ -68,7 +76,7 @@ def get_vector_info(vector_path: str) -> Optional[Dict[str, Any]]:
     numeric_columns = gdf.select_dtypes(include=["number"]).columns
     attribute_stats = {}
     for col in numeric_columns:
-        if col != "geometry":
+        if col != geom_col:
             attribute_stats[col] = {
                 "min": gdf[col].min(),
                 "max": gdf[col].max(),
@@ -123,11 +131,7 @@ def print_vector_info(
 
         # Show a preview if requested
         if show_preview:
-            gdf = (
-                gpd.read_parquet(vector_path)
-                if vector_path.lower().endswith((".parquet", ".pq", ".geoparquet"))
-                else gpd.read_file(vector_path)
-            )
+            gdf = _read_vector_file(vector_path)
             fig, ax = plt.subplots(figsize=figsize)
             gdf.plot(ax=ax, cmap="viridis")
             ax.set_title(f"Preview: {vector_path}")
