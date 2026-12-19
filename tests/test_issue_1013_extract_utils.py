@@ -306,8 +306,7 @@ class TestExtractFixes(unittest.TestCase):
             self.assertGreater(gdf.geometry.iloc[0].area, 4000.0)
 
     def test_masks_to_vector_vectorize_masks_and_sindex_nms(self):
-        import cv2
-
+        from geoai import extract
         from geoai.extract import CarDetector, ObjectDetector
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -332,29 +331,30 @@ class TestExtractFixes(unittest.TestCase):
             detector.max_object_area = None
             detector.nms_iou_threshold = 0.5
 
-            real_find_contours = cv2.findContours
+            real_mask_outlines = extract._mask_outlines
             contour_shapes = []
 
-            def spy_find_contours(img, *args, **kwargs):
+            def spy_mask_outlines(img, *args, **kwargs):
                 contour_shapes.append(img.shape)
-                return real_find_contours(img, *args, **kwargs)
+                return real_mask_outlines(img, *args, **kwargs)
 
-            with patch.object(cv2, "findContours", side_effect=spy_find_contours):
+            with patch.object(extract, "_mask_outlines", side_effect=spy_mask_outlines):
                 gdf = detector.masks_to_vector(
                     single_path, min_object_area=10, regularize=False
                 )
             self.assertEqual(len(gdf), 64)
             # Every component must be sliced to its tight bounding box, not full 512x512
+            self.assertEqual(len(contour_shapes), 64)
             self.assertTrue(all(s == (8, 8) for s in contour_shapes))
 
             car_contour_shapes = []
 
-            def spy_car_contours(img, *args, **kwargs):
+            def spy_car_outlines(img, *args, **kwargs):
                 car_contour_shapes.append(img.shape)
-                return real_find_contours(img, *args, **kwargs)
+                return real_mask_outlines(img, *args, **kwargs)
 
             car_det = CarDetector.__new__(CarDetector)
-            with patch.object(cv2, "findContours", side_effect=spy_car_contours):
+            with patch.object(extract, "_mask_outlines", side_effect=spy_car_outlines):
                 gdf_cars_1 = car_det.vectorize_masks(
                     two_band_path,
                     confidence_threshold=0.5,
@@ -369,6 +369,7 @@ class TestExtractFixes(unittest.TestCase):
             )
             self.assertEqual(len(gdf_cars_1), 64)
             self.assertEqual(len(gdf_cars_2), 64)
+            self.assertEqual(len(car_contour_shapes), 64)
             self.assertTrue(all(s == (8, 8) for s in car_contour_shapes))
 
             # Spatial-index NMS check with overlapping + disjoint polygons

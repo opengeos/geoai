@@ -21,6 +21,7 @@ from transformers import (
     pipeline,
 )
 from .progress import tqdm
+from .utils.raster import _mask_outlines
 
 __all__ = [
     "BoundingBox",
@@ -339,38 +340,28 @@ class GroundedSAM:
         Returns:
             List[Dict]: List of polygon dictionaries with geometry and properties.
         """
-        import cv2  # Lazy import to avoid QGIS opencv conflicts
-
         polygons = []
 
         # Get individual instances
         instances = self._separate_instances(mask, min_area)
 
         for instance_mask in instances:
-            # Find contours
-            contours, _ = cv2.findContours(
-                instance_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-            )
-
-            for contour in contours:
+            # Trace pixel edges (pixel corners, not pixel centres) in
+            # full-image pixel coordinates
+            for outline in _mask_outlines(instance_mask, offset=(x_offset, y_offset)):
                 # Filter by minimum area
-                area = cv2.contourArea(contour)
+                area = outline.area
                 if area < min_area:
                     continue
 
-                # Simplify contour
-                epsilon = simplify_tolerance
-                simplified_contour = cv2.approxPolyDP(contour, epsilon, True)
-
-                # Convert to pixel coordinates (add offsets)
-                pixel_coords = simplified_contour.reshape(-1, 2)
-                pixel_coords = pixel_coords + [x_offset, y_offset]
+                # Simplify outline (tolerance is in pixels)
+                if simplify_tolerance > 0:
+                    outline = outline.simplify(simplify_tolerance)
 
                 # Convert to geographic coordinates
-                geo_coords = []
-                for x, y in pixel_coords:
-                    geo_x, geo_y = transform * (x, y)
-                    geo_coords.append([geo_x, geo_y])
+                geo_coords = [
+                    list(transform * (x, y)) for x, y in outline.exterior.coords[:-1]
+                ]
 
                 # Close the polygon if needed
                 if len(geo_coords) > 2:

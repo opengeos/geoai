@@ -29,6 +29,7 @@ import xarray as xr
 from rasterio import features
 from rasterio.plot import show
 from rasterio.windows import Window
+from scipy.ndimage import binary_fill_holes
 from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, box, shape
 from ..progress import tqdm
@@ -1245,6 +1246,38 @@ def batch_vector_to_raster(
     return output_files
 
 
+def _mask_outlines(mask: np.ndarray, offset: Tuple[int, int] = (0, 0)) -> List[Polygon]:
+    """Outer outlines of the foreground of ``mask``, traced along pixel edges.
+
+    Holes and any islands inside them are filled before tracing, matching
+    ``cv2.findContours`` with ``RETR_EXTERNAL``, and 4-connectivity is used so
+    corner-touching blocks stay valid polygons instead of self-touching rings.
+    The coordinates are pixel corners (column, row) shifted by ``offset``, so a
+    block of ``n`` by ``m`` pixels has an area of ``n * m``. Map them to the
+    raster's coordinates with its affine transform.
+
+    Args:
+        mask: 2D array; non-zero pixels are foreground.
+        offset: ``(column, row)`` of the mask's top-left pixel in the full image.
+
+    Returns:
+        List of valid shapely Polygons in pixel coordinates.
+    """
+    binary = np.asarray(mask) != 0
+    if not binary.any():
+        return []
+    filled = np.ascontiguousarray(binary_fill_holes(binary))
+    return [
+        Polygon(shape(geom).exterior)
+        for geom, _ in features.shapes(
+            filled.astype(np.uint8),
+            mask=filled,
+            connectivity=4,
+            transform=rasterio.Affine.translation(*offset),
+        )
+    ]
+
+
 def masks_to_vector(
     mask_path: str,
     output_path: Optional[str] = None,
@@ -1358,15 +1391,12 @@ def masks_to_vector(
             # Trace pixel edges (not pixel centres) so footprints cover whole
             # pixels. Keep only the outer ring, as RETR_EXTERNAL did before.
             # Work in full-image pixel coordinates and apply the affine last.
-            for geom, _ in features.shapes(
-                building_mask,
-                mask=building_mask.astype(bool),
-                connectivity=8,
-                transform=rasterio.Affine.translation(x0, y0),
-            ):
+            for shapely_poly in _mask_outlines(building_mask, offset=(x0, y0)):
+                if shapely_poly.area < min_object_area or (
+                    max_object_area is not None and shapely_poly.area > max_object_area
+                ):
+                    continue
                 try:
-                    shapely_poly = Polygon(shape(geom).exterior)
-
                     # Simplify outlines with many points (tolerance is in pixels)
                     if (
                         len(shapely_poly.exterior.coords) > 50
