@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 import rasterio
+from affine import Affine
 from rasterio.transform import from_origin
 from rasterio.warp import transform, transform_bounds
 
@@ -202,3 +203,68 @@ def test_rowcol_to_xy_keeps_returned_boxes_in_matching_crs(raster):
     result = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], dst_crs="EPSG:32633")
 
     assert result == [[500005, 3999975, 500025, 3999995]]
+
+
+def test_rowcol_to_xy_same_crs_reversed_box_has_same_envelope(raster):
+    ordered = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], dst_crs="EPSG:32633")
+    reversed_corners = rowcol_to_xy(raster, boxes=[[2, 2, 0, 0]], dst_crs="EPSG:32633")
+
+    assert reversed_corners == ordered
+
+
+def test_rowcol_to_xy_rotated_raster_box_encloses_all_four_corners(tmp_path):
+    path = tmp_path / "rotated.tif"
+    rot = (
+        Affine.translation(500000, 4000000)
+        * Affine.rotation(45)
+        * Affine.scale(10, -10)
+    )
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=10,
+        width=10,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32633",
+        transform=rot,
+    ) as dst:
+        dst.write(np.zeros((1, 10, 10), dtype="uint8"))
+
+    # All four corners in raster CRS.
+    cx, cy = rasterio.transform.xy(rot, [0, 0, 2, 2], [0, 2, 2, 0])
+    expected_src = [float(min(cx)), float(min(cy)), float(max(cx)), float(max(cy))]
+
+    same_crs = rowcol_to_xy(str(path), boxes=[[0, 0, 2, 2]], dst_crs="EPSG:32633")
+    assert same_crs[0] == pytest.approx(expected_src)
+    assert same_crs[0][3] > same_crs[0][1]
+
+    reprojected = rowcol_to_xy(str(path), boxes=[[0, 0, 2, 2]], dst_crs="EPSG:4326")
+    tx, ty = transform("EPSG:32633", "EPSG:4326", cx, cy)
+    minx, miny, maxx, maxy = reprojected[0]
+    for x, y in zip(tx, ty):
+        assert minx - 1e-9 <= x <= maxx + 1e-9
+        assert miny - 1e-9 <= y <= maxy + 1e-9
+
+
+def test_rowcol_to_xy_no_crs_raster_keeps_raster_coords(tmp_path):
+    path = tmp_path / "nocrs.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=10,
+        width=10,
+        count=1,
+        dtype="uint8",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(np.zeros((1, 10, 10), dtype="uint8"))
+
+    assert rowcol_to_xy(str(path), rows=[0], cols=[0], dst_crs="EPSG:4326") == [
+        [500005, 3999995]
+    ]
+    assert rowcol_to_xy(str(path), boxes=[[0, 0, 2, 2]], dst_crs="EPSG:4326") == [
+        [500005, 3999975, 500025, 3999995]
+    ]

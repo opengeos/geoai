@@ -258,7 +258,7 @@ def rowcol_to_xy(
     zs: Optional[List[float]] = None,
     offset: str = "center",
     output: Optional[str] = None,
-    dst_crs: str = "EPSG:4326",
+    dst_crs: Optional[str] = "EPSG:4326",
     **kwargs: Any,
 ) -> Optional[List[List[float]]]:
     """Converts a list of (row, col) coordinates to (x, y) coordinates.
@@ -276,9 +276,11 @@ def rowcol_to_xy(
         **kwargs: Additional keyword arguments to pass to rasterio.transform.xy.
 
     Returns:
-        Points or box envelopes in dst_crs. Reprojected boxes use
-        [minx, miny, maxx, maxy]. Coordinates stay in the raster CRS when it
-        matches dst_crs or the raster has no CRS.
+        Points or box envelopes in dst_crs. Boxes are computed from all four
+        pixel corners as [minx, miny, maxx, maxy] (reprojected boxes follow
+        rasterio.warp.transform_bounds, which returns (west, south, east, north)
+        when crossing the antimeridian). Coordinates stay in the raster CRS when
+        it matches dst_crs or the raster has no CRS.
     """
 
     if boxes is not None:
@@ -286,10 +288,9 @@ def rowcol_to_xy(
         cols = []
 
         for box in boxes:
-            rows.append(box[1])
-            rows.append(box[3])
-            cols.append(box[0])
-            cols.append(box[2])
+            left, top, right, bottom = box
+            rows.extend([top, top, bottom, bottom])
+            cols.extend([left, right, right, left])
 
     if rows is None or cols is None:
         raise ValueError("rows and cols must be provided.")
@@ -305,7 +306,15 @@ def rowcol_to_xy(
             xs, ys = transform_coords(src_crs, dst_crs, xs, ys)
         return [[x, y] for x, y in zip(xs, ys)]
     else:
-        result = [[xs[i], ys[i + 1], xs[i + 1], ys[i]] for i in range(0, len(xs), 2)]
+        result = [
+            [
+                float(min(xs[i : i + 4])),
+                float(min(ys[i : i + 4])),
+                float(max(xs[i : i + 4])),
+                float(max(ys[i : i + 4])),
+            ]
+            for i in range(0, len(xs), 4)
+        ]
 
         if output is not None:
             from .vector import boxes_to_vector
@@ -316,16 +325,7 @@ def rowcol_to_xy(
                 from rasterio.warp import transform_bounds
 
                 result = [
-                    list(
-                        transform_bounds(
-                            src_crs,
-                            dst_crs,
-                            min(bounds[0], bounds[2]),
-                            min(bounds[1], bounds[3]),
-                            max(bounds[0], bounds[2]),
-                            max(bounds[1], bounds[3]),
-                        )
-                    )
+                    list(transform_bounds(src_crs, dst_crs, *bounds))
                     for bounds in result
                 ]
             return result
