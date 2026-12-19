@@ -29,6 +29,7 @@ import xarray as xr
 from rasterio import features
 from rasterio.plot import show
 from rasterio.windows import Window
+from scipy.ndimage import binary_fill_holes
 from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, box, shape
 from ..progress import tqdm
@@ -1262,8 +1263,6 @@ def _mask_outlines(mask: np.ndarray, offset: Tuple[int, int] = (0, 0)) -> List[P
     Returns:
         List of valid shapely Polygons in pixel coordinates.
     """
-    from scipy.ndimage import binary_fill_holes
-
     binary = np.asarray(mask) != 0
     if not binary.any():
         return []
@@ -1393,6 +1392,10 @@ def masks_to_vector(
             # pixels. Keep only the outer ring, as RETR_EXTERNAL did before.
             # Work in full-image pixel coordinates and apply the affine last.
             for shapely_poly in _mask_outlines(building_mask, offset=(x0, y0)):
+                if shapely_poly.area < min_object_area or (
+                    max_object_area is not None and shapely_poly.area > max_object_area
+                ):
+                    continue
                 try:
                     # Simplify outlines with many points (tolerance is in pixels)
                     if (

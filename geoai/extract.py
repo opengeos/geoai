@@ -846,6 +846,11 @@ class ObjectDetector:
 
                 # Trace pixel edges in full-image pixel coordinates using offset
                 for outline in _mask_outlines(object_mask, offset=(x0, y0)):
+                    if outline.area < min_object_area or (
+                        max_object_area is not None and outline.area > max_object_area
+                    ):
+                        continue
+
                     # Simplify outlines with many points (simplify_tolerance is in pixels)
                     if len(outline.exterior.coords) > 50 and simplify_tolerance > 0:
                         outline = outline.simplify(simplify_tolerance)

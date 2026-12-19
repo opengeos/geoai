@@ -171,3 +171,22 @@ def test_corner_touching_blocks_stay_valid_in_grounded_sam():
     assert len(polygons) == 2
     assert all(p["geometry"].is_valid for p in polygons)
     assert sum(p["geometry"].area for p in polygons) == pytest.approx(800.0)
+
+
+def test_masks_to_vector_applies_min_area_per_outline(tmp_path):
+    from geoai.extract import ObjectDetector
+    from geoai.utils.raster import masks_to_vector
+
+    # Two 8x8 blocks touching only at a corner: 128 px total, 64 px each.
+    mask = np.zeros((40, 40), dtype=np.uint8)
+    mask[10:18, 10:18] = 255
+    mask[18:26, 18:26] = 255
+    path = _write(tmp_path / "corner_pair.tif", mask)
+
+    gdf_raster = masks_to_vector(path, min_object_area=100)
+    assert len(gdf_raster) == 0
+
+    gdf_extract = _detector(ObjectDetector).masks_to_vector(
+        path, min_object_area=100, regularize=False
+    )
+    assert gdf_extract is None
