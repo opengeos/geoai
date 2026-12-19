@@ -164,6 +164,28 @@ def test_bbox_to_xy_accepts_extent_with_float_error(tmp_path):
     assert bbox_to_xy(str(path), bounds) == [0, 0, 10, 20]
 
 
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [499999.99999999, 3999800, 500300, 4000000.00000001],
+        [500000, 3999800.00000001, 500299.99999999, 4000000],
+    ],
+)
+def test_bbox_to_xy_snaps_roundoff_at_raster_edges(raster, bbox):
+    assert bbox_to_xy(raster, bbox, coord_crs="EPSG:32633") == [0, 0, 30, 20]
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [
+        [499995, 3999800, 500300, 4000000],
+        [500000, 3999800, 500300, 4000005],
+    ],
+)
+def test_bbox_to_xy_rejects_fractional_near_edges_before_rounding(raster, bbox):
+    assert bbox_to_xy(raster, bbox, coord_crs="EPSG:32633", op=math.ceil) is None
+
+
 def test_rowcol_kwargs_work_when_coord_crs_differs(raster):
     # Centre of pixel (col 2, row 3), given in lon/lat instead of the raster CRS.
     lon, lat = transform("EPSG:32633", "EPSG:4326", [500025], [3999965])

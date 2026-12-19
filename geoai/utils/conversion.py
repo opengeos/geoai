@@ -339,9 +339,10 @@ def rowcol_to_xy(
 def bbox_to_xy(
     src_fp: str, coords: List[float], coord_crs: str = "epsg:4326", **kwargs: Any
 ) -> Optional[Union[List[float], List[List[float]]]]:
-    """Converts a list of coordinates to pixel coordinates, i.e., (col, row) coordinates.
-        Note that map bbox coords is [minx, miny, maxx, maxy] from bottomleft to topright
-        While rasterio bbox coords is [minx, max, maxx, min] from topleft to bottomright
+    """Converts map bounds to pixel boxes in (col, row) coordinates.
+
+    Edges within 1e-6 pixels of the corresponding raster boundary snap to
+    that boundary to account for floating-point error during reprojection.
 
     Args:
         src_fp (str): The source raster file path.
@@ -349,7 +350,8 @@ def bbox_to_xy(
         coord_crs (str, optional): The coordinate CRS of the input coordinates. Defaults to "epsg:4326".
 
     Returns:
-        list: A list of pixel coordinates in the format of [[minx, maxy, maxx, miny], ...] from top left to bottom right.
+        A single [left, top, right, bottom] box, a list of boxes, or None
+        if no boxes are within the raster.
     """
 
     if isinstance(coords, str):
@@ -376,8 +378,8 @@ def bbox_to_xy(
     if not isinstance(coords[0], list):
         coords = [coords]
 
-    new_coords = []
-    far_edges = []
+    result = []
+    edge_tol = 1e-6  # pixels
 
     with rasterio.open(src_fp) as src:
         width = src.width
@@ -399,44 +401,43 @@ def bbox_to_xy(
                 minx, miny = minx_list[0], miny_list[0]
                 maxx, maxy = maxx_list[0], maxy_list[0]
 
-            rows1, cols1 = rasterio.transform.rowcol(
-                src.transform, minx, miny, **kwargs
-            )
-            rows2, cols2 = rasterio.transform.rowcol(
-                src.transform, maxx, maxy, **kwargs
-            )
-            bottom_row, _ = rasterio.transform.rowcol(
+            # Check unrounded edges so a custom op cannot hide an overhang.
+            bottom_row, left_col = rasterio.transform.rowcol(
                 src.transform, minx, miny, op=float
             )
-            _, right_col = rasterio.transform.rowcol(
+            top_row, right_col = rasterio.transform.rowcol(
                 src.transform, maxx, maxy, op=float
             )
+            if not (
+                left_col >= -edge_tol
+                and top_row >= -edge_tol
+                and right_col <= width + edge_tol
+                and bottom_row <= height + edge_tol
+            ):
+                continue
 
-            new_coords.append([cols1, rows1, cols2, rows2])
-            far_edges.append((bottom_row, right_col))
+            bottom, left = rasterio.transform.rowcol(
+                src.transform, minx, miny, **kwargs
+            )
+            top, right = rasterio.transform.rowcol(src.transform, maxx, maxy, **kwargs)
 
-    result = []
-    # Allow float error (in pixels) when a far edge lies on the raster boundary.
-    edge_tol = 1e-6
+            # A tiny reprojection error can floor zero to -1 or width to width - 1.
+            if abs(left_col) <= edge_tol:
+                left = 0
+            if abs(top_row) <= edge_tol:
+                top = 0
+            if abs(right_col - width) <= edge_tol:
+                right = width
+            if abs(bottom_row - height) <= edge_tol:
+                bottom = height
 
-    for coord, (bottom_row, right_col) in zip(new_coords, far_edges):
-        minx, miny, maxx, maxy = coord
-
-        if (
-            minx >= 0
-            and miny >= 0
-            and maxx >= 0
-            and maxy >= 0
-            and minx < width
-            and miny <= height
-            and maxx <= width
-            and maxy < height
-            and bottom_row <= height + edge_tol
-            and right_col <= width + edge_tol
-        ):
-            # Note that map bbox coords is [minx, miny, maxx, maxy] from bottomleft to topright
-            # While rasterio bbox coords is [minx, max, maxx, min] from topleft to bottomright
-            result.append([minx, maxy, maxx, miny])
+            if (
+                0 <= left < width
+                and 0 <= top < height
+                and 0 <= right <= width
+                and 0 <= bottom <= height
+            ):
+                result.append([left, top, right, bottom])
 
     if len(result) == 0:
         logger.warning("No valid pixel coordinates found.")
