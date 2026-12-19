@@ -292,7 +292,7 @@ def create_gemini_model(
         if client_args is not None
         else (kwargs.pop("client_args", None) or {})
     )
-    if api_key is None and "api_key" not in client_args:
+    if api_key is None and not client_args.get("api_key"):
         try:
             api_key = os.getenv("GOOGLE_API_KEY", None)
             if api_key is None:
@@ -300,7 +300,7 @@ def create_gemini_model(
         except Exception:
             raise ValueError("GOOGLE_API_KEY is not set")
 
-    if "api_key" not in client_args and api_key is not None:
+    if not client_args.get("api_key") and api_key is not None:
         client_args["api_key"] = api_key
 
     return GeminiModel(client_args=client_args, model_id=model_id, **kwargs)
@@ -340,15 +340,15 @@ def create_minimax_model(
 
     # Determine the effective API key from the function argument, client_args, or env var.
     effective_api_key = api_key or client_args.get("api_key")
-    if effective_api_key is None:
+    if not effective_api_key:
         effective_api_key = os.getenv("MINIMAX_API_KEY", None)
-        if effective_api_key is None:
+        if not effective_api_key:
             raise ValueError(
                 "MiniMax API key must be provided via the api_key argument, "
                 "client_args['api_key'], or the MINIMAX_API_KEY environment variable"
             )
 
-    if "api_key" not in client_args:
+    if not client_args.get("api_key"):
         client_args["api_key"] = effective_api_key
     if "base_url" not in client_args:
         client_args["base_url"] = "https://api.minimax.io/v1"

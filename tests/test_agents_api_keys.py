@@ -15,7 +15,12 @@ class TestModelApiKeys(unittest.TestCase):
         """Load factory bodies with mocked model constructors."""
         source = Path(__file__).resolve().parents[1] / "geoai/agents/geo_agents.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        names = {"create_openai_model", "create_anthropic_model"}
+        names = {
+            "create_openai_model",
+            "create_anthropic_model",
+            "create_gemini_model",
+            "create_minimax_model",
+        }
         functions = [
             node
             for node in tree.body
@@ -32,7 +37,11 @@ class TestModelApiKeys(unittest.TestCase):
             + functions,
             type_ignores=[],
         )
-        self.constructors = {"OpenAIModel": Mock(), "AnthropicModel": Mock()}
+        self.constructors = {
+            "OpenAIModel": Mock(),
+            "AnthropicModel": Mock(),
+            "GeminiModel": Mock(),
+        }
         self.namespace = {"os": os, **self.constructors}
         exec(
             compile(ast.fix_missing_locations(module), str(source), "exec"),
@@ -40,13 +49,15 @@ class TestModelApiKeys(unittest.TestCase):
         )
 
     def check_keys(self, options, expected=None, environment=None):
-        """Check credential resolution for both model providers."""
-        for provider, constructor in (
-            ("openai", "OpenAIModel"),
-            ("anthropic", "AnthropicModel"),
+        """Check credential resolution for all model providers."""
+        for provider, constructor, env_name in (
+            ("openai", "OpenAIModel", "OPENAI_API_KEY"),
+            ("anthropic", "AnthropicModel", "ANTHROPIC_API_KEY"),
+            ("gemini", "GeminiModel", "GOOGLE_API_KEY"),
+            ("minimax", "OpenAIModel", "MINIMAX_API_KEY"),
         ):
             with self.subTest(provider=provider):
-                env_name = f"{provider.upper()}_API_KEY"
+                self.constructors[constructor].reset_mock()
                 env = {env_name: environment} if environment is not None else {}
                 factory = self.namespace[f"create_{provider}_model"]
                 with patch.dict(os.environ, env, clear=True):
