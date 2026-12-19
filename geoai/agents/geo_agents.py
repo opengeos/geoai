@@ -292,15 +292,17 @@ def create_gemini_model(
         if client_args is not None
         else (kwargs.pop("client_args", None) or {})
     )
-    if api_key is None and not client_args.get("api_key"):
-        try:
-            api_key = os.getenv("GOOGLE_API_KEY", None)
-            if api_key is None:
-                raise ValueError("GOOGLE_API_KEY is not set")
-        except Exception:
+    vertex_auth = bool(client_args.get("vertexai"))
+    if not api_key and not client_args.get("api_key") and not vertex_auth:
+        api_key = os.getenv("GOOGLE_API_KEY", None)
+        if not api_key:
             raise ValueError("GOOGLE_API_KEY is not set")
 
-    if not client_args.get("api_key") and api_key is not None:
+    if (
+        not client_args.get("api_key")
+        and api_key
+        and not (vertex_auth and "api_key" in client_args)
+    ):
         client_args["api_key"] = api_key
 
     return GeminiModel(client_args=client_args, model_id=model_id, **kwargs)

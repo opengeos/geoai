@@ -138,6 +138,81 @@ class TestModelApiKeys(unittest.TestCase):
                     {"api_key": None, "auth_token": "token"},
                 )
 
+    def test_gemini_vertexai_preserves_keyless_config(self):
+        """Preserve Vertex AI keyless config across explicit, env, or absent keys."""
+        for explicit, environment in (
+            (None, None),
+            ("explicit-key", None),
+            (None, "env-key"),
+        ):
+            with self.subTest(explicit=explicit, environment=environment):
+                self.constructors["GeminiModel"].reset_mock()
+                env = {"GOOGLE_API_KEY": environment} if environment else {}
+                options = {"vertexai": True, "api_key": None}
+                with patch.dict(os.environ, env, clear=True):
+                    result = self.namespace["create_gemini_model"](
+                        api_key=explicit, client_args=options
+                    )
+                model = self.constructors["GeminiModel"]
+                self.assertIs(result, model.return_value)
+                self.assertEqual(
+                    model.call_args.kwargs["client_args"],
+                    {"vertexai": True, "api_key": None},
+                )
+
+        # Vertex AI without api_key in client_args skips GOOGLE_API_KEY lookup,
+        # while an explicit api_key (Vertex AI Express mode) is still honored.
+        for explicit, environment, expected_args in (
+            (None, None, {"vertexai": True}),
+            (None, "env-key", {"vertexai": True}),
+            ("explicit-key", None, {"vertexai": True, "api_key": "explicit-key"}),
+        ):
+            with self.subTest(
+                vertex_no_key=True, explicit=explicit, environment=environment
+            ):
+                self.constructors["GeminiModel"].reset_mock()
+                env = {"GOOGLE_API_KEY": environment} if environment else {}
+                with patch.dict(os.environ, env, clear=True):
+                    result = self.namespace["create_gemini_model"](
+                        api_key=explicit, client_args={"vertexai": True}
+                    )
+                model = self.constructors["GeminiModel"]
+                self.assertIs(result, model.return_value)
+                self.assertEqual(model.call_args.kwargs["client_args"], expected_args)
+
+    def test_empty_explicit_and_env_key_for_gemini_and_minimax(self):
+        """Treat empty explicit api_key and empty env var as missing for Gemini and MiniMax."""
+        for provider, constructor, env_name in (
+            ("gemini", "GeminiModel", "GOOGLE_API_KEY"),
+            ("minimax", "OpenAIModel", "MINIMAX_API_KEY"),
+        ):
+            factory = self.namespace[f"create_{provider}_model"]
+            with self.subTest(provider=provider, case="empty_explicit_with_env"):
+                self.constructors[constructor].reset_mock()
+                with patch.dict(os.environ, {env_name: "env-key"}, clear=True):
+                    result = factory(api_key="", client_args={})
+                model = self.constructors[constructor]
+                self.assertIs(result, model.return_value)
+                self.assertEqual(
+                    model.call_args.kwargs["client_args"]["api_key"], "env-key"
+                )
+            with self.subTest(provider=provider, case="empty_explicit_without_env"):
+                self.constructors[constructor].reset_mock()
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    self.assertRaisesRegex(ValueError, env_name),
+                ):
+                    factory(api_key="", client_args={})
+                self.constructors[constructor].assert_not_called()
+            with self.subTest(provider=provider, case="empty_env"):
+                self.constructors[constructor].reset_mock()
+                with (
+                    patch.dict(os.environ, {env_name: ""}, clear=True),
+                    self.assertRaisesRegex(ValueError, env_name),
+                ):
+                    factory(client_args={})
+                self.constructors[constructor].assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
