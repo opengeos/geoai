@@ -1606,7 +1606,7 @@ def read_raster(
 
     Args:
         source: String path to the raster file or URL.
-        band: Integer or list of integers specifying which band(s) to read.
+        band: One-based band number or list of band numbers to read.
             Defaults to None (all bands).
         masked: Boolean indicating whether to mask nodata values.
             Defaults to True.
@@ -1617,7 +1617,7 @@ def read_raster(
             metadata preserved.
 
     Raises:
-        ValueError: If the file format is not supported or source cannot be accessed.
+        ValueError: If the file cannot be read or a band number is out of range.
 
     Examples:
         Read a local GeoTIFF
@@ -1645,17 +1645,24 @@ def read_raster(
         # Open the raster with rioxarray
         raster = rxr.open_rasterio(source, masked=masked, **kwargs)
 
-        # Handle band selection if specified
-        if band is not None:
-            if isinstance(band, (list, tuple)):
-                # Convert from 1-based indexing to 0-based indexing
-                band_indices = [b - 1 for b in band]
-                raster = raster.isel(band=band_indices)
-            else:
-                # Single band selection (convert from 1-based to 0-based indexing)
-                raster = raster.isel(band=band - 1)
+        if band is None:
+            return raster
 
-        return raster
+        try:
+            multiple = isinstance(band, (list, tuple))
+            bands = band if multiple else [band]
+            count = raster.sizes["band"]
+            if not all(1 <= b <= count for b in bands):
+                raise ValueError(f"Band indices must be between 1 and {count}")
+            indices = [b - 1 for b in bands]
+            selected = raster.isel(band=indices if multiple else indices[0])
+        except Exception:
+            raster.close()
+            raise
+
+        # isel does not propagate the source's close callback.
+        selected.set_close(raster.close)
+        return selected
 
     except RasterioIOError as e:
         raise ValueError(f"Could not read raster from source '{source}': {str(e)}")

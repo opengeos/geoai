@@ -181,16 +181,24 @@ class TestReadRaster(unittest.TestCase):
     def test_returns_xarray(self):
         import xarray as xr
 
-        result = read_raster(self.raster_path)
-        self.assertIsInstance(result, xr.DataArray)
+        with read_raster(self.raster_path) as result:
+            self.assertIsInstance(result, xr.DataArray)
 
     def test_single_band_selection(self):
-        result = read_raster(self.raster_path, band=1)
-        self.assertIsNotNone(result)
+        with read_raster(self.raster_path, band=1, masked=False) as result:
+            np.testing.assert_array_equal(result.values, self.data[0])
 
     def test_multi_band_selection(self):
-        result = read_raster(self.raster_path, band=[1, 3])
-        self.assertIsNotNone(result)
+        with read_raster(self.raster_path, band=[3, 1], masked=False) as result:
+            np.testing.assert_array_equal(result.values, self.data[[2, 0]])
+
+    def test_invalid_band_selection(self):
+        for band in (0, -1, 4, [1, 0], [2, 4]):
+            with (
+                self.subTest(band=band),
+                self.assertRaisesRegex(ValueError, "between 1 and 3"),
+            ):
+                read_raster(self.raster_path, band=band)
 
 
 class TestRasterVectorConversion(unittest.TestCase):
