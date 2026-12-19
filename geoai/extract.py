@@ -27,6 +27,7 @@ from torchvision.models.detection import (
 # Local Imports
 from .progress import tqdm
 from .utils import get_raster_stats
+from .utils.raster import _mask_outlines
 
 logger = logging.getLogger(__name__)
 
@@ -571,29 +572,22 @@ class ObjectDetector:
         kernel = np.ones((3, 3), np.uint8)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
 
-        # Find contours
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        # Convert to list of [x, y] coordinates
+        # Trace outlines along pixel edges (pixel corners, not pixel centres),
+        # so an outline covers its pixels and its area is their count
         polygons = []
-        for contour in contours:
-            # Filter out too small contours
-            if contour.shape[0] < 3 or cv2.contourArea(contour) < min_object_area:
+        for outline in _mask_outlines(mask):
+            # Filter out too small and too large outlines
+            if outline.area < min_object_area:
+                continue
+            if max_object_area is not None and outline.area > max_object_area:
                 continue
 
-            # Filter out too large contours
-            if (
-                max_object_area is not None
-                and cv2.contourArea(contour) > max_object_area
-            ):
-                continue
+            # Simplify outlines with many points (simplify_tolerance is in pixels)
+            if len(outline.exterior.coords) > 50 and simplify_tolerance > 0:
+                outline = outline.simplify(simplify_tolerance)
 
-            # Simplify contour if it has many points (simplify_tolerance is in pixels)
-            if contour.shape[0] > 50 and simplify_tolerance > 0:
-                contour = cv2.approxPolyDP(contour, simplify_tolerance, True)
-
-            # Convert to list of [x, y] coordinates
-            polygon = contour.reshape(-1, 2).tolist()
+            # Convert to list of [x, y] coordinates (without the closing point)
+            polygon = [list(xy) for xy in outline.exterior.coords[:-1]]
             polygons.append(polygon)
 
         return polygons
@@ -850,32 +844,16 @@ class ObjectDetector:
                 h = int(stats[i, cv2.CC_STAT_HEIGHT])
                 object_mask = (labels[y0 : y0 + h, x0 : x0 + w] == i).astype(np.uint8)
 
-                # Find contours in full-image pixel coordinates using offset
-                contours, _ = cv2.findContours(
-                    object_mask,
-                    cv2.RETR_EXTERNAL,
-                    cv2.CHAIN_APPROX_SIMPLE,
-                    offset=(x0, y0),
-                )
+                # Trace pixel edges in full-image pixel coordinates using offset
+                for outline in _mask_outlines(object_mask, offset=(x0, y0)):
+                    # Simplify outlines with many points (simplify_tolerance is in pixels)
+                    if len(outline.exterior.coords) > 50 and simplify_tolerance > 0:
+                        outline = outline.simplify(simplify_tolerance)
 
-                # Process each contour
-                for contour in contours:
-                    # Skip if too few points
-                    if contour.shape[0] < 3:
-                        continue
-
-                    # Simplify contour if it has many points (simplify_tolerance is in pixels)
-                    if contour.shape[0] > 50 and simplify_tolerance > 0:
-                        contour = cv2.approxPolyDP(contour, simplify_tolerance, True)
-
-                    # Convert to list of (x, y) coordinates
-                    polygon_points = contour.reshape(-1, 2)
-
-                    # Convert pixel coordinates to geographic coordinates
-                    geo_points = []
-                    for x, y in polygon_points:
-                        gx, gy = transform * (x, y)
-                        geo_points.append((gx, gy))
+                    # Convert pixel corners to geographic coordinates
+                    geo_points = [
+                        transform * (x, y) for x, y in outline.exterior.coords[:-1]
+                    ]
 
                     # Create Shapely polygon
                     if len(geo_points) >= 3:
@@ -2340,27 +2318,21 @@ class ObjectDetector:
             if confidence < confidence_threshold:
                 return None
 
-            # Find contours in full-image pixel coordinates using offset
-            contours, _ = cv2.findContours(
-                component_mask,
-                cv2.RETR_EXTERNAL,
-                cv2.CHAIN_APPROX_SIMPLE,
-                offset=offset,
-            )
-
             results = []
 
-            for contour in contours:
+            # Trace pixel edges in full-image pixel coordinates using offset
+            for outline in _mask_outlines(component_mask, offset=offset):
                 # Filter by size
-                area = cv2.contourArea(contour)
+                area = outline.area
                 if area < min_object_area:
                     continue
 
                 if max_object_area is not None and area > max_object_area:
                     continue
 
-                # Get minimum area rectangle
-                rect = cv2.minAreaRect(contour)
+                # Get minimum area rectangle around the pixel corners
+                corners = np.asarray(outline.exterior.coords, dtype=np.float32)
+                rect = cv2.minAreaRect(corners)
                 box_points = cv2.boxPoints(rect)
 
                 # Convert to geographic coordinates

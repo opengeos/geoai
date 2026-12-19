@@ -1,0 +1,125 @@
+"""Vectorized outlines cover whole pixels (follow-up to #1125)."""
+
+import numpy as np
+import pytest
+import rasterio
+from rasterio.transform import from_origin
+
+TRANSFORM = from_origin(500000, 4000000, 1, 1)
+# A 20 x 20 px square at 1 m pixels covers exactly these bounds.
+SQUARE_BOUNDS = (500010.0, 3999970.0, 500030.0, 3999990.0)
+
+
+def _square_mask(size=40):
+    mask = np.zeros((size, size), dtype=np.uint8)
+    mask[10:30, 10:30] = 255
+    return mask
+
+
+def _write(path, data):
+    data = data if data.ndim == 3 else data[np.newaxis]
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=data.shape[2],
+        height=data.shape[1],
+        count=data.shape[0],
+        dtype="uint8",
+        crs="EPSG:32611",
+        transform=TRANSFORM,
+    ) as dst:
+        dst.write(data)
+    return str(path)
+
+
+def _detector(cls):
+    detector = cls.__new__(cls)
+    detector.simplify_tolerance = 1.0
+    detector.mask_threshold = 0.5
+    detector.min_object_area = 10
+    detector.max_object_area = None
+    detector.nms_iou_threshold = 0.5
+    return detector
+
+
+def test_mask_outlines_trace_pixel_edges_with_offset():
+    from geoai.utils.raster import _mask_outlines
+
+    outlines = _mask_outlines(_square_mask()[10:30, 10:30], offset=(10, 10))
+
+    assert len(outlines) == 1
+    assert outlines[0].bounds == (10.0, 10.0, 30.0, 30.0)
+    assert outlines[0].area == 400.0
+
+
+def test_mask_outlines_keep_only_the_outer_ring():
+    from geoai.utils.raster import _mask_outlines
+
+    mask = _square_mask()
+    mask[18:22, 18:22] = 0  # a hole
+
+    outlines = _mask_outlines(mask)
+
+    assert len(outlines) == 1
+    assert len(outlines[0].interiors) == 0
+    assert outlines[0].area == 400.0
+
+
+def test_object_detector_mask_to_polygons_cover_whole_pixels():
+    from shapely.geometry import Polygon
+
+    from geoai.extract import ObjectDetector
+
+    polygons = _detector(ObjectDetector).mask_to_polygons(_square_mask())
+
+    assert len(polygons) == 1
+    poly = Polygon(polygons[0])
+    assert poly.bounds == (10.0, 10.0, 30.0, 30.0)
+    assert poly.area == 400.0
+
+
+def test_object_detector_masks_to_vector_covers_whole_pixels(tmp_path):
+    from geoai.extract import ObjectDetector
+
+    path = _write(tmp_path / "mask.tif", _square_mask())
+
+    gdf = _detector(ObjectDetector).masks_to_vector(path, regularize=False)
+
+    assert len(gdf) == 1
+    assert gdf.geometry.iloc[0].area == pytest.approx(400.0)
+    assert tuple(gdf.total_bounds) == pytest.approx(SQUARE_BOUNDS)
+
+
+def test_vectorize_masks_box_covers_whole_pixels(tmp_path):
+    from geoai.extract import CarDetector
+
+    mask = _square_mask()
+    conf = np.where(mask > 0, 230, 0).astype(np.uint8)
+    path = _write(tmp_path / "cars.tif", np.stack([mask, conf]))
+
+    gdf = CarDetector.__new__(CarDetector).vectorize_masks(
+        path, confidence_threshold=0.5, min_object_area=10
+    )
+
+    assert len(gdf) == 1
+    assert gdf.geometry.iloc[0].area == pytest.approx(400.0)
+    assert tuple(gdf.total_bounds) == pytest.approx(SQUARE_BOUNDS)
+
+
+def test_grounded_sam_mask_to_polygons_cover_whole_pixels():
+    from geoai.segment import GroundedSAM
+
+    sam = GroundedSAM.__new__(GroundedSAM)
+    tile = np.zeros((40, 40), dtype=np.uint8)
+    tile[0:20, 0:20] = 1  # placed at (10, 10) in the full image by the offsets
+
+    polygons = sam._mask_to_polygons(
+        tile, TRANSFORM, x_offset=10, y_offset=10, min_area=10
+    )
+
+    assert len(polygons) == 1
+    geom = polygons[0]["geometry"]
+    assert geom.area == pytest.approx(400.0)
+    assert geom.bounds == pytest.approx(SQUARE_BOUNDS)
+    assert polygons[0]["area_pixels"] == pytest.approx(400.0)

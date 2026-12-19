@@ -1245,6 +1245,34 @@ def batch_vector_to_raster(
     return output_files
 
 
+def _mask_outlines(mask: np.ndarray, offset: Tuple[int, int] = (0, 0)) -> List[Polygon]:
+    """Outer outlines of the foreground of ``mask``, traced along pixel edges.
+
+    Each 8-connected group of non-zero pixels gives one polygon without holes,
+    like ``cv2.findContours`` with ``RETR_EXTERNAL``. The coordinates are pixel
+    corners (column, row) shifted by ``offset``, so a block of ``n`` by ``m``
+    pixels has an area of ``n * m``. Map them to the raster's coordinates with
+    its affine transform.
+
+    Args:
+        mask: 2D array; non-zero pixels are foreground.
+        offset: ``(column, row)`` of the mask's top-left pixel in the full image.
+
+    Returns:
+        List of shapely Polygons in pixel coordinates.
+    """
+    mask = np.ascontiguousarray(mask).astype(np.uint8)
+    return [
+        Polygon(shape(geom).exterior)
+        for geom, _ in features.shapes(
+            mask,
+            mask=mask.astype(bool),
+            connectivity=8,
+            transform=rasterio.Affine.translation(*offset),
+        )
+    ]
+
+
 def masks_to_vector(
     mask_path: str,
     output_path: Optional[str] = None,
@@ -1358,15 +1386,8 @@ def masks_to_vector(
             # Trace pixel edges (not pixel centres) so footprints cover whole
             # pixels. Keep only the outer ring, as RETR_EXTERNAL did before.
             # Work in full-image pixel coordinates and apply the affine last.
-            for geom, _ in features.shapes(
-                building_mask,
-                mask=building_mask.astype(bool),
-                connectivity=8,
-                transform=rasterio.Affine.translation(x0, y0),
-            ):
+            for shapely_poly in _mask_outlines(building_mask, offset=(x0, y0)):
                 try:
-                    shapely_poly = Polygon(shape(geom).exterior)
-
                     # Simplify outlines with many points (tolerance is in pixels)
                     if (
                         len(shapely_poly.exterior.coords) > 50
