@@ -32,42 +32,80 @@ def _load_mask_array(
     return np.asanyarray(mask)
 
 
-def _check_raster_alignment(
-    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
-    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+def _transforms_aligned(gt_transform, pred_transform, tol: float = 1e-6) -> bool:
+    """Return whether two raster affine transforms align within ``tol`` pixel units."""
+    gt_vals = np.asarray(tuple(gt_transform)[:6], dtype=np.float64)
+    pred_vals = np.asarray(tuple(pred_transform)[:6], dtype=np.float64)
+    if not (np.all(np.isfinite(gt_vals)) and np.all(np.isfinite(pred_vals))):
+        return False
+
+    gt_linear = gt_vals[[0, 1, 3, 4]].reshape(2, 2)
+    pred_linear = pred_vals[[0, 1, 3, 4]].reshape(2, 2)
+    origin_delta = np.array([pred_vals[2] - gt_vals[2], pred_vals[5] - gt_vals[5]])
+
+    det = float(np.linalg.det(gt_linear))
+    if not np.isfinite(det) or det == 0.0:
+        return bool(np.allclose(gt_vals, pred_vals, rtol=0.0, atol=tol))
+
+    try:
+        rel_linear = np.linalg.solve(gt_linear, pred_linear)
+        pixel_shift = np.linalg.solve(gt_linear, origin_delta)
+    except np.linalg.LinAlgError:
+        return bool(np.allclose(gt_vals, pred_vals, rtol=0.0, atol=tol))
+
+    return bool(
+        np.all(np.isfinite(rel_linear))
+        and np.all(np.isfinite(pixel_shift))
+        and np.allclose(rel_linear, np.eye(2), rtol=0.0, atol=tol)
+        and np.allclose(pixel_shift, 0.0, rtol=0.0, atol=tol)
+    )
+
+
+def _validate_raster_alignment(
+    gt_src: rasterio.DatasetReader,
+    pred_src: rasterio.DatasetReader,
     *,
     require_crs: bool = True,
 ) -> None:
-    """Validate alignment for raster paths, optionally allowing a missing CRS.
+    """Validate alignment for open raster datasets, optionally allowing a missing CRS.
 
     When ``require_crs`` is false and either raster has no CRS, both the CRS and
     transform checks are skipped so un-georeferenced masks retain legacy scoring.
     """
-    if not (
-        isinstance(ground_truth, (str, os.PathLike))
-        and isinstance(prediction, (str, os.PathLike))
-    ):
+    if not require_crs and (gt_src.crs is None or pred_src.crs is None):
         return
+    if gt_src.crs != pred_src.crs:
+        raise ValueError(
+            f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
+        )
+    if not _transforms_aligned(gt_src.transform, pred_src.transform):
+        raise ValueError(
+            f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
+        )
 
-    with (
-        rasterio.open(ground_truth) as gt_src,
-        rasterio.open(prediction) as pred_src,
+
+def _load_mask_pair(
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    *,
+    band: int = 1,
+    require_crs: bool = True,
+    masked: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Load a mask pair, validating alignment on the same open datasets for raster paths."""
+    if isinstance(ground_truth, (str, os.PathLike)) and isinstance(
+        prediction, (str, os.PathLike)
     ):
-        if not require_crs and (gt_src.crs is None or pred_src.crs is None):
-            return
-        if gt_src.crs != pred_src.crs:
-            raise ValueError(
-                f"Raster CRS mismatch: ground_truth {gt_src.crs!r} vs prediction {pred_src.crs!r}."
-            )
-        if not np.allclose(
-            tuple(gt_src.transform)[:6],
-            tuple(pred_src.transform)[:6],
-            rtol=0.0,
-            atol=1e-6,
+        with (
+            rasterio.open(ground_truth) as gt_src,
+            rasterio.open(prediction) as pred_src,
         ):
-            raise ValueError(
-                f"Raster transform mismatch: ground_truth {gt_src.transform} vs prediction {pred_src.transform}."
-            )
+            _validate_raster_alignment(gt_src, pred_src, require_crs=require_crs)
+            return gt_src.read(band, masked=masked), pred_src.read(band, masked=masked)
+    return (
+        _load_mask_array(ground_truth, band=band),
+        _load_mask_array(prediction, band=band),
+    )
 
 
 def _extract_unmasked_pair(
@@ -133,7 +171,7 @@ def calc_iou(
 
     Raises:
         ValueError: If both raster paths are georeferenced and have mismatched CRS or
-            transforms.
+            transforms (alignment checks are skipped if either raster lacks a CRS).
 
     Examples:
         >>> # Binary segmentation with arrays
@@ -162,11 +200,10 @@ def calc_iou(
         >>> print(f"Mean IoU: {np.nanmean(iou):.4f}")
         Mean IoU: 0.7500
     """
-    _check_raster_alignment(ground_truth, prediction, require_crs=False)
-
-    # Load from file/tensor/array
-    ground_truth = _load_mask_array(ground_truth, band=band)
-    prediction = _load_mask_array(prediction, band=band)
+    # Load inputs, checking spatial alignment for georeferenced raster path pairs
+    ground_truth, prediction = _load_mask_pair(
+        ground_truth, prediction, band=band, require_crs=False
+    )
 
     # Ensure inputs have the same shape
     if ground_truth.shape != prediction.shape:
@@ -268,7 +305,7 @@ def calc_f1_score(
 
     Raises:
         ValueError: If both raster paths are georeferenced and have mismatched CRS or
-            transforms.
+            transforms (alignment checks are skipped if either raster lacks a CRS).
 
     Examples:
         >>> # Binary segmentation with arrays
@@ -297,11 +334,10 @@ def calc_f1_score(
         >>> print(f"Mean F1: {np.nanmean(f1):.4f}")
         Mean F1: 0.7302
     """
-    _check_raster_alignment(ground_truth, prediction, require_crs=False)
-
-    # Load from file/tensor/array
-    ground_truth = _load_mask_array(ground_truth, band=band)
-    prediction = _load_mask_array(prediction, band=band)
+    # Load inputs, checking spatial alignment for georeferenced raster path pairs
+    ground_truth, prediction = _load_mask_pair(
+        ground_truth, prediction, band=band, require_crs=False
+    )
 
     # Ensure inputs have the same shape
     if ground_truth.shape != prediction.shape:
@@ -410,7 +446,7 @@ def calc_segmentation_metrics(
 
     Raises:
         ValueError: If both raster paths are georeferenced and have mismatched CRS or
-            transforms.
+            transforms (alignment checks are skipped if either raster lacks a CRS).
 
     Examples:
         >>> # Binary segmentation with arrays
@@ -451,9 +487,10 @@ def calc_segmentation_metrics(
         Mean F1: 0.7302
     """
     if "iou" in metrics or "f1" in metrics:
-        _check_raster_alignment(ground_truth, prediction, require_crs=False)
-        ground_truth = _load_mask_array(ground_truth, band=band)
-        prediction = _load_mask_array(prediction, band=band)
+        # Validate alignment once for georeferenced raster pairs before delegating
+        ground_truth, prediction = _load_mask_pair(
+            ground_truth, prediction, band=band, require_crs=False
+        )
 
     results = {}
 
@@ -762,19 +799,10 @@ def compute_confusion_matrix_report(
         ``boundary_f1``, ``boundary_iou``, ``mean_boundary_f1``,
         ``mean_boundary_iou``, ``ece``, and ``per_class``.
     """
-    _check_raster_alignment(ground_truth, prediction)
-    if isinstance(ground_truth, (str, os.PathLike)) and isinstance(
-        prediction, (str, os.PathLike)
-    ):
-        with (
-            rasterio.open(ground_truth) as gt_src,
-            rasterio.open(prediction) as pred_src,
-        ):
-            gt = gt_src.read(band, masked=True)
-            pred = pred_src.read(band, masked=True)
-    else:
-        gt = _load_mask_array(ground_truth, band=band)
-        pred = _load_mask_array(prediction, band=band)
+    # Enforce strict CRS and transform alignment when both inputs are raster paths
+    gt, pred = _load_mask_pair(
+        ground_truth, prediction, band=band, require_crs=True, masked=True
+    )
 
     if gt.shape != pred.shape:
         raise ValueError(

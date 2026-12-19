@@ -124,6 +124,82 @@ def test_calc_segmentation_metrics_empty_metrics_does_not_open_paths():
     )
 
 
+def test_small_pixel_geographic_raster_shift_rejected(tmp_path):
+    """Reject a one-pixel shift or scale mismatch on small-pixel EPSG:4326 rasters."""
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    px = 5e-7
+    ground_truth = tmp_path / "gt_geo.tif"
+    shifted = tmp_path / "pred_shifted_geo.tif"
+    rescaled = tmp_path / "pred_rescaled_geo.tif"
+    aligned = tmp_path / "pred_aligned_geo.tif"
+
+    _write_mask_raster(
+        ground_truth,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0, 35.0, px, px),
+    )
+    _write_mask_raster(
+        shifted,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0 + px, 35.0, px, px),
+    )
+    _write_mask_raster(
+        rescaled,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0, 35.0, px * 2.0, px * 2.0),
+    )
+    _write_mask_raster(
+        aligned,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0 + 1e-13, 35.0, px, px),
+    )
+
+    for bad_pred in (shifted, rescaled):
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.calc_iou(ground_truth, bad_pred)
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.calc_f1_score(ground_truth, bad_pred)
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.calc_segmentation_metrics(ground_truth, bad_pred)
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.compute_confusion_matrix_report(ground_truth, bad_pred, num_classes=2)
+
+    assert utils.calc_iou(ground_truth, aligned) == pytest.approx(1.0)
+    assert utils.calc_f1_score(ground_truth, aligned) == pytest.approx(1.0)
+    assert utils.compute_confusion_matrix_report(ground_truth, aligned, num_classes=2)[
+        "overall_accuracy"
+    ] == pytest.approx(1.0)
+
+
+def test_raster_paths_opened_once_per_metric_call(tmp_path):
+    """Validate and read raster path pairs through the same open datasets."""
+    from unittest.mock import patch
+
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "gt.tif"
+    prediction = tmp_path / "pred.tif"
+    _write_mask_raster(ground_truth, data)
+    _write_mask_raster(prediction, data)
+
+    for fn in (
+        lambda: utils.calc_iou(ground_truth, prediction),
+        lambda: utils.calc_f1_score(ground_truth, prediction),
+        lambda: utils.calc_segmentation_metrics(ground_truth, prediction),
+        lambda: utils.compute_confusion_matrix_report(
+            ground_truth, prediction, num_classes=2
+        ),
+    ):
+        with patch(
+            "geoai.utils.metrics.rasterio.open", wraps=rasterio.open
+        ) as spy_open:
+            fn()
+        assert spy_open.call_count == 2
+
+
 class TestCalcIou(unittest.TestCase):
     """Tests for the calc_iou function."""
 
