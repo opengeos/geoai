@@ -193,7 +193,7 @@ class TestReadRaster(unittest.TestCase):
             np.testing.assert_array_equal(result.values, self.data[[2, 0]])
 
     def test_invalid_band_selection(self):
-        for band in (0, -1, 4, [1, 0], [2, 4]):
+        for band in (0, -1, 4, [1, 0], [2, 4], 1.5, [2, 1.5], True, []):
             with (
                 self.subTest(band=band),
                 self.assertRaisesRegex(ValueError, "between 1 and 3"),

@@ -1606,7 +1606,7 @@ def read_raster(
 
     Args:
         source: String path to the raster file or URL.
-        band: One-based band number or list of band numbers to read.
+        band: One-based integer band number or non-empty list of band numbers.
             Defaults to None (all bands).
         masked: Boolean indicating whether to mask nodata values.
             Defaults to True.
@@ -1617,7 +1617,7 @@ def read_raster(
             metadata preserved.
 
     Raises:
-        ValueError: If the file cannot be read or a band number is out of range.
+        ValueError: If the file cannot be read or the band selection is invalid.
 
     Examples:
         Read a local GeoTIFF
@@ -1652,8 +1652,15 @@ def read_raster(
             multiple = isinstance(band, (list, tuple))
             bands = band if multiple else [band]
             count = raster.sizes["band"]
-            if not all(1 <= b <= count for b in bands):
-                raise ValueError(f"Band indices must be between 1 and {count}")
+            if not bands or not all(
+                isinstance(b, (int, np.integer))
+                and not isinstance(b, bool)
+                and 1 <= b <= count
+                for b in bands
+            ):
+                raise ValueError(
+                    f"Select at least one integer band between 1 and {count}"
+                )
             indices = [b - 1 for b in bands]
             selected = raster.isel(band=indices if multiple else indices[0])
         except Exception:
