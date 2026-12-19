@@ -34,6 +34,7 @@ Example:
 import json
 import logging
 import os
+from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import geopandas as gpd
@@ -1955,7 +1956,7 @@ class ONNXGeoModel:
 
             with requests.get(source, stream=True, timeout=60) as resp:
                 resp.raise_for_status()
-                pil_image = Image.open(resp.raw).convert("RGB")
+                pil_image = Image.open(BytesIO(resp.content)).convert("RGB")
             data = np.array(pil_image).transpose(2, 0, 1)
             metadata = None
         else:

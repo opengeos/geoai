@@ -23,6 +23,7 @@ Example:
 
 import logging
 import os
+from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 if TYPE_CHECKING:
@@ -768,7 +769,7 @@ class AutoGeoModel:
             if source.startswith(("http://", "https://")):
                 with requests.get(source, stream=True, timeout=60) as resp:
                     resp.raise_for_status()
-                    pil_image = Image.open(resp.raw).convert("RGB")
+                    pil_image = Image.open(BytesIO(resp.content)).convert("RGB")
                 metadata = None
                 data = np.array(pil_image).transpose(2, 0, 1)
             else:
@@ -1314,7 +1315,7 @@ class AutoGeoModel:
             if source.startswith(("http://", "https://")):
                 with requests.get(source, stream=True, timeout=60) as resp:
                     resp.raise_for_status()
-                    pil_image = Image.open(resp.raw).convert("RGB")
+                    pil_image = Image.open(BytesIO(resp.content)).convert("RGB")
             else:
                 try:
                     # Try loading with rasterio for GeoTIFF
