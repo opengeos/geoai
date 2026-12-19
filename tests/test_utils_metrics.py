@@ -6,9 +6,198 @@ import os
 import unittest
 
 import numpy as np
+import pytest
+import rasterio
 import torch
+from rasterio.transform import from_origin
 
 from geoai import utils
+
+
+def _write_mask_raster(path, data, *, crs="EPSG:32610", transform=None):
+    """Write a small raster mask for path-input metric tests."""
+    if transform is None:
+        transform = from_origin(500000.0, 4000000.0, 1.0, 1.0)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=data.shape[0],
+        width=data.shape[1],
+        count=1,
+        dtype=data.dtype,
+        crs=crs,
+        transform=transform,
+    ) as dst:
+        dst.write(data, 1)
+
+
+def test_calc_iou_rejects_raster_transform_mismatch(tmp_path):
+    """Reject same-shaped raster masks on different pixel grids."""
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "ground_truth.tif"
+    prediction = tmp_path / "prediction.tif"
+    _write_mask_raster(ground_truth, data)
+    _write_mask_raster(
+        prediction,
+        data,
+        transform=from_origin(500001.0, 4000000.0, 1.0, 1.0),
+    )
+
+    with pytest.raises(ValueError, match="Raster transform mismatch"):
+        utils.calc_iou(ground_truth, prediction)
+
+
+def test_calc_f1_score_rejects_raster_crs_mismatch(tmp_path):
+    """Reject same-shaped raster masks in different coordinate systems."""
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "ground_truth.tif"
+    prediction = tmp_path / "prediction.tif"
+    _write_mask_raster(ground_truth, data, crs="EPSG:32610")
+    _write_mask_raster(prediction, data, crs="EPSG:32611")
+
+    with pytest.raises(ValueError, match="Raster CRS mismatch"):
+        utils.calc_f1_score(ground_truth, prediction)
+    with pytest.raises(ValueError, match="Raster CRS mismatch"):
+        utils.compute_confusion_matrix_report(ground_truth, prediction)
+
+
+def test_calc_segmentation_metrics_rejects_raster_mismatch(tmp_path):
+    """Validate raster alignment before delegated metric calculation."""
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "ground_truth.tif"
+    prediction = tmp_path / "prediction.tif"
+    _write_mask_raster(ground_truth, data)
+    _write_mask_raster(
+        prediction,
+        data,
+        transform=from_origin(500002.0, 4000000.0, 1.0, 1.0),
+    )
+
+    with pytest.raises(ValueError, match="Raster transform mismatch"):
+        utils.calc_segmentation_metrics(ground_truth, prediction)
+
+
+def test_aligned_raster_paths_keep_existing_scores(tmp_path):
+    """Keep scores unchanged for aligned raster path inputs."""
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "ground_truth.tif"
+    prediction = tmp_path / "prediction.tif"
+    _write_mask_raster(ground_truth, data)
+    _write_mask_raster(prediction, data)
+
+    assert utils.calc_iou(ground_truth, prediction) == pytest.approx(1.0)
+    assert utils.calc_f1_score(ground_truth, prediction) == pytest.approx(1.0)
+    assert utils.calc_segmentation_metrics(ground_truth, prediction) == {
+        "iou": pytest.approx(1.0),
+        "f1": pytest.approx(1.0),
+    }
+
+
+def test_ungeoreferenced_raster_paths_keep_existing_scores(tmp_path):
+    """Keep legacy scores when either raster path has no CRS."""
+    ground_truth_data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    prediction_data = np.array([[0, 1], [0, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "ground_truth.tif"
+    prediction = tmp_path / "prediction.tif"
+    _write_mask_raster(ground_truth, ground_truth_data, crs=None)
+    _write_mask_raster(prediction, prediction_data)
+
+    expected_iou = (1.0 + 1e-6) / (2.0 + 1e-6)
+    expected_f1 = (2.0 + 1e-6) / (3.0 + 1e-6)
+    assert utils.calc_iou(ground_truth, prediction) == pytest.approx(expected_iou)
+    assert utils.calc_segmentation_metrics(ground_truth, prediction) == {
+        "iou": pytest.approx(expected_iou),
+        "f1": pytest.approx(expected_f1),
+    }
+    with pytest.raises(ValueError, match="Raster CRS mismatch"):
+        utils.compute_confusion_matrix_report(ground_truth, prediction, num_classes=2)
+
+
+def test_calc_segmentation_metrics_empty_metrics_does_not_open_paths():
+    """Return an empty result without opening paths when no metric is requested."""
+    assert (
+        utils.calc_segmentation_metrics(
+            "missing_gt.tif", "missing_pred.tif", metrics=[]
+        )
+        == {}
+    )
+
+
+def test_small_pixel_geographic_raster_shift_rejected(tmp_path):
+    """Reject a one-pixel shift or scale mismatch on small-pixel EPSG:4326 rasters."""
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    px = 5e-7
+    ground_truth = tmp_path / "gt_geo.tif"
+    shifted = tmp_path / "pred_shifted_geo.tif"
+    rescaled = tmp_path / "pred_rescaled_geo.tif"
+    aligned = tmp_path / "pred_aligned_geo.tif"
+
+    _write_mask_raster(
+        ground_truth,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0, 35.0, px, px),
+    )
+    _write_mask_raster(
+        shifted,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0 + px, 35.0, px, px),
+    )
+    _write_mask_raster(
+        rescaled,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0, 35.0, px * 2.0, px * 2.0),
+    )
+    _write_mask_raster(
+        aligned,
+        data,
+        crs="EPSG:4326",
+        transform=from_origin(-120.0 + 1e-13, 35.0, px, px),
+    )
+
+    for bad_pred in (shifted, rescaled):
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.calc_iou(ground_truth, bad_pred)
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.calc_f1_score(ground_truth, bad_pred)
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.calc_segmentation_metrics(ground_truth, bad_pred)
+        with pytest.raises(ValueError, match="Raster transform mismatch"):
+            utils.compute_confusion_matrix_report(ground_truth, bad_pred, num_classes=2)
+
+    assert utils.calc_iou(ground_truth, aligned) == pytest.approx(1.0)
+    assert utils.calc_f1_score(ground_truth, aligned) == pytest.approx(1.0)
+    assert utils.compute_confusion_matrix_report(ground_truth, aligned, num_classes=2)[
+        "overall_accuracy"
+    ] == pytest.approx(1.0)
+
+
+def test_raster_paths_opened_once_per_metric_call(tmp_path):
+    """Validate and read raster path pairs through the same open datasets."""
+    from unittest.mock import patch
+
+    data = np.array([[0, 1], [1, 0]], dtype=np.uint8)
+    ground_truth = tmp_path / "gt.tif"
+    prediction = tmp_path / "pred.tif"
+    _write_mask_raster(ground_truth, data)
+    _write_mask_raster(prediction, data)
+
+    for fn in (
+        lambda: utils.calc_iou(ground_truth, prediction),
+        lambda: utils.calc_f1_score(ground_truth, prediction),
+        lambda: utils.calc_segmentation_metrics(ground_truth, prediction),
+        lambda: utils.compute_confusion_matrix_report(
+            ground_truth, prediction, num_classes=2
+        ),
+    ):
+        with patch(
+            "geoai.utils.metrics.rasterio.open", wraps=rasterio.open
+        ) as spy_open:
+            fn()
+        assert spy_open.call_count == 2
 
 
 class TestCalcIou(unittest.TestCase):
@@ -447,7 +636,7 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
                 transform=from_origin(100, 2, 1, 1),
             ) as dst:
                 dst.write(arr, 1)
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "Raster transform mismatch"):
                 utils.compute_confusion_matrix_report(p1, p2, num_classes=2)
 
         # Tied (2, 2, 2) HWC probabilities should require or honor prob_channel_axis
