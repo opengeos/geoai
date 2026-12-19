@@ -65,3 +65,52 @@ def test_single_row_raster_keeps_its_spatial_axes(tmp_path):
     with rasterio.open(out) as src:
         assert src.shape == (1, 40)
         assert src.transform == from_origin(500000, 4000000, 1, 1)
+
+
+def test_single_row_raster_path_and_intensity_image(tmp_path):
+    arr = np.zeros((1, 40), dtype=np.uint8)
+    arr[0, 12:29] = 1
+    intensity = np.full((1, 40), 5.0, dtype=np.float32)
+
+    mask_path = tmp_path / "row_mask.tif"
+    intensity_path = tmp_path / "row_intensity.tif"
+    profile = {
+        "driver": "GTiff",
+        "width": 40,
+        "height": 1,
+        "count": 1,
+        "crs": "EPSG:32611",
+        "transform": from_origin(500000, 4000000, 1, 1),
+    }
+    with rasterio.open(mask_path, "w", dtype="uint8", **profile) as dst:
+        dst.write(arr, 1)
+    with rasterio.open(intensity_path, "w", dtype="float32", **profile) as dst:
+        dst.write(intensity, 1)
+
+    out = tmp_path / "row_labels.tif"
+    labels_path, df_path = region_groups(
+        str(mask_path),
+        properties=["label", "area", "intensity_mean"],
+        intensity_image=str(intensity_path),
+        out_image=str(out),
+    )
+    assert labels_path.shape == (1, 40)
+    assert df_path["area"].tolist() == [17.0]
+    assert df_path["intensity_mean"].tolist() == [5.0]
+    assert df_path["intensity_median"].tolist() == [5.0]
+    with rasterio.open(out) as src:
+        assert src.shape == (1, 40)
+
+    with (
+        rioxarray.open_rasterio(mask_path) as mask_da,
+        rioxarray.open_rasterio(intensity_path) as intensity_da,
+    ):
+        labels_da, df_da = region_groups(
+            mask_da,
+            properties=["label", "area", "intensity_mean"],
+            intensity_image=intensity_da,
+        )
+    assert labels_da.shape == (1, 40)
+    np.testing.assert_array_equal(labels_da.values, labels_path.values)
+    assert df_da["intensity_mean"].tolist() == [5.0]
+    assert df_da["intensity_median"].tolist() == [5.0]

@@ -419,6 +419,13 @@ def adaptive_regularization(
         return results
 
 
+def _drop_leading_unit_dims(da: xr.DataArray) -> xr.DataArray:
+    """Drop leading length-1 dimensions (e.g. a single band) while keeping at least 2 axes."""
+    while da.ndim > 2 and da.shape[0] == 1:
+        da = da.isel({da.dims[0]: 0}, drop=True)
+    return da
+
+
 def region_groups(
     image: Union[str, "xr.DataArray", np.ndarray],
     connectivity: int = 1,
@@ -468,14 +475,12 @@ def region_groups(
 
     if isinstance(image, str):
         ds = rxr.open_rasterio(image)
-        da = ds.sel(band=1)
-        array = da.values.squeeze()
+        da = _drop_leading_unit_dims(ds.sel(band=1))
+        array = da.values
     elif isinstance(image, xr.DataArray):
         # Drop a length-1 band dimension so labels fit back into ``da``,
         # but keep the spatial axes even when one of them has length 1
-        da = image
-        while da.ndim > 2 and da.shape[0] == 1:
-            da = da.isel({da.dims[0]: 0}, drop=True)
+        da = _drop_leading_unit_dims(image)
         array = da.values
     elif isinstance(image, np.ndarray):
         array = image
@@ -527,10 +532,10 @@ def region_groups(
     if intensity_image is not None:
         if isinstance(intensity_image, str):
             ds = rxr.open_rasterio(intensity_image)
-            intensity_da = ds.sel(band=1)
-            intensity_image = intensity_da.values.squeeze()
+            intensity_da = _drop_leading_unit_dims(ds.sel(band=1))
+            intensity_image = intensity_da.values
         elif isinstance(intensity_image, xr.DataArray):
-            intensity_image = intensity_image.values.squeeze()
+            intensity_image = _drop_leading_unit_dims(intensity_image).values
         elif isinstance(intensity_image, np.ndarray):
             pass
         else:
