@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -250,6 +252,106 @@ class TestConversionAndMetricsFixes:
         da = dict_to_rioxarray({"image": tensor, "bounds": bounds, "crs": "EPSG:4326"})
         assert da.dims == ("band", "y", "x")
         assert da.shape == (12, 8, 8)
+
+    def test_dict_to_rioxarray_registers_rio_accessor_in_fresh_interpreter(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        code = """
+from types import SimpleNamespace
+
+import numpy as np
+
+from geoai.utils.conversion import dict_to_rioxarray
+
+bounds = SimpleNamespace(minx=0.0, maxx=3.0, miny=0.0, maxy=2.0)
+image = np.zeros((1, 2, 3), dtype=np.uint8)
+result = dict_to_rioxarray(
+    {"image": image, "bounds": bounds, "crs": "EPSG:4326"}
+)
+print(result.rio.crs)
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str(repo_root), env.get("PYTHONPATH")])
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+
+        assert (
+            proc.returncode == 0
+        ), f"Subprocess failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+        assert proc.stdout.strip() == "EPSG:4326"
+
+    def test_dict_to_rioxarray_2d_single_band(self):
+        from affine import Affine
+        from geoai.utils.conversion import dict_to_rioxarray
+
+        image = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint16)
+        bounds = SimpleNamespace(minx=10.0, maxx=16.0, miny=20.0, maxy=24.0)
+
+        da = dict_to_rioxarray({"image": image, "bounds": bounds, "crs": "EPSG:4326"})
+
+        assert da.dims == ("band", "y", "x")
+        assert da.shape == (1, 2, 3)
+        np.testing.assert_array_equal(da.coords["band"].values, [1])
+        np.testing.assert_array_equal(da.values, image[np.newaxis, ...])
+        assert da.rio.crs == rasterio.crs.CRS.from_epsg(4326)
+        assert da.rio.transform() == Affine(2.0, 0.0, 10.0, 0.0, -2.0, 24.0)
+
+    def test_dict_to_image_writes_2d_single_band(self, tmp_path):
+        from geoai.utils.conversion import dict_to_image
+
+        image = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.uint16)
+        bounds = SimpleNamespace(minx=10.0, maxx=16.0, miny=20.0, maxy=24.0)
+        output = tmp_path / "single-band.tif"
+
+        result = dict_to_image(
+            {"image": image, "bounds": bounds, "crs": "EPSG:4326"},
+            output=str(output),
+        )
+
+        assert result == str(output)
+        with rasterio.open(output) as src:
+            assert src.count == 1
+            np.testing.assert_array_equal(src.read(1), image)
+
+    def test_dict_to_rioxarray_rejects_1d_image(self):
+        from geoai.utils.conversion import dict_to_rioxarray
+
+        bounds = SimpleNamespace(minx=0.0, maxx=1.0, miny=0.0, maxy=1.0)
+        message = (
+            r"accepted shapes: \(H, W\), \(C, H, W\), or \(T, C, H, W\); "
+            r"got shape \(3,\)"
+        )
+
+        with pytest.raises(ValueError, match=message):
+            dict_to_rioxarray(
+                {"image": np.zeros(3), "bounds": bounds, "crs": "EPSG:4326"}
+            )
+
+    def test_dict_to_rioxarray_rejects_5d_image(self):
+        from geoai.utils.conversion import dict_to_rioxarray
+
+        bounds = SimpleNamespace(minx=0.0, maxx=1.0, miny=0.0, maxy=1.0)
+        message = (
+            r"accepted shapes: \(H, W\), \(C, H, W\), or \(T, C, H, W\); "
+            r"got shape \(1, 1, 1, 1, 1\)"
+        )
+
+        with pytest.raises(ValueError, match=message):
+            dict_to_rioxarray(
+                {
+                    "image": np.zeros((1, 1, 1, 1, 1)),
+                    "bounds": bounds,
+                    "crs": "EPSG:4326",
+                }
+            )
 
     def test_calc_iou_and_f1_respect_ignore_index(self):
         import torch

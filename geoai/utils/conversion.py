@@ -10,6 +10,9 @@ import geopandas as gpd
 import leafmap
 import numpy as np
 import rasterio
+
+# Importing rioxarray registers the .rio accessor used below.
+import rioxarray  # noqa: F401
 import xarray as xr
 
 __all__ = [
@@ -27,10 +30,14 @@ def dict_to_rioxarray(data_dict: Dict) -> xr.DataArray:
     dataset sampler.
 
     Args:
-        data_dict (Dict): The dictionary containing the data.
+        data_dict (Dict): The dictionary containing the data. The ``image`` value must
+            have shape ``(H, W)``, ``(C, H, W)``, or ``(T, C, H, W)``.
 
     Returns:
         xr.DataArray: The xarray DataArray.
+
+    Raises:
+        ValueError: If the image does not have 2, 3, or 4 dimensions.
     """
 
     from collections import namedtuple
@@ -56,6 +63,14 @@ def dict_to_rioxarray(data_dict: Dict) -> xr.DataArray:
     else:
         # If it's already a numpy array or similar
         image_array = np.array(image_tensor)
+
+    if image_array.ndim == 2:
+        image_array = image_array[np.newaxis, ...]
+    elif image_array.ndim not in (3, 4):
+        raise ValueError(
+            "image must have one of the accepted shapes: (H, W), (C, H, W), "
+            f"or (T, C, H, W); got shape {image_array.shape}"
+        )
 
     # Calculate pixel resolution (supports both 3D (C, H, W) and 4D (T, C, H, W))
     width = image_array.shape[-1]
