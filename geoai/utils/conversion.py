@@ -271,11 +271,14 @@ def rowcol_to_xy(
         zs: zs (list or float, optional): Height associated with coordinates. Primarily used for RPC based coordinate transformations.
         offset (str, optional): Determines if the returned coordinates are for the center of the pixel or for a corner.
         output (str, optional): The output vector file path. Defaults to None.
-        dst_crs (str, optional): The destination CRS. Defaults to "EPSG:4326".
+        dst_crs (str, optional): The CRS for returned points and boxes. Defaults to
+            "EPSG:4326".
         **kwargs: Additional keyword arguments to pass to rasterio.transform.xy.
 
     Returns:
-        A list of (x, y) coordinates.
+        Points or box envelopes in dst_crs. Reprojected boxes use
+        [minx, miny, maxx, maxy]. Coordinates stay in the raster CRS when it
+        matches dst_crs or the raster has no CRS.
     """
 
     if boxes is not None:
@@ -296,6 +299,10 @@ def rowcol_to_xy(
         src_crs = src.crs
 
     if boxes is None:
+        if dst_crs is not None and src_crs is not None and src_crs != dst_crs:
+            from rasterio.warp import transform as transform_coords
+
+            xs, ys = transform_coords(src_crs, dst_crs, xs, ys)
         return [[x, y] for x, y in zip(xs, ys)]
     else:
         result = [[xs[i], ys[i + 1], xs[i + 1], ys[i]] for i in range(0, len(xs), 2)]
@@ -305,6 +312,22 @@ def rowcol_to_xy(
 
             boxes_to_vector(result, src_crs, dst_crs, output)
         else:
+            if dst_crs is not None and src_crs is not None and src_crs != dst_crs:
+                from rasterio.warp import transform_bounds
+
+                result = [
+                    list(
+                        transform_bounds(
+                            src_crs,
+                            dst_crs,
+                            min(bounds[0], bounds[2]),
+                            min(bounds[1], bounds[3]),
+                            max(bounds[0], bounds[2]),
+                            max(bounds[1], bounds[3]),
+                        )
+                    )
+                    for bounds in result
+                ]
             return result
 
 

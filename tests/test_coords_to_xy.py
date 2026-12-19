@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 import rasterio
 from rasterio.transform import from_origin
-from rasterio.warp import transform
+from rasterio.warp import transform, transform_bounds
 
-from geoai.utils.conversion import bbox_to_xy, coords_to_xy
+from geoai.utils.conversion import bbox_to_xy, coords_to_xy, rowcol_to_xy
 
 
 @pytest.fixture
@@ -167,3 +167,38 @@ def test_rowcol_kwargs_work_when_coord_crs_differs(raster):
     lon, lat = transform("EPSG:32633", "EPSG:4326", [500025], [3999965])
     out = coords_to_xy(raster, [[lon[0], lat[0]]], coord_crs="EPSG:4326", op=math.floor)
     assert out.tolist() == [[2, 3]]
+
+
+def test_rowcol_to_xy_transforms_points_to_destination_crs(raster):
+    result = rowcol_to_xy(raster, rows=[0], cols=[0], dst_crs="EPSG:4326")
+    xs, ys = transform("EPSG:32633", "EPSG:4326", [500005], [3999995])
+
+    assert result[0] == pytest.approx([xs[0], ys[0]])
+
+
+def test_rowcol_to_xy_keeps_points_in_matching_crs(raster):
+    result = rowcol_to_xy(raster, rows=[0], cols=[0], dst_crs="EPSG:32633")
+
+    assert result == [[500005, 3999995]]
+
+
+def test_rowcol_to_xy_transforms_returned_boxes_to_destination_crs(raster):
+    result = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], dst_crs="EPSG:4326")
+    expected = transform_bounds(
+        "EPSG:32633", "EPSG:4326", 500005, 3999975, 500025, 3999995
+    )
+
+    assert result[0] == pytest.approx(expected)
+
+
+def test_rowcol_to_xy_reprojected_reversed_box_has_same_envelope(raster):
+    ordered = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], dst_crs="EPSG:4326")
+    reversed_corners = rowcol_to_xy(raster, boxes=[[2, 2, 0, 0]], dst_crs="EPSG:4326")
+
+    assert reversed_corners[0] == pytest.approx(ordered[0])
+
+
+def test_rowcol_to_xy_keeps_returned_boxes_in_matching_crs(raster):
+    result = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], dst_crs="EPSG:32633")
+
+    assert result == [[500005, 3999975, 500025, 3999995]]
