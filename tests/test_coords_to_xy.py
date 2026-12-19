@@ -1,9 +1,12 @@
 """Tests for geoai.utils.conversion.coords_to_xy."""
 
+import math
+
 import numpy as np
 import pytest
 import rasterio
 from rasterio.transform import from_origin
+from rasterio.warp import transform
 
 from geoai.utils.conversion import bbox_to_xy, coords_to_xy
 
@@ -157,3 +160,10 @@ def test_bbox_to_xy_accepts_extent_with_float_error(tmp_path):
         bounds = list(dst.bounds)
 
     assert bbox_to_xy(str(path), bounds) == [0, 0, 10, 20]
+
+
+def test_rowcol_kwargs_work_when_coord_crs_differs(raster):
+    # Centre of pixel (col 2, row 3), given in lon/lat instead of the raster CRS.
+    lon, lat = transform("EPSG:32633", "EPSG:4326", [500025], [3999965])
+    out = coords_to_xy(raster, [[lon[0], lat[0]]], coord_crs="EPSG:4326", op=math.floor)
+    assert out.tolist() == [[2, 3]]

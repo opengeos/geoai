@@ -118,6 +118,15 @@ def _extract_spatial_bounds(source: Any) -> Tuple[float, float, float, float]:
             b = src.bounds
             return (float(b.left), float(b.bottom), float(b.right), float(b.top))
 
+    # TorchGeo >= 0.7 GeoDataset.bounds: (x slice, y slice, t slice)
+    if (
+        isinstance(source, tuple)
+        and len(source) >= 2
+        and all(isinstance(s, slice) for s in source[:2])
+    ):
+        x, y = source[0], source[1]
+        return (float(x.start), float(y.start), float(x.stop), float(y.stop))
+
     if isinstance(source, (tuple, list)) and len(source) == 4:
         return (float(source[0]), float(source[1]), float(source[2]), float(source[3]))
 
@@ -627,6 +636,7 @@ def create_geo_dataloaders(
             sampler_type=train_sampler if isinstance(train_sampler, str) else "random",
             size=size,
             length=length,
+            stride=stride,
             batch_size=batch_size,
             num_workers=num_workers,
             collate_fn=collate_fn,
@@ -643,6 +653,7 @@ def create_geo_dataloaders(
             sampler_type=eval_sampler if isinstance(eval_sampler, str) else "grid",
             size=size,
             stride=stride,
+            length=length,
             batch_size=batch_size,
             num_workers=num_workers,
             collate_fn=collate_fn,
@@ -656,6 +667,7 @@ def create_geo_dataloaders(
             sampler_type=eval_sampler if isinstance(eval_sampler, str) else "grid",
             size=size,
             stride=stride,
+            length=length,
             batch_size=batch_size,
             num_workers=num_workers,
             collate_fn=collate_fn,
