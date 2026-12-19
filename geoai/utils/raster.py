@@ -29,6 +29,7 @@ import xarray as xr
 from rasterio import features
 from rasterio.plot import show
 from rasterio.windows import Window
+from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, box, shape
 from ..progress import tqdm
 
@@ -1354,46 +1355,46 @@ def masks_to_vector(
             h = int(stats[i, cv2.CC_STAT_HEIGHT])
             building_mask = (labels[y0 : y0 + h, x0 : x0 + w] == i).astype(np.uint8)
 
-            # Find contours in full-image pixel coordinates using offset
-            contours, _ = cv2.findContours(
+            # Trace pixel edges (not pixel centres) so footprints cover whole
+            # pixels. Keep only the outer ring, as RETR_EXTERNAL did before.
+            # Work in full-image pixel coordinates and apply the affine last.
+            for geom, _ in features.shapes(
                 building_mask,
-                cv2.RETR_EXTERNAL,
-                cv2.CHAIN_APPROX_SIMPLE,
-                offset=(x0, y0),
-            )
+                mask=building_mask.astype(bool),
+                connectivity=8,
+                transform=rasterio.Affine.translation(x0, y0),
+            ):
+                try:
+                    shapely_poly = Polygon(shape(geom).exterior)
 
-            # Process each contour
-            for contour in contours:
-                # Skip if too few points
-                if contour.shape[0] < 3:
-                    continue
+                    # Simplify outlines with many points (tolerance is in pixels)
+                    if (
+                        len(shapely_poly.exterior.coords) > 50
+                        and simplify_tolerance > 0
+                    ):
+                        shapely_poly = shapely_poly.simplify(simplify_tolerance)
 
-                # Simplify contour if it has many points (simplify_tolerance is in pixels)
-                if contour.shape[0] > 50 and simplify_tolerance > 0:
-                    contour = cv2.approxPolyDP(contour, simplify_tolerance, True)
+                    shapely_poly = affine_transform(
+                        shapely_poly,
+                        [
+                            transform.a,
+                            transform.b,
+                            transform.d,
+                            transform.e,
+                            transform.c,
+                            transform.f,
+                        ],
+                    )
 
-                # Convert to list of (x, y) coordinates
-                polygon_points = contour.reshape(-1, 2)
+                    if shapely_poly.is_valid and shapely_poly.area > 0:
+                        all_polygons.append(shapely_poly)
 
-                # Convert pixel coordinates to geographic coordinates
-                geo_points = []
-                for x, y in polygon_points:
-                    gx, gy = transform * (x, y)
-                    geo_points.append((gx, gy))
-
-                # Create Shapely polygon
-                if len(geo_points) >= 3:
-                    try:
-                        shapely_poly = Polygon(geo_points)
-                        if shapely_poly.is_valid and shapely_poly.area > 0:
-                            all_polygons.append(shapely_poly)
-
-                            # Calculate "confidence" as normalized size
-                            # This is a proxy since we don't have model confidence scores
-                            normalized_size = min(1.0, area / 1000)  # Cap at 1.0
-                            all_confidences.append(normalized_size)
-                    except (ValueError, TypeError) as e:
-                        logger.error("Error creating polygon: %s", e)
+                        # Calculate "confidence" as normalized size
+                        # This is a proxy since we don't have model confidence scores
+                        normalized_size = min(1.0, area / 1000)  # Cap at 1.0
+                        all_confidences.append(normalized_size)
+                except (ValueError, TypeError) as e:
+                    logger.error("Error creating polygon: %s", e)
 
         logger.info("Created %d valid polygons", len(all_polygons))
 
