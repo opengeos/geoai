@@ -31,7 +31,7 @@ def test_footprint_matches_mask_pixels(tmp_path):
     assert len(gdf) == 1
     assert gdf.geometry.iloc[0].area == pytest.approx(400.0)
     assert tuple(gdf.total_bounds) == pytest.approx(
-        (500010.0, 3999970.0, 500030.0, 3999990.0)
+        (500010.0, 3999970.0, 500030.0, 3999990.0), rel=0, abs=1e-6
     )
 
 

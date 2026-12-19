@@ -886,15 +886,16 @@ class TestRasterUtilsFixes(unittest.TestCase):
             mask[10:110, 10:110] = 255
             tif = _write_geotiff(os.path.join(tmpdir, "nested.tif"), mask)
 
-            # Return 50 nearly identical nested squares to trigger dense NMS
+            # Return 50 nearly identical nested squares in pixel coordinates to
+            # trigger dense NMS (matching features.shapes before affine_transform)
             nested_shapes = [
                 (
                     mapping(
                         box(
-                            500010.0,
-                            4000000.0 - (110 - (k % 2)),
-                            500000.0 + (110 - (k % 2)),
-                            3999990.0,
+                            10.0,
+                            10.0,
+                            110.0 - (k % 2),
+                            110.0 - (k % 2),
                         )
                     ),
                     1,
