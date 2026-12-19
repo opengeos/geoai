@@ -90,6 +90,7 @@ nav = [
     { "rfdetr_segmentation" = "examples/rfdetr_segmentation.md" },
     { "road_network_simplification" = "examples/road_network_simplification.md" },
     { "samgeo" = "examples/samgeo.md" },
+    { "sar_flood_mapping" = "examples/sar_flood_mapping.md" },
     { "ship_detection" = "examples/ship_detection.md" },
     { "smooth_inference" = "examples/smooth_inference.md" },
     { "smooth_vector" = "examples/smooth_vector.md" },
@@ -192,6 +193,7 @@ nav = [
     { "tools" = [
       { "cloudmask module" = "cloudmask.md" },
       { "multiclean module" = "multiclean.md" },
+      { "sar module" = "sar.md" },
       { "sr module" = "sr.md" },
       { "timeseries module" = "timeseries.md" },
     ] },

@@ -38,18 +38,29 @@ _LAZY_IMPORTS = {
     "calculate_spectral_index_timeseries": "timeseries",
     "detect_change": "timeseries",
     "calculate_temporal_statistics": "timeseries",
+    "interpolate_temporal_stack": "timeseries",
     "extract_dates_from_filenames": "timeseries",
     "sort_by_date": "timeseries",
     "COMPOSITE_METHODS": "timeseries",
     "SPECTRAL_INDICES": "timeseries",
     "CHANGE_METHODS": "timeseries",
+    "INTERPOLATION_METHODS": "timeseries",
     "TEMPORAL_STATISTICS": "timeseries",
     "SENTINEL2_DATE_PATTERN": "timeseries",
     "LANDSAT_DATE_PATTERN": "timeseries",
     "GENERIC_DATE_PATTERN": "timeseries",
+    # SAR processing and flood mapping utilities
+    "linear_to_db": "sar",
+    "db_to_linear": "sar",
+    "speckle_filter": "sar",
+    "calculate_sar_indices": "sar",
+    "detect_sar_flood": "sar",
+    "SPECKLE_METHODS": "sar",
+    "SAR_INDICES": "sar",
+    "FLOOD_METHODS": "sar",
 }
 
-_LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries"}
+_LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries", "sar"}
 
 # Top-level non-optional dependencies required just to import each submodule.
 # Checked via importlib.util.find_spec without importing the dependency so
@@ -60,6 +71,8 @@ _SUBMODULE_REQUIRED_DEPS = {
     "cloudmask": ("numpy",),
     "sr": ("torch", "omegaconf", "rasterio", "requests"),
     "timeseries": ("numpy",),
+    # Core conversions/indices require numpy only; scipy & rasterio are lazy-imported where used.
+    "sar": ("numpy",),
 }
 
 

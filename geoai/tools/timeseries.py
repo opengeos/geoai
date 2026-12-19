@@ -11,12 +11,17 @@ Supports Sentinel-2, Landsat, NAIP, and any other GeoTIFF-based imagery
 with consistent spatial reference and resolution.
 """
 
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import json
 import logging
+import math
 import os
+from pathlib import Path
 import re
+import stat
 import tempfile
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +62,10 @@ SPECTRAL_INDICES = {
 
 # Supported change detection methods
 CHANGE_METHODS = ("difference", "ratio", "normalized_difference")
+
+# Supported temporal interpolation methods
+INTERPOLATION_METHODS = ("linear", "nearest")
+_INTERPOLATE_WINDOW_SIZE = 1024
 
 # Supported temporal statistics
 TEMPORAL_STATISTICS = ("mean", "std", "min", "max", "range", "count", "median")
@@ -1303,3 +1312,946 @@ def calculate_temporal_statistics(
         logger.info(f"  Temporal statistics saved to: {output_path}")
 
     return output_path
+
+
+def _normalize_tz_suffix(tz: Optional[str], basename: str) -> str:
+    """Normalize and validate an ISO timezone suffix (Z, +/-HHMM, +/-HH-MM)."""
+    if not tz:
+        return ""
+    if tz.upper() == "Z":
+        return "+00:00"
+    sign = tz[0]
+    rest = tz[1:].replace("-", ":")
+    if ":" in rest:
+        hh_s, mm_s = rest.split(":", 1)
+    elif len(rest) == 4:
+        hh_s, mm_s = rest[:2], rest[2:]
+    elif len(rest) == 2:
+        hh_s, mm_s = rest, "00"
+    else:
+        raise ValueError(f"Invalid UTC offset {tz!r} in filename '{basename}'.")
+    hh = int(hh_s)
+    mm = int(mm_s)
+    if hh < 0 or hh > 23 or mm < 0 or mm > 59:
+        raise ValueError(
+            f"Invalid UTC offset {tz!r} in filename '{basename}' "
+            "(expected hours 00..23 and minutes 00..59)."
+        )
+    return f"{sign}{hh:02d}:{mm:02d}"
+
+
+def _extract_datetime_or_date_from_filename(path: str) -> Optional[datetime]:
+    """Extract datetime (preserving up to microsecond precision and UTC offsets) or date."""
+    basename = os.path.basename(path)
+    m_s2 = re.search(
+        r"(\d{8}T\d{6}(?:\.\d+)?)(Z(?![A-Za-z0-9])|[+-]\d{2}[:-]?\d{2}(?![0-9]))?",
+        basename,
+    )
+    if m_s2:
+        token = m_s2.group(1)
+        tz_raw = m_s2.group(2)
+        tz_norm = _normalize_tz_suffix(tz_raw, basename)
+        if "." in token:
+            whole, frac = token.split(".", 1)
+            frac_part = f".{frac[:6]}"
+        else:
+            whole = token
+            frac_part = ""
+        iso_str = (
+            f"{whole[:4]}-{whole[4:6]}-{whole[6:8]}T"
+            f"{whole[9:11]}:{whole[11:13]}:{whole[13:15]}{frac_part}{tz_norm}"
+        )
+        try:
+            return datetime.fromisoformat(iso_str)
+        except ValueError:
+            if tz_raw:
+                raise
+    m_iso = re.search(
+        r"(\d{4}-\d{2}-\d{2}[T_ ]\d{2}[:-]\d{2}[:-]\d{2}(?:\.\d+)?)"
+        r"(Z(?![A-Za-z0-9])|[+-]\d{2}[:-]?\d{2}(?![0-9]))?",
+        basename,
+    )
+    if m_iso:
+        token = m_iso.group(1).replace("_", "T").replace(" ", "T")
+        tz_raw = m_iso.group(2)
+        tz_norm = _normalize_tz_suffix(tz_raw, basename)
+        date_part, time_part = token.split("T", 1)
+        time_part = time_part.replace("-", ":")
+        if "." in time_part:
+            t_whole, t_frac = time_part.split(".", 1)
+            time_part = f"{t_whole}.{t_frac[:6]}"
+        try:
+            return datetime.fromisoformat(f"{date_part}T{time_part}{tz_norm}")
+        except ValueError:
+            if tz_raw:
+                raise
+    return extract_dates_from_filenames([path])[0]
+
+
+_UTC_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_NAIVE_EPOCH = datetime(1970, 1, 1)
+
+
+def _datetimes_to_microseconds(dt_list: List[datetime]) -> np.ndarray:
+    """Validate naive/aware consistency and convert datetimes to exact integer microseconds."""
+    has_tz = [
+        d.tzinfo is not None and d.tzinfo.utcoffset(d) is not None for d in dt_list
+    ]
+    if any(has_tz) and not all(has_tz):
+        raise ValueError("Cannot mix timezone-naive and timezone-aware timestamps.")
+    if all(has_tz):
+        epoch = _UTC_EPOCH
+        dt_norm = [d.astimezone(timezone.utc) for d in dt_list]
+    else:
+        epoch = _NAIVE_EPOCH
+        dt_norm = dt_list
+    us_vals = []
+    for d in dt_norm:
+        delta = d - epoch
+        us_vals.append(
+            (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+        )
+    return np.array(us_vals, dtype=np.int64)
+
+
+def _parse_temporal_positions(
+    input_paths: List[str],
+    dates: Optional[Sequence[Union[datetime, str, float, int]]],
+) -> np.ndarray:
+    """Convert dates to integer microseconds (datetimes) or float64 day offsets."""
+    n = len(input_paths)
+    if dates is None:
+        parsed = [_extract_datetime_or_date_from_filename(p) for p in input_paths]
+        if all(d is not None for d in parsed):
+            return _datetimes_to_microseconds(parsed)  # type: ignore[arg-type]
+        logger.info(
+            "Could not parse dates for all scenes; using uniform unit steps 0..N-1."
+        )
+        return np.arange(n, dtype=np.float64)
+
+    if len(dates) != n:
+        raise ValueError(
+            f"Length of dates ({len(dates)}) must match input_paths ({n})."
+        )
+    if all(
+        not isinstance(d, bool) and isinstance(d, (int, float, np.number))
+        for d in dates
+    ):
+        arr = np.asarray([float(d) for d in dates], dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Numeric dates must all be finite.")
+        return arr
+
+    dt_list: List[datetime] = []
+    for d in dates:
+        if isinstance(d, datetime):
+            dt_list.append(d)
+        elif isinstance(d, str):
+            dt_list.append(datetime.fromisoformat(d.strip()))
+        else:
+            raise ValueError(
+                f"Unsupported date value {d!r}; provide datetime, ISO string, or float."
+            )
+    return _datetimes_to_microseconds(dt_list)
+
+
+def _interpolate_stack_along_time(
+    stack: np.ndarray,
+    t_vals: np.ndarray,
+    method: str,
+    extrapolate: bool,
+    max_gap_days: Optional[float],
+) -> np.ndarray:
+    """Vectorized temporal interpolation along axis 0 for a (T, H, W) array."""
+    t_len, height, width = stack.shape
+    valid = np.isfinite(stack)
+    out = np.where(valid, stack, np.nan)
+    if np.all(valid):
+        return out
+
+    prev_idx = np.full((t_len, height, width), -1, dtype=np.int32)
+    cur_prev = np.full((height, width), -1, dtype=np.int32)
+    for ti in range(t_len):
+        cur_prev = np.where(valid[ti], ti, cur_prev)
+        prev_idx[ti] = cur_prev
+
+    next_idx = np.full((t_len, height, width), -1, dtype=np.int32)
+    cur_next = np.full((height, width), -1, dtype=np.int32)
+    for ti in range(t_len - 1, -1, -1):
+        cur_next = np.where(valid[ti], ti, cur_next)
+        next_idx[ti] = cur_next
+
+    is_micros = np.issubdtype(t_vals.dtype, np.integer)
+    limit_days = float(max_gap_days) if max_gap_days is not None else None
+    t_half = None if is_micros else (t_vals * 0.5)
+    half_limit = (limit_days * 0.5) if limit_days is not None else None
+
+    def _pos_gap_ok(hi: Any, lo: Any) -> np.ndarray:
+        """Check ``t_vals[hi] - t_vals[lo] <= limit_days`` without float overflow."""
+        shape = np.shape(hi) if np.ndim(hi) > 0 else np.shape(lo)
+        if limit_days is None:
+            return np.ones(shape, dtype=bool)
+        if is_micros:
+            dt_us = t_vals[hi] - t_vals[lo]
+            return (dt_us.astype(np.float64) / 86_400_000_000.0) <= limit_days
+        with np.errstate(over="ignore"):
+            diff = t_vals[hi] - t_vals[lo]
+        overflow = ~np.isfinite(diff)
+        if not np.any(overflow):
+            return diff <= limit_days
+        ok = np.empty(shape, dtype=bool)
+        ok[~overflow] = diff[~overflow] <= limit_days
+        half_diff = np.asarray(t_half[hi] - t_half[lo])[overflow]
+        ok[overflow] = np.isfinite(half_diff) & (half_diff <= half_limit)
+        return ok
+
+    def _linear_weight(ti_idx: int, pm: np.ndarray, nm: np.ndarray) -> np.ndarray:
+        """Compute normalized linear weights ``(t[ti] - t[pm]) / (t[nm] - t[pm])``."""
+        if is_micros:
+            dt_us = (t_vals[nm] - t_vals[pm]).astype(np.float64)
+            return (t_vals[ti_idx] - t_vals[pm]).astype(np.float64) / dt_us
+        with np.errstate(over="ignore"):
+            dt_raw = t_vals[nm] - t_vals[pm]
+        ov = ~np.isfinite(dt_raw)
+        w = np.empty(dt_raw.shape, dtype=np.float64)
+        if np.any(~ov):
+            w[~ov] = (t_vals[ti_idx] - t_vals[pm[~ov]]) / dt_raw[~ov]
+        if np.any(ov):
+            w[ov] = (t_half[ti_idx] - t_half[pm[ov]]) / (
+                t_half[nm[ov]] - t_half[pm[ov]]
+            )
+        return w
+
+    def _nearest_is_next(ti_idx: int, pm: np.ndarray, nm: np.ndarray) -> np.ndarray:
+        """Return True where ``nm`` is strictly closer to ``ti_idx`` than ``pm``."""
+        if is_micros:
+            return (t_vals[nm] - t_vals[ti_idx]) < (t_vals[ti_idx] - t_vals[pm])
+        with np.errstate(over="ignore"):
+            dp = t_vals[ti_idx] - t_vals[pm]
+            dn = t_vals[nm] - t_vals[ti_idx]
+        ov = (~np.isfinite(dp)) | (~np.isfinite(dn))
+        if not np.any(ov):
+            return dn < dp
+        dp_cmp = np.where(ov, t_half[ti_idx] - t_half[pm], dp)
+        dn_cmp = np.where(ov, t_half[nm] - t_half[ti_idx], dn)
+        return dn_cmp < dp_cmp
+
+    def _apply_extrapolate(
+        ti_idx: int, mask_2d: np.ndarray, idx_2d: np.ndarray, from_prev: bool
+    ) -> None:
+        if not np.any(mask_2d):
+            return
+        ey, ex = np.nonzero(mask_2d)
+        src_idx = idx_2d[ey, ex]
+        ok = _pos_gap_ok(ti_idx, src_idx) if from_prev else _pos_gap_ok(src_idx, ti_idx)
+        if np.any(ok):
+            out[ti_idx, ey[ok], ex[ok]] = stack[src_idx[ok], ey[ok], ex[ok]]
+
+    for ti in range(t_len):
+        missing = ~valid[ti]
+        if not np.any(missing):
+            continue
+        pi = prev_idx[ti]
+        ni = next_idx[ti]
+        has_prev = pi >= 0
+        has_next = ni >= 0
+        both = missing & has_prev & has_next
+
+        if np.any(both):
+            by, bx = np.nonzero(both)
+            p_b = pi[by, bx]
+            n_b = ni[by, bx]
+            if method == "linear":
+                gap_ok = _pos_gap_ok(n_b, p_b)
+                if np.any(gap_ok):
+                    fy, fx = by[gap_ok], bx[gap_ok]
+                    pm, nm = p_b[gap_ok], n_b[gap_ok]
+                    w = _linear_weight(ti, pm, nm)
+                    vp64 = stack[pm, fy, fx].astype(np.float64)
+                    vn64 = stack[nm, fy, fx].astype(np.float64)
+                    out[ti, fy, fx] = (vp64 + w * (vn64 - vp64)).astype(out.dtype)
+            else:  # nearest
+                choose_next = _nearest_is_next(ti, p_b, n_b)
+                chosen_b = np.where(choose_next, n_b, p_b)
+                hi_b = np.where(choose_next, chosen_b, ti)
+                lo_b = np.where(choose_next, ti, chosen_b)
+                gap_ok = _pos_gap_ok(hi_b, lo_b)
+                if np.any(gap_ok):
+                    out[ti, by[gap_ok], bx[gap_ok]] = stack[
+                        chosen_b[gap_ok], by[gap_ok], bx[gap_ok]
+                    ]
+
+        if extrapolate:
+            _apply_extrapolate(ti, missing & has_prev & (~has_next), pi, from_prev=True)
+            _apply_extrapolate(
+                ti, missing & has_next & (~has_prev), ni, from_prev=False
+            )
+
+    return out
+
+
+def _cleanup_committed_backups(
+    output_dir: str,
+    exclude_inputs: Sequence[str] = (),
+    exclude_resolved: Optional[set] = None,
+) -> None:
+    """Best-effort sweep of backup files recorded by a previously committed stack."""
+    if not os.path.isdir(output_dir):
+        return
+    try:
+        entries = list(os.scandir(output_dir))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(".geoai_bak_"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        marker = os.path.join(entry.path, ".committed")
+        if not os.path.lexists(marker) or os.path.islink(marker):
+            continue
+        try:
+            mfd = os.open(
+                marker,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
+            )
+            if not stat.S_ISREG(os.fstat(mfd).st_mode):
+                os.close(mfd)
+                continue
+            with os.fdopen(mfd, "r", encoding="utf-8") as mf:
+                data = json.load(mf)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        files = data.get("files")
+        if not isinstance(files, list):
+            continue
+        try:
+            skipped = False
+            for name in files:
+                if (
+                    not isinstance(name, str)
+                    or name in ("", ".", "..", ".committed")
+                    or name != os.path.basename(name)
+                ):
+                    continue
+                target = os.path.join(entry.path, name)
+                is_excluded = False
+                if exclude_resolved is not None and os.path.lexists(target):
+                    if (
+                        os.path.normcase(str(Path(target).resolve()))
+                        in exclude_resolved
+                    ):
+                        is_excluded = True
+                if not is_excluded and exclude_inputs and os.path.lexists(target):
+                    for inp in exclude_inputs:
+                        try:
+                            if os.path.lexists(inp) and os.path.samefile(target, inp):
+                                is_excluded = True
+                                break
+                        except OSError:
+                            continue
+                if is_excluded:
+                    skipped = True
+                    continue
+                if (
+                    os.path.lexists(target)
+                    and not os.path.islink(target)
+                    and os.path.isfile(target)
+                ):
+                    os.remove(target)
+            if not skipped:
+                os.remove(marker)
+                os.rmdir(entry.path)
+        except OSError:
+            pass
+
+
+def _validate_output_destinations(
+    out_paths: Sequence[str],
+    all_inputs: Sequence[str],
+    input_resolved: set,
+    output_dir: str,
+) -> None:
+    """Validate destination paths against containment, links, dirs, and inputs."""
+    from ._io import validate_destination_path
+
+    out_dir_abs = os.path.normcase(os.path.abspath(output_dir))
+    for out_file in out_paths:
+        if os.path.normcase(os.path.dirname(os.path.abspath(out_file))) != out_dir_abs:
+            raise ValueError(
+                f"Output path '{out_file}' escapes output_dir '{output_dir}'."
+            )
+        validate_destination_path(out_file)
+        if os.path.normcase(str(Path(out_file).resolve())) in input_resolved:
+            raise ValueError(
+                f"Output path '{out_file}' would overwrite an input file. "
+                "Specify a separate output_dir or non-colliding suffix."
+            )
+        if os.path.lexists(out_file):
+            for inp in all_inputs:
+                if os.path.lexists(inp) and os.path.samefile(out_file, inp):
+                    raise ValueError(
+                        f"Output path '{out_file}' would overwrite input '{inp}'. "
+                        "Specify a separate output_dir or non-colliding suffix."
+                    )
+
+
+def interpolate_temporal_stack(
+    input_paths: List[str],
+    output_dir: str,
+    dates: Optional[Sequence[Union[datetime, str, float, int]]] = None,
+    cloud_mask_paths: Optional[Sequence[str]] = None,
+    mask_type: str = "cloud",
+    method: str = "linear",
+    bands: Optional[List[int]] = None,
+    nodata: Optional[float] = None,
+    extrapolate: bool = False,
+    max_gap_days: Optional[float] = None,
+    suffix: str = "_filled",
+    verbose: bool = True,
+) -> List[str]:
+    """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack.
+
+    Useful for filling persistent monsoon cloud gaps across aligned Sentinel-2
+    or Landsat scenes. Pixels marked missing by NoData, non-finite values, or
+    optional cloud/clear masks are interpolated along the time axis per band
+    using spatial tiling to keep memory bounded on large scenes.
+
+    Args:
+        input_paths: Aligned input GeoTIFF paths (minimum 2 scenes).
+        output_dir: Directory to save gap-filled GeoTIFF outputs.
+        dates: Optional timestamps (``datetime``, ISO date strings, or numeric
+            day offsets). If ``None``, attempts to parse timestamps/dates from
+            filenames and falls back to uniform indices ``0..N-1``.
+        cloud_mask_paths: Optional aligned mask GeoTIFFs matching ``input_paths``.
+        mask_type: How to interpret ``cloud_mask_paths``:
+            - ``'cloud'`` (default): pixels with value ``> 0`` are cloudy/gaps
+              (matches raw OmniCloudMask predictions where ``0 = CLEAR``).
+            - ``'clear'``: pixels with value ``== 0`` are cloudy/gaps
+              (matches ``create_cloud_free_mask`` where ``1 = clear``).
+        method: Temporal interpolation method (``'linear'`` or ``'nearest'``).
+        bands: Optional 1-indexed list of bands to process (default: all bands).
+        nodata: Optional explicit stack-wide NoData sentinel. When ``None``,
+            each scene uses its own raster NoData / mask band.
+        extrapolate: If ``True``, fill leading/trailing unbracketed gaps using the
+            nearest valid observation. Defaults to ``False`` (leave as ``NaN``).
+        max_gap_days: Optional maximum allowed temporal gap in days (or date
+            units) across which interpolation is permitted.
+        suffix: Filename suffix added before the extension. Defaults to ``'_filled'``.
+        verbose: Log progress. Defaults to ``True``.
+
+    Returns:
+        List of output GeoTIFF file paths matching the order of ``input_paths``.
+
+    Raises:
+        ValueError: On invalid arguments, misaligned rasters, duplicate dates,
+            or output paths that would overwrite an input file.
+
+    Note:
+        Input rasters and cloud masks must remain unmodified for the duration of
+        the call. Concurrent calls coordinate publication using per-destination
+        ``0o600`` lock files inside the system temporary directory.
+    """
+    from rasterio.windows import Window
+
+    from ._io import (
+        create_temp_path,
+        preserve_existing_mode,
+        publish_locks,
+        remove_stale_sidecars,
+    )
+
+    check_rasterio_available()
+
+    method_norm = str(method).strip().lower()
+    if method_norm not in INTERPOLATION_METHODS:
+        raise ValueError(
+            f"Unsupported interpolation method '{method}'. "
+            f"Choose from {INTERPOLATION_METHODS}."
+        )
+    mask_type_norm = str(mask_type).strip().lower()
+    if mask_type_norm not in ("cloud", "clear"):
+        raise ValueError(
+            f"Unsupported mask_type '{mask_type}'. Choose 'cloud' or 'clear'."
+        )
+    if max_gap_days is not None and (
+        isinstance(max_gap_days, bool)
+        or not isinstance(max_gap_days, (int, float, np.number))
+        or not np.isfinite(float(max_gap_days))
+        or float(max_gap_days) <= 0.0
+    ):
+        raise ValueError(f"max_gap_days must be finite and > 0, got {max_gap_days!r}.")
+    if not isinstance(suffix, str):
+        raise ValueError(f"suffix must be a string, got {type(suffix).__name__}.")
+    if (
+        "/" in suffix
+        or "\\" in suffix
+        or os.sep in suffix
+        or (os.altsep and os.altsep in suffix)
+        or "\x00" in suffix
+    ):
+        raise ValueError(
+            f"suffix cannot contain path separators or null bytes, got {suffix!r}."
+        )
+
+    meta = validate_temporal_stack(input_paths)
+    num_scenes = meta["num_files"]
+    num_bands_ref = meta["count"]
+    height, width = meta["height"], meta["width"]
+    ref_transform_tuple = tuple(meta["transform"])[:6]
+
+    if bands is None:
+        bands = list(range(1, num_bands_ref + 1))
+    elif not bands:
+        raise ValueError("bands cannot be empty when specified.")
+
+    # Verify affine transform and band counts across every scene
+    for path in input_paths:
+        with rasterio.open(path) as src:
+            if not np.allclose(
+                tuple(src.transform)[:6], ref_transform_tuple, rtol=0.0, atol=1e-6
+            ):
+                raise ValueError(
+                    f"Transform mismatch for '{os.path.basename(path)}': "
+                    f"{tuple(src.transform)[:6]} != {ref_transform_tuple}."
+                )
+            for b in bands:
+                if b < 1 or b > src.count:
+                    raise ValueError(
+                        f"Band index {b} out of range [1, {src.count}] for "
+                        f"'{os.path.basename(path)}'."
+                    )
+
+    t_vals = _parse_temporal_positions(input_paths, dates)
+    order = np.argsort(t_vals, kind="mergesort")
+    t_sorted = t_vals[order]
+    if np.any(np.diff(t_sorted) <= 0.0):
+        raise ValueError(
+            "Scene timestamps/dates must be strictly distinct for temporal interpolation."
+        )
+
+    mask_sorted: Optional[List[str]] = None
+    if cloud_mask_paths is not None:
+        if len(cloud_mask_paths) != num_scenes:
+            raise ValueError(
+                f"Length of cloud_mask_paths ({len(cloud_mask_paths)}) must match "
+                f"input_paths ({num_scenes})."
+            )
+        validate_temporal_stack([input_paths[0], *cloud_mask_paths])
+        for mpath in cloud_mask_paths:
+            with rasterio.open(mpath) as msrc:
+                if (
+                    mask_type_norm == "cloud"
+                    and msrc.nodata is not None
+                    and msrc.nodata == 0
+                ):
+                    raise ValueError(
+                        f"Cloud mask '{os.path.basename(os.fspath(mpath))}' declares "
+                        "nodata=0, which conflicts with the CLEAR sentinel (0) in "
+                        "mask_type='cloud'. Clear nodata metadata or use a non-zero "
+                        "nodata value."
+                    )
+                if not np.allclose(
+                    tuple(msrc.transform)[:6], ref_transform_tuple, rtol=0.0, atol=1e-6
+                ):
+                    raise ValueError(
+                        f"Transform mismatch for mask '{os.path.basename(os.fspath(mpath))}': "
+                        f"{tuple(msrc.transform)[:6]} != {ref_transform_tuple}."
+                    )
+        mask_sorted = [os.fspath(cloud_mask_paths[int(i)]) for i in order]
+
+    paths_sorted = [input_paths[int(i)] for i in order]
+
+    # Build collision-free output paths (case-insensitive) and reject overwrites upfront
+    lower_stems = [
+        os.path.splitext(os.path.basename(p))[0].lower() for p in input_paths
+    ]
+    has_dup_stems = len(set(lower_stems)) != len(lower_stems)
+    out_paths: List[str] = []
+    for orig_idx, in_path in enumerate(input_paths):
+        stem, ext = os.path.splitext(os.path.basename(in_path))
+        prefix = f"{orig_idx:04d}_" if has_dup_stems else ""
+        out_name = f"{prefix}{stem}{suffix}{ext or '.tif'}"
+        out_paths.append(os.path.join(output_dir, out_name))
+    # Also ensure distinct extensions/paths cannot collide case-insensitively
+    norm_outs = [os.path.normcase(os.path.abspath(p)) for p in out_paths]
+    if len(set(norm_outs)) != len(norm_outs):
+        out_paths = []
+        for orig_idx, in_path in enumerate(input_paths):
+            stem, ext = os.path.splitext(os.path.basename(in_path))
+            out_paths.append(
+                os.path.join(
+                    output_dir, f"{orig_idx:04d}_{stem}{suffix}{ext or '.tif'}"
+                )
+            )
+
+    all_inputs: List[str] = list(input_paths)
+    if mask_sorted is not None:
+        all_inputs.extend(mask_sorted)
+    input_resolved = {os.path.normcase(str(Path(p).resolve())) for p in all_inputs}
+    _validate_output_destinations(out_paths, all_inputs, input_resolved, output_dir)
+
+    if verbose:
+        logger.info(
+            "Temporal %s gap-filling across %d scenes and %d band(s)...",
+            method_norm,
+            num_scenes,
+            len(bands),
+        )
+
+    os.makedirs(output_dir, exist_ok=True)
+    real_output_dir = os.path.realpath(output_dir)
+    pinned_out_paths = [
+        os.path.join(real_output_dir, os.path.basename(p)) for p in out_paths
+    ]
+    stage_dir = tempfile.mkdtemp(dir=real_output_dir, prefix=".geoai_stage_")
+    tmp_paths: List[str] = []
+    try:
+        for orig_idx, in_path in enumerate(input_paths):
+            with rasterio.open(in_path) as ref:
+                profile = {
+                    "driver": "GTiff",
+                    "height": ref.height,
+                    "width": ref.width,
+                    "count": len(bands),
+                    "dtype": "float32",
+                    "crs": ref.crs,
+                    "transform": ref.transform,
+                    "compress": "lzw",
+                    "nodata": np.nan,
+                }
+                descs = ref.descriptions or ()
+                band_descs = [
+                    descs[b - 1] if (b - 1) < len(descs) else None for b in bands
+                ]
+            tmp_file = create_temp_path(stage_dir, f".tmp_{orig_idx:04d}_", ".tif")
+            tmp_paths.append(tmp_file)
+            with rasterio.open(tmp_file, "w", **profile) as dst_init:
+                for out_b, desc in enumerate(band_descs, start=1):
+                    if desc:
+                        dst_init.set_band_description(out_b, desc)
+
+        tmp_paths_sorted = [tmp_paths[int(i)] for i in order]
+        scene_nodatas: List[Optional[float]] = []
+        scene_scales: List[Tuple[float, ...]] = []
+        scene_offsets: List[Tuple[float, ...]] = []
+        for spath in paths_sorted:
+            with rasterio.open(spath) as src:
+                scene_nodatas.append(src.nodata if nodata is None else nodata)
+                scene_scales.append(tuple(float(s) for s in src.scales))
+                scene_offsets.append(tuple(float(o) for o in src.offsets))
+
+        # Keep working arrays (~17 bytes per scene-pixel) within ~64 MB per window
+        max_pixels_per_window = max(1, (64 * 1024 * 1024) // max(1, num_scenes * 17))
+        budget_win = max(16, int(math.isqrt(max_pixels_per_window)))
+        win_size = min(max(1, int(_INTERPOLATE_WINDOW_SIZE)), budget_win)
+        use_open_handles = num_scenes <= 64
+
+        with ExitStack() as stack_ctx:
+            src_handles = (
+                [stack_ctx.enter_context(rasterio.open(p)) for p in paths_sorted]
+                if use_open_handles
+                else None
+            )
+            mask_handles = (
+                [stack_ctx.enter_context(rasterio.open(m)) for m in mask_sorted]
+                if (use_open_handles and mask_sorted is not None)
+                else None
+            )
+            dst_handles = (
+                [
+                    stack_ctx.enter_context(rasterio.open(tp, "r+"))
+                    for tp in tmp_paths_sorted
+                ]
+                if use_open_handles
+                else None
+            )
+
+            for r0 in range(0, height, win_size):
+                win_h = min(win_size, height - r0)
+                for c0 in range(0, width, win_size):
+                    win_w = min(win_size, width - c0)
+                    win = Window(c0, r0, win_w, win_h)
+
+                    gap_win: Optional[np.ndarray] = None
+                    if mask_sorted is not None:
+                        gap_win = np.zeros((num_scenes, win_h, win_w), dtype=bool)
+                        for si, mpath in enumerate(mask_sorted):
+                            if mask_handles is not None:
+                                msrc = mask_handles[si]
+                                m_arr = msrc.read(1, window=win)
+                                m_valid = msrc.read_masks(1, window=win) > 0
+                                m_nd = msrc.nodata
+                            else:
+                                with rasterio.open(mpath) as msrc:
+                                    m_arr = msrc.read(1, window=win)
+                                    m_valid = msrc.read_masks(1, window=win) > 0
+                                    m_nd = msrc.nodata
+                            if m_nd is not None:
+                                m_valid &= ~_nodata_mask(m_arr, m_nd)
+                            if np.issubdtype(m_arr.dtype, np.floating):
+                                m_valid &= np.isfinite(m_arr)
+                            gap_win[si] = (~m_valid) | (
+                                (m_arr > 0)
+                                if mask_type_norm == "cloud"
+                                else (m_arr == 0)
+                            )
+
+                    for band_pos, b_idx in enumerate(bands, start=1):
+                        win_stack = np.empty(
+                            (num_scenes, win_h, win_w), dtype=np.float32
+                        )
+                        for si, spath in enumerate(paths_sorted):
+                            if src_handles is not None:
+                                src = src_handles[si]
+                                raw_arr = src.read(b_idx, window=win)
+                                bmask = src.read_masks(b_idx, window=win)
+                            else:
+                                with rasterio.open(spath) as src:
+                                    raw_arr = src.read(b_idx, window=win)
+                                    bmask = src.read_masks(b_idx, window=win)
+
+                            invalid = bmask == 0
+                            nd = scene_nodatas[si]
+                            if nd is not None:
+                                invalid |= _nodata_mask(raw_arr, nd)
+                            if gap_win is not None:
+                                invalid |= gap_win[si]
+
+                            scale = scene_scales[si][b_idx - 1]
+                            offset = scene_offsets[si][b_idx - 1]
+                            raw_finite = (~invalid) & np.isfinite(raw_arr)
+                            with np.errstate(over="ignore"):
+                                phys64 = (
+                                    raw_arr.astype(np.float64) * scale + offset
+                                    if (scale != 1.0 or offset != 0.0)
+                                    else raw_arr.astype(np.float64)
+                                )
+                            if np.any(raw_finite):
+                                max_f32 = float(np.finfo(np.float32).max)
+                                vals = phys64[raw_finite]
+                                if np.any(~np.isfinite(vals)) or np.any(
+                                    np.abs(vals) > max_f32
+                                ):
+                                    raise ValueError(
+                                        f"Scene '{os.path.basename(spath)}' contains finite "
+                                        "values outside float32 range; float32 output would overflow."
+                                    )
+                            phys64[invalid] = np.nan
+                            arr = phys64.astype(np.float32)
+                            win_stack[si] = arr
+
+                        filled_win = _interpolate_stack_along_time(
+                            win_stack, t_sorted, method_norm, extrapolate, max_gap_days
+                        )
+
+                        for si, tmp_file in enumerate(tmp_paths_sorted):
+                            if dst_handles is not None:
+                                dst_handles[si].write(
+                                    filled_win[si], indexes=band_pos, window=win
+                                )
+                            else:
+                                with rasterio.open(tmp_file, "r+") as dst:
+                                    dst.write(
+                                        filled_win[si], indexes=band_pos, window=win
+                                    )
+
+        with publish_locks(pinned_out_paths):
+            _validate_output_destinations(
+                pinned_out_paths, all_inputs, input_resolved, real_output_dir
+            )
+            _cleanup_committed_backups(
+                real_output_dir,
+                exclude_inputs=all_inputs,
+                exclude_resolved=input_resolved,
+            )
+
+            commit_records: List[Dict[str, Any]] = []
+            bak_dir: Optional[str] = None
+            tmp_marker: Optional[str] = None
+            committed_marker: Optional[str] = None
+            commit_succeeded = False
+            try:
+                for idx_commit, (tmp_file, out_file) in enumerate(
+                    zip(tmp_paths, pinned_out_paths)
+                ):
+                    preserve_existing_mode(tmp_file, out_file)
+                    bak_file: Optional[str] = None
+                    if os.path.lexists(out_file):
+                        if bak_dir is None:
+                            bak_dir = tempfile.mkdtemp(
+                                dir=real_output_dir, prefix=".geoai_bak_"
+                            )
+                        bak_file = os.path.join(bak_dir, f"{idx_commit:04d}.tif")
+                    rec: Dict[str, Any] = {
+                        "out": out_file,
+                        "tmp": tmp_file,
+                        "bak": bak_file,
+                        "moved_orig": False,
+                        "installed_new": False,
+                    }
+                    commit_records.append(rec)
+                    if bak_file is not None:
+                        os.replace(out_file, bak_file)
+                        rec["moved_orig"] = True
+                    os.replace(tmp_file, out_file)
+                    rec["installed_new"] = True
+                if bak_dir is not None:
+                    bak_names = [
+                        os.path.basename(rec["bak"])
+                        for rec in commit_records
+                        if rec["bak"] is not None
+                    ]
+                    tmp_marker = create_temp_path(bak_dir, ".committing_", ".tmp")
+                    mfd = os.open(
+                        tmp_marker,
+                        os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    with os.fdopen(mfd, "w", encoding="utf-8") as mf:
+                        json.dump({"files": bak_names}, mf)
+                        mf.write("\n")
+                        mf.flush()
+                        os.fsync(mf.fileno())
+                    committed_marker = os.path.join(bak_dir, ".committed")
+                    os.replace(tmp_marker, committed_marker)
+                    tmp_marker = None
+                commit_succeeded = True
+            except BaseException as exc:
+                if committed_marker is not None and os.path.lexists(committed_marker):
+                    logger.warning(
+                        "Outputs were committed, but post-commit step in '%s' "
+                        "(marker '%s') was interrupted: %s",
+                        bak_dir,
+                        committed_marker,
+                        exc,
+                    )
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(
+                            f"geoai committed outputs successfully; backup cleanup "
+                            f"interrupted (marker preserved at '{committed_marker}' "
+                            f"inside '{bak_dir}')."
+                        )
+                    raise
+                if tmp_marker is not None and os.path.lexists(tmp_marker):
+                    try:
+                        os.remove(tmp_marker)
+                    except OSError:
+                        pass
+                failed_restores: List[str] = []
+                failed_cleanups: List[str] = []
+                for rec in reversed(commit_records):
+                    out_f = rec["out"]
+                    bak_f = rec["bak"]
+                    if bak_f is not None and os.path.lexists(bak_f):
+                        try:
+                            os.replace(bak_f, out_f)
+                        except OSError as restore_err:
+                            logger.error(
+                                "Failed to restore backup '%s' to '%s': %s",
+                                bak_f,
+                                out_f,
+                                restore_err,
+                            )
+                            failed_restores.append(bak_f)
+                    elif bak_f is None and (
+                        rec["installed_new"]
+                        or (not os.path.lexists(rec["tmp"]) and os.path.lexists(out_f))
+                    ):
+                        try:
+                            os.remove(out_f)
+                        except OSError as rm_err:
+                            logger.error(
+                                "Failed to remove partially installed output '%s': %s",
+                                out_f,
+                                rm_err,
+                            )
+                            failed_cleanups.append(out_f)
+                if bak_dir is not None and not failed_restores:
+                    try:
+                        os.rmdir(bak_dir)
+                    except OSError:
+                        pass
+                if failed_restores or failed_cleanups:
+                    if failed_restores:
+                        logger.error(
+                            "Unrestored backups preserved on disk: %s", failed_restores
+                        )
+                    if failed_cleanups:
+                        logger.error(
+                            "Partially installed outputs left on disk: %s",
+                            failed_cleanups,
+                        )
+                    if isinstance(exc, Exception):
+                        parts = []
+                        if failed_restores:
+                            parts.append(
+                                f"unrestored backups preserved at: {failed_restores}"
+                            )
+                        if failed_cleanups:
+                            parts.append(
+                                f"partially installed outputs left at: {failed_cleanups}"
+                            )
+                        raise RuntimeError(
+                            f"Commit failed ({exc}); {'; '.join(parts)}"
+                        ) from exc
+                raise
+
+            if commit_succeeded:
+                for out_file in pinned_out_paths:
+                    remove_stale_sidecars(out_file)
+
+            if commit_succeeded and bak_dir is not None:
+                try:
+                    for rec in commit_records:
+                        bak_f = rec["bak"]
+                        if bak_f is not None and os.path.lexists(bak_f):
+                            os.remove(bak_f)
+                    if committed_marker is not None and os.path.lexists(
+                        committed_marker
+                    ):
+                        os.remove(committed_marker)
+                    if os.path.isdir(bak_dir):
+                        os.rmdir(bak_dir)
+                except OSError as cleanup_err:
+                    logger.warning(
+                        "Outputs were committed, but cleanup of backup directory "
+                        "'%s' (marker '%s') failed: %s",
+                        bak_dir,
+                        committed_marker,
+                        cleanup_err,
+                    )
+                except BaseException as cleanup_exc:
+                    logger.warning(
+                        "Outputs were committed, but cleanup of backup directory "
+                        "'%s' (marker '%s') was interrupted: %s",
+                        bak_dir,
+                        committed_marker,
+                        cleanup_exc,
+                    )
+                    if hasattr(cleanup_exc, "add_note"):
+                        cleanup_exc.add_note(
+                            f"geoai committed outputs successfully; backup cleanup "
+                            f"interrupted (marker preserved at '{committed_marker}' "
+                            f"inside '{bak_dir}')."
+                        )
+                    raise
+    finally:
+        for tmp_file in tmp_paths:
+            if os.path.lexists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(stage_dir)
+        except OSError:
+            pass
+
+    return out_paths

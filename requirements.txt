@@ -23,6 +23,7 @@ rioxarray
 safetensors
 scikit-image
 scikit-learn
+scipy
 # segment-geospatial
 smoothify
 spacy>=3.8.18
