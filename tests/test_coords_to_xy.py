@@ -2,6 +2,7 @@
 
 import math
 
+import geopandas as gpd
 import numpy as np
 import pytest
 import rasterio
@@ -268,3 +269,22 @@ def test_rowcol_to_xy_no_crs_raster_keeps_raster_coords(tmp_path):
     assert rowcol_to_xy(str(path), boxes=[[0, 0, 2, 2]], dst_crs="EPSG:4326") == [
         [500005, 3999975, 500025, 3999995]
     ]
+
+
+def test_rowcol_to_xy_output_with_none_dst_crs_uses_raster_crs(raster, tmp_path):
+    out_path = tmp_path / "boxes.gpkg"
+    result = rowcol_to_xy(
+        raster, boxes=[[0, 0, 2, 2]], output=str(out_path), dst_crs=None
+    )
+
+    assert result is None
+    gdf = gpd.read_file(out_path)
+    assert gdf.crs == "EPSG:32633"
+    assert list(gdf.total_bounds) == pytest.approx([500005, 3999975, 500025, 3999995])
+
+
+def test_rowcol_to_xy_boxes_accepts_two_element_zs(raster):
+    expected = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], dst_crs="EPSG:32633")
+    actual = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], zs=[0, 0], dst_crs="EPSG:32633")
+
+    assert actual == expected

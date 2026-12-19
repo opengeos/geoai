@@ -277,10 +277,11 @@ def rowcol_to_xy(
 
     Returns:
         Points or box envelopes in dst_crs. Boxes are computed from all four
-        pixel corners as [minx, miny, maxx, maxy] (reprojected boxes follow
-        rasterio.warp.transform_bounds, which returns (west, south, east, north)
-        when crossing the antimeridian). Coordinates stay in the raster CRS when
-        it matches dst_crs or the raster has no CRS.
+        corners (using offset) as [minx, miny, maxx, maxy] (reprojected boxes
+        follow rasterio.warp.transform_bounds, which returns
+        (west, south, east, north) when crossing the antimeridian). Coordinates
+        stay in the raster CRS when dst_crs is None, it matches dst_crs, or the
+        raster has no CRS.
     """
 
     if boxes is not None:
@@ -296,7 +297,10 @@ def rowcol_to_xy(
         raise ValueError("rows and cols must be provided.")
 
     with rasterio.open(src_fp) as src:
-        xs, ys = rasterio.transform.xy(src.transform, rows, cols, zs, offset, **kwargs)
+        xy_zs = None if boxes is not None else zs
+        xs, ys = rasterio.transform.xy(
+            src.transform, rows, cols, xy_zs, offset, **kwargs
+        )
         src_crs = src.crs
 
     if boxes is None:
@@ -319,7 +323,8 @@ def rowcol_to_xy(
         if output is not None:
             from .vector import boxes_to_vector
 
-            boxes_to_vector(result, src_crs, dst_crs, output)
+            output_crs = dst_crs if dst_crs is not None else src_crs
+            boxes_to_vector(result, src_crs, output_crs, output)
         else:
             if dst_crs is not None and src_crs is not None and src_crs != dst_crs:
                 from rasterio.warp import transform_bounds
