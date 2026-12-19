@@ -443,7 +443,7 @@ class TestGroup2OnnxAndAuto(unittest.TestCase):
         )
 
         resp = MagicMock()
-        resp.raw = io.BytesIO(_png_bytes(16, 16))
+        resp.content = _png_bytes(16, 16)
         resp.__enter__.return_value = resp
         resp.__exit__.return_value = False
 
@@ -465,7 +465,7 @@ class TestGroup2OnnxAndAuto(unittest.TestCase):
         )
 
         resp = MagicMock()
-        resp.raw = io.BytesIO(_png_bytes(16, 16))
+        resp.content = _png_bytes(16, 16)
         resp.__enter__.return_value = resp
         resp.__exit__.return_value = False
 

@@ -29,6 +29,8 @@ import xarray as xr
 from rasterio import features
 from rasterio.plot import show
 from rasterio.windows import Window
+from scipy.ndimage import binary_fill_holes
+from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, box, shape
 from ..progress import tqdm
 
@@ -1244,6 +1246,38 @@ def batch_vector_to_raster(
     return output_files
 
 
+def _mask_outlines(mask: np.ndarray, offset: Tuple[int, int] = (0, 0)) -> List[Polygon]:
+    """Outer outlines of the foreground of ``mask``, traced along pixel edges.
+
+    Holes and any islands inside them are filled before tracing, matching
+    ``cv2.findContours`` with ``RETR_EXTERNAL``, and 4-connectivity is used so
+    corner-touching blocks stay valid polygons instead of self-touching rings.
+    The coordinates are pixel corners (column, row) shifted by ``offset``, so a
+    block of ``n`` by ``m`` pixels has an area of ``n * m``. Map them to the
+    raster's coordinates with its affine transform.
+
+    Args:
+        mask: 2D array; non-zero pixels are foreground.
+        offset: ``(column, row)`` of the mask's top-left pixel in the full image.
+
+    Returns:
+        List of valid shapely Polygons in pixel coordinates.
+    """
+    binary = np.asarray(mask) != 0
+    if not binary.any():
+        return []
+    filled = np.ascontiguousarray(binary_fill_holes(binary))
+    return [
+        Polygon(shape(geom).exterior)
+        for geom, _ in features.shapes(
+            filled.astype(np.uint8),
+            mask=filled,
+            connectivity=4,
+            transform=rasterio.Affine.translation(*offset),
+        )
+    ]
+
+
 def masks_to_vector(
     mask_path: str,
     output_path: Optional[str] = None,
@@ -1354,46 +1388,43 @@ def masks_to_vector(
             h = int(stats[i, cv2.CC_STAT_HEIGHT])
             building_mask = (labels[y0 : y0 + h, x0 : x0 + w] == i).astype(np.uint8)
 
-            # Find contours in full-image pixel coordinates using offset
-            contours, _ = cv2.findContours(
-                building_mask,
-                cv2.RETR_EXTERNAL,
-                cv2.CHAIN_APPROX_SIMPLE,
-                offset=(x0, y0),
-            )
-
-            # Process each contour
-            for contour in contours:
-                # Skip if too few points
-                if contour.shape[0] < 3:
+            # Trace pixel edges (not pixel centres) so footprints cover whole
+            # pixels. Keep only the outer ring, as RETR_EXTERNAL did before.
+            # Work in full-image pixel coordinates and apply the affine last.
+            for shapely_poly in _mask_outlines(building_mask, offset=(x0, y0)):
+                if shapely_poly.area < min_object_area or (
+                    max_object_area is not None and shapely_poly.area > max_object_area
+                ):
                     continue
+                try:
+                    # Simplify outlines with many points (tolerance is in pixels)
+                    if (
+                        len(shapely_poly.exterior.coords) > 50
+                        and simplify_tolerance > 0
+                    ):
+                        shapely_poly = shapely_poly.simplify(simplify_tolerance)
 
-                # Simplify contour if it has many points (simplify_tolerance is in pixels)
-                if contour.shape[0] > 50 and simplify_tolerance > 0:
-                    contour = cv2.approxPolyDP(contour, simplify_tolerance, True)
+                    shapely_poly = affine_transform(
+                        shapely_poly,
+                        [
+                            transform.a,
+                            transform.b,
+                            transform.d,
+                            transform.e,
+                            transform.c,
+                            transform.f,
+                        ],
+                    )
 
-                # Convert to list of (x, y) coordinates
-                polygon_points = contour.reshape(-1, 2)
+                    if shapely_poly.is_valid and shapely_poly.area > 0:
+                        all_polygons.append(shapely_poly)
 
-                # Convert pixel coordinates to geographic coordinates
-                geo_points = []
-                for x, y in polygon_points:
-                    gx, gy = transform * (x, y)
-                    geo_points.append((gx, gy))
-
-                # Create Shapely polygon
-                if len(geo_points) >= 3:
-                    try:
-                        shapely_poly = Polygon(geo_points)
-                        if shapely_poly.is_valid and shapely_poly.area > 0:
-                            all_polygons.append(shapely_poly)
-
-                            # Calculate "confidence" as normalized size
-                            # This is a proxy since we don't have model confidence scores
-                            normalized_size = min(1.0, area / 1000)  # Cap at 1.0
-                            all_confidences.append(normalized_size)
-                    except (ValueError, TypeError) as e:
-                        logger.error("Error creating polygon: %s", e)
+                        # Calculate "confidence" as normalized size
+                        # This is a proxy since we don't have model confidence scores
+                        normalized_size = min(1.0, area / 1000)  # Cap at 1.0
+                        all_confidences.append(normalized_size)
+                except (ValueError, TypeError) as e:
+                    logger.error("Error creating polygon: %s", e)
 
         logger.info("Created %d valid polygons", len(all_polygons))
 

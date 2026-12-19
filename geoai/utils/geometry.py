@@ -419,6 +419,13 @@ def adaptive_regularization(
         return results
 
 
+def _drop_leading_unit_dims(da: xr.DataArray) -> xr.DataArray:
+    """Drop leading length-1 dimensions (e.g. a single band) while keeping at least 2 axes."""
+    while da.ndim > 2 and da.shape[0] == 1:
+        da = da.isel({da.dims[0]: 0}, drop=True)
+    return da
+
+
 def region_groups(
     image: Union[str, "xr.DataArray", np.ndarray],
     connectivity: int = 1,
@@ -443,8 +450,10 @@ def region_groups(
         min_size (int, optional): Minimum size of regions to keep. Defaults to 10.
         max_size (Optional[int], optional): Maximum size of regions to keep.
             Defaults to None.
-        threshold (Optional[int], optional): Threshold for filling holes.
-            Defaults to None, which is equal to min_size.
+        threshold (Optional[int], optional): Threshold for filling enclosed
+            holes (in spacing units when ``spacing`` is passed, otherwise
+            pixels). Background components touching the image border are not
+            filled. Defaults to None, which is equal to min_size.
         properties (Optional[List[str]], optional): List of properties to measure.
             See https://scikit-image.org/docs/stable/api/skimage.measure.html#skimage.measure.regionprops
             Defaults to None.
@@ -468,11 +477,13 @@ def region_groups(
 
     if isinstance(image, str):
         ds = rxr.open_rasterio(image)
-        da = ds.sel(band=1)
-        array = da.values.squeeze()
+        da = _drop_leading_unit_dims(ds.sel(band=1))
+        array = da.values
     elif isinstance(image, xr.DataArray):
-        da = image
-        array = image.values.squeeze()
+        # Drop a length-1 band dimension so labels fit back into ``da``,
+        # but keep the spatial axes even when one of them has length 1
+        da = _drop_leading_unit_dims(image)
+        array = da.values
     elif isinstance(image, np.ndarray):
         array = image
     else:
@@ -523,10 +534,10 @@ def region_groups(
     if intensity_image is not None:
         if isinstance(intensity_image, str):
             ds = rxr.open_rasterio(intensity_image)
-            intensity_da = ds.sel(band=1)
-            intensity_image = intensity_da.values.squeeze()
+            intensity_da = _drop_leading_unit_dims(ds.sel(band=1))
+            intensity_image = intensity_da.values
         elif isinstance(intensity_image, xr.DataArray):
-            intensity_image = intensity_image.values.squeeze()
+            intensity_image = _drop_leading_unit_dims(intensity_image).values
         elif isinstance(intensity_image, np.ndarray):
             pass
         else:
@@ -536,15 +547,19 @@ def region_groups(
 
     label_image = measure.label(array, connectivity=connectivity)
 
+    # Sizes (regions and holes) are measured in spacing units when given
+    spacing = kwargs.get("spacing")
+    pixel_area = 1.0
+    if spacing is not None:
+        spacing_arr = np.broadcast_to(
+            np.asarray(spacing, dtype=float), (label_image.ndim,)
+        )
+        pixel_area = float(np.prod(spacing_arr))
+
     # Filter regions by size using a vectorized boolean lookup table
     unique_labels, counts = np.unique(label_image, return_counts=True)
     if unique_labels.size > 0:
-        spacing = kwargs.get("spacing")
         if spacing is not None:
-            spacing_arr = np.broadcast_to(
-                np.asarray(spacing, dtype=float), (label_image.ndim,)
-            )
-            pixel_area = float(np.prod(spacing_arr))
             sizes = counts.astype(float) * pixel_area
         else:
             sizes = counts
@@ -564,18 +579,25 @@ def region_groups(
     # Measure properties of the labeled holes, including area and bounding box
     hole_props = measure.regionprops(labeled_holes)
 
-    # Loop through each hole and fill it if it is smaller than the threshold
+    # Loop through each hole and fill it if it is smaller than the threshold.
+    # Background that touches the image edge is not enclosed, so not a hole.
+    ndim = label_image.ndim
     for prop in hole_props:
-        if prop.area < threshold:
+        bbox = prop.bbox
+        if any(
+            bbox[i] == 0 or bbox[i + ndim] == label_image.shape[i] for i in range(ndim)
+        ):
+            continue
+        if prop.area * pixel_area < threshold:
             # Get the coordinates of the small hole
             coords = prop.coords
 
             # Find the surrounding region's ID (non-zero value near the hole)
             surrounding_region_values = []
             for coord in coords:
-                x, y = coord
-                # Get a 3x3 neighborhood around the hole pixel
-                neighbors = label_image[max(0, x - 1) : x + 2, max(0, y - 1) : y + 2]
+                # Get a 3^N neighborhood around the hole pixel/voxel
+                slices = tuple(slice(max(0, int(c) - 1), int(c) + 2) for c in coord)
+                neighbors = label_image[slices]
                 # Exclude the hole pixels (zeros) and get region values
                 region_values = neighbors[neighbors != 0]
                 if region_values.size > 0:
@@ -588,7 +610,7 @@ def region_groups(
                 fill_value = max(
                     set(surrounding_region_values), key=surrounding_region_values.count
                 )
-                label_image[coords[:, 0], coords[:, 1]] = fill_value
+                label_image[tuple(coords.T)] = fill_value
 
     label_image, num_labels = measure.label(
         label_image, connectivity=connectivity, return_num=True

@@ -215,7 +215,7 @@ def coords_to_xy(
         width = src.width
         height = src.height
         if coord_crs != src.crs:
-            xs, ys = transform_coords(coord_crs, src.crs, xs, ys, **kwargs)
+            xs, ys = transform_coords(coord_crs, src.crs, xs, ys)
         rows, cols = rasterio.transform.rowcol(src.transform, xs, ys, **kwargs)
 
     result = [[col, row] for col, row in zip(cols, rows)]
@@ -258,7 +258,7 @@ def rowcol_to_xy(
     zs: Optional[List[float]] = None,
     offset: str = "center",
     output: Optional[str] = None,
-    dst_crs: str = "EPSG:4326",
+    dst_crs: Optional[str] = "EPSG:4326",
     **kwargs: Any,
 ) -> Optional[List[List[float]]]:
     """Converts a list of (row, col) coordinates to (x, y) coordinates.
@@ -271,11 +271,17 @@ def rowcol_to_xy(
         zs: zs (list or float, optional): Height associated with coordinates. Primarily used for RPC based coordinate transformations.
         offset (str, optional): Determines if the returned coordinates are for the center of the pixel or for a corner.
         output (str, optional): The output vector file path. Defaults to None.
-        dst_crs (str, optional): The destination CRS. Defaults to "EPSG:4326".
+        dst_crs (str, optional): The CRS for returned points and boxes. Defaults to
+            "EPSG:4326".
         **kwargs: Additional keyword arguments to pass to rasterio.transform.xy.
 
     Returns:
-        A list of (x, y) coordinates.
+        Points or box envelopes in dst_crs. Boxes are computed from all four
+        corners (using offset) as [minx, miny, maxx, maxy] (reprojected boxes
+        follow rasterio.warp.transform_bounds, which returns
+        (west, south, east, north) when crossing the antimeridian). Coordinates
+        stay in the raster CRS when dst_crs is None, it matches dst_crs, or the
+        raster has no CRS.
     """
 
     if boxes is not None:
@@ -283,28 +289,50 @@ def rowcol_to_xy(
         cols = []
 
         for box in boxes:
-            rows.append(box[1])
-            rows.append(box[3])
-            cols.append(box[0])
-            cols.append(box[2])
+            left, top, right, bottom = box
+            rows.extend([top, top, bottom, bottom])
+            cols.extend([left, right, right, left])
 
     if rows is None or cols is None:
         raise ValueError("rows and cols must be provided.")
 
     with rasterio.open(src_fp) as src:
-        xs, ys = rasterio.transform.xy(src.transform, rows, cols, zs, offset, **kwargs)
+        xy_zs = None if boxes is not None else zs
+        xs, ys = rasterio.transform.xy(
+            src.transform, rows, cols, xy_zs, offset, **kwargs
+        )
         src_crs = src.crs
 
     if boxes is None:
+        if dst_crs is not None and src_crs is not None and src_crs != dst_crs:
+            from rasterio.warp import transform as transform_coords
+
+            xs, ys = transform_coords(src_crs, dst_crs, xs, ys)
         return [[x, y] for x, y in zip(xs, ys)]
     else:
-        result = [[xs[i], ys[i + 1], xs[i + 1], ys[i]] for i in range(0, len(xs), 2)]
+        result = [
+            [
+                float(min(xs[i : i + 4])),
+                float(min(ys[i : i + 4])),
+                float(max(xs[i : i + 4])),
+                float(max(ys[i : i + 4])),
+            ]
+            for i in range(0, len(xs), 4)
+        ]
 
         if output is not None:
             from .vector import boxes_to_vector
 
-            boxes_to_vector(result, src_crs, dst_crs, output)
+            output_crs = dst_crs if dst_crs is not None else src_crs
+            boxes_to_vector(result, src_crs, output_crs, output)
         else:
+            if dst_crs is not None and src_crs is not None and src_crs != dst_crs:
+                from rasterio.warp import transform_bounds
+
+                result = [
+                    list(transform_bounds(src_crs, dst_crs, *bounds))
+                    for bounds in result
+                ]
             return result
 
 

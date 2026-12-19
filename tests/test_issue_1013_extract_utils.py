@@ -306,8 +306,7 @@ class TestExtractFixes(unittest.TestCase):
             self.assertGreater(gdf.geometry.iloc[0].area, 4000.0)
 
     def test_masks_to_vector_vectorize_masks_and_sindex_nms(self):
-        import cv2
-
+        from geoai import extract
         from geoai.extract import CarDetector, ObjectDetector
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -332,29 +331,30 @@ class TestExtractFixes(unittest.TestCase):
             detector.max_object_area = None
             detector.nms_iou_threshold = 0.5
 
-            real_find_contours = cv2.findContours
+            real_mask_outlines = extract._mask_outlines
             contour_shapes = []
 
-            def spy_find_contours(img, *args, **kwargs):
+            def spy_mask_outlines(img, *args, **kwargs):
                 contour_shapes.append(img.shape)
-                return real_find_contours(img, *args, **kwargs)
+                return real_mask_outlines(img, *args, **kwargs)
 
-            with patch.object(cv2, "findContours", side_effect=spy_find_contours):
+            with patch.object(extract, "_mask_outlines", side_effect=spy_mask_outlines):
                 gdf = detector.masks_to_vector(
                     single_path, min_object_area=10, regularize=False
                 )
             self.assertEqual(len(gdf), 64)
             # Every component must be sliced to its tight bounding box, not full 512x512
+            self.assertEqual(len(contour_shapes), 64)
             self.assertTrue(all(s == (8, 8) for s in contour_shapes))
 
             car_contour_shapes = []
 
-            def spy_car_contours(img, *args, **kwargs):
+            def spy_car_outlines(img, *args, **kwargs):
                 car_contour_shapes.append(img.shape)
-                return real_find_contours(img, *args, **kwargs)
+                return real_mask_outlines(img, *args, **kwargs)
 
             car_det = CarDetector.__new__(CarDetector)
-            with patch.object(cv2, "findContours", side_effect=spy_car_contours):
+            with patch.object(extract, "_mask_outlines", side_effect=spy_car_outlines):
                 gdf_cars_1 = car_det.vectorize_masks(
                     two_band_path,
                     confidence_threshold=0.5,
@@ -369,6 +369,7 @@ class TestExtractFixes(unittest.TestCase):
             )
             self.assertEqual(len(gdf_cars_1), 64)
             self.assertEqual(len(gdf_cars_2), 64)
+            self.assertEqual(len(car_contour_shapes), 64)
             self.assertTrue(all(s == (8, 8) for s in car_contour_shapes))
 
             # Spatial-index NMS check with overlapping + disjoint polygons
@@ -876,8 +877,9 @@ class TestRasterUtilsFixes(unittest.TestCase):
             self.assertFalse(os.path.exists(existing_vrt))
 
     def test_masks_to_vector_nms_skips_suppressed_nested_polygons(self):
-        import cv2
+        from shapely.geometry import mapping
 
+        from geoai.utils import raster
         from geoai.utils.raster import masks_to_vector
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -885,16 +887,19 @@ class TestRasterUtilsFixes(unittest.TestCase):
             mask[10:110, 10:110] = 255
             tif = _write_geotiff(os.path.join(tmpdir, "nested.tif"), mask)
 
-            # Return 50 nearly identical nested square contours to trigger dense NMS
-            nested_contours = [
-                np.array(
-                    [
-                        [[10, 10]],
-                        [[109 - (k % 2), 10]],
-                        [[109 - (k % 2), 109 - (k % 2)]],
-                        [[10, 109 - (k % 2)]],
-                    ],
-                    dtype=np.int32,
+            # Return 50 nearly identical nested squares in pixel coordinates to
+            # trigger dense NMS (matching features.shapes before affine_transform)
+            nested_shapes = [
+                (
+                    mapping(
+                        box(
+                            10.0,
+                            10.0,
+                            110.0 - (k % 2),
+                            110.0 - (k % 2),
+                        )
+                    ),
+                    1,
                 )
                 for k in range(50)
             ]
@@ -911,7 +916,7 @@ class TestRasterUtilsFixes(unittest.TestCase):
                     return self._inner.query(*args, **kwargs)
 
             with (
-                patch.object(cv2, "findContours", return_value=(nested_contours, None)),
+                patch.object(raster.features, "shapes", return_value=nested_shapes),
                 patch.object(
                     gpd.GeoDataFrame,
                     "sindex",
