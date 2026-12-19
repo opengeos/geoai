@@ -895,6 +895,23 @@ def raster_to_vector_batch(
     return None
 
 
+def _cell_count(start: float, stop: float, res: float) -> int:
+    """Number of whole cells of size ``res`` from ``start`` to ``stop``.
+
+    Rounds to the nearest whole number only when the gap is within the
+    floating-point error of the subtraction and division, and floors otherwise.
+    If that error reaches half a cell, noise can't be told apart from a real
+    remainder, so it floors as well.
+    """
+    res = abs(res)
+    n = abs(stop - start) / res
+    nearest = round(n)
+    tol = 4 * (math.ulp(start) + math.ulp(stop)) / res + 4 * math.ulp(n)
+    if tol < 0.5 and abs(n - nearest) <= tol:
+        return int(nearest)
+    return math.floor(n)
+
+
 def vector_to_raster(
     vector_path: Union[str, gpd.GeoDataFrame],
     output_path: Optional[str] = None,
@@ -999,8 +1016,8 @@ def vector_to_raster(
                 bottom,
                 right,
                 top,
-                int((right - left) / x_res),
-                int((top - bottom) / abs(y_res)),
+                _cell_count(left, right, x_res),
+                _cell_count(bottom, top, y_res),
             )
 
         if output_shape is None:
@@ -1017,8 +1034,8 @@ def vector_to_raster(
                 x_res, y_res = pixel_size
 
             left, bottom, right, top = bounds
-            width = int((right - left) / x_res)
-            height = int((top - bottom) / abs(y_res))
+            width = _cell_count(left, right, x_res)
+            height = _cell_count(bottom, top, y_res)
             output_shape = (height, width)
 
     # Ensure CRS is set
