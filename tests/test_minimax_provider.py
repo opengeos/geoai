@@ -155,6 +155,15 @@ def _resolve_model_forwards_minimax_id(tree: ast.AST) -> bool:
                     cond_src = ast.unparse(stmt.test).replace("'", '"')
                     if 'model.lower().startswith("minimax")' not in cond_src:
                         continue
+                    model_vars = {"model"}
+                    for body_stmt in stmt.body:
+                        if isinstance(body_stmt, ast.Assign) and any(
+                            isinstance(n, ast.Name) and n.id in model_vars
+                            for n in ast.walk(body_stmt.value)
+                        ):
+                            for target in body_stmt.targets:
+                                if isinstance(target, ast.Name):
+                                    model_vars.add(target.id)
                     for sub in ast.walk(stmt):
                         if (
                             isinstance(sub, ast.Lambda)
@@ -163,18 +172,21 @@ def _resolve_model_forwards_minimax_id(tree: ast.AST) -> bool:
                             and sub.body.func.id == "create_minimax_model"
                         ):
                             defaults = list(sub.args.defaults)
-                            default_binds_model = any(
-                                isinstance(d, ast.Name) and d.id == "model"
-                                for d in defaults
+                            defaulted_args = (
+                                sub.args.args[-len(defaults) :] if defaults else []
                             )
-                            bound_names = {a.arg for a in sub.args.args}
+                            arg_defaults = {
+                                arg.arg: default
+                                for arg, default in zip(defaulted_args, defaults)
+                            }
                             for kw in sub.body.keywords:
                                 if kw.arg == "model_id" and isinstance(
                                     kw.value, ast.Name
                                 ):
-                                    if kw.value.id == "model" or (
-                                        default_binds_model
-                                        and kw.value.id in bound_names
+                                    bound_default = arg_defaults.get(kw.value.id)
+                                    if kw.value.id in model_vars or (
+                                        isinstance(bound_default, ast.Name)
+                                        and bound_default.id in model_vars
                                     ):
                                         return True
     return False
