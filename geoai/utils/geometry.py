@@ -450,8 +450,10 @@ def region_groups(
         min_size (int, optional): Minimum size of regions to keep. Defaults to 10.
         max_size (Optional[int], optional): Maximum size of regions to keep.
             Defaults to None.
-        threshold (Optional[int], optional): Threshold for filling holes.
-            Defaults to None, which is equal to min_size.
+        threshold (Optional[int], optional): Threshold for filling enclosed
+            holes (in spacing units when ``spacing`` is passed, otherwise
+            pixels). Background components touching the image border are not
+            filled. Defaults to None, which is equal to min_size.
         properties (Optional[List[str]], optional): List of properties to measure.
             See https://scikit-image.org/docs/stable/api/skimage.measure.html#skimage.measure.regionprops
             Defaults to None.
@@ -579,10 +581,12 @@ def region_groups(
 
     # Loop through each hole and fill it if it is smaller than the threshold.
     # Background that touches the image edge is not enclosed, so not a hole.
-    height, width = label_image.shape[:2]
+    ndim = label_image.ndim
     for prop in hole_props:
-        min_row, min_col, max_row, max_col = prop.bbox
-        if min_row == 0 or min_col == 0 or max_row == height or max_col == width:
+        bbox = prop.bbox
+        if any(
+            bbox[i] == 0 or bbox[i + ndim] == label_image.shape[i] for i in range(ndim)
+        ):
             continue
         if prop.area * pixel_area < threshold:
             # Get the coordinates of the small hole
@@ -591,9 +595,9 @@ def region_groups(
             # Find the surrounding region's ID (non-zero value near the hole)
             surrounding_region_values = []
             for coord in coords:
-                x, y = coord
-                # Get a 3x3 neighborhood around the hole pixel
-                neighbors = label_image[max(0, x - 1) : x + 2, max(0, y - 1) : y + 2]
+                # Get a 3^N neighborhood around the hole pixel/voxel
+                slices = tuple(slice(max(0, int(c) - 1), int(c) + 2) for c in coord)
+                neighbors = label_image[slices]
                 # Exclude the hole pixels (zeros) and get region values
                 region_values = neighbors[neighbors != 0]
                 if region_values.size > 0:
@@ -606,7 +610,7 @@ def region_groups(
                 fill_value = max(
                     set(surrounding_region_values), key=surrounding_region_values.count
                 )
-                label_image[coords[:, 0], coords[:, 1]] = fill_value
+                label_image[tuple(coords.T)] = fill_value
 
     label_image, num_labels = measure.label(
         label_image, connectivity=connectivity, return_num=True

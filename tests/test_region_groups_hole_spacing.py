@@ -52,3 +52,41 @@ def test_background_touching_the_image_edge_is_not_filled():
 
     assert int((labels > 0).sum()) == 324
     assert df["area"].tolist() == pytest.approx([3.24])
+
+
+def test_edge_touching_background_is_not_filled_without_spacing():
+    # Without spacing, edge-touching background (corner or single-edge notch)
+    # stays background while an enclosed small hole is still filled.
+    arr = np.ones((10, 10), dtype=np.uint8)
+    arr[0, 0] = 0  # corner touching two edges
+    arr[5, 0] = 0  # single-edge notch
+    arr[5, 5] = 0  # enclosed 1x1 hole
+
+    labels, df = region_groups(arr, min_size=10, properties=["label", "area"])
+
+    assert labels[0, 0] == 0
+    assert labels[5, 0] == 0
+    assert labels[5, 5] != 0
+    assert df["area"].tolist() == [98.0]
+
+
+def test_3d_hole_filling_and_edge_skip_with_spacing():
+    # 3D cube with spacing=(2, 2, 2) -> voxel volume = 8.
+    # Enclosed 1x1x1 hole (vol 8 < 20) is filled; enclosed 2x2x2 hole (vol 64 >= 20)
+    # stays open; exterior border background stays open.
+    arr = np.zeros((10, 10, 10), dtype=np.uint8)
+    arr[1:9, 1:9, 1:9] = 1
+    arr[3, 3, 3] = 0
+    arr[6:8, 6:8, 6:8] = 0
+
+    labels, df = region_groups(
+        arr,
+        min_size=20,
+        properties=["label", "area"],
+        spacing=(2, 2, 2),
+    )
+
+    assert labels[0, 0, 0] == 0
+    assert labels[3, 3, 3] != 0
+    assert labels[6, 6, 6] == 0
+    assert df["area"].tolist() == pytest.approx([(8**3 - 2**3) * 8.0])
