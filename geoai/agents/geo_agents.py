@@ -434,19 +434,30 @@ def _resolve_model(
     args = dict(model_args or {})
 
     if isinstance(model, str) and _is_bedrock_model_id(model):
-        return lambda m=model: create_bedrock_model(model_id=m, **args)
+        call_args = dict(args)
+        model_id = call_args.pop("model_id", model)
+        return lambda mid=model_id, ka=call_args: create_bedrock_model(
+            model_id=mid, **ka
+        )
     if isinstance(model, str) and (":" in model or model.startswith("llama")):
-        return lambda m=model: create_ollama_model(
-            host="http://localhost:11434", model_id=m, **args
+        call_args = dict(args)
+        host = call_args.pop("host", "http://localhost:11434")
+        model_id = call_args.pop("model_id", model)
+        return lambda h=host, mid=model_id, ka=call_args: create_ollama_model(
+            host=h, model_id=mid, **ka
         )
     if isinstance(model, str) and model.lower().startswith("minimax"):
-        return lambda m=model: create_minimax_model(model_id=m, **args)
+        call_args = dict(args)
+        model_id = call_args.pop("model_id", model)
+        return lambda mid=model_id, ka=call_args: create_minimax_model(
+            model_id=mid, **ka
+        )
     if isinstance(model, OllamaModel):
         if not args:
             return lambda m=model: m
-        model_id = model.config["model_id"]
-        host = model.host
         call_args = dict(args)
+        model_id = call_args.pop("model_id", model.config["model_id"])
+        host = call_args.pop("host", model.host)
         override_ca = call_args.pop("client_args", None)
         merged_ca = dict(getattr(model, "client_args", None) or {})
         if override_ca is not None:
@@ -457,8 +468,8 @@ def _resolve_model(
     if isinstance(model, OpenAIModel):
         if not args:
             return lambda m=model: m
-        model_id = model.config["model_id"]
         call_args = dict(args)
+        model_id = call_args.pop("model_id", model.config["model_id"])
         override_ca = call_args.pop("client_args", None)
         merged_ca = dict(getattr(model, "client_args", None) or {})
         if override_ca is not None:
@@ -469,8 +480,8 @@ def _resolve_model(
     if isinstance(model, AnthropicModel):
         if not args:
             return lambda m=model: m
-        model_id = model.config["model_id"]
         call_args = dict(args)
+        model_id = call_args.pop("model_id", model.config["model_id"])
         override_ca = call_args.pop("client_args", None)
         merged_ca = dict(getattr(model, "client_args", None) or {})
         if override_ca is not None:
@@ -481,8 +492,8 @@ def _resolve_model(
     if isinstance(model, GeminiModel):
         if not args:
             return lambda m=model: m
-        model_id = model.config["model_id"]
         call_args = dict(args)
+        model_id = call_args.pop("model_id", model.config["model_id"])
         override_ca = call_args.pop("client_args", None)
         merged_ca = dict(getattr(model, "client_args", None) or {})
         if override_ca is not None:
@@ -521,7 +532,11 @@ def _resolve_model(
             model_id=mid, **dict(bk)
         )
     if isinstance(model, str):
-        return lambda m=model: create_bedrock_model(model_id=m, **args)
+        call_args = dict(args)
+        model_id = call_args.pop("model_id", model)
+        return lambda mid=model_id, ka=call_args: create_bedrock_model(
+            model_id=mid, **ka
+        )
     raise ValueError(f"Invalid model: {model}")
 
 
