@@ -1,23 +1,31 @@
 """Tests for ``_resolve_model`` keyword override handling in ``geoai.agents.geo_agents``."""
 
-import ast
-from pathlib import Path
-from typing import Any, Callable, Optional
+import os
 import unittest
-from unittest.mock import Mock
+from unittest.mock import patch
+
+import geoai.agents.geo_agents as geo_agents
 
 
 class _StubModel:
     """Minimal stand-in for provider model instances."""
 
-    def __init__(self, model_id, host=None, client_args=None):
+    def __init__(self, model_id="default", client_args=None, **kwargs):
         self.config = {"model_id": model_id}
-        self.host = host
-        self.client_args = client_args
+        self.client_args = dict(client_args or {})
+        self.extra_kwargs = kwargs
 
 
 class _StubOllamaModel(_StubModel):
-    pass
+    def __init__(
+        self,
+        host="http://localhost:11434",
+        model_id="llama3.1",
+        client_args=None,
+        **kwargs,
+    ):
+        super().__init__(model_id=model_id, client_args=client_args, **kwargs)
+        self.host = host
 
 
 class _StubOpenAIModel(_StubModel):
@@ -32,109 +40,106 @@ class _StubGeminiModel(_StubModel):
     pass
 
 
-class _StubBedrockModel(_StubModel):
-    pass
+class _StubBedrockModel:
+    def __init__(
+        self,
+        model_id="bedrock",
+        region_name=None,
+        boto_session=None,
+        boto_client_config=None,
+        **kwargs,
+    ):
+        self.config = {"model_id": model_id, **kwargs}
+        self.region_name = region_name
+        self.boto_session = boto_session
+        self.boto_client_config = boto_client_config
+        self.extra_kwargs = kwargs
 
 
 class TestResolveModelKeywordOverrides(unittest.TestCase):
     """Verify ``_resolve_model`` allows overriding ``host`` and ``model_id`` via ``model_args``."""
 
     def setUp(self):
-        source = Path(__file__).resolve().parents[1] / "geoai/agents/geo_agents.py"
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        names = {"_is_bedrock_model_id", "_resolve_model"}
-        body_nodes = [
-            node
-            for node in tree.body
-            if (isinstance(node, ast.FunctionDef) and node.name in names)
-            or (
-                isinstance(node, ast.Assign)
-                and any(
-                    isinstance(t, ast.Name) and t.id == "_BEDROCK_MODEL_PREFIXES"
-                    for t in node.targets
-                )
-            )
-        ]
-        module = ast.Module(
-            body=[
-                ast.ImportFrom(
-                    module="__future__",
-                    names=[ast.alias(name="annotations")],
-                    level=0,
-                )
-            ]
-            + body_nodes,
-            type_ignores=[],
+        patcher = patch.multiple(
+            geo_agents,
+            OllamaModel=_StubOllamaModel,
+            OpenAIModel=_StubOpenAIModel,
+            AnthropicModel=_StubAnthropicModel,
+            GeminiModel=_StubGeminiModel,
+            BedrockModel=_StubBedrockModel,
         )
-        self.factories = {
-            "create_ollama_model": Mock(
-                side_effect=lambda host, model_id, **kw: (host, model_id, kw)
-            ),
-            "create_openai_model": Mock(
-                side_effect=lambda model_id, **kw: (model_id, kw)
-            ),
-            "create_anthropic_model": Mock(
-                side_effect=lambda model_id, **kw: (model_id, kw)
-            ),
-            "create_gemini_model": Mock(
-                side_effect=lambda model_id, **kw: (model_id, kw)
-            ),
-            "create_bedrock_model": Mock(
-                side_effect=lambda model_id, **kw: (model_id, kw)
-            ),
-            "create_minimax_model": Mock(
-                side_effect=lambda model_id, **kw: (model_id, kw)
-            ),
-        }
-        self.namespace = {
-            "Any": Any,
-            "Callable": Callable,
-            "Optional": Optional,
-            "OllamaModel": _StubOllamaModel,
-            "OpenAIModel": _StubOpenAIModel,
-            "AnthropicModel": _StubAnthropicModel,
-            "GeminiModel": _StubGeminiModel,
-            "BedrockModel": _StubBedrockModel,
-            **self.factories,
-        }
-        exec(
-            compile(ast.fix_missing_locations(module), str(source), "exec"),
-            self.namespace,
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        env_patcher = patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "test-openai-key",
+                "ANTHROPIC_API_KEY": "test-anthropic-key",
+                "GOOGLE_API_KEY": "test-google-key",
+                "MINIMAX_API_KEY": "test-minimax-key",
+            },
         )
-        self.resolve = self.namespace["_resolve_model"]
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
 
     def test_ollama_string_host_override(self):
         """Passing ``host`` in ``model_args`` for an Ollama string must not raise TypeError."""
-        factory = self.resolve(
-            "llama3.1", {"host": "http://remote:11434", "temperature": 0.2}
-        )
+        model_args = {"host": "http://remote:11434", "temperature": 0.2}
+        factory = geo_agents._resolve_model("llama3.1", model_args)
         result = factory()
+        self.assertIsInstance(result, _StubOllamaModel)
+        self.assertEqual(result.host, "http://remote:11434")
+        self.assertEqual(result.config["model_id"], "llama3.1")
+        self.assertEqual(result.extra_kwargs, {"temperature": 0.2})
         self.assertEqual(
-            result, ("http://remote:11434", "llama3.1", {"temperature": 0.2})
+            model_args, {"host": "http://remote:11434", "temperature": 0.2}
         )
 
     def test_ollama_string_model_id_override(self):
         """Passing ``model_id`` in ``model_args`` for an Ollama string must not raise TypeError."""
-        factory = self.resolve("llama3.1", {"model_id": "llama3.2:latest"})
+        model_args = {"model_id": "llama3.2:latest"}
+        factory = geo_agents._resolve_model("llama3.1", model_args)
         result = factory()
-        self.assertEqual(result, ("http://localhost:11434", "llama3.2:latest", {}))
+        self.assertIsInstance(result, _StubOllamaModel)
+        self.assertEqual(result.host, "http://localhost:11434")
+        self.assertEqual(result.config["model_id"], "llama3.2:latest")
+        self.assertEqual(result.extra_kwargs, {})
+        self.assertEqual(model_args, {"model_id": "llama3.2:latest"})
 
     def test_ollama_instance_host_and_model_id_override(self):
         """Passing ``host`` or ``model_id`` for an OllamaModel instance overrides without TypeError."""
-        inst = _StubOllamaModel("llama3.1", host="http://localhost:11434")
-        factory = self.resolve(
-            inst, {"host": "http://remote:11434", "model_id": "qwen2.5:7b"}
+        inst = _StubOllamaModel(
+            model_id="llama3.1",
+            host="http://localhost:11434",
+            client_args={"timeout": 30},
         )
+        model_args = {"host": "http://remote:11434", "model_id": "qwen2.5:7b"}
+        factory = geo_agents._resolve_model(inst, model_args)
         result = factory()
+        self.assertIsInstance(result, _StubOllamaModel)
+        self.assertEqual(result.host, "http://remote:11434")
+        self.assertEqual(result.config["model_id"], "qwen2.5:7b")
+        self.assertEqual(result.client_args, {"timeout": 30})
         self.assertEqual(
-            result, ("http://remote:11434", "qwen2.5:7b", {"client_args": {}})
+            model_args, {"host": "http://remote:11434", "model_id": "qwen2.5:7b"}
         )
 
     def test_minimax_string_model_id_override(self):
         """Passing ``model_id`` for a MiniMax string overrides without TypeError."""
-        factory = self.resolve("MiniMax-M1", {"model_id": "MiniMax-M2"})
+        model_args = {"model_id": "MiniMax-M2"}
+        factory = geo_agents._resolve_model("MiniMax-M1", model_args)
         result = factory()
-        self.assertEqual(result, ("MiniMax-M2", {}))
+        self.assertIsInstance(result, _StubOpenAIModel)
+        self.assertEqual(result.config["model_id"], "MiniMax-M2")
+        self.assertEqual(result.client_args["base_url"], "https://api.minimax.io/v1")
+        self.assertEqual(model_args, {"model_id": "MiniMax-M2"})
+
+        default_args = {"temperature": 0.1}
+        default_result = geo_agents._resolve_model("MiniMax-M1", default_args)()
+        self.assertEqual(default_result.config["model_id"], "MiniMax-M1")
+        self.assertEqual(default_result.extra_kwargs, {"temperature": 0.1})
+        self.assertEqual(default_args, {"temperature": 0.1})
 
     def test_bedrock_and_fallback_string_model_id_override(self):
         """Passing ``model_id`` for Bedrock or fallback strings overrides without TypeError."""
@@ -143,18 +148,29 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
             "custom-model",
         ):
             with self.subTest(model_str=model_str):
-                factory = self.resolve(model_str, {"model_id": "override-id"})
+                model_args = {"model_id": "override-id"}
+                factory = geo_agents._resolve_model(model_str, model_args)
                 result = factory()
-                self.assertEqual(result, ("override-id", {}))
+                self.assertIsInstance(result, _StubBedrockModel)
+                self.assertEqual(result.config["model_id"], "override-id")
+                self.assertEqual(model_args, {"model_id": "override-id"})
 
     def test_provider_instances_model_id_override(self):
-        """Passing ``model_id`` for OpenAI, Anthropic, and Gemini instances overrides without TypeError."""
-        for cls in (_StubOpenAIModel, _StubAnthropicModel, _StubGeminiModel):
+        """Passing ``model_id`` for OpenAI, Anthropic, Gemini, and Bedrock instances overrides without TypeError."""
+        for cls in (
+            _StubOpenAIModel,
+            _StubAnthropicModel,
+            _StubGeminiModel,
+            _StubBedrockModel,
+        ):
             with self.subTest(cls=cls.__name__):
                 inst = cls("orig-id")
-                factory = self.resolve(inst, {"model_id": "new-id"})
+                model_args = {"model_id": "new-id"}
+                factory = geo_agents._resolve_model(inst, model_args)
                 result = factory()
-                self.assertEqual(result, ("new-id", {"client_args": {}}))
+                self.assertIsInstance(result, cls)
+                self.assertEqual(result.config["model_id"], "new-id")
+                self.assertEqual(model_args, {"model_id": "new-id"})
 
 
 if __name__ == "__main__":
