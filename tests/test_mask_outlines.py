@@ -88,7 +88,7 @@ def test_object_detector_masks_to_vector_covers_whole_pixels(tmp_path):
 
     assert len(gdf) == 1
     assert gdf.geometry.iloc[0].area == pytest.approx(400.0)
-    assert tuple(gdf.total_bounds) == pytest.approx(SQUARE_BOUNDS)
+    assert tuple(gdf.total_bounds) == pytest.approx(SQUARE_BOUNDS, rel=0, abs=1e-6)
 
 
 def test_vectorize_masks_box_covers_whole_pixels(tmp_path):
@@ -104,7 +104,7 @@ def test_vectorize_masks_box_covers_whole_pixels(tmp_path):
 
     assert len(gdf) == 1
     assert gdf.geometry.iloc[0].area == pytest.approx(400.0)
-    assert tuple(gdf.total_bounds) == pytest.approx(SQUARE_BOUNDS)
+    assert tuple(gdf.total_bounds) == pytest.approx(SQUARE_BOUNDS, rel=0, abs=1e-6)
 
 
 def test_grounded_sam_mask_to_polygons_cover_whole_pixels():
@@ -121,5 +121,53 @@ def test_grounded_sam_mask_to_polygons_cover_whole_pixels():
     assert len(polygons) == 1
     geom = polygons[0]["geometry"]
     assert geom.area == pytest.approx(400.0)
-    assert geom.bounds == pytest.approx(SQUARE_BOUNDS)
+    assert geom.bounds == pytest.approx(SQUARE_BOUNDS, rel=0, abs=1e-6)
     assert polygons[0]["area_pixels"] == pytest.approx(400.0)
+
+
+def test_mask_outlines_binarize_float_and_multivalue_masks():
+    from geoai.utils.raster import _mask_outlines
+
+    float_mask = np.zeros((40, 40), dtype=np.float32)
+    float_mask[10:30, 10:30] = 0.5
+    float_outlines = _mask_outlines(float_mask)
+    assert len(float_outlines) == 1
+    assert float_outlines[0].area == 400.0
+
+    multi_mask = np.zeros((40, 40), dtype=np.uint16)
+    multi_mask[10:30, 10:20] = 1
+    multi_mask[10:30, 20:30] = 256
+    multi_outlines = _mask_outlines(multi_mask)
+    assert len(multi_outlines) == 1
+    assert multi_outlines[0].bounds == (10.0, 10.0, 30.0, 30.0)
+    assert multi_outlines[0].area == 400.0
+
+
+def test_mask_outlines_suppress_nested_island_inside_hole():
+    from geoai.utils.raster import _mask_outlines
+
+    mask = np.zeros((80, 80), dtype=np.uint8)
+    mask[10:70, 10:70] = 255
+    mask[20:60, 20:60] = 0
+    mask[30:50, 30:50] = 255  # nested island inside the hole
+
+    outlines = _mask_outlines(mask)
+
+    assert len(outlines) == 1
+    assert outlines[0].bounds == (10.0, 10.0, 70.0, 70.0)
+    assert outlines[0].area == 3600.0
+
+
+def test_corner_touching_blocks_stay_valid_in_grounded_sam():
+    from geoai.segment import GroundedSAM
+
+    sam = GroundedSAM.__new__(GroundedSAM)
+    mask = np.zeros((60, 60), dtype=np.uint8)
+    mask[10:30, 10:30] = 255
+    mask[30:50, 30:50] = 255
+
+    polygons = sam._mask_to_polygons(mask, TRANSFORM, min_area=10)
+
+    assert len(polygons) == 2
+    assert all(p["geometry"].is_valid for p in polygons)
+    assert sum(p["geometry"].area for p in polygons) == pytest.approx(800.0)

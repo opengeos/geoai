@@ -334,11 +334,11 @@ class TestExtractFixes(unittest.TestCase):
             real_mask_outlines = extract._mask_outlines
             contour_shapes = []
 
-            def spy_find_contours(img, *args, **kwargs):
+            def spy_mask_outlines(img, *args, **kwargs):
                 contour_shapes.append(img.shape)
                 return real_mask_outlines(img, *args, **kwargs)
 
-            with patch.object(extract, "_mask_outlines", side_effect=spy_find_contours):
+            with patch.object(extract, "_mask_outlines", side_effect=spy_mask_outlines):
                 gdf = detector.masks_to_vector(
                     single_path, min_object_area=10, regularize=False
                 )
@@ -349,12 +349,12 @@ class TestExtractFixes(unittest.TestCase):
 
             car_contour_shapes = []
 
-            def spy_car_contours(img, *args, **kwargs):
+            def spy_car_outlines(img, *args, **kwargs):
                 car_contour_shapes.append(img.shape)
                 return real_mask_outlines(img, *args, **kwargs)
 
             car_det = CarDetector.__new__(CarDetector)
-            with patch.object(extract, "_mask_outlines", side_effect=spy_car_contours):
+            with patch.object(extract, "_mask_outlines", side_effect=spy_car_outlines):
                 gdf_cars_1 = car_det.vectorize_masks(
                     two_band_path,
                     confidence_threshold=0.5,

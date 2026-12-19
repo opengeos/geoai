@@ -1248,26 +1248,32 @@ def batch_vector_to_raster(
 def _mask_outlines(mask: np.ndarray, offset: Tuple[int, int] = (0, 0)) -> List[Polygon]:
     """Outer outlines of the foreground of ``mask``, traced along pixel edges.
 
-    Each 8-connected group of non-zero pixels gives one polygon without holes,
-    like ``cv2.findContours`` with ``RETR_EXTERNAL``. The coordinates are pixel
-    corners (column, row) shifted by ``offset``, so a block of ``n`` by ``m``
-    pixels has an area of ``n * m``. Map them to the raster's coordinates with
-    its affine transform.
+    Holes and any islands inside them are filled before tracing, matching
+    ``cv2.findContours`` with ``RETR_EXTERNAL``, and 4-connectivity is used so
+    corner-touching blocks stay valid polygons instead of self-touching rings.
+    The coordinates are pixel corners (column, row) shifted by ``offset``, so a
+    block of ``n`` by ``m`` pixels has an area of ``n * m``. Map them to the
+    raster's coordinates with its affine transform.
 
     Args:
         mask: 2D array; non-zero pixels are foreground.
         offset: ``(column, row)`` of the mask's top-left pixel in the full image.
 
     Returns:
-        List of shapely Polygons in pixel coordinates.
+        List of valid shapely Polygons in pixel coordinates.
     """
-    mask = np.ascontiguousarray(mask).astype(np.uint8)
+    from scipy.ndimage import binary_fill_holes
+
+    binary = np.asarray(mask) != 0
+    if not binary.any():
+        return []
+    filled = np.ascontiguousarray(binary_fill_holes(binary))
     return [
         Polygon(shape(geom).exterior)
         for geom, _ in features.shapes(
-            mask,
-            mask=mask.astype(bool),
-            connectivity=8,
+            filled.astype(np.uint8),
+            mask=filled,
+            connectivity=4,
             transform=rasterio.Affine.translation(*offset),
         )
     ]
