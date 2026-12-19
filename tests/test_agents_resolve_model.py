@@ -1,10 +1,11 @@
 """Tests for ``_resolve_model`` keyword override handling in ``geoai.agents.geo_agents``."""
 
+import importlib
 import os
+import sys
+import types
 import unittest
 from unittest.mock import patch
-
-import geoai.agents.geo_agents as geo_agents
 
 
 class _StubModel:
@@ -56,21 +57,69 @@ class _StubBedrockModel:
         self.extra_kwargs = kwargs
 
 
+def _passthrough_tool(*args, **kwargs):
+    if len(args) == 1 and callable(args[0]) and not kwargs:
+        return args[0]
+
+    def _decorator(fn):
+        return fn
+
+    return _decorator
+
+
+def _build_strands_stubs() -> dict[str, types.ModuleType]:
+    """Create lightweight ``strands`` module stubs so ``geo_agents`` imports without optional deps."""
+    strands_mod = types.ModuleType("strands")
+    strands_mod.Agent = object
+    strands_mod.tool = _passthrough_tool
+
+    models_mod = types.ModuleType("strands.models")
+    models_mod.BedrockModel = _StubBedrockModel
+
+    ollama_mod = types.ModuleType("strands.models.ollama")
+    ollama_mod.OllamaModel = _StubOllamaModel
+
+    openai_mod = types.ModuleType("strands.models.openai")
+    openai_mod.OpenAIModel = _StubOpenAIModel
+
+    anthropic_mod = types.ModuleType("strands.models.anthropic")
+    anthropic_mod.AnthropicModel = _StubAnthropicModel
+
+    gemini_mod = types.ModuleType("strands.models.gemini")
+    gemini_mod.GeminiModel = _StubGeminiModel
+
+    return {
+        "strands": strands_mod,
+        "strands.models": models_mod,
+        "strands.models.ollama": ollama_mod,
+        "strands.models.openai": openai_mod,
+        "strands.models.anthropic": anthropic_mod,
+        "strands.models.gemini": gemini_mod,
+    }
+
+
 class TestResolveModelKeywordOverrides(unittest.TestCase):
     """Verify ``_resolve_model`` allows overriding ``host`` and ``model_id`` via ``model_args``."""
 
-    def setUp(self):
-        patcher = patch.multiple(
-            geo_agents,
-            OllamaModel=_StubOllamaModel,
-            OpenAIModel=_StubOpenAIModel,
-            AnthropicModel=_StubAnthropicModel,
-            GeminiModel=_StubGeminiModel,
-            BedrockModel=_StubBedrockModel,
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+    @classmethod
+    def setUpClass(cls):
+        modules_patcher = patch.dict(sys.modules, _build_strands_stubs())
+        modules_patcher.start()
+        cls.addClassCleanup(modules_patcher.stop)
 
+        for mod_name in (
+            "geoai.agents.geo_agents",
+            "geoai.agents.catalog_tools",
+            "geoai.agents.data_tools",
+            "geoai.agents.map_tools",
+            "geoai.agents.pipeline_tools",
+            "geoai.agents.stac_tools",
+        ):
+            sys.modules.pop(mod_name, None)
+
+        cls.geo_agents = importlib.import_module("geoai.agents.geo_agents")
+
+    def setUp(self):
         env_patcher = patch.dict(
             os.environ,
             {
@@ -86,9 +135,9 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
     def test_ollama_string_host_override(self):
         """Passing ``host`` in ``model_args`` for an Ollama string must not raise TypeError."""
         model_args = {"host": "http://remote:11434", "temperature": 0.2}
-        factory = geo_agents._resolve_model("llama3.1", model_args)
+        factory = self.geo_agents._resolve_model("llama3.1", model_args)
         result = factory()
-        self.assertIsInstance(result, _StubOllamaModel)
+        self.assertIsInstance(result, self.geo_agents.OllamaModel)
         self.assertEqual(result.host, "http://remote:11434")
         self.assertEqual(result.config["model_id"], "llama3.1")
         self.assertEqual(result.extra_kwargs, {"temperature": 0.2})
@@ -99,9 +148,9 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
     def test_ollama_string_model_id_override(self):
         """Passing ``model_id`` in ``model_args`` for an Ollama string must not raise TypeError."""
         model_args = {"model_id": "llama3.2:latest"}
-        factory = geo_agents._resolve_model("llama3.1", model_args)
+        factory = self.geo_agents._resolve_model("llama3.1", model_args)
         result = factory()
-        self.assertIsInstance(result, _StubOllamaModel)
+        self.assertIsInstance(result, self.geo_agents.OllamaModel)
         self.assertEqual(result.host, "http://localhost:11434")
         self.assertEqual(result.config["model_id"], "llama3.2:latest")
         self.assertEqual(result.extra_kwargs, {})
@@ -109,15 +158,15 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
 
     def test_ollama_instance_host_and_model_id_override(self):
         """Passing ``host`` or ``model_id`` for an OllamaModel instance overrides without TypeError."""
-        inst = _StubOllamaModel(
+        inst = self.geo_agents.OllamaModel(
             model_id="llama3.1",
             host="http://localhost:11434",
             client_args={"timeout": 30},
         )
         model_args = {"host": "http://remote:11434", "model_id": "qwen2.5:7b"}
-        factory = geo_agents._resolve_model(inst, model_args)
+        factory = self.geo_agents._resolve_model(inst, model_args)
         result = factory()
-        self.assertIsInstance(result, _StubOllamaModel)
+        self.assertIsInstance(result, self.geo_agents.OllamaModel)
         self.assertEqual(result.host, "http://remote:11434")
         self.assertEqual(result.config["model_id"], "qwen2.5:7b")
         self.assertEqual(result.client_args, {"timeout": 30})
@@ -128,7 +177,7 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
     def test_minimax_string_model_id_override(self):
         """Passing ``model_id`` for a MiniMax string overrides without TypeError."""
         model_args = {"model_id": "MiniMax-M2"}
-        factory = geo_agents._resolve_model("MiniMax-M1", model_args)
+        factory = self.geo_agents._resolve_model("MiniMax-M1", model_args)
         result = factory()
         self.assertIsInstance(result, _StubOpenAIModel)
         self.assertEqual(result.config["model_id"], "MiniMax-M2")
@@ -136,7 +185,7 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
         self.assertEqual(model_args, {"model_id": "MiniMax-M2"})
 
         default_args = {"temperature": 0.1}
-        default_result = geo_agents._resolve_model("MiniMax-M1", default_args)()
+        default_result = self.geo_agents._resolve_model("MiniMax-M1", default_args)()
         self.assertEqual(default_result.config["model_id"], "MiniMax-M1")
         self.assertEqual(default_result.extra_kwargs, {"temperature": 0.1})
         self.assertEqual(default_args, {"temperature": 0.1})
@@ -149,7 +198,7 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
         ):
             with self.subTest(model_str=model_str):
                 model_args = {"model_id": "override-id"}
-                factory = geo_agents._resolve_model(model_str, model_args)
+                factory = self.geo_agents._resolve_model(model_str, model_args)
                 result = factory()
                 self.assertIsInstance(result, _StubBedrockModel)
                 self.assertEqual(result.config["model_id"], "override-id")
@@ -166,7 +215,7 @@ class TestResolveModelKeywordOverrides(unittest.TestCase):
             with self.subTest(cls=cls.__name__):
                 inst = cls("orig-id")
                 model_args = {"model_id": "new-id"}
-                factory = geo_agents._resolve_model(inst, model_args)
+                factory = self.geo_agents._resolve_model(inst, model_args)
                 result = factory()
                 self.assertIsInstance(result, cls)
                 self.assertEqual(result.config["model_id"], "new-id")
