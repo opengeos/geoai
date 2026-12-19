@@ -3,11 +3,12 @@
 import json
 from types import SimpleNamespace
 
+import geopandas as gpd
 from affine import Affine
 from rasterio.crs import CRS
 from shapely.geometry import box, mapping
 
-from geoai.utils.vector import export_tiles_to_geojson
+from geoai.utils.vector import export_tiles_to_geojson, get_vector_info
 
 
 def _source(transform):
@@ -106,3 +107,10 @@ def test_export_tiles_to_geojson_preserves_supplied_bounds(tmp_path):
 
     geometry = json.loads(output.read_text())["features"][0]["geometry"]
     assert geometry == json.loads(json.dumps(mapping(box(*tile["bounds"]))))
+
+
+def test_get_vector_info_reads_geoparquet_extension(tmp_path):
+    path = tmp_path / "buildings.geoparquet"
+    gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326").to_parquet(path)
+
+    assert get_vector_info(str(path))["feature_count"] == 1

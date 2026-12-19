@@ -48,7 +48,7 @@ def get_vector_info(vector_path: str) -> Optional[Dict[str, Any]]:
     # Open the vector dataset
     gdf = (
         gpd.read_parquet(vector_path)
-        if vector_path.endswith(".parquet")
+        if vector_path.lower().endswith((".parquet", ".pq", ".geoparquet"))
         else gpd.read_file(vector_path)
     )
 
@@ -125,7 +125,7 @@ def print_vector_info(
         if show_preview:
             gdf = (
                 gpd.read_parquet(vector_path)
-                if vector_path.endswith(".parquet")
+                if vector_path.lower().endswith((".parquet", ".pq", ".geoparquet"))
                 else gpd.read_file(vector_path)
             )
             fig, ax = plt.subplots(figsize=figsize)
