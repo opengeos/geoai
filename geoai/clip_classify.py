@@ -302,7 +302,7 @@ class CLIPVectorClassifier:
             raise FileNotFoundError(f"Vector file not found: {vector_data}")
 
         ext = os.path.splitext(vector_data)[1].lower()
-        if ext == ".parquet":
+        if ext in (".parquet", ".pq", ".geoparquet"):
             return gpd.read_parquet(vector_data)
         return gpd.read_file(vector_data)
 

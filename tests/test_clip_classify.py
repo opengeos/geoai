@@ -347,6 +347,11 @@ class TestClipClassifyValidation(unittest.TestCase):
                         )
                         self.assertTrue(os.path.isfile(path))
                         self.assertEqual(len(gpd.read_parquet(path)), 1)
+                        # reload without relying on GDAL's Parquet driver
+                        with patch.object(
+                            gpd, "read_file", side_effect=RuntimeError("no driver")
+                        ):
+                            self.assertEqual(len(clf._load_vector(path)), 1)
         finally:
             os.unlink(raster_path)
 
