@@ -193,15 +193,25 @@ def create_openai_model(
         if client_args is not None
         else (kwargs.pop("client_args", None) or {})
     )
-    if api_key is None and not client_args.get("api_key"):
+    client_api_key = client_args.get("api_key")
+    has_client_api_key = (
+        bool(client_api_key.strip())
+        if isinstance(client_api_key, str)
+        else bool(client_api_key)
+    )
+    has_api_key = (
+        bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
+    )
+    if not has_api_key and not has_client_api_key:
         try:
             api_key = os.getenv("OPENAI_API_KEY", None)
-            if api_key is None:
+            if not api_key or not api_key.strip():
                 raise ValueError("OPENAI_API_KEY is not set")
         except Exception:
             raise ValueError("OPENAI_API_KEY is not set")
+        has_api_key = True
 
-    if not client_args.get("api_key") and api_key is not None:
+    if not has_client_api_key and has_api_key:
         client_args["api_key"] = api_key
 
     return OpenAIModel(client_args=client_args, model_id=model_id, **kwargs)
@@ -229,15 +239,25 @@ def create_anthropic_model(
         else (kwargs.pop("client_args", None) or {})
     )
     token_auth = client_args.get("auth_token")
-    if api_key is None and not client_args.get("api_key") and not token_auth:
+    client_api_key = client_args.get("api_key")
+    has_client_api_key = (
+        bool(client_api_key.strip())
+        if isinstance(client_api_key, str)
+        else bool(client_api_key)
+    )
+    has_api_key = (
+        bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
+    )
+    if not has_api_key and not has_client_api_key and not token_auth:
         try:
             api_key = os.getenv("ANTHROPIC_API_KEY", None)
-            if api_key is None:
+            if not api_key or not api_key.strip():
                 raise ValueError("ANTHROPIC_API_KEY is not set")
         except Exception:
             raise ValueError("ANTHROPIC_API_KEY is not set")
+        has_api_key = True
 
-    if not client_args.get("api_key") and api_key is not None and not token_auth:
+    if not has_client_api_key and has_api_key and not token_auth:
         client_args["api_key"] = api_key
 
     return AnthropicModel(client_args=client_args, model_id=model_id, **kwargs)
