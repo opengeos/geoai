@@ -5,6 +5,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -201,12 +202,16 @@ class TestVisualizationFunctions(unittest.TestCase):
         import matplotlib
 
         matplotlib.use("Agg")
+        from sklearn.decomposition import PCA
+
         from geoai.embeddings import visualize_embeddings
 
-        fig = visualize_embeddings(
-            self.embeddings, method="pca", whiten=False, figsize=(6, 6)
-        )
+        with patch("sklearn.decomposition.PCA", wraps=PCA) as mock_pca:
+            fig = visualize_embeddings(
+                self.embeddings, method="pca", whiten=False, figsize=(6, 6)
+            )
         self.assertIsNotNone(fig)
+        mock_pca.assert_called_once_with(n_components=2, whiten=False)
         import matplotlib.pyplot as plt
 
         plt.close(fig)
