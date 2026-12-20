@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 
+import geopandas as gpd
 import numpy as np
 import rasterio
 import torch
@@ -229,6 +230,43 @@ class TestRegularizeObjects(unittest.TestCase):
         self.assertTrue(all(result.geometry.is_valid))
         self.assertTrue(all(result.geometry.area > 0))
         self.assertTrue((result["regularized"] == "rectangle").all())
+
+
+class TestMasksToVectorParquetOutput(unittest.TestCase):
+    """Tests for the output format of ObjectDetector.masks_to_vector."""
+
+    def test_parquet_extensions_write_geoparquet(self):
+        detector = extract.ObjectDetector.__new__(extract.ObjectDetector)
+        detector.simplify_tolerance = 1.0
+        detector.mask_threshold = 0.5
+        detector.min_object_area = 10
+        detector.max_object_area = None
+        detector.nms_iou_threshold = 0.5
+
+        mask = np.zeros((64, 64), dtype=np.uint8)
+        mask[10:30, 10:30] = 255
+
+        with tempfile.TemporaryDirectory() as d:
+            mask_path = os.path.join(d, "mask.tif")
+            with rasterio.open(
+                mask_path,
+                "w",
+                driver="GTiff",
+                height=64,
+                width=64,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:32633",
+                transform=from_origin(500000, 4000000, 1, 1),
+            ) as dst:
+                dst.write(mask, 1)
+
+            for name in ("a.parquet", "b.pq", "c.geoparquet", "d.GeoParquet"):
+                with self.subTest(name=name):
+                    path = os.path.join(d, name)
+                    detector.masks_to_vector(mask_path, path, regularize=False)
+                    self.assertTrue(os.path.isfile(path))
+                    self.assertEqual(len(gpd.read_parquet(path)), 1)
 
 
 if __name__ == "__main__":
