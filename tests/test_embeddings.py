@@ -311,6 +311,14 @@ class TestAnalysisFunctions(unittest.TestCase):
         self.assertEqual(result["n_clusters"], 5)
         self.assertIsNotNone(result["model"])
 
+    def test_cluster_embeddings_kmeans_n_init(self):
+        """Test that n_init can be overridden for k-means."""
+        from geoai.embeddings import cluster_embeddings
+
+        data = np.random.RandomState(0).rand(20, 4)
+        result = cluster_embeddings(data, n_clusters=2, n_init=3)
+        self.assertEqual(result["model"].n_init, 3)
+
     def test_cluster_embeddings_dbscan(self):
         """Test DBSCAN clustering."""
         from geoai.embeddings import cluster_embeddings
@@ -506,6 +514,27 @@ class TestClassifier(unittest.TestCase):
         )
         self.assertIn("model", result)
         self.assertGreater(result["val_accuracy"], 0.8)
+
+    def test_train_classifier_overrides_defaults(self):
+        """Test that user kwargs override the built-in classifier defaults."""
+        from geoai.embeddings import train_embedding_classifier
+
+        cases = [
+            ("logistic_regression", {"max_iter": 5000, "random_state": 7}),
+            ("random_forest", {"n_estimators": 10, "random_state": 7}),
+        ]
+        for method, kwargs in cases:
+            with self.subTest(method=method):
+                result = train_embedding_classifier(
+                    self.train_emb,
+                    self.train_labels,
+                    method=method,
+                    verbose=False,
+                    **kwargs,
+                )
+                params = result["model"].get_params()
+                for name, value in kwargs.items():
+                    self.assertEqual(params[name], value)
 
     def test_train_with_label_names(self):
         """Test training with label names for the report."""
