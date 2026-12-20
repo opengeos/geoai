@@ -196,6 +196,21 @@ class TestVisualizationFunctions(unittest.TestCase):
 
         plt.close(fig)
 
+    def test_visualize_embeddings_pca_kwargs_override_whiten(self):
+        """User kwargs such as whiten=False should override PCA defaults."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from geoai.embeddings import visualize_embeddings
+
+        fig = visualize_embeddings(
+            self.embeddings, method="pca", whiten=False, figsize=(6, 6)
+        )
+        self.assertIsNotNone(fig)
+        import matplotlib.pyplot as plt
+
+        plt.close(fig)
+
     def test_visualize_embeddings_with_labels(self):
         """Test PCA visualization with labels."""
         import matplotlib

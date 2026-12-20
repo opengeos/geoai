@@ -605,7 +605,9 @@ def visualize_embeddings(
     if method == "pca":
         from sklearn.decomposition import PCA
 
-        reducer = PCA(n_components=n_components, whiten=True, **kwargs)
+        pca_kwargs = {"n_components": n_components, "whiten": True}
+        pca_kwargs.update(kwargs)
+        reducer = PCA(**pca_kwargs)
         reduced = reducer.fit_transform(embeddings)
         explained = reducer.explained_variance_ratio_.sum()
         default_title = f"PCA of Embeddings (explained variance: {explained:.1%})"
