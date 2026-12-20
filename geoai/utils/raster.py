@@ -1607,7 +1607,8 @@ def read_raster(
     Args:
         source: String path to the raster file or URL.
         band: One-based integer band number or non-empty list of band numbers.
-            Defaults to None (all bands).
+            Requires a single raster with a "band" dimension and cannot be used
+            with band_as_variable=True. Defaults to None (all bands).
         masked: Boolean indicating whether to mask nodata values.
             Defaults to True.
         **kwargs: Additional keyword arguments to pass to rioxarray.open_rasterio.
@@ -1641,6 +1642,9 @@ def read_raster(
     if not is_url and not os.path.exists(source):
         raise ValueError(f"Raster file does not exist: {source}")
 
+    if band is not None and kwargs.get("band_as_variable"):
+        raise ValueError("Cannot select bands with band_as_variable=True.")
+
     try:
         # Open the raster with rioxarray
         raster = rxr.open_rasterio(source, masked=masked, **kwargs)
@@ -1649,6 +1653,10 @@ def read_raster(
             return raster
 
         try:
+            if isinstance(raster, list) or "band" not in raster.sizes:
+                raise ValueError(
+                    "Band selection requires a single raster with a 'band' dimension."
+                )
             multiple = isinstance(band, (list, tuple))
             bands = band if multiple else [band]
             count = raster.sizes["band"]
@@ -1664,7 +1672,9 @@ def read_raster(
             indices = [b - 1 for b in bands]
             selected = raster.isel(band=indices if multiple else indices[0])
         except Exception:
-            raster.close()
+            datasets = raster if isinstance(raster, list) else [raster]
+            for dataset in datasets:
+                dataset.close()
             raise
 
         # isel does not propagate the source's close callback.

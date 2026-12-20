@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import geopandas as gpd
 import numpy as np
@@ -199,6 +200,40 @@ class TestReadRaster(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "between 1 and 3"),
             ):
                 read_raster(self.raster_path, band=band)
+
+    def test_band_selection_with_band_as_variable(self):
+        with self.assertRaisesRegex(ValueError, "band_as_variable"):
+            read_raster(self.raster_path, band=1, band_as_variable=True)
+
+    def test_band_as_variable_without_selection(self):
+        import xarray as xr
+
+        dataset = xr.Dataset()
+        with patch(
+            "geoai.utils.raster.rxr.open_rasterio", return_value=dataset
+        ) as open_raster:
+            result = read_raster(self.raster_path, band_as_variable=True)
+        open_raster.assert_called_once_with(
+            self.raster_path, masked=True, band_as_variable=True
+        )
+        self.assertIs(result, dataset)
+
+    def test_band_selection_without_band_dimension_closes_sources(self):
+        import xarray as xr
+
+        for source in (xr.Dataset(), [xr.Dataset(), xr.Dataset()]):
+            datasets = source if isinstance(source, list) else [source]
+            callbacks = [Mock() for _ in datasets]
+            for dataset, close in zip(datasets, callbacks):
+                dataset.set_close(close)
+            with (
+                self.subTest(source=type(source)),
+                patch("geoai.utils.raster.rxr.open_rasterio", return_value=source),
+                self.assertRaisesRegex(ValueError, "band.*dimension"),
+            ):
+                read_raster(self.raster_path, band=[1])
+            for close in callbacks:
+                close.assert_called_once_with()
 
 
 class TestRasterVectorConversion(unittest.TestCase):
