@@ -816,9 +816,8 @@ def cluster_embeddings(
     if method == "kmeans":
         from sklearn.cluster import KMeans
 
-        model = KMeans(
-            n_clusters=n_clusters, random_state=random_state, n_init=10, **kwargs
-        )
+        kwargs.setdefault("n_init", 10)
+        model = KMeans(n_clusters=n_clusters, random_state=random_state, **kwargs)
         labels = model.fit_predict(embeddings)
     elif method == "spectral":
         from sklearn.cluster import SpectralClustering
@@ -950,14 +949,15 @@ def train_embedding_classifier(
     elif method == "random_forest":
         from sklearn.ensemble import RandomForestClassifier
 
-        n_estimators = kwargs.pop("n_estimators", 100)
-        model = RandomForestClassifier(
-            n_estimators=n_estimators, random_state=42, **kwargs
-        )
+        kwargs.setdefault("n_estimators", 100)
+        kwargs.setdefault("random_state", 42)
+        model = RandomForestClassifier(**kwargs)
     elif method == "logistic_regression":
         from sklearn.linear_model import LogisticRegression
 
-        model = LogisticRegression(max_iter=1000, random_state=42, **kwargs)
+        kwargs.setdefault("max_iter", 1000)
+        kwargs.setdefault("random_state", 42)
+        model = LogisticRegression(**kwargs)
     else:
         raise ValueError(
             f"method must be 'knn', 'random_forest', or "
