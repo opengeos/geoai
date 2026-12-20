@@ -197,3 +197,13 @@ def test_repo_requirements_compatible_with_deepforest_2_1():
             f"requirements.txt entry {spec!r} excludes transformers 5.12.1, "
             "breaking deepforest>=2.1.0 compatibility (safetensors<0.6.0)"
         )
+
+    tokenizers_specs = [
+        line for line in req_lines if line.lower().startswith("tokenizers")
+    ]
+    for spec in tokenizers_specs:
+        constraint = spec[len("tokenizers") :].strip()
+        assert venv_manager._version_satisfies("0.22.2", constraint), (
+            f"requirements.txt entry {spec!r} excludes tokenizers 0.22.2, "
+            "breaking transformers 5.12.1 / deepforest>=2.1.0 compatibility (#1127)"
+        )

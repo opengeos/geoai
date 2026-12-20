@@ -96,7 +96,14 @@ def test_all_workflows_and_dependabot_parse_and_declare_permissions():
         "version-update:semver-minor",
         "version-update:semver-patch",
     }
-    for pkg in ("transformers", "torch", "albumentations", "albucore", "safetensors"):
+    for pkg in (
+        "transformers",
+        "torch",
+        "albumentations",
+        "albucore",
+        "safetensors",
+        "tokenizers",
+    ):
         assert pkg in ignored, f"{pkg} must be ignored in .github/dependabot.yml"
         assert expected_types.issubset(ignored[pkg])
 
