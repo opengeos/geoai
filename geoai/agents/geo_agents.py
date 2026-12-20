@@ -199,9 +199,7 @@ def create_openai_model(
         if isinstance(client_api_key, str)
         else bool(client_api_key)
     )
-    has_api_key = (
-        bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
-    )
+    has_api_key = bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
     if not has_api_key and not has_client_api_key:
         try:
             api_key = os.getenv("OPENAI_API_KEY", None)
@@ -245,9 +243,7 @@ def create_anthropic_model(
         if isinstance(client_api_key, str)
         else bool(client_api_key)
     )
-    has_api_key = (
-        bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
-    )
+    has_api_key = bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
     if not has_api_key and not has_client_api_key and not token_auth:
         try:
             api_key = os.getenv("ANTHROPIC_API_KEY", None)
