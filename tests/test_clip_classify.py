@@ -332,6 +332,21 @@ class TestClipClassifyValidation(unittest.TestCase):
             # Result should have new columns and be a distinct object
             self.assertIn("clip_label", result.columns)
             self.assertIsNot(result, gdf)
+
+            with tempfile.TemporaryDirectory() as d:
+                for name in ("a.parquet", "b.pq", "c.geoparquet", "d.GeoParquet"):
+                    with self.subTest(name=name):
+                        path = os.path.join(d, name)
+                        clf.classify(
+                            vector_data=gdf,
+                            raster_path=raster_path,
+                            labels=["urban", "forest"],
+                            min_chip_size=1,
+                            quiet=True,
+                            output_path=path,
+                        )
+                        self.assertTrue(os.path.isfile(path))
+                        self.assertEqual(len(gpd.read_parquet(path)), 1)
         finally:
             os.unlink(raster_path)
 

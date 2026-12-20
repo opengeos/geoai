@@ -272,7 +272,7 @@ class CLIPVectorClassifier:
         # --- Save ---
         if output_path is not None:
             ext = os.path.splitext(output_path)[1].lower()
-            if ext == ".parquet":
+            if ext in (".parquet", ".pq", ".geoparquet"):
                 gdf.to_parquet(output_path)
             elif ext == ".gpkg":
                 gdf.to_file(output_path, driver="GPKG")

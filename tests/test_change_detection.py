@@ -659,5 +659,25 @@ class TestTorchJitScriptShim(unittest.TestCase):
         self.assertIs(fake_jit.script, existing)
 
 
+class TestEmbeddingChangeParquetOutput(unittest.TestCase):
+    """Tests for the output format of embedding_change_detection."""
+
+    def test_parquet_extensions_write_geoparquet(self):
+        import geopandas as gpd
+        from geoai.change_detection import embedding_change_detection
+
+        t1 = np.ones((3, 16, 16), dtype=np.float32)
+        t2 = t1.copy()
+        t2[0, 4:12, 4:12] = -5.0
+
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.parquet", "b.pq", "c.geoparquet", "d.GeoParquet"):
+                with self.subTest(name=name):
+                    path = os.path.join(d, name)
+                    embedding_change_detection(t1, t2, vector_output_path=path)
+                    self.assertTrue(os.path.isfile(path))
+                    self.assertEqual(len(gpd.read_parquet(path)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
