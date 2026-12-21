@@ -411,8 +411,8 @@ def create_vllm_model(
         else (kwargs.pop("client_args", None) or {})
     )
 
-    if "api_key" not in client_args:
-        client_args["api_key"] = api_key
+    if not _has_key(client_args.get("api_key")):
+        client_args["api_key"] = api_key if _has_key(api_key) else "EMPTY"
     if "base_url" not in client_args:
         client_args["base_url"] = base_url
 

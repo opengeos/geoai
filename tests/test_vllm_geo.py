@@ -587,6 +587,22 @@ class TestCreateVllmModel(unittest.TestCase):
         )
         self.assertEqual(model.client_args["api_key"], "explicit")
 
+    def test_blank_client_api_key_is_treated_as_missing(self):
+        from geoai.agents.geo_agents import create_vllm_model
+
+        cases = [
+            ({"api_key": "my-token"}, {"api_key": None}, "my-token"),
+            ({"api_key": "my-token"}, {"api_key": ""}, "my-token"),
+            ({}, {"api_key": ""}, "EMPTY"),
+            ({}, {"api_key": None}, "EMPTY"),
+            ({"api_key": None}, {}, "EMPTY"),
+            ({"api_key": ""}, {}, "EMPTY"),
+        ]
+        for kwargs, client_args, expected in cases:
+            with self.subTest(kwargs=kwargs, client_args=client_args):
+                model = create_vllm_model(**kwargs, client_args=client_args)
+                self.assertEqual(model.client_args["api_key"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
