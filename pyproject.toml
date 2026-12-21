@@ -1,6 +1,6 @@
 [project]
 name = "geoai-py"
-version = "0.44.2"
+version = "0.45.0"
 dynamic = [
     "dependencies",
 ]
@@ -61,7 +61,7 @@ constraint-dependencies = [
 
 
 [tool.bumpversion]
-current_version = "0.44.2"
+current_version = "0.45.0"
 commit = true
 tag = true
 tag_name = "v{new_version}"

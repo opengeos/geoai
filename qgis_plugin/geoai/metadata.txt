@@ -3,7 +3,7 @@ name=GeoAI
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=GeoAI plugin for QGIS providing AI-powered geospatial analysis including tree segmentation (DeepForest), water segmentation (OmniWaterMask), Moondream vision-language model, Segment Anything (SAM1/SAM2/SAM3), semantic segmentation, instance segmentation (Mask R-CNN), and change detection (AnyChange).
-version=1.9.3
+version=1.10.0
 author=Qiusheng Wu
 email=giswqs@gmail.com
 
@@ -63,6 +63,11 @@ experimental=False
 deprecated=False
 
 changelog=
+    1.10.0
+        - Add ChangeStar to the Change Detection panel (#1096)
+        - Use the transformers backend for SAM 3 on CPU and Apple MPS (#1112)
+        - Fix AnyChange change detection on PyTorch 2.16+ by shimming torch.jit.script for torchange (#1113)
+        - Drop the direct tokenizers pin so transformers manages its compatible range (#1141)
     1.9.3
         - Fix DeepForest and Albumentations dependency conflict (#1051, #1052): restore transformers>=4.56.2 and torch>=2.10.0 compatibility with deepforest>=2.1.0, support upper-bound and compound version specifiers, detect polluted standalone Python environments, and improve DeepForest verification diagnostics
         - Add native QGIS Processing Provider and unified task monitor with worker VRAM telemetry (#1049)
