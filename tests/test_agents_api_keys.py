@@ -16,6 +16,7 @@ class TestModelApiKeys(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "geoai/agents/geo_agents.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         names = {
+            "_has_key",
             "create_openai_model",
             "create_anthropic_model",
             "create_gemini_model",
@@ -213,11 +214,13 @@ class TestModelApiKeys(unittest.TestCase):
                     factory(client_args={})
                 self.constructors[constructor].assert_not_called()
 
-    def test_empty_and_blank_keys_for_openai_and_anthropic(self):
-        """Treat empty or whitespace-only keys as missing for OpenAI and Anthropic."""
+    def test_empty_and_blank_keys_for_all_providers(self):
+        """Treat empty or whitespace-only keys as missing for every provider."""
         for provider, constructor, env_name in (
             ("openai", "OpenAIModel", "OPENAI_API_KEY"),
             ("anthropic", "AnthropicModel", "ANTHROPIC_API_KEY"),
+            ("gemini", "GeminiModel", "GOOGLE_API_KEY"),
+            ("minimax", "OpenAIModel", "MINIMAX_API_KEY"),
         ):
             factory = self.namespace[f"create_{provider}_model"]
             for label, blank in (("empty", ""), ("blank", "   ")):

@@ -150,6 +150,22 @@ class OllamaModel(_OllamaModel):
             yield chunk
 
 
+def _has_key(value: Any) -> bool:
+    """Return whether an API key value is usable.
+
+    Treats ``None``, empty strings and whitespace-only strings as missing.
+
+    Args:
+        value: The API key value to check.
+
+    Returns:
+        bool: True if the value is a non-blank key, False otherwise.
+    """
+    if isinstance(value, str):
+        return bool(value.strip())
+    return bool(value)
+
+
 def create_ollama_model(
     host: str = "http://localhost:11434",
     model_id: str = "llama3.1",
@@ -193,23 +209,13 @@ def create_openai_model(
         if client_args is not None
         else (kwargs.pop("client_args", None) or {})
     )
-    client_api_key = client_args.get("api_key")
-    has_client_api_key = (
-        bool(client_api_key.strip())
-        if isinstance(client_api_key, str)
-        else bool(client_api_key)
-    )
-    has_api_key = bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
-    if not has_api_key and not has_client_api_key:
-        try:
-            api_key = os.getenv("OPENAI_API_KEY", None)
-            if not api_key or not api_key.strip():
-                raise ValueError("OPENAI_API_KEY is not set")
-        except Exception:
+    has_client_api_key = _has_key(client_args.get("api_key"))
+    if not _has_key(api_key) and not has_client_api_key:
+        api_key = os.getenv("OPENAI_API_KEY", None)
+        if not _has_key(api_key):
             raise ValueError("OPENAI_API_KEY is not set")
-        has_api_key = True
 
-    if not has_client_api_key and has_api_key:
+    if not has_client_api_key:
         client_args["api_key"] = api_key
 
     return OpenAIModel(client_args=client_args, model_id=model_id, **kwargs)
@@ -237,23 +243,13 @@ def create_anthropic_model(
         else (kwargs.pop("client_args", None) or {})
     )
     token_auth = client_args.get("auth_token")
-    client_api_key = client_args.get("api_key")
-    has_client_api_key = (
-        bool(client_api_key.strip())
-        if isinstance(client_api_key, str)
-        else bool(client_api_key)
-    )
-    has_api_key = bool(api_key.strip()) if isinstance(api_key, str) else bool(api_key)
-    if not has_api_key and not has_client_api_key and not token_auth:
-        try:
-            api_key = os.getenv("ANTHROPIC_API_KEY", None)
-            if not api_key or not api_key.strip():
-                raise ValueError("ANTHROPIC_API_KEY is not set")
-        except Exception:
+    has_client_api_key = _has_key(client_args.get("api_key"))
+    if not _has_key(api_key) and not has_client_api_key and not token_auth:
+        api_key = os.getenv("ANTHROPIC_API_KEY", None)
+        if not _has_key(api_key):
             raise ValueError("ANTHROPIC_API_KEY is not set")
-        has_api_key = True
 
-    if not has_client_api_key and has_api_key and not token_auth:
+    if not has_client_api_key and _has_key(api_key) and not token_auth:
         client_args["api_key"] = api_key
 
     return AnthropicModel(client_args=client_args, model_id=model_id, **kwargs)
@@ -309,14 +305,15 @@ def create_gemini_model(
         else (kwargs.pop("client_args", None) or {})
     )
     vertex_auth = bool(client_args.get("vertexai"))
-    if not api_key and not client_args.get("api_key") and not vertex_auth:
+    has_client_api_key = _has_key(client_args.get("api_key"))
+    if not _has_key(api_key) and not has_client_api_key and not vertex_auth:
         api_key = os.getenv("GOOGLE_API_KEY", None)
-        if not api_key:
+        if not _has_key(api_key):
             raise ValueError("GOOGLE_API_KEY is not set")
 
     if (
-        not client_args.get("api_key")
-        and api_key
+        not has_client_api_key
+        and _has_key(api_key)
         and not (vertex_auth and "api_key" in client_args)
     ):
         client_args["api_key"] = api_key
@@ -357,16 +354,21 @@ def create_minimax_model(
     )
 
     # Determine the effective API key from the function argument, client_args, or env var.
-    effective_api_key = api_key or client_args.get("api_key")
+    has_client_api_key = _has_key(client_args.get("api_key"))
+    effective_api_key = (
+        api_key
+        if _has_key(api_key)
+        else (client_args.get("api_key") if has_client_api_key else None)
+    )
     if not effective_api_key:
         effective_api_key = os.getenv("MINIMAX_API_KEY", None)
-        if not effective_api_key:
+        if not _has_key(effective_api_key):
             raise ValueError(
                 "MiniMax API key must be provided via the api_key argument, "
                 "client_args['api_key'], or the MINIMAX_API_KEY environment variable"
             )
 
-    if not client_args.get("api_key"):
+    if not has_client_api_key:
         client_args["api_key"] = effective_api_key
     if "base_url" not in client_args:
         client_args["base_url"] = "https://api.minimax.io/v1"
