@@ -211,6 +211,10 @@ def test_repo_requirements_compatible_with_deepforest_2_1():
         try:
             req = Requirement(line)
         except InvalidRequirement:
+            assert "tokenizers" not in line.lower(), (
+                f"requirements.txt line {line!r} mentions tokenizers but cannot "
+                "be parsed, so this compatibility guard cannot check it (#1127)"
+            )
             continue
         if req.name.lower() == "tokenizers":
             tokenizers_reqs.append(req)
