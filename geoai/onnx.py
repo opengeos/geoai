@@ -2753,6 +2753,10 @@ class ONNXGeoModel:
             logger.warning("No transform available for vectorization")
             return None
 
+        # Side of a square with one pixel's area, in CRS units. Unlike
+        # transform.a, this stays correct for rotated rasters.
+        pixel_size = float(np.sqrt(abs(transform.determinant)))
+
         polygons: List = []
         values: List = []
 
@@ -2769,7 +2773,7 @@ class ONNXGeoModel:
                         continue
                     if simplify_tolerance > 0:
                         poly = poly.simplify(
-                            simplify_tolerance * abs(transform.a),
+                            simplify_tolerance * pixel_size,
                             preserve_topology=True,
                         )
                     if poly.is_valid and not poly.is_empty:

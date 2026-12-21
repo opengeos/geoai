@@ -86,6 +86,28 @@ class TestONNXGeoModelClass(unittest.TestCase):
             self.assertIsNotNone(result, msg=f"degrees={degrees}")
             self.assertEqual(len(result), 1, msg=f"degrees={degrees}")
 
+    def test_mask_to_vector_rotated_transform_simplify_tolerance(self):
+        """simplify_tolerance must be in pixels for rotated transforms too."""
+        import numpy as np
+        from rasterio.transform import Affine
+
+        # A staircase triangle that simplifies to a 4-vertex ring.
+        mask = np.zeros((40, 40), dtype=np.uint8)
+        for i in range(30):
+            mask[5 + i, 5 : 6 + i] = 1
+
+        counts = {}
+        for degrees in (0, 45, 90, 180, 270):
+            transform = Affine.rotation(degrees) * Affine.scale(2, -2)
+            meta = {"crs": "EPSG:32618", "transform": transform}
+            result = onnx.ONNXGeoModel.mask_to_vector(
+                mask, meta, min_object_area=1, simplify_tolerance=1.0
+            )
+            self.assertIsNotNone(result, msg=f"degrees={degrees}")
+            counts[degrees] = len(result.geometry.iloc[0].exterior.coords)
+        self.assertEqual(counts[0], 5)
+        self.assertEqual(set(counts.values()), {counts[0]}, msg=str(counts))
+
 
 class TestExportToOnnx(unittest.TestCase):
     """Tests for the export_to_onnx function."""
