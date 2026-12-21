@@ -1683,7 +1683,7 @@ class AutoGeoModel:
                     poly = shape(geom)
 
                     # Filter by area
-                    pixel_area = poly.area / (transform.a * abs(transform.e))
+                    pixel_area = poly.area / abs(transform.determinant)
                     if pixel_area < min_object_area:
                         continue
                     if max_object_area and pixel_area > max_object_area:

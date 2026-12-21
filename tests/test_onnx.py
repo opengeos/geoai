@@ -65,6 +65,26 @@ class TestONNXGeoModelClass(unittest.TestCase):
         """Test that ONNXGeoModel has a predict method."""
         self.assertTrue(hasattr(onnx.ONNXGeoModel, "predict"))
 
+    def test_mask_to_vector_rotated_transform_pixel_area(self):
+        """Pixel area must use abs(transform.determinant) for rotations."""
+        import numpy as np
+        from rasterio.transform import Affine
+
+        # 6 x 10 block = 60 pixels at unit scale.
+        mask = np.zeros((20, 20), dtype=np.uint8)
+        mask[2:8, 2:12] = 1
+        for degrees in (45, 90, 180):
+            transform = Affine.rotation(degrees) * Affine.scale(1, -1)
+            meta = {"crs": "EPSG:32618", "transform": transform}
+            # pixel_area must be 60.0 for every rotation.
+            self.assertIsNone(
+                onnx.ONNXGeoModel.mask_to_vector(mask, meta, min_object_area=100),
+                msg=f"degrees={degrees}",
+            )
+            result = onnx.ONNXGeoModel.mask_to_vector(mask, meta, min_object_area=10)
+            self.assertIsNotNone(result, msg=f"degrees={degrees}")
+            self.assertEqual(len(result), 1, msg=f"degrees={degrees}")
+
 
 class TestExportToOnnx(unittest.TestCase):
     """Tests for the export_to_onnx function."""
