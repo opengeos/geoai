@@ -575,18 +575,19 @@ class TestAutoGeoModel(unittest.TestCase):
 
         obj = AutoGeoModel(mock_model, device="cpu")
 
-        # 6 x 10 block = 60 pixels at unit scale.
+        # 6 x 10 block = 60 pixels.
         mask = np.zeros((20, 20), dtype=np.uint8)
         mask[2:8, 2:12] = 1
+        # A 2 x 2 pixel size checks the normalization, not just the rotation.
         for degrees in (45, 90, 180):
-            transform = Affine.rotation(degrees) * Affine.scale(1, -1)
+            transform = Affine.rotation(degrees) * Affine.scale(2, -2)
             meta = {"crs": "EPSG:32618", "transform": transform}
             # pixel_area must be 60.0 for every rotation.
             self.assertIsNone(
-                obj.mask_to_vector(mask, meta, min_object_area=100),
+                obj.mask_to_vector(mask, meta, min_object_area=61),
                 msg=f"degrees={degrees}",
             )
-            result = obj.mask_to_vector(mask, meta, min_object_area=10)
+            result = obj.mask_to_vector(mask, meta, min_object_area=59)
             self.assertIsNotNone(result, msg=f"degrees={degrees}")
             self.assertEqual(len(result), 1, msg=f"degrees={degrees}")
 
