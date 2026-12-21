@@ -5,6 +5,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -192,6 +193,25 @@ class TestVisualizationFunctions(unittest.TestCase):
 
         fig = visualize_embeddings(self.embeddings, method="pca", figsize=(6, 6))
         self.assertIsNotNone(fig)
+        import matplotlib.pyplot as plt
+
+        plt.close(fig)
+
+    def test_visualize_embeddings_pca_kwargs_override_whiten(self):
+        """User kwargs such as whiten=False should override PCA defaults."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        from sklearn.decomposition import PCA
+
+        from geoai.embeddings import visualize_embeddings
+
+        with patch("sklearn.decomposition.PCA", wraps=PCA) as mock_pca:
+            fig = visualize_embeddings(
+                self.embeddings, method="pca", whiten=False, figsize=(6, 6)
+            )
+        self.assertIsNotNone(fig)
+        mock_pca.assert_called_once_with(n_components=2, whiten=False)
         import matplotlib.pyplot as plt
 
         plt.close(fig)
