@@ -680,7 +680,7 @@ def view_vector_interactive(
         kwargs["max_zoom"] = 30
 
     if isinstance(vector_data, str):
-        if vector_data.endswith(".parquet"):
+        if vector_data.lower().endswith((".parquet", ".pq", ".geoparquet")):
             vector_data = gpd.read_parquet(vector_data)
         else:
             vector_data = gpd.read_file(vector_data)

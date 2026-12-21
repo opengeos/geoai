@@ -3,8 +3,13 @@
 """Tests for `geoai.utils` module."""
 
 import os
+import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+import geopandas as gpd
+from shapely.geometry import box
 
 from geoai import utils
 
@@ -112,6 +117,26 @@ class TestUtilsFunctions(unittest.TestCase):
         ]
         for name in expected:
             self.assertIn(name, utils.__all__, f"{name} not found in utils.__all__")
+
+    def test_view_vector_interactive_geoparquet_extensions(self):
+        """Test that all GeoParquet extensions load without GDAL's driver."""
+        gdf = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
+
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("a.parquet", "b.pq", "c.geoparquet", "d.GeoParquet"):
+                with self.subTest(name=name):
+                    path = os.path.join(d, name)
+                    gdf.to_parquet(path)
+                    with (
+                        patch.dict(sys.modules, {"localtileserver": MagicMock()}),
+                        patch.object(
+                            gpd, "read_file", side_effect=RuntimeError("no driver")
+                        ),
+                        patch("leafmap.foliumap.Map") as map_class,
+                    ):
+                        utils.view_vector_interactive(path)
+                    add_gdf = map_class.return_value.add_gdf
+                    self.assertEqual(len(add_gdf.call_args.args[0]), 1)
 
 
 if __name__ == "__main__":

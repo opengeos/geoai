@@ -923,7 +923,7 @@ class ObjectDetector:
 
             # Save to file
             if output_path:
-                if output_path.endswith(".parquet"):
+                if output_path.lower().endswith((".parquet", ".pq", ".geoparquet")):
                     gdf.to_parquet(output_path)
                 else:
                     gdf.to_file(output_path)
@@ -1179,7 +1179,7 @@ class ObjectDetector:
 
         # Save to file if requested
         if output_path:
-            if output_path.endswith(".parquet"):
+            if output_path.lower().endswith((".parquet", ".pq", ".geoparquet")):
                 gdf.to_parquet(output_path)
             else:
                 gdf.to_file(output_path, driver="GeoJSON")

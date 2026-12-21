@@ -490,7 +490,7 @@ def get_overture_data(
         if not os.path.exists(out_dir):
             os.makedirs(out_dir, exist_ok=True)
 
-        if output.lower().endswith(".parquet"):
+        if output.lower().endswith((".parquet", ".pq", ".geoparquet")):
             gdf.to_parquet(output, **kwargs)
         else:
             gdf.to_file(output, **kwargs)
