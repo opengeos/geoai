@@ -1,3 +1,4 @@
+import re
 import subprocess
 
 from geoai.core import venv_manager
@@ -198,8 +199,11 @@ def test_repo_requirements_compatible_with_deepforest_2_1():
             "breaking deepforest>=2.1.0 compatibility (safetensors<0.6.0)"
         )
 
+    # tokenizers is not pinned directly (transformers manages its range), so
+    # this loop is empty today; it guards against a future direct re-pin that
+    # would exclude the tokenizers release transformers 5.12.1 needs.
     tokenizers_specs = [
-        line for line in req_lines if line.lower().startswith("tokenizers")
+        line for line in req_lines if re.match(r"tokenizers(?![\w.-])", line, re.I)
     ]
     for spec in tokenizers_specs:
         constraint = spec[len("tokenizers") :].strip()
