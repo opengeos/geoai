@@ -16,6 +16,7 @@ class TestModelApiKeys(unittest.TestCase):
         source = Path(__file__).resolve().parents[1] / "geoai/agents/geo_agents.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         names = {
+            "_has_key",
             "create_openai_model",
             "create_anthropic_model",
             "create_gemini_model",
@@ -211,6 +212,61 @@ class TestModelApiKeys(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, env_name),
                 ):
                     factory(client_args={})
+                self.constructors[constructor].assert_not_called()
+
+    def test_empty_and_blank_keys_for_all_providers(self):
+        """Treat empty or whitespace-only keys as missing for every provider."""
+        for provider, constructor, env_name in (
+            ("openai", "OpenAIModel", "OPENAI_API_KEY"),
+            ("anthropic", "AnthropicModel", "ANTHROPIC_API_KEY"),
+            ("gemini", "GeminiModel", "GOOGLE_API_KEY"),
+            ("minimax", "OpenAIModel", "MINIMAX_API_KEY"),
+        ):
+            factory = self.namespace[f"create_{provider}_model"]
+            for label, blank in (("empty", ""), ("blank", "   ")):
+                with self.subTest(provider=provider, case=f"{label}_explicit_with_env"):
+                    self.constructors[constructor].reset_mock()
+                    with patch.dict(os.environ, {env_name: "env-key"}, clear=True):
+                        result = factory(api_key=blank, client_args={})
+                    model = self.constructors[constructor]
+                    self.assertIs(result, model.return_value)
+                    self.assertEqual(
+                        model.call_args.kwargs["client_args"]["api_key"], "env-key"
+                    )
+                with self.subTest(
+                    provider=provider, case=f"{label}_explicit_without_env"
+                ):
+                    self.constructors[constructor].reset_mock()
+                    with (
+                        patch.dict(os.environ, {}, clear=True),
+                        self.assertRaisesRegex(ValueError, env_name),
+                    ):
+                        factory(api_key=blank, client_args={})
+                    self.constructors[constructor].assert_not_called()
+                with self.subTest(provider=provider, case=f"{label}_env"):
+                    self.constructors[constructor].reset_mock()
+                    with (
+                        patch.dict(os.environ, {env_name: blank}, clear=True),
+                        self.assertRaisesRegex(ValueError, env_name),
+                    ):
+                        factory(client_args={})
+                    self.constructors[constructor].assert_not_called()
+            with self.subTest(provider=provider, case="blank_client_key_with_env"):
+                self.constructors[constructor].reset_mock()
+                with patch.dict(os.environ, {env_name: "env-key"}, clear=True):
+                    result = factory(client_args={"api_key": "   "})
+                model = self.constructors[constructor]
+                self.assertIs(result, model.return_value)
+                self.assertEqual(
+                    model.call_args.kwargs["client_args"]["api_key"], "env-key"
+                )
+            with self.subTest(provider=provider, case="blank_client_key_without_env"):
+                self.constructors[constructor].reset_mock()
+                with (
+                    patch.dict(os.environ, {}, clear=True),
+                    self.assertRaisesRegex(ValueError, env_name),
+                ):
+                    factory(client_args={"api_key": "   "})
                 self.constructors[constructor].assert_not_called()
 
 
