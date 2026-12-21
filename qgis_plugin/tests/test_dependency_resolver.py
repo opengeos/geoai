@@ -206,6 +206,8 @@ def test_repo_requirements_compatible_with_deepforest_2_1():
 
     tokenizers_reqs = []
     for line in req_lines:
+        # Drop pip-style inline comments ("pkg>=1  # note") before parsing.
+        line = line.split(" #", 1)[0].split("\t#", 1)[0].strip()
         try:
             req = Requirement(line)
         except InvalidRequirement:
@@ -213,6 +215,10 @@ def test_repo_requirements_compatible_with_deepforest_2_1():
         if req.name.lower() == "tokenizers":
             tokenizers_reqs.append(req)
     for req in tokenizers_reqs:
+        assert req.url is None, (
+            f"requirements.txt entry {str(req)!r} pins tokenizers by URL, "
+            "which this guard cannot check against transformers 5.12.1 (#1127)"
+        )
         assert req.specifier.contains("0.22.2", prereleases=True), (
             f"requirements.txt entry {str(req)!r} excludes tokenizers 0.22.2, "
             "breaking transformers 5.12.1 / deepforest>=2.1.0 compatibility (#1127)"
