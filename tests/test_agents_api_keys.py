@@ -21,6 +21,7 @@ class TestModelApiKeys(unittest.TestCase):
             "create_anthropic_model",
             "create_gemini_model",
             "create_minimax_model",
+            "create_vllm_model",
         }
         functions = [
             node
@@ -268,6 +269,35 @@ class TestModelApiKeys(unittest.TestCase):
                 ):
                     factory(client_args={"api_key": "   "})
                 self.constructors[constructor].assert_not_called()
+
+    def test_vllm_blank_client_key_is_treated_as_missing(self):
+        """Treat None/empty client api_key as missing for vLLM, falling back to EMPTY."""
+        factory = self.namespace["create_vllm_model"]
+        cases = [
+            ({"api_key": "my-token"}, {"api_key": None}, "my-token"),
+            ({"api_key": "my-token"}, {"api_key": ""}, "my-token"),
+            ({"api_key": "my-token"}, {"api_key": "   "}, "my-token"),
+            ({}, {"api_key": ""}, "EMPTY"),
+            ({}, {"api_key": None}, "EMPTY"),
+            ({}, {"api_key": "   "}, "EMPTY"),
+            ({"api_key": None}, {}, "EMPTY"),
+            ({"api_key": ""}, {}, "EMPTY"),
+            ({"api_key": "ignored"}, {"api_key": "explicit"}, "explicit"),
+        ]
+        for kwargs, client_args, expected in cases:
+            with self.subTest(kwargs=kwargs, client_args=client_args):
+                self.constructors["OpenAIModel"].reset_mock()
+                with patch.dict(os.environ, {}, clear=True):
+                    result = factory(**kwargs, client_args=client_args)
+                model = self.constructors["OpenAIModel"]
+                self.assertIs(result, model.return_value)
+                self.assertEqual(
+                    model.call_args.kwargs["client_args"],
+                    {
+                        "api_key": expected,
+                        "base_url": "http://localhost:8000/v1",
+                    },
+                )
 
 
 if __name__ == "__main__":
