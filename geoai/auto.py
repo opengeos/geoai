@@ -1691,8 +1691,11 @@ class AutoGeoModel:
 
                     # Simplify
                     if simplify_tolerance > 0:
+                        # Side of a square with one pixel's area, in CRS units.
+                        # Unlike transform.a, this stays correct for rotated rasters.
+                        pixel_size = float(np.sqrt(abs(transform.determinant)))
                         poly = poly.simplify(
-                            simplify_tolerance * abs(transform.a),
+                            simplify_tolerance * pixel_size,
                             preserve_topology=True,
                         )
 
