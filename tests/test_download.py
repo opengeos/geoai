@@ -3,9 +3,13 @@
 """Tests for `geoai.download` module."""
 
 import os
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
+
+import geopandas as gpd
+from shapely.geometry import Point
 
 from geoai import download
 
@@ -227,6 +231,26 @@ class TestDownloadFileUnzip(unittest.TestCase):
                 zf.writestr("../escape.txt", "malicious")
             with self.assertRaises(ValueError):
                 download_file("http://fake", output_path=zip_path, unzip=True)
+
+
+class TestOvertureParquetOutput(unittest.TestCase):
+    """Tests for the output format of download_overture_buildings."""
+
+    def test_parquet_extensions_write_geoparquet(self):
+        gdf = gpd.GeoDataFrame(geometry=[Point(0, 0)])
+        core = types.SimpleNamespace(geodataframe=lambda *a, **k: gdf.copy())
+        modules = {
+            "overturemaps": types.SimpleNamespace(core=core),
+            "overturemaps.core": core,
+        }
+
+        with patch.dict("sys.modules", modules), tempfile.TemporaryDirectory() as d:
+            for name in ("a.parquet", "b.pq", "c.geoparquet", "d.GeoParquet"):
+                with self.subTest(name=name):
+                    path = os.path.join(d, name)
+                    download.download_overture_buildings(bbox=(0, 0, 1, 1), output=path)
+                    self.assertTrue(os.path.isfile(path))
+                    self.assertEqual(len(gpd.read_parquet(path)), 1)
 
 
 if __name__ == "__main__":

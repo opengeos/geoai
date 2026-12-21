@@ -3012,7 +3012,7 @@ def embedding_change_detection(
 
         os.makedirs(os.path.dirname(os.path.abspath(vector_output_path)), exist_ok=True)
         ext = os.path.splitext(vector_output_path)[1].lower()
-        if ext == ".parquet":
+        if ext in (".parquet", ".pq", ".geoparquet"):
             gdf.to_parquet(vector_output_path, index=False)
         else:
             drivers = {
