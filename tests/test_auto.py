@@ -566,6 +566,31 @@ class TestAutoGeoModel(unittest.TestCase):
         # Large polygon should be filtered out by small max_object_area
         self.assertIsNone(result)
 
+    def test_mask_to_vector_rotated_transform_pixel_area(self):
+        from rasterio.transform import Affine
+
+        mock_model = MagicMock()
+        mock_model.to.return_value = mock_model
+        mock_model.eval.return_value = mock_model
+
+        obj = AutoGeoModel(mock_model, device="cpu")
+
+        # 6 x 10 block = 60 pixels.
+        mask = np.zeros((20, 20), dtype=np.uint8)
+        mask[2:8, 2:12] = 1
+        # A 2 x 2 pixel size checks the normalization, not just the rotation.
+        for degrees in (45, 90, 180):
+            transform = Affine.rotation(degrees) * Affine.scale(2, -2)
+            meta = {"crs": "EPSG:32618", "transform": transform}
+            # pixel_area must be 60.0 for every rotation.
+            self.assertIsNone(
+                obj.mask_to_vector(mask, meta, min_object_area=61),
+                msg=f"degrees={degrees}",
+            )
+            result = obj.mask_to_vector(mask, meta, min_object_area=59)
+            self.assertIsNotNone(result, msg=f"degrees={degrees}")
+            self.assertEqual(len(result), 1, msg=f"degrees={degrees}")
+
     # -- _detections_to_geodataframe ----------------------------------------
 
     def test_detections_to_geodataframe_empty(self):
