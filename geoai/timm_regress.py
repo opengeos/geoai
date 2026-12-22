@@ -1127,7 +1127,8 @@ def train_pixel_regressor(
         import logging
 
         logging.getLogger("lightning.pytorch").setLevel(logging.WARNING)
-        callbacks.append(_CompactProgressBar())
+        if kwargs.get("enable_progress_bar", True):
+            callbacks.append(_CompactProgressBar())
         model._prog_bar_metrics = False
 
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
