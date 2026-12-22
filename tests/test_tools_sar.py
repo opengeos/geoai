@@ -1729,3 +1729,289 @@ def test_shapefile_staged_commit_and_single_scene_otsu_warning(
         speckle_method=None,
     )
     assert any("max_flood_db" in rec.message for rec in caplog.records)
+
+
+def test_tiled_otsu_small_flood_and_fallback(tmp_path, caplog):
+    """Verify split-based bimodal tiled_otsu beats global Otsu and handles fallback."""
+    import logging
+
+    import geoai
+    from geoai.tools.sar import DUAL_POL_MODES, FLOOD_METHODS
+
+    assert "tiled_otsu" in FLOOD_METHODS
+    assert DUAL_POL_MODES == ("fused", "union", "intersection")
+    assert geoai.DUAL_POL_MODES == DUAL_POL_MODES
+
+    rng = np.random.default_rng(7)
+    # 128x128 scene with ~3.1% flood pocket (20x25 px) inside noisy land
+    scene_db = rng.normal(-9.0, 2.0, size=(128, 128)).astype(np.float32)
+    scene_db[10:30, 10:35] = rng.normal(-22.0, 0.8, size=(20, 25)).astype(np.float32)
+    sar_tif = _write_tif(tmp_path / "small_flood.tif", scene_db)
+
+    res_global = detect_sar_flood(
+        sar_tif,
+        str(tmp_path / "global_otsu.tif"),
+        method="otsu",
+        is_db=True,
+        speckle_method=None,
+    )
+    res_tiled = detect_sar_flood(
+        sar_tif,
+        str(tmp_path / "tiled_otsu.tif"),
+        method="tiled_otsu",
+        is_db=True,
+        speckle_method=None,
+        tile_size=32,
+        min_bimodality=2.0,
+    )
+    assert res_tiled["method"] == "tiled_otsu"
+    assert res_tiled["bimodal_tiles_used"] >= 1
+    assert res_tiled["threshold_used"] < -12.0
+    # Tiled Otsu hits the true 500-px flood pocket accurately with fewer false positives
+    assert abs(res_tiled["flood_pixels"] - 500) < 15
+    assert res_tiled["flood_pixels"] <= res_global["flood_pixels"]
+
+    # Unimodal scene falls back to global Otsu with a warning and bimodal_tiles_used=0
+    uni_db = rng.normal(-9.0, 0.6, size=(64, 64)).astype(np.float32)
+    uni_tif = _write_tif(tmp_path / "unimodal.tif", uni_db)
+    caplog.set_level(logging.WARNING, logger="geoai.tools.sar")
+    res_fb = detect_sar_flood(
+        uni_tif,
+        str(tmp_path / "unimodal_out.tif"),
+        method="tiled_otsu",
+        is_db=True,
+        speckle_method=None,
+        tile_size=32,
+        min_bimodality=3.0,
+    )
+    assert res_fb["bimodal_tiles_used"] == 0
+    assert any("falling back to global Otsu" in r.message for r in caplog.records)
+
+    for bad_ts in (8, True):
+        with pytest.raises(ValueError, match="tile_size"):
+            detect_sar_flood(
+                sar_tif,
+                str(tmp_path / "bad_ts.tif"),
+                method="tiled_otsu",
+                is_db=True,
+                tile_size=bad_ts,
+            )
+    for bad_mb in (0.0, -1.0, float("nan"), True):
+        with pytest.raises(ValueError, match="min_bimodality"):
+            detect_sar_flood(
+                sar_tif,
+                str(tmp_path / "bad_mb.tif"),
+                method="tiled_otsu",
+                is_db=True,
+                min_bimodality=bad_mb,
+            )
+
+
+def test_hysteresis_region_growing_and_hole_filling(tmp_path):
+    """Verify grow_threshold expands only connected seeds and fills interior holes."""
+    db = np.full((24, 24), -8.0, dtype=np.float32)
+    # Core deep flood seed
+    db[6:14, 6:14] = -21.0
+    # Shallow connected fringe (missed by -18 dB core, caught by -13 dB grow)
+    db[6:14, 14:17] = -15.0
+    # Isolated dry-field dip at -15 dB (must NOT be flagged by hysteresis)
+    db[19:21, 19:21] = -15.0
+    # Small interior hole (4 px) inside the core flood
+    db[9:11, 9:11] = -8.0
+    # NoData pixel inside the core flood (must stay NoData=255, never filled)
+    db[7, 7] = np.nan
+    # Steep DEM blocking one row of the shallow fringe
+    dem = np.zeros((24, 24), dtype=np.float32)
+    dem[6:14, 16] = 20.0
+    # Corner touching outer border at -8 dB (must NOT be filled)
+    sar_tif = _write_tif(tmp_path / "hyst_sar.tif", db, nodata=np.nan)
+    dem_tif = _write_tif(tmp_path / "hyst_dem.tif", dem)
+    perm = np.zeros((24, 24), dtype=np.uint8)
+    perm[12, 12] = 1
+    perm_tif = _write_tif(tmp_path / "hyst_perm.tif", perm)
+
+    with pytest.raises(ValueError, match="grow_threshold"):
+        detect_sar_flood(
+            sar_tif,
+            str(tmp_path / "bad_grow.tif"),
+            method="threshold",
+            threshold=-18.0,
+            grow_threshold=-20.0,
+            is_db=True,
+            speckle_method=None,
+        )
+    with pytest.raises(ValueError, match="max_hole_pixels"):
+        detect_sar_flood(
+            sar_tif,
+            str(tmp_path / "bad_hole.tif"),
+            method="threshold",
+            threshold=-18.0,
+            max_hole_pixels=-1,
+            is_db=True,
+            speckle_method=None,
+        )
+
+    out_tif = tmp_path / "hyst_out.tif"
+    res = detect_sar_flood(
+        sar_tif,
+        str(out_tif),
+        method="threshold",
+        threshold=-18.0,
+        grow_threshold=-13.0,
+        max_hole_pixels=6,
+        dem_path=dem_tif,
+        max_slope_deg=10.0,
+        permanent_water_path=perm_tif,
+        is_db=True,
+        speckle_method=None,
+    )
+    with rasterio.open(out_tif) as src:
+        mask = src.read(1)
+    # Fringe col 14 connected to core is grown; col 16 (steep) is excluded
+    assert mask[8, 14] == 1
+    assert mask[8, 16] == 0
+    # Isolated speckle dip is NOT flagged
+    assert mask[19, 19] == 0
+    # 4-pixel interior hole is filled
+    assert np.all(mask[9:11, 9:11] == 1)
+    # NoData pixel stays 255 and permanent water stays 0
+    assert mask[7, 7] == 255
+    assert mask[12, 12] == 0
+    assert res["permanent_water_excluded_pixels"] == 1
+    assert res["open_water_pixels"] == int(np.sum(mask == 1))
+
+
+def test_dual_pol_modes_and_double_bounce_detection(tmp_path):
+    """Verify VV+VH fused/union/intersection modes and double-bounce class 2."""
+    import geopandas as gpd
+
+    h, w = 24, 24
+    pre_vv = np.full((h, w), -9.0, dtype=np.float32)
+    pre_vh = np.full((h, w), -16.0, dtype=np.float32)
+    dur_vv = pre_vv.copy()
+    dur_vh = pre_vh.copy()
+
+    # Region A: calm open-water flood (both VV and VH drop sharply)
+    dur_vv[2:7, 2:7] = -21.0
+    dur_vh[2:7, 2:7] = -27.0
+    # Region B: wind-roughened flood (VV stays bright at -9 dB, VH drops to -26 dB)
+    dur_vh[2:7, 10:15] = -26.0
+    # Region C: flooded vegetation double-bounce (VV jumps +5 dB, VH rises +1 dB)
+    dur_vv[12:17, 2:7] = -4.0
+    dur_vh[12:17, 2:7] = -15.0
+    # Region D: dense crop canopy growth (VV rises +3.5 dB, VH rises +5 dB) -> reject
+    dur_vv[12:17, 10:15] = -5.5
+    dur_vh[12:17, 10:15] = -11.0
+
+    pre_vv_p = _write_tif(tmp_path / "pre_vv.tif", pre_vv)
+    pre_vh_p = _write_tif(tmp_path / "pre_vh.tif", pre_vh)
+    dur_vv_p = _write_tif(tmp_path / "dur_vv.tif", dur_vv)
+    dur_vh_p = _write_tif(tmp_path / "dur_vh.tif", dur_vh)
+
+    # Validation checks
+    with pytest.raises(ValueError, match="dual_pol_mode"):
+        detect_sar_flood(
+            dur_vv_p,
+            str(tmp_path / "bad_dp.tif"),
+            during_vh_path=dur_vh_p,
+            dual_pol_mode="invalid",
+            is_db=True,
+        )
+    with pytest.raises(ValueError, match="double_bounce_db requires"):
+        detect_sar_flood(
+            dur_vv_p,
+            str(tmp_path / "bad_db.tif"),
+            double_bounce_db=3.0,
+            is_db=True,
+        )
+    with pytest.raises(ValueError, match="pre_vh_path is required"):
+        detect_sar_flood(
+            dur_vv_p,
+            str(tmp_path / "missing_pre_vh.tif"),
+            pre_flood_path=pre_vv_p,
+            during_vh_path=dur_vh_p,
+            is_db=True,
+        )
+    with pytest.raises(ValueError, match="vh_band must differ"):
+        detect_sar_flood(
+            dur_vv_p,
+            str(tmp_path / "same_band.tif"),
+            band=1,
+            vh_band=1,
+            is_db=True,
+        )
+    with pytest.raises(ValueError, match="would overwrite an input"):
+        detect_sar_flood(
+            dur_vv_p,
+            dur_vh_p,
+            pre_flood_path=pre_vv_p,
+            during_vh_path=dur_vh_p,
+            pre_vh_path=pre_vh_p,
+            is_db=True,
+        )
+
+    # Union recovers both Region A and wind-roughened Region B + double-bounce C only
+    union_tif = tmp_path / "dp_union.tif"
+    union_vec = tmp_path / "dp_union.geojson"
+    res_u = detect_sar_flood(
+        dur_vv_p,
+        str(union_tif),
+        pre_flood_path=pre_vv_p,
+        during_vh_path=dur_vh_p,
+        pre_vh_path=pre_vh_p,
+        method="log_ratio",
+        threshold=-4.0,
+        dual_pol_mode="union",
+        double_bounce_db=3.0,
+        min_area_pixels=4,
+        vector_output_path=str(union_vec),
+        is_db=True,
+        speckle_method=None,
+    )
+    assert res_u["dual_pol_mode"] == "union"
+    assert res_u["vh_threshold_used"] == -4.0
+    assert res_u["open_water_pixels"] == 50  # Region A (25) + Region B (25)
+    assert res_u["double_bounce_pixels"] == 25  # Region C only (D rejected)
+    assert res_u["flood_pixels"] == 75
+    gdf = gpd.read_file(union_vec)
+    assert set(gdf["flood_type"].tolist()) == {"open_water", "double_bounce"}
+
+    # Intersection keeps only Region A (both VV and VH drop)
+    res_i = detect_sar_flood(
+        dur_vv_p,
+        str(tmp_path / "dp_inter.tif"),
+        pre_flood_path=pre_vv_p,
+        during_vh_path=dur_vh_p,
+        pre_vh_path=pre_vh_p,
+        method="log_ratio",
+        threshold=-4.0,
+        dual_pol_mode="intersection",
+        is_db=True,
+        speckle_method=None,
+    )
+    assert res_i["open_water_pixels"] == 25
+
+    # Fused multi-band input (band=1 VV, vh_band=2 VH) with 2-date baseline Z-score
+    mb_pre1 = _write_tif(
+        tmp_path / "mb_pre1.tif", np.stack([pre_vv - 0.5, pre_vh - 0.5], axis=0)
+    )
+    mb_pre2 = _write_tif(
+        tmp_path / "mb_pre2.tif", np.stack([pre_vv + 0.5, pre_vh + 0.5], axis=0)
+    )
+    mb_dur = _write_tif(tmp_path / "mb_dur.tif", np.stack([dur_vv, dur_vh], axis=0))
+    res_f = detect_sar_flood(
+        mb_dur,
+        str(tmp_path / "dp_fused.tif"),
+        pre_flood_path=[mb_pre1, mb_pre2],
+        band=1,
+        vh_band=2,
+        method="auto",
+        dual_pol_mode="fused",
+        double_bounce_db=3.0,
+        is_db=True,
+        speckle_method=None,
+    )
+    assert res_f["method"] == "zscore"
+    assert res_f["dual_pol_mode"] == "fused"
+    assert res_f["open_water_pixels"] == 50
+    assert res_f["double_bounce_pixels"] == 25
