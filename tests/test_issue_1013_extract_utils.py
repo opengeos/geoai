@@ -1613,6 +1613,84 @@ class TestTrainingUtilsFixes(unittest.TestCase):
                         total_px, expected_px, f"south-up {cls_name} {tsize}"
                     )
 
+            # 4) Mixed orientations on differing grids must preserve exact pixels
+            def _orient(arr, sx, sy):
+                out = arr[:, ::-1] if sx < 0 else arr
+                return out[::-1] if sy > 0 else out
+
+            def _tf(sx, sy, res=1.0):
+                return Affine(
+                    res * sx,
+                    0.0,
+                    0.0 if sx > 0 else 64.0,
+                    0.0,
+                    res * sy,
+                    0.0 if sy > 0 else 64.0,
+                )
+
+            for img_o, cls_o in (
+                ((1, 1), (1, -1)),
+                ((1, -1), (1, 1)),
+                ((-1, 1), (1, -1)),
+                ((1, -1), (-1, -1)),
+            ):
+                m_img = os.path.join(tmpdir, f"m_img_{img_o}_{cls_o}.tif")
+                m_cls = os.path.join(tmpdir, f"m_cls_{img_o}_{cls_o}.tif")
+                with rasterio.open(
+                    m_img,
+                    "w",
+                    driver="GTiff",
+                    height=64,
+                    width=64,
+                    count=1,
+                    dtype="uint8",
+                    transform=_tf(*img_o),
+                    crs="EPSG:32617",
+                ) as ds:
+                    ds.write(np.full((64, 64), 50, dtype=np.uint8), 1)
+                cls_oriented = np.repeat(
+                    np.repeat(_orient(su_base, *cls_o), 2, axis=0), 2, axis=1
+                )
+                with rasterio.open(
+                    m_cls,
+                    "w",
+                    driver="GTiff",
+                    height=128,
+                    width=128,
+                    count=1,
+                    dtype="uint8",
+                    transform=_tf(*cls_o, res=0.5),
+                    crs="EPSG:32617",
+                ) as ds:
+                    ds.write(cls_oriented, 1)
+
+                expected = _orient(su_base, *img_o)
+                for tsize in (32, 128):
+                    out_dir = os.path.join(tmpdir, f"out_m_{img_o}_{cls_o}_{tsize}")
+                    st = export_geotiff_tiles(
+                        m_img,
+                        out_dir,
+                        m_cls,
+                        tile_size=tsize,
+                        stride=tsize,
+                        skip_empty_tiles=True,
+                        quiet=True,
+                    )
+                    self.assertEqual(st["errors"], 0, f"{img_o} {cls_o} T{tsize}")
+                    label_dir = os.path.join(out_dir, "labels")
+                    tiles = [
+                        rasterio.open(os.path.join(label_dir, f)).read(1)
+                        for f in sorted(os.listdir(label_dir))
+                        if f.endswith(".tif")
+                    ]
+                    if tsize == 32:
+                        got = np.block([[tiles[0], tiles[1]], [tiles[2], tiles[3]]])
+                    else:
+                        got = tiles[0][:64, :64]
+                    np.testing.assert_array_equal(
+                        got, expected, err_msg=f"{img_o} {cls_o} T{tsize}"
+                    )
+
     def test_load_class_data_raster_scans_blocks_for_rare_class(self):
         from geoai.utils.training import _load_class_data_raster
 

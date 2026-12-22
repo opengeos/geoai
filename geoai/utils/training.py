@@ -1148,8 +1148,8 @@ def _rasterize_label_from_raster(
 
         src_bounds = class_src.bounds
         if (
-            minx > src_bounds.right
-            or maxx < src_bounds.left
+            minx > max(src_bounds.left, src_bounds.right)
+            or maxx < min(src_bounds.left, src_bounds.right)
             or miny > max(src_bounds.top, src_bounds.bottom)
             or maxy < min(src_bounds.top, src_bounds.bottom)
         ):
@@ -1160,15 +1160,18 @@ def _rasterize_label_from_raster(
             and image_transform is not None
             and class_src.transform == image_transform
         )
-        rotated = _transform_is_rotated(class_src.transform) or _transform_is_rotated(
-            image_transform
+        # from_bounds + read never flips an axis, so only a pair of north-up
+        # grids can use it.
+        north_up = all(
+            t is None or (not _transform_is_rotated(t) and t.a > 0 and t.e < 0)
+            for t in (class_src.transform, image_transform)
         )
         if same_grid:
             # Same pixel grid as the image. from_bounds on the tile's
             # geographic bounding box would resample a rotated tile
             # instead of reading its pixels.
             label_data = _read_tile_array(class_src, window, indexes=1)
-        elif rotated and window_transform is not None:
+        elif not north_up and window_transform is not None:
             # from_bounds on a rotated affine raises at 90° ("Wrong values
             # in DstRect") and samples the wrong pixels at other angles
             # such as 20° and -20°. A 180° affine already matches the
@@ -1190,8 +1193,6 @@ def _rasterize_label_from_raster(
                 resampling=Resampling.nearest,
             )
         else:
-            if class_src.transform.e > 0:
-                miny, maxy = maxy, miny
             window_class = rasterio.windows.from_bounds(
                 minx, miny, maxx, maxy, class_src.transform
             )
