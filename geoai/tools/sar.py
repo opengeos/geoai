@@ -55,6 +55,19 @@ SAR_INDICES = ("vv_vh_ratio", "vh_vv_ratio", "ndi", "rvi")
 FLOOD_METHODS = ("auto", "otsu", "tiled_otsu", "log_ratio", "zscore", "threshold")
 DUAL_POL_MODES = ("fused", "union", "intersection")
 
+# Split-based tiled Otsu selection guards (Martinis et al., SBA)
+_TILED_OTSU_MIN_MINOR_FRAC: float = 0.10
+# Splitting an ideal unimodal Gaussian yields normalized between-class variance
+# 2/pi ≈ 0.6366; 0.72 adds a finite-sample margin above unimodal sampling jitter
+# while keeping genuinely bimodal water/land boundary tiles.
+_TILED_OTSU_MIN_BC_RATIO: float = 0.72
+# Cap evaluated overlapping tiles on very large scenes (e.g. 32 x 32 = 1024).
+_TILED_OTSU_MAX_TILES: int = 1024
+
+# Double-bounce flooded vegetation/urban heuristics
+_DOUBLE_BOUNCE_MIN_VV_DB: float = -12.0
+_DOUBLE_BOUNCE_MIN_VV_VH_DIFF_DB: float = -0.5
+
 _PathLike = Union[str, os.PathLike]
 _ArrayOrPath = Union[np.ndarray, _PathLike]
 
@@ -875,16 +888,29 @@ def _tiled_otsu_threshold(
 ) -> Tuple[float, int]:
     """Compute a split-based bimodal Otsu threshold (Martinis et al., SBA).
 
-    Evaluates overlapping tiles across *signal*, retains tiles whose two-class
-    Otsu split satisfies Ashman's D >= *min_bimodality* with at least 10% of
-    valid pixels in each class, and returns ``(median_threshold, num_tiles)``.
-    Falls back to global Otsu with ``num_tiles=0`` if no tile is bimodal.
+    Evaluates overlapping tiles across *signal* (stride capped so at most
+    ``_TILED_OTSU_MAX_TILES`` tiles are evaluated on very large rasters),
+    retains tiles whose two-class Otsu split satisfies:
+
+    - At least ``_TILED_OTSU_MIN_MINOR_FRAC`` (10%) of valid pixels per class.
+    - Normalized between-class variance ratio ``>= _TILED_OTSU_MIN_BC_RATIO``
+      (0.72, above the ``2/pi ≈ 0.6366`` unimodal Gaussian split ceiling).
+    - Ashman's ``D >= min_bimodality``.
+
+    Returns ``(median_threshold, num_tiles)``, falling back to global Otsu
+    with ``num_tiles=0`` if no tile passes all bimodality checks.
     """
     h, w = signal.shape
     th = min(int(tile_size), h)
     tw = min(int(tile_size), w)
     stride_r = max(8, th // 2)
     stride_c = max(8, tw // 2)
+
+    max_grid = int(math.isqrt(_TILED_OTSU_MAX_TILES))
+    if h > th and max_grid > 1:
+        stride_r = max(stride_r, math.ceil((h - th) / (max_grid - 1)))
+    if w > tw and max_grid > 1:
+        stride_c = max(stride_c, math.ceil((w - tw) / (max_grid - 1)))
 
     row_starts = list(range(0, max(1, h - th + 1), stride_r))
     if row_starts[-1] != max(0, h - th):
@@ -893,28 +919,29 @@ def _tiled_otsu_threshold(
     if col_starts[-1] != max(0, w - tw):
         col_starts.append(max(0, w - tw))
 
+    valid_finite = valid & np.isfinite(signal)
     min_valid = 4 if (th * tw) < 64 else max(16, (th * tw) // 4)
     selected: List[float] = []
 
     for r0 in row_starts:
+        r1 = r0 + th
         for c0 in col_starts:
-            s_tile = signal[r0 : r0 + th, c0 : c0 + tw]
-            v_tile = valid[r0 : r0 + th, c0 : c0 + tw]
-            vals = s_tile[v_tile]
-            if vals.size < min_valid:
-                continue
-            vals = vals[np.isfinite(vals)]
+            c1_idx = c0 + tw
+            vals = signal[r0:r1, c0:c1_idx][valid_finite[r0:r1, c0:c1_idx]]
             if vals.size < min_valid:
                 continue
             if float(np.max(vals) - np.min(vals)) <= 1e-12:
                 continue
             t_sub = _otsu_threshold(vals)
-            c1 = vals[vals < t_sub]
-            c2 = vals[vals >= t_sub]
-            if c1.size < 2 or c2.size < 2:
+            mask1 = vals < t_sub
+            n1 = int(np.count_nonzero(mask1))
+            n2 = vals.size - n1
+            if n1 < 2 or n2 < 2:
                 continue
-            if (min(c1.size, c2.size) / vals.size) < 0.10:
+            if (min(n1, n2) / vals.size) < _TILED_OTSU_MIN_MINOR_FRAC:
                 continue
+            c1 = vals[mask1]
+            c2 = vals[~mask1]
             mu1 = float(np.mean(c1))
             mu2 = float(np.mean(c2))
             if (mu2 - mu1) <= 1e-6:
@@ -923,17 +950,16 @@ def _tiled_otsu_threshold(
                 continue
             if max_dark_mean is not None and mu1 > float(max_dark_mean):
                 continue
-            var1 = float(np.var(c1))
-            var2 = float(np.var(c2))
             var_total = float(np.var(vals))
             if var_total <= 1e-12:
                 continue
-            w1 = c1.size / vals.size
-            w2 = c2.size / vals.size
+            w1 = n1 / vals.size
+            w2 = n2 / vals.size
             bc_ratio = (w1 * w2 * ((mu2 - mu1) ** 2)) / var_total
-            # Reject unimodal Gaussians split in half (whose bc_ratio <= 2/pi ~ 0.637)
-            if bc_ratio < 0.72:
+            if bc_ratio < _TILED_OTSU_MIN_BC_RATIO:
                 continue
+            var1 = float(np.var(c1))
+            var2 = float(np.var(c2))
             denom = math.sqrt(var1 + var2)
             ashman_d = (
                 float("inf")
@@ -951,7 +977,7 @@ def _tiled_otsu_threshold(
         "falling back to global Otsu.",
         float(min_bimodality),
     )
-    return _otsu_threshold(signal[valid]), 0
+    return _otsu_threshold(signal[valid_finite]), 0
 
 
 def _fill_small_flood_holes(
@@ -978,6 +1004,71 @@ def _fill_small_flood_holes(
     if not np.any(keep):
         return flood
     return flood | (keep[labels] & fillable)
+
+
+def _filter_min_area(mask: np.ndarray, min_area_pixels: int) -> np.ndarray:
+    """Remove 8-connected components smaller than *min_area_pixels*."""
+    if min_area_pixels <= 1 or not np.any(mask):
+        return mask
+    ndimage_label = _require_scipy_ndimage().label
+    labeled, num_features = ndimage_label(mask, structure=np.ones((3, 3), dtype=int))
+    if num_features == 0:
+        return mask
+    sizes = np.bincount(labeled.ravel())
+    keep = sizes >= int(min_area_pixels)
+    keep[0] = False
+    return keep[labeled]
+
+
+def _postprocess_open_water(
+    seed: np.ndarray,
+    grow: np.ndarray,
+    fillable: np.ndarray,
+    *,
+    use_hysteresis: bool,
+    min_area_pixels: int,
+    max_hole_pixels: int,
+) -> np.ndarray:
+    """Apply optional hysteresis propagation, min-area filtering, and hole fill."""
+    if use_hysteresis:
+        ndimage_prop = _require_scipy_ndimage().binary_propagation
+        out = ndimage_prop(seed, mask=grow, structure=np.ones((3, 3), dtype=bool))
+    else:
+        out = seed
+    out = _filter_min_area(out, min_area_pixels)
+    if max_hole_pixels > 0:
+        out = _fill_small_flood_holes(out, fillable, int(max_hole_pixels))
+    return out
+
+
+def _detect_double_bounce(
+    during_vv_db: np.ndarray,
+    pre_vv_ref_db: Optional[np.ndarray],
+    during_vh_db: Optional[np.ndarray],
+    pre_vh_ref_db: Optional[np.ndarray],
+    *,
+    valid: np.ndarray,
+    open_water: np.ndarray,
+    allowed: np.ndarray,
+    use_dual_pol: bool,
+    double_bounce_db: Optional[float],
+    min_area_pixels: int,
+) -> np.ndarray:
+    """Flag inundated vegetation/urban double-bounce (class 2) pixels."""
+    if double_bounce_db is None or pre_vv_ref_db is None:
+        return np.zeros(valid.shape, dtype=bool)
+    vv_rise = during_vv_db - pre_vv_ref_db
+    db_flood = (
+        valid
+        & (~open_water)
+        & allowed
+        & (during_vv_db >= _DOUBLE_BOUNCE_MIN_VV_DB)
+        & (vv_rise >= float(double_bounce_db))
+    )
+    if use_dual_pol and during_vh_db is not None and pre_vh_ref_db is not None:
+        vh_rise = during_vh_db - pre_vh_ref_db
+        db_flood &= (vv_rise - vh_rise) >= _DOUBLE_BOUNCE_MIN_VV_VH_DIFF_DB
+    return _filter_min_area(db_flood, min_area_pixels)
 
 
 def _resolve_channel_threshold(
@@ -1216,8 +1307,11 @@ def detect_sar_flood(
 
     Additional accuracy enhancements:
     - **Split-based bimodal Otsu** (``method='tiled_otsu'``): splits the raster
-      into overlapping tiles of size ``tile_size``, keeps only bimodal water/land
-      tiles with Ashman's D >= ``min_bimodality``, and takes the median threshold
+      into overlapping tiles of size ``tile_size`` (stride capped to evaluate
+      at most ``_TILED_OTSU_MAX_TILES`` = 1024 tiles on very large scenes),
+      keeps only bimodal water/land tiles passing the minor-class fraction
+      (``>= 0.10``), normalized between-class variance ratio (``>= 0.72``), and
+      Ashman's D >= ``min_bimodality`` gates, and takes the median threshold
       (falling back to global Otsu if no tile is bimodal).
     - **Hysteresis region growing & hole filling**: supply ``grow_threshold``
       (``>=`` core threshold) to expand confident flood seeds into connected
@@ -1299,11 +1393,32 @@ def detect_sar_flood(
             (requires ``pre_flood_path``). Written as class ``2``.
 
     Returns:
-        Dictionary with ``output_path``, ``vector_output_path``, ``method``,
-        ``threshold_used``, ``flood_pixels``, ``open_water_pixels``,
-        ``double_bounce_pixels``, ``valid_pixels``, ``flood_fraction``,
-        ``flood_area_m2``, ``permanent_water_excluded_pixels``,
-        ``bimodal_tiles_used``, ``dual_pol_mode``, and ``vh_threshold_used``.
+        Dictionary with the following keys:
+
+        - ``output_path``: Written uint8 flood mask GeoTIFF path.
+        - ``vector_output_path``: Written vector path, or ``None``.
+        - ``method``: Effective detection method name.
+        - ``threshold_used``: Primary (VV or fused VV+VH) threshold used.
+        - ``open_water_pixels``: Count of class-``1`` open-water flood pixels.
+        - ``double_bounce_pixels``: Count of class-``2`` double-bounce pixels
+          (``0`` when ``double_bounce_db`` is ``None``).
+        - ``flood_pixels``: Total flood pixels across classes ``1`` and ``2``
+          (``open_water_pixels + double_bounce_pixels``; equals
+          ``open_water_pixels`` when ``double_bounce_db`` is ``None``).
+        - ``valid_pixels``: Total valid overlapping SAR pixels.
+        - ``flood_fraction``: Total flood fraction
+          (``flood_pixels / valid_pixels``; includes class ``2`` when enabled).
+        - ``flood_area_m2``: Total flood area in square metres across classes
+          ``1`` and ``2`` (or ``None`` if CRS is unknown).
+        - ``permanent_water_excluded_pixels``: Count of permanent-water pixels
+          that would otherwise have been classified as flood after full
+          post-processing (including hysteresis, hole filling, min-area
+          filtering, and double-bounce detection).
+        - ``bimodal_tiles_used``: Number of bimodal tiles selected by
+          ``tiled_otsu`` (``0`` for other methods or global Otsu fallback).
+        - ``dual_pol_mode``: Dual-polarization mode used, or ``None``.
+        - ``vh_threshold_used``: Secondary VH threshold in ``'union'`` or
+          ``'intersection'`` mode, or ``None``.
 
     Note:
         The raster mask and any vector output (including multi-file formats
@@ -1424,10 +1539,21 @@ def detect_sar_flood(
         )
 
     use_dual_pol = (during_vh_path is not None) or (vh_band is not None)
-    if not use_dual_pol and pre_vh_path is not None:
-        raise ValueError(
-            "pre_vh_path requires during_vh_path or vh_band to be specified."
-        )
+    if not use_dual_pol:
+        if pre_vh_path is not None:
+            raise ValueError(
+                "pre_vh_path requires during_vh_path or vh_band to be specified."
+            )
+        if vh_max_flood_db is not None:
+            raise ValueError(
+                "vh_max_flood_db requires dual-polarization input "
+                "(during_vh_path or vh_band)."
+            )
+        if dual_pol_norm != "fused":
+            raise ValueError(
+                f"dual_pol_mode='{dual_pol_norm}' requires dual-polarization "
+                "input (during_vh_path or vh_band)."
+            )
 
     pre_vh_paths: List[_PathLike] = []
     if pre_vh_path is not None:
@@ -1437,6 +1563,9 @@ def detect_sar_flood(
             pre_vh_paths = list(pre_vh_path)
             if not pre_vh_paths:
                 raise ValueError("pre_vh_path sequence cannot be empty.")
+
+    if pre_vh_paths and not pre_paths:
+        raise ValueError("pre_vh_path requires pre_flood_path to be specified.")
 
     if during_vh_path is not None and pre_paths:
         if not pre_vh_paths:
@@ -1565,38 +1694,66 @@ def detect_sar_flood(
         vv_paths: Sequence[_PathLike],
         vh_paths_opt: Optional[Sequence[_PathLike]] = None,
         band_idx: int = band,
-    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
-        """Compute single-scene, bi-temporal, or Welford baseline signal."""
-        if not vv_paths:
-            return during_arr, base_valid, None
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Compute single-scene, bi-temporal, or Welford baseline signal.
 
-        def _load_scene(idx: int) -> Tuple[np.ndarray, np.ndarray]:
+        Returns ``(signal, valid, pre_main_ref, pre_aux_ref)`` where
+        ``pre_aux_ref`` holds the mean VH baseline when ``vh_paths_opt`` is set
+        so dual-pol fused mode avoids re-reading baseline rasters from disk.
+        """
+        if not vv_paths:
+            return during_arr, base_valid, None, None
+
+        def _load_scene(
+            idx: int,
+        ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
             p_arr, p_val, _ = _load_db(vv_paths[idx], ref_profile, band_idx=band_idx)
             if vh_paths_opt is not None:
                 h_arr, h_val, _ = _load_db(
                     vh_paths_opt[idx], ref_profile, band_idx=vh_band_idx
                 )
-                return 0.5 * (p_arr + h_arr), p_val & h_val
-            return p_arr, p_val
+                return p_arr, p_val & h_val, h_arr
+            return p_arr, p_val, None
 
         if len(vv_paths) == 1:
-            pre_arr, pre_val = _load_scene(0)
+            p_arr, pre_val, h_arr = _load_scene(0)
             v = base_valid & pre_val
-            return np.where(v, during_arr - pre_arr, np.nan), v, pre_arr
+            pre_sig = 0.5 * (p_arr + h_arr) if h_arr is not None else p_arr
+            return (
+                np.where(v, during_arr - pre_sig, np.nan),
+                v,
+                p_arr,
+                h_arr,
+            )
 
         count_pre = np.zeros(during_arr.shape, dtype=np.int32)
         mean_pre = np.zeros(during_arr.shape, dtype=np.float64)
         m2_pre = np.zeros(during_arr.shape, dtype=np.float64)
+        mean_vv = (
+            np.zeros(during_arr.shape, dtype=np.float64)
+            if vh_paths_opt is not None
+            else None
+        )
+        mean_vh = (
+            np.zeros(during_arr.shape, dtype=np.float64)
+            if vh_paths_opt is not None
+            else None
+        )
         for idx in range(len(vv_paths)):
-            pdb, pval = _load_scene(idx)
-            ok = pval & np.isfinite(pdb)
+            pdb, pval, hdb = _load_scene(idx)
+            s_arr = 0.5 * (pdb + hdb) if hdb is not None else pdb
+            ok = pval & np.isfinite(s_arr)
             if not np.any(ok):
                 continue
             count_pre[ok] += 1
-            delta = pdb[ok] - mean_pre[ok]
-            mean_pre[ok] += delta / count_pre[ok]
-            delta2 = pdb[ok] - mean_pre[ok]
+            cnt_ok = count_pre[ok]
+            delta = s_arr[ok] - mean_pre[ok]
+            mean_pre[ok] += delta / cnt_ok
+            delta2 = s_arr[ok] - mean_pre[ok]
             m2_pre[ok] += delta * delta2
+            if mean_vv is not None and mean_vh is not None and hdb is not None:
+                mean_vv[ok] += (pdb[ok] - mean_vv[ok]) / cnt_ok
+                mean_vh[ok] += (hdb[ok] - mean_vh[ok]) / cnt_ok
 
         min_obs = 2 if use_zscore else 1
         has_pre = count_pre >= min_obs
@@ -1609,7 +1766,34 @@ def detect_sar_flood(
             sig = np.where(v, (during_arr - mean_pre) / sigma_pre, np.nan)
         else:
             sig = np.where(v, during_arr - mean_pre, np.nan)
-        return sig, v, np.where(has_pre, mean_pre, np.nan)
+        if mean_vv is not None and mean_vh is not None:
+            return (
+                sig,
+                v,
+                np.where(has_pre, mean_vv, np.nan),
+                np.where(has_pre, mean_vh, np.nan),
+            )
+        return sig, v, np.where(has_pre, mean_pre, np.nan), None
+
+    def _run_channel(
+        sig: np.ndarray,
+        dur_db: np.ndarray,
+        cap_db: Optional[float],
+        label: str,
+    ) -> Tuple[np.ndarray, np.ndarray, float, int]:
+        return _classify_channel(
+            signal=sig,
+            during_db=dur_db,
+            valid=valid,
+            effective_method=effective_method,
+            threshold=threshold,
+            grow_threshold=grow_threshold,
+            cap_db=cap_db,
+            pre_paths=pre_paths,
+            tile_size=int(tile_size),
+            min_bimodality=float(min_bimodality),
+            channel_label=label,
+        )
 
     pre_vh_for_load: Optional[Sequence[_PathLike]] = None
     if use_dual_pol and pre_paths:
@@ -1621,51 +1805,24 @@ def detect_sar_flood(
     bimodal_tiles_used = 0
 
     if not use_dual_pol:
-        signal_main, valid, pre_vv_ref_db = _pair_baseline_signal(
+        signal_main, valid, pre_vv_ref_db, _ = _pair_baseline_signal(
             during_vv_db, valid, pre_paths, band_idx=band
         )
         if not np.any(valid):
             raise ValueError("No valid overlapping SAR pixels found.")
-        seed_raw, grow_raw, thr_used, bimodal_tiles_used = _classify_channel(
-            signal=signal_main,
-            during_db=during_vv_db,
-            valid=valid,
-            effective_method=effective_method,
-            threshold=threshold,
-            grow_threshold=grow_threshold,
-            cap_db=max_flood_db,
-            pre_paths=pre_paths,
-            tile_size=int(tile_size),
-            min_bimodality=float(min_bimodality),
-            channel_label="VV",
+        seed_raw, grow_raw, thr_used, bimodal_tiles_used = _run_channel(
+            signal_main, during_vv_db, max_flood_db, "VV"
         )
     elif dual_pol_norm == "fused":
         assert during_vh_db is not None
         during_fused = 0.5 * (during_vv_db + during_vh_db)
-        signal_fused, valid, _ = _pair_baseline_signal(
+        signal_fused, valid, pre_vv_ref_db, pre_vh_ref_db = _pair_baseline_signal(
             during_fused, valid, pre_paths, vh_paths_opt=pre_vh_for_load, band_idx=band
         )
-        if double_bounce_db is not None:
-            _, _, pre_vv_ref_db = _pair_baseline_signal(
-                during_vv_db, valid, pre_paths, band_idx=band
-            )
-            _, _, pre_vh_ref_db = _pair_baseline_signal(
-                during_vh_db, valid, pre_vh_for_load or [], band_idx=vh_band_idx
-            )
         if not np.any(valid):
             raise ValueError("No valid overlapping SAR pixels found.")
-        seed_raw, grow_raw, thr_used, bimodal_tiles_used = _classify_channel(
-            signal=signal_fused,
-            during_db=during_vv_db,
-            valid=valid,
-            effective_method=effective_method,
-            threshold=threshold,
-            grow_threshold=grow_threshold,
-            cap_db=max_flood_db,
-            pre_paths=pre_paths,
-            tile_size=int(tile_size),
-            min_bimodality=float(min_bimodality),
-            channel_label="VV+VH",
+        seed_raw, grow_raw, thr_used, bimodal_tiles_used = _run_channel(
+            signal_fused, during_vv_db, max_flood_db, "VV+VH"
         )
         if vh_max_flood_db is not None:
             vh_cap_ok = during_vh_db <= float(vh_max_flood_db)
@@ -1673,40 +1830,20 @@ def detect_sar_flood(
             grow_raw &= vh_cap_ok
     else:  # dual_pol_mode in ("union", "intersection")
         assert during_vh_db is not None
-        signal_vv, valid_vv, pre_vv_ref_db = _pair_baseline_signal(
+        signal_vv, valid_vv, pre_vv_ref_db, _ = _pair_baseline_signal(
             during_vv_db, valid, pre_paths, band_idx=band
         )
-        signal_vh, valid_vh, pre_vh_ref_db = _pair_baseline_signal(
+        signal_vh, valid_vh, pre_vh_ref_db, _ = _pair_baseline_signal(
             during_vh_db, valid, pre_vh_for_load or [], band_idx=vh_band_idx
         )
         valid = valid_vv & valid_vh
         if not np.any(valid):
             raise ValueError("No valid overlapping SAR pixels found.")
-        seed_vv, grow_vv, thr_used, bt_vv = _classify_channel(
-            signal=signal_vv,
-            during_db=during_vv_db,
-            valid=valid,
-            effective_method=effective_method,
-            threshold=threshold,
-            grow_threshold=grow_threshold,
-            cap_db=max_flood_db,
-            pre_paths=pre_paths,
-            tile_size=int(tile_size),
-            min_bimodality=float(min_bimodality),
-            channel_label="VV",
+        seed_vv, grow_vv, thr_used, bt_vv = _run_channel(
+            signal_vv, during_vv_db, max_flood_db, "VV"
         )
-        seed_vh, grow_vh, vh_thr_used, bt_vh = _classify_channel(
-            signal=signal_vh,
-            during_db=during_vh_db,
-            valid=valid,
-            effective_method=effective_method,
-            threshold=threshold,
-            grow_threshold=grow_threshold,
-            cap_db=vh_max_flood_db,
-            pre_paths=pre_paths,
-            tile_size=int(tile_size),
-            min_bimodality=float(min_bimodality),
-            channel_label="VH",
+        seed_vh, grow_vh, vh_thr_used, bt_vh = _run_channel(
+            signal_vh, during_vh_db, vh_max_flood_db, "VH"
         )
         bimodal_tiles_used = bt_vv + bt_vh
         if dual_pol_norm == "union":
@@ -1729,64 +1866,57 @@ def detect_sar_flood(
         grow_raw &= slope_ok
 
     perm_water = np.zeros(valid.shape, dtype=bool)
-    perm_excluded = 0
     if permanent_water_path is not None:
         pw_3d, pw_v, pw_prof = _read_raster_bands(permanent_water_path, bands=[1])
         _check_aligned_profiles(ref_profile, pw_prof, os.fspath(permanent_water_path))
         perm_water = pw_v[0] & (pw_3d[0] > 0)
-        perm_excluded = int(np.sum(seed_raw & perm_water))
-        seed_raw &= ~perm_water
-        grow_raw &= ~perm_water
 
-    if grow_threshold is not None:
-        ndimage_prop = _require_scipy_ndimage().binary_propagation
-        open_water = ndimage_prop(
+    use_hyst = grow_threshold is not None
+    allowed = slope_ok & (~perm_water)
+    open_water = _postprocess_open_water(
+        seed_raw & (~perm_water),
+        grow_raw & (~perm_water),
+        valid & allowed,
+        use_hysteresis=use_hyst,
+        min_area_pixels=int(min_area_pixels),
+        max_hole_pixels=int(max_hole_pixels),
+    )
+    db_flood = _detect_double_bounce(
+        during_vv_db,
+        pre_vv_ref_db,
+        during_vh_db,
+        pre_vh_ref_db,
+        valid=valid,
+        open_water=open_water,
+        allowed=allowed,
+        use_dual_pol=use_dual_pol,
+        double_bounce_db=double_bounce_db,
+        min_area_pixels=int(min_area_pixels),
+    )
+
+    perm_excluded = 0
+    if permanent_water_path is not None and np.any(perm_water):
+        open_unmasked = _postprocess_open_water(
             seed_raw,
-            mask=grow_raw,
-            structure=np.ones((3, 3), dtype=bool),
+            grow_raw,
+            valid & slope_ok,
+            use_hysteresis=use_hyst,
+            min_area_pixels=int(min_area_pixels),
+            max_hole_pixels=int(max_hole_pixels),
         )
-    else:
-        open_water = seed_raw
-
-    if min_area_pixels > 1:
-        ndimage_label = _require_scipy_ndimage().label
-        labeled, num_features = ndimage_label(
-            open_water, structure=np.ones((3, 3), dtype=int)
+        db_unmasked = _detect_double_bounce(
+            during_vv_db,
+            pre_vv_ref_db,
+            during_vh_db,
+            pre_vh_ref_db,
+            valid=valid,
+            open_water=open_unmasked,
+            allowed=slope_ok,
+            use_dual_pol=use_dual_pol,
+            double_bounce_db=double_bounce_db,
+            min_area_pixels=int(min_area_pixels),
         )
-        if num_features > 0:
-            sizes = np.bincount(labeled.ravel())
-            keep = sizes >= int(min_area_pixels)
-            keep[0] = False
-            open_water = keep[labeled]
-
-    if max_hole_pixels > 0:
-        fillable = valid & slope_ok & (~perm_water)
-        open_water = _fill_small_flood_holes(open_water, fillable, int(max_hole_pixels))
-
-    db_flood = np.zeros(valid.shape, dtype=bool)
-    if double_bounce_db is not None and pre_vv_ref_db is not None:
-        vv_rise = during_vv_db - pre_vv_ref_db
-        db_flood = (
-            valid
-            & (~open_water)
-            & slope_ok
-            & (~perm_water)
-            & (during_vv_db >= -12.0)
-            & (vv_rise >= float(double_bounce_db))
-        )
-        if use_dual_pol and during_vh_db is not None and pre_vh_ref_db is not None:
-            vh_rise = during_vh_db - pre_vh_ref_db
-            db_flood &= (vv_rise - vh_rise) >= -0.5
-        if min_area_pixels > 1:
-            ndimage_label = _require_scipy_ndimage().label
-            labeled, num_features = ndimage_label(
-                db_flood, structure=np.ones((3, 3), dtype=int)
-            )
-            if num_features > 0:
-                sizes = np.bincount(labeled.ravel())
-                keep = sizes >= int(min_area_pixels)
-                keep[0] = False
-                db_flood = keep[labeled]
+        perm_excluded = int(np.sum((open_unmasked | db_unmasked) & perm_water))
 
     out_mask = np.full(open_water.shape, 255, dtype=np.uint8)
     out_mask[valid] = 0

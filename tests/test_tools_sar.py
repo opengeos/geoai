@@ -2015,3 +2015,82 @@ def test_dual_pol_modes_and_double_bounce_detection(tmp_path):
     assert res_f["dual_pol_mode"] == "fused"
     assert res_f["open_water_pixels"] == 50
     assert res_f["double_bounce_pixels"] == 25
+
+
+def test_sar_flood_validation_perm_water_count_and_tile_cap(tmp_path):
+    """Verify ignored-arg validation, faithful perm_water count, and tile cap."""
+    from geoai.tools.sar import _TILED_OTSU_MAX_TILES, _tiled_otsu_threshold
+
+    rng = np.random.default_rng(19)
+    # 1. Silently ignored dual-pol arguments now raise ValueError
+    vv = _write_tif(tmp_path / "val_vv.tif", np.full((16, 16), -10.0, dtype=np.float32))
+    vh = _write_tif(tmp_path / "val_vh.tif", np.full((16, 16), -17.0, dtype=np.float32))
+    with pytest.raises(ValueError, match="vh_max_flood_db"):
+        detect_sar_flood(
+            vv,
+            str(tmp_path / "err_vh_cap.tif"),
+            vh_max_flood_db=-20.0,
+            is_db=True,
+        )
+    with pytest.raises(ValueError, match="dual_pol_mode"):
+        detect_sar_flood(
+            vv,
+            str(tmp_path / "err_dp_mode.tif"),
+            dual_pol_mode="union",
+            is_db=True,
+        )
+    with pytest.raises(ValueError, match="pre_vh_path requires pre_flood_path"):
+        detect_sar_flood(
+            vv,
+            str(tmp_path / "err_pre_vh_no_pre.tif"),
+            during_vh_path=vh,
+            pre_vh_path=vh,
+            is_db=True,
+        )
+
+    # 2. permanent_water_excluded_pixels counts seed, grown fringe, filled hole, and double-bounce
+    pre = np.full((24, 24), -9.0, dtype=np.float32)
+    dur = pre.copy()
+    # Core open-water seed
+    dur[4:12, 4:12] = -21.0
+    # Hysteresis-grown shallow fringe
+    dur[4:12, 12:14] = -15.0
+    # Interior hole (2 px) inside core
+    dur[7:9, 7] = -9.0
+    # Double-bounce patch (+5 dB jump)
+    dur[16:20, 4:8] = -4.0
+
+    perm = np.zeros((24, 24), dtype=np.uint8)
+    perm[5, 5] = 1  # in seed
+    perm[6, 12] = 1  # in hysteresis-grown fringe
+    perm[7, 7] = 1  # in interior hole that hole filling would fill
+    perm[17, 5] = 1  # in double-bounce patch
+
+    res = detect_sar_flood(
+        _write_tif(tmp_path / "pw_dur.tif", dur),
+        str(tmp_path / "pw_out.tif"),
+        pre_flood_path=_write_tif(tmp_path / "pw_pre.tif", pre),
+        method="threshold",
+        threshold=-8.0,
+        grow_threshold=-4.0,
+        max_hole_pixels=6,
+        double_bounce_db=3.0,
+        permanent_water_path=_write_tif(tmp_path / "pw_mask.tif", perm),
+        is_db=True,
+        speckle_method=None,
+    )
+    assert res["permanent_water_excluded_pixels"] == 4
+    with rasterio.open(tmp_path / "pw_out.tif") as src:
+        out_m = src.read(1)
+    assert out_m[5, 5] == 0
+    assert out_m[6, 12] == 0
+    assert out_m[7, 7] == 0
+    assert out_m[17, 5] == 0
+
+    # 3. _tiled_otsu_threshold caps evaluated tiles on large rasters
+    big = rng.normal(-9.0, 1.5, size=(600, 600)).astype(np.float32)
+    big[0:100, 0:100] = rng.normal(-22.0, 0.8, size=(100, 100)).astype(np.float32)
+    valid = np.ones(big.shape, dtype=bool)
+    thr, n_tiles = _tiled_otsu_threshold(big, valid, tile_size=16, min_bimodality=2.0)
+    assert 1 <= n_tiles <= _TILED_OTSU_MAX_TILES
+    assert thr < -12.0
