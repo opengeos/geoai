@@ -578,7 +578,9 @@ class GeoAgent(Agent):
             model: Model identifier (default: "llama3.1").
             map_instance: Optional existing map instance.
             model_args: Additional keyword arguments for the model.
-            **kwargs: Additional keyword arguments for the Agent.
+            **kwargs: Additional keyword arguments for the Agent. Note that
+                ``name`` and ``tools`` are set internally and cannot be passed
+                through ``**kwargs``.
         """
         self.session: MapSession = MapSession(map_instance)
         self.tools: MapTools = MapTools(self.session)
@@ -950,7 +952,9 @@ class STACAgent(Agent):
             endpoint: STAC API endpoint URL. Defaults to Microsoft Planetary Computer.
             model_args: Additional keyword arguments for the model.
             map_instance: Optional leafmap.Map instance for visualization. If None, creates a new one.
-            **kwargs: Additional keyword arguments for the Agent.
+            **kwargs: Additional keyword arguments for the Agent. Note that
+                ``name`` and ``tools`` are set internally and cannot be passed
+                through ``**kwargs``.
         """
         self.stac_tools: STACTools = STACTools(endpoint=endpoint)
         self.map_instance = map_instance if map_instance is not None else leafmap.Map()
@@ -1566,7 +1570,9 @@ class CatalogAgent(Agent):
                 Example: "https://raw.githubusercontent.com/opengeos/Earth-Engine-Catalog/refs/heads/master/gee_catalog.json"
             catalog_df: Pre-loaded catalog as a pandas DataFrame.
             model_args: Additional keyword arguments for the model.
-            **kwargs: Additional keyword arguments for the Agent.
+            **kwargs: Additional keyword arguments for the Agent. Note that
+                ``name`` and ``tools`` are set internally and cannot be passed
+                through ``**kwargs``.
         """
         self.catalog_tools: CatalogTools = CatalogTools(
             catalog_url=catalog_url, catalog_df=catalog_df
