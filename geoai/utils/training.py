@@ -1050,18 +1050,63 @@ def _compute_tile_window(x, y, stride_x, stride_y, tile_w, tile_h, src):
     window = Window(window_x, window_y, tile_w, tile_h)
     window_transform = src.window_transform(window)
 
-    minx = window_transform[2]
-    maxy = window_transform[5]
-    maxx = minx + tile_w * window_transform[0]
-    miny = maxy + tile_h * window_transform[4]
-
-    window_bounds = box(minx, miny, maxx, maxy)
+    # Rotation lives in the b/d terms. Axis-aligned rasters keep the
+    # historical edge formula; rotated ones use the quadrilateral through
+    # all four corners (see ``vector.export_tiles_to_geojson``).
+    if window_transform[1] == 0 and window_transform[3] == 0:
+        minx = window_transform[2]
+        maxy = window_transform[5]
+        maxx = minx + tile_w * window_transform[0]
+        miny = maxy + tile_h * window_transform[4]
+        window_bounds = box(minx, miny, maxx, maxy)
+    else:
+        corners = [
+            window_transform * (0, 0),
+            window_transform * (tile_w, 0),
+            window_transform * (tile_w, tile_h),
+            window_transform * (0, tile_h),
+        ]
+        window_bounds = Polygon(corners)
+        xs = [corner[0] for corner in corners]
+        ys = [corner[1] for corner in corners]
+        minx, maxx = min(xs), max(xs)
+        miny, maxy = min(ys), max(ys)
 
     return window, window_transform, window_bounds, minx, miny, maxx, maxy
 
 
+def _read_tile_array(src, window, indexes=None):
+    """Read ``window`` from ``src``.
+
+    ``boundless=True`` is only for a window that hangs off the dataset. On a
+    rotated raster it resamples an in-range window, and a 90° affine makes
+    that path divide by zero.
+    """
+    fits = (
+        window.col_off >= 0
+        and window.row_off >= 0
+        and window.col_off + window.width <= src.width
+        and window.row_off + window.height <= src.height
+    )
+    if indexes is None:
+        if fits:
+            return src.read(window=window)
+        return src.read(window=window, boundless=True)
+    if fits:
+        return src.read(indexes, window=window)
+    return src.read(indexes, window=window, boundless=True)
+
+
 def _rasterize_label_from_raster(
-    class_raster_path, minx, miny, maxx, maxy, tile_size, class_to_id
+    class_raster_path,
+    minx,
+    miny,
+    maxx,
+    maxy,
+    tile_size,
+    class_to_id,
+    window=None,
+    image_transform=None,
 ):
     """Read and remap a label tile from a raster classification source.
 
@@ -1074,6 +1119,9 @@ def _rasterize_label_from_raster(
         maxy: Maximum y bound.
         tile_size: Output tile size in pixels (square).
         class_to_id: Mapping from original class values to new IDs.
+        window: Optional pixel window of the tile in the image grid.
+        image_transform: Optional transform of the image. When it matches
+            the class raster, ``window`` is read directly.
 
     Returns:
         Tuple[np.ndarray, bool]: ``(label_mask, has_features)``.
@@ -1093,15 +1141,25 @@ def _rasterize_label_from_raster(
         ):
             return np.zeros((tile_size, tile_size), dtype=np.uint8), False
 
-        window_class = rasterio.windows.from_bounds(
-            minx, miny, maxx, maxy, class_src.transform
-        )
-        label_data = class_src.read(
-            1,
-            window=window_class,
-            boundless=True,
-            out_shape=(tile_size, tile_size),
-        )
+        if (
+            window is not None
+            and image_transform is not None
+            and class_src.transform == image_transform
+        ):
+            # Same pixel grid as the image. from_bounds on the tile's
+            # geographic bounding box would resample a rotated tile
+            # instead of reading its pixels.
+            label_data = _read_tile_array(class_src, window, indexes=1)
+        else:
+            window_class = rasterio.windows.from_bounds(
+                minx, miny, maxx, maxy, class_src.transform
+            )
+            label_data = class_src.read(
+                1,
+                window=window_class,
+                boundless=True,
+                out_shape=(tile_size, tile_size),
+            )
 
         if class_to_id:
             remapped = np.zeros_like(label_data)
@@ -1834,6 +1892,8 @@ def export_geotiff_tiles(
                             maxy,
                             tile_size,
                             class_to_id,
+                            window=window,
+                            image_transform=src.transform,
                         )
                         if (
                             has_features
@@ -1871,8 +1931,9 @@ def export_geotiff_tiles(
                     tile_index += 1
                     continue
 
-                # Read image data (boundless=True pads when raster is smaller than tile_size)
-                image_data = src.read(window=window, boundless=True)
+                # Pad only when the window hangs off the raster. boundless=True
+                # resamples an in-range window of a rotated raster.
+                image_data = _read_tile_array(src, window)
 
                 # Helper function to save a single tile (original or augmented)
                 def save_tile(
@@ -2910,6 +2971,8 @@ def _process_image_mask_pair(
                             maxy,
                             tile_size,
                             class_to_id,
+                            window=window,
+                            image_transform=src.transform,
                         )
                     except Exception as e:
                         if not quiet:
@@ -2942,8 +3005,9 @@ def _process_image_mask_pair(
                 # Generate unique tile name
                 tile_name = f"{base_name}_{global_tile_counter + tile_index:06d}"
 
-                # Read image data (boundless=True pads when raster is smaller than tile_size)
-                image_data = src.read(window=window, boundless=True)
+                # Pad only when the window hangs off the raster. boundless=True
+                # resamples an in-range window of a rotated raster.
+                image_data = _read_tile_array(src, window)
 
                 # Export image as GeoTIFF
                 image_path = os.path.join(output_images_dir, f"{tile_name}.tif")

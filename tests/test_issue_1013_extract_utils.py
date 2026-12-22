@@ -1110,6 +1110,178 @@ class TestTrainingUtilsFixes(unittest.TestCase):
             )
             self.assertEqual(bstats["total_tiles"], 1)
 
+    def test_rotated_raster_tile_mask_keeps_full_footprint(self):
+        """Rotated affines must not shrink or empty exported label tiles."""
+        import math
+
+        from rasterio.transform import Affine
+
+        from geoai.utils.training import (
+            _compute_tile_window,
+            export_geotiff_tiles,
+            export_geotiff_tiles_batch,
+        )
+
+        def rotated_transform(angle_deg, side):
+            rad = math.radians(angle_deg)
+            return Affine(
+                math.cos(rad),
+                math.sin(rad),
+                0.0,
+                math.sin(rad),
+                -math.cos(rad),
+                float(side),
+            )
+
+        def write_raster(path, side, angle, data):
+            with rasterio.open(
+                path,
+                "w",
+                driver="GTiff",
+                height=side,
+                width=side,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:32617",
+                transform=rotated_transform(angle, side),
+            ) as dst:
+                dst.write(data[np.newaxis, ...])
+            return path
+
+        side = 48
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for angle in (0.0, 20.0, 90.0):
+                img = write_raster(
+                    os.path.join(tmpdir, f"img_{int(angle)}.tif"),
+                    side,
+                    angle,
+                    np.full((side, side), 128, dtype=np.uint8),
+                )
+                with rasterio.open(img) as src:
+                    _, window_transform, window_bounds, minx, miny, maxx, maxy = (
+                        _compute_tile_window(0, 0, side, side, side, side, src)
+                    )
+                corners = [
+                    window_transform * (0, 0),
+                    window_transform * (side, 0),
+                    window_transform * (side, side),
+                    window_transform * (0, side),
+                ]
+                self.assertAlmostEqual(minx, min(c[0] for c in corners))
+                self.assertAlmostEqual(miny, min(c[1] for c in corners))
+                self.assertAlmostEqual(maxx, max(c[0] for c in corners))
+                self.assertAlmostEqual(maxy, max(c[1] for c in corners))
+                self.assertAlmostEqual(window_bounds.area, side * side, delta=1e-4)
+                for corner in corners:
+                    self.assertTrue(window_bounds.covers(Point(corner)))
+
+                gdf = gpd.GeoDataFrame(
+                    {"cls": ["tree"]},
+                    geometry=[Polygon(corners)],
+                    crs="EPSG:32617",
+                )
+                vec = os.path.join(tmpdir, f"labels_{int(angle)}.geojson")
+                gdf.to_file(vec, driver="GeoJSON")
+                stats = export_geotiff_tiles(
+                    img,
+                    os.path.join(tmpdir, f"out_vec_{int(angle)}"),
+                    vec,
+                    tile_size=side,
+                    stride=side,
+                    class_value_field="cls",
+                    quiet=True,
+                )
+                self.assertEqual(stats["feature_pixels"], side * side)
+
+            # Same-grid class raster. The second tile is the right half of
+            # the source; resampling the rotated bounding box would mix in
+            # pixels from the left half.
+            big = side * 2
+            transform = rotated_transform(20.0, big)
+            image_arr = np.arange(big * big, dtype=np.uint8).reshape(big, big)
+            pattern = np.zeros((big, big), dtype=np.uint8)
+            pattern[:, side:] = 1
+            image_path = os.path.join(tmpdir, "big_img.tif")
+            mask_path = os.path.join(tmpdir, "big_msk.tif")
+            for path, arr in (
+                (image_path, image_arr),
+                (mask_path, pattern),
+            ):
+                with rasterio.open(
+                    path,
+                    "w",
+                    driver="GTiff",
+                    height=big,
+                    width=big,
+                    count=1,
+                    dtype="uint8",
+                    crs="EPSG:32617",
+                    transform=transform,
+                ) as dst:
+                    dst.write(arr[np.newaxis, ...])
+
+            out_raster = os.path.join(tmpdir, "out_raster")
+            rstats = export_geotiff_tiles(
+                image_path,
+                out_raster,
+                mask_path,
+                tile_size=side,
+                stride=side,
+                quiet=True,
+            )
+            self.assertEqual(rstats["tiles_with_features"], 2)
+            label = os.path.join(out_raster, "labels", "tile_000001.tif")
+            image = os.path.join(out_raster, "images", "tile_000001.tif")
+            with rasterio.open(label) as ds:
+                got = ds.read(1)
+            with rasterio.open(image) as ds:
+                got_image = ds.read(1)
+            self.assertTrue(np.array_equal(got, pattern[0:side, side : side * 2]))
+            self.assertTrue(
+                np.array_equal(got_image, image_arr[0:side, side : side * 2])
+            )
+
+            img_dir = os.path.join(tmpdir, "imgs")
+            os.makedirs(img_dir)
+            write_raster(
+                os.path.join(img_dir, "rot90.tif"),
+                side,
+                90.0,
+                np.full((side, side), 128, dtype=np.uint8),
+            )
+            with rasterio.open(os.path.join(img_dir, "rot90.tif")) as src:
+                _, wt, _, _, _, _, _ = _compute_tile_window(
+                    0, 0, side, side, side, side, src
+                )
+            corners = [
+                wt * (0, 0),
+                wt * (side, 0),
+                wt * (side, side),
+                wt * (0, side),
+            ]
+            gdf = gpd.GeoDataFrame(
+                {"cls": ["tree"]},
+                geometry=[Polygon(corners)],
+                crs="EPSG:32617",
+            )
+            vec = os.path.join(tmpdir, "batch_labels.geojson")
+            gdf.to_file(vec, driver="GeoJSON")
+            export_geotiff_tiles_batch(
+                images_folder=img_dir,
+                masks_file=vec,
+                output_folder=os.path.join(tmpdir, "batch_out"),
+                tile_size=side,
+                stride=side,
+                class_value_field="cls",
+                quiet=True,
+            )
+            masks = os.listdir(os.path.join(tmpdir, "batch_out", "masks"))
+            self.assertEqual(len(masks), 1)
+            with rasterio.open(
+                os.path.join(tmpdir, "batch_out", "masks", masks[0])
+            ) as ds:
+                self.assertEqual(int(np.count_nonzero(ds.read(1))), side * side)
+
     def test_load_class_data_raster_scans_blocks_for_rare_class(self):
         from geoai.utils.training import _load_class_data_raster
 
