@@ -1101,7 +1101,7 @@ def _transform_is_rotated(transform):
     """True when the affine has a rotation or shear term.
 
     A north-up raster stores that term as exact zeros. A 180° affine from
-    ``sin(pi)`` is about 1e-16 and still has to take the rotated path.
+    ``sin(pi)`` is about 1e-16, so this check is true for it as well.
     """
     return transform is not None and (transform[1] != 0 or transform[3] != 0)
 
@@ -1168,9 +1168,10 @@ def _rasterize_label_from_raster(
             label_data = _read_tile_array(class_src, window, indexes=1)
         elif rotated and window_transform is not None:
             # from_bounds on a rotated affine raises at 90° ("Wrong values
-            # in DstRect") and samples the wrong pixels at other angles,
-            # including a 180° affine whose b/d terms are only ~1e-16.
-            # Nearest neighbor onto the tile grid keeps class ids.
+            # in DstRect") and samples the wrong pixels at other angles
+            # such as 20° and -20°. A 180° affine already matches the
+            # source pixels on that path. Nearest neighbor onto the tile
+            # grid keeps class ids.
             from rasterio.warp import Resampling, reproject
 
             label_data = np.zeros((tile_size, tile_size), dtype=class_src.dtypes[0])
