@@ -128,7 +128,7 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
                 Path(path).touch()
 
             with patch.dict(sys.modules, {"omniwatermask": fake_owm}):
-                with self.assertRaisesRegex(FileExistsError, "scene_water_mask.tif"):
+                with self.assertRaisesRegex(ValueError, "scene_water_mask.tif"):
                     segment_water(
                         inputs,
                         output_raster=str(out_dir),
@@ -141,7 +141,7 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
     def test_multi_input_case_insensitive_collision_raises_when_fs_is_case_insensitive(
         self,
     ):
-        """Case-only collisions raise FileExistsError on case-insensitive filesystems."""
+        """Case-only collisions raise ValueError on case-insensitive filesystems."""
         import torch  # noqa: F401  (patch.dict would drop a first-time import)
         from geoai.water import segment_water
 
@@ -160,9 +160,9 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
             fake_owm = MagicMock()
             with (
                 patch.dict(sys.modules, {"omniwatermask": fake_owm}),
-                patch("geoai.water._is_case_insensitive_dir", return_value=True),
+                patch("geoai.water._paths_alias", return_value=True),
             ):
-                with self.assertRaisesRegex(FileExistsError, "scene_water_mask.tif"):
+                with self.assertRaisesRegex(ValueError, "scene_water_mask.tif"):
                     segment_water(
                         inputs,
                         output_raster=str(out_dir),
@@ -193,7 +193,7 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
             fake_owm.make_water_mask.return_value = []
             with (
                 patch.dict(sys.modules, {"omniwatermask": fake_owm}),
-                patch("geoai.water._is_case_insensitive_dir", return_value=False),
+                patch("geoai.water._paths_alias", return_value=False),
             ):
                 with self.assertRaises(RuntimeError):
                     segment_water(
@@ -204,6 +204,16 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
                     )
 
             fake_owm.make_water_mask.assert_called_once()
+
+    def test_paths_alias_follows_the_filesystem(self):
+        """Names are compared by the filesystem, not by Unicode case folding."""
+        from geoai.water import _paths_alias
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            self.assertFalse(_paths_alias(out / "Straße.tif", out / "Strasse.tif"))
+            self.assertTrue(_paths_alias(out / "scene.tif", out / "scene.tif"))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 class TestExtractWaterBand(unittest.TestCase):

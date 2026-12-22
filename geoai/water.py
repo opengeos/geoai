@@ -37,20 +37,24 @@ Each preset maps to a list of 1-based band indices in the order
 """
 
 
-def _is_case_insensitive_dir(directory: Path) -> bool:
-    """Return True if *directory* resides on a case-insensitive filesystem."""
-    probe_dir = directory
-    while not probe_dir.exists() and probe_dir != probe_dir.parent:
-        probe_dir = probe_dir.parent
+def _paths_alias(first: Path, second: Path) -> bool:
+    """Return True if the filesystem treats *first* and *second* as one file.
+
+    The differing parts of both paths are recreated in a temporary directory,
+    so the filesystem applies its own name comparison rules.
+    """
+    common = Path(os.path.commonpath([first, second]))
+    probe_root = common
+    while not probe_root.is_dir() and probe_root != probe_root.parent:
+        probe_root = probe_root.parent
     try:
-        with tempfile.NamedTemporaryFile(
-            prefix=".geoai_case_", dir=probe_dir, delete=True
-        ) as tmp:
-            tmp_path = Path(tmp.name)
-            swapped = tmp_path.with_name(tmp_path.name.swapcase())
-            return swapped.exists() and os.path.samefile(tmp_path, swapped)
+        with tempfile.TemporaryDirectory(prefix=".geoai_", dir=probe_root) as tmp:
+            probe = Path(tmp) / first.relative_to(common)
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.touch()
+            return (Path(tmp) / second.relative_to(common)).exists()
     except OSError:
-        return os.path.normcase("A") == os.path.normcase("a")
+        return os.path.normcase(first) == os.path.normcase(second)
 
 
 def _extract_water_band(src_path: str, dst_path: str) -> None:
@@ -263,7 +267,8 @@ def segment_water(
     Raises:
         ImportError: If omniwatermask is not installed.
         ValueError: If ``band_order`` is an unrecognized string preset or
-            does not contain exactly 4 band indices.
+            does not contain exactly 4 band indices, or if ``overwrite`` is
+            False and two outputs resolve to the same file.
         FileNotFoundError: If the input file(s) do not exist.
 
     Example:
@@ -372,25 +377,20 @@ def segment_water(
 
     # Check every output file before running inference
     if not overwrite:
-        seen = set()
-        seen_folded = set()
-        case_insensitive_cache: Dict[Path, bool] = {}
+        seen: Dict[str, List[Path]] = {}
         for path in raster_paths + vector_paths:
             resolved = Path(path).resolve()
-            folded = str(resolved).casefold()
-            duplicate = resolved in seen
-            if not duplicate and folded in seen_folded:
-                parent = resolved.parent
-                if parent not in case_insensitive_cache:
-                    case_insensitive_cache[parent] = _is_case_insensitive_dir(parent)
-                duplicate = case_insensitive_cache[parent]
-            if duplicate:
-                raise FileExistsError(
+            # Case folding only finds candidates; the filesystem decides.
+            candidates = seen.setdefault(str(resolved).casefold(), [])
+            if any(
+                other == resolved or _paths_alias(other, resolved)
+                for other in candidates
+            ):
+                raise ValueError(
                     f"Output '{path}' is assigned to more than one input. "
                     "Rename the inputs or use distinct output locations."
                 )
-            seen.add(resolved)
-            seen_folded.add(folded)
+            candidates.append(resolved)
         for kind, paths in (("raster", raster_paths), ("vector", vector_paths)):
             for path in paths:
                 if Path(path).exists():
