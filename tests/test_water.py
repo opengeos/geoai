@@ -172,6 +172,43 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
 
             fake_owm.make_water_mask.assert_not_called()
 
+    def test_multi_input_unicode_norm_collision_rejected_when_fs_aliases(self):
+        """NFC/NFD stems that alias on the filesystem are rejected before inference."""
+        import unicodedata
+
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+
+        from geoai.water import segment_water
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+
+            nfc = unicodedata.normalize("NFC", "café.tif")
+            nfd = unicodedata.normalize("NFD", "café.tif")
+            inputs = [str(dir_a / nfc), str(dir_b / nfd)]
+            for p in inputs:
+                Path(p).touch()
+
+            fake_owm = MagicMock()
+            with (
+                patch.dict(sys.modules, {"omniwatermask": fake_owm}),
+                patch("geoai.water._paths_alias", return_value=True),
+            ):
+                with self.assertRaisesRegex(ValueError, "more than one input"):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+
     def test_multi_input_case_distinct_allowed_when_fs_is_case_sensitive(self):
         """Case-distinct stems are not rejected on case-sensitive filesystems."""
         import torch  # noqa: F401  (patch.dict would drop a first-time import)

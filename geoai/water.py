@@ -13,6 +13,7 @@ Reference:
 import logging
 import os
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -380,8 +381,11 @@ def segment_water(
         seen: Dict[str, List[Path]] = {}
         for path in raster_paths + vector_paths:
             resolved = Path(path).resolve()
-            # Case folding only finds candidates; the filesystem decides.
-            candidates = seen.setdefault(str(resolved).casefold(), [])
+            # Normalization and case folding only find candidates; the FS decides.
+            key = unicodedata.normalize("NFD", str(resolved))
+            candidates = seen.setdefault(
+                unicodedata.normalize("NFD", key.casefold()), []
+            )
             if any(
                 other == resolved or _paths_alias(other, resolved)
                 for other in candidates
