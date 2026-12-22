@@ -622,6 +622,87 @@ class TestGetChangeConfidenceThreshold(unittest.TestCase):
         self.assertEqual(detector._get_change_confidence_threshold(), 145.0)
 
 
+class TestChangeStarSmallImages(unittest.TestCase):
+    """ChangeStar must pad images that fit in one tile to a valid square."""
+
+    def _detector(self, num_classes=1):
+        from geoai.change_detection import ChangeStarDetection
+
+        detector = ChangeStarDetection.__new__(ChangeStarDetection)
+        detector.tile_shapes = []
+
+        def fake_predict_tile(img1, img2):
+            h, w = img1.shape[:2]
+            detector.tile_shapes.append((h, w))
+            if h != w or h % 32 != 0:
+                raise AssertionError(f"invalid ChangeStar input {h}x{w}")
+            sem_shape = (h, w) if num_classes == 1 else (num_classes, h, w)
+            return {
+                "change_map": np.ones((h, w), dtype=np.uint8),
+                "change_prob": np.full((h, w), 0.9, dtype=np.float32),
+                "t1_semantic": np.ones((h, w), dtype=np.uint8),
+                "t2_semantic": np.ones((h, w), dtype=np.uint8),
+                "t1_semantic_prob": np.full(sem_shape, 0.9, dtype=np.float32),
+                "t2_semantic_prob": np.full(sem_shape, 0.9, dtype=np.float32),
+                "num_semantic_classes": num_classes,
+            }
+
+        detector._predict_tile = fake_predict_tile
+        return detector
+
+    def test_non_square_image_is_padded_and_cropped(self):
+        detector = self._detector()
+        img = np.random.randint(0, 256, (50, 70, 3), dtype=np.uint8)
+
+        result = detector._predict_single_tile(img, img.copy())
+
+        self.assertEqual(detector.tile_shapes, [(96, 96)])
+        for key in ("change_map", "change_prob", "t1_semantic_prob"):
+            self.assertEqual(result[key].shape, (50, 70))
+
+    def test_multiclass_outputs_are_cropped(self):
+        detector = self._detector(num_classes=3)
+        img = np.random.randint(0, 256, (40, 33, 3), dtype=np.uint8)
+
+        result = detector._predict_single_tile(img, img.copy())
+
+        self.assertEqual(detector.tile_shapes, [(64, 64)])
+        self.assertEqual(result["t1_semantic_prob"].shape, (3, 40, 33))
+        self.assertEqual(result["num_semantic_classes"], 3)
+
+    def test_valid_square_image_is_not_padded(self):
+        detector = self._detector()
+        img = np.random.randint(0, 256, (64, 64, 3), dtype=np.uint8)
+
+        detector._predict_single_tile(img, img.copy())
+
+        self.assertEqual(detector.tile_shapes, [(64, 64)])
+
+    def test_predict_writes_small_non_square_image(self):
+        import rasterio
+
+        detector = self._detector()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path1 = os.path.join(tmpdir, "t1.tif")
+            path2 = os.path.join(tmpdir, "t2.tif")
+            output = os.path.join(tmpdir, "change.tif")
+            _create_test_geotiff(path1, width=70, height=50)
+            _create_test_geotiff(path2, width=70, height=50)
+
+            result = detector.predict(path1, path2, output_change=output)
+
+            self.assertEqual(result["change_map"].shape, (50, 70))
+            with rasterio.open(output) as src:
+                self.assertEqual((src.height, src.width), (50, 70))
+
+    def test_tile_size_must_be_multiple_of_32(self):
+        detector = self._detector()
+        img = np.zeros((100, 100, 3), dtype=np.uint8)
+
+        with self.assertRaisesRegex(ValueError, "multiple of 32"):
+            detector._predict_tiled(img, img, tile_size=48, overlap=8)
+
+
 class TestTorchJitScriptShim(unittest.TestCase):
     def test_installs_noop_script_when_missing(self):
         import sys
