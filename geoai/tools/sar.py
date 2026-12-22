@@ -936,7 +936,9 @@ def _tiled_otsu_threshold(
                 continue
             denom = math.sqrt(var1 + var2)
             ashman_d = (
-                float("inf") if denom <= 1e-9 else (math.sqrt(2.0) * (mu2 - mu1) / denom)
+                float("inf")
+                if denom <= 1e-9
+                else (math.sqrt(2.0) * (mu2 - mu1) / denom)
             )
             if ashman_d >= float(min_bimodality):
                 selected.append(t_sub)
@@ -1335,7 +1337,11 @@ def detect_sar_flood(
         raise ValueError(
             f"max_hole_pixels must be a non-negative integer, got {max_hole_pixels!r}."
         )
-    if isinstance(tile_size, bool) or not isinstance(tile_size, Integral) or tile_size < 16:
+    if (
+        isinstance(tile_size, bool)
+        or not isinstance(tile_size, Integral)
+        or tile_size < 16
+    ):
         raise ValueError(f"tile_size must be an integer >= 16, got {tile_size!r}.")
     if (
         isinstance(min_bimodality, bool)
@@ -1369,9 +1375,7 @@ def detect_sar_flood(
         or not isinstance(vh_max_flood_db, (int, float, np.number))
         or not np.isfinite(float(vh_max_flood_db))
     ):
-        raise ValueError(
-            f"vh_max_flood_db must be finite, got {vh_max_flood_db!r}."
-        )
+        raise ValueError(f"vh_max_flood_db must be finite, got {vh_max_flood_db!r}.")
     if double_bounce_db is not None and (
         isinstance(double_bounce_db, bool)
         or not isinstance(double_bounce_db, (int, float, np.number))
@@ -1391,7 +1395,11 @@ def detect_sar_flood(
             f"max_slope_deg must be finite and >= 0, got {max_slope_deg!r}."
         )
     if vh_band is not None:
-        if isinstance(vh_band, bool) or not isinstance(vh_band, Integral) or vh_band < 1:
+        if (
+            isinstance(vh_band, bool)
+            or not isinstance(vh_band, Integral)
+            or vh_band < 1
+        ):
             raise ValueError(f"vh_band must be an integer >= 1, got {vh_band!r}.")
         if during_vh_path is None and int(vh_band) == int(band):
             raise ValueError(
