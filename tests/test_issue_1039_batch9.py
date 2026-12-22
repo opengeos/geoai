@@ -815,6 +815,8 @@ class TestAgentKwargsForwarding(unittest.TestCase):
                             session_manager,
                         )
                         default = cls(model="llama3.1", **extra)
+                        self.assertIn("callback_handler", default.agent_kwargs)
+                        self.assertIsNone(default.agent_kwargs["callback_handler"])
                         self.assertIsNone(default.callback_handler)
         finally:
             for k in list(sys.modules):
