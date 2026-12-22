@@ -1150,8 +1150,8 @@ def _rasterize_label_from_raster(
         if (
             minx > src_bounds.right
             or maxx < src_bounds.left
-            or miny > src_bounds.top
-            or maxy < src_bounds.bottom
+            or miny > max(src_bounds.top, src_bounds.bottom)
+            or maxy < min(src_bounds.top, src_bounds.bottom)
         ):
             return np.zeros((tile_size, tile_size), dtype=np.uint8), False
 
@@ -1190,6 +1190,8 @@ def _rasterize_label_from_raster(
                 resampling=Resampling.nearest,
             )
         else:
+            if class_src.transform.e > 0:
+                miny, maxy = maxy, miny
             window_class = rasterio.windows.from_bounds(
                 minx, miny, maxx, maxy, class_src.transform
             )

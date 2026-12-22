@@ -1563,6 +1563,56 @@ class TestTrainingUtilsFixes(unittest.TestCase):
             with rasterio.open(os.path.join(out_su, "labels", "tile_000000.tif")) as ds:
                 self.assertEqual(int(np.count_nonzero(ds.read(1))), 32 * 32)
 
+            # 3) South-up raster larger than tile_size and with half-pixel class grid
+            rng = np.random.default_rng(0)
+            su_base = rng.integers(0, 2, (64, 64), dtype=np.uint8)
+            su_half = np.repeat(np.repeat(su_base, 2, axis=0), 2, axis=1)
+            expected_px = int(su_base.sum())
+
+            su_img64 = os.path.join(tmpdir, "su_img64.tif")
+            su_cls_same = os.path.join(tmpdir, "su_cls_same.tif")
+            su_cls_half = os.path.join(tmpdir, "su_cls_half.tif")
+            for path, arr, tf in (
+                (su_img64, np.full((64, 64), 50, dtype=np.uint8), su_tf),
+                (su_cls_same, su_base, su_tf),
+                (su_cls_half, su_half, Affine(0.5, 0.0, 0.0, 0.0, 0.5, 0.0)),
+            ):
+                with rasterio.open(
+                    path,
+                    "w",
+                    driver="GTiff",
+                    height=arr.shape[0],
+                    width=arr.shape[1],
+                    count=1,
+                    dtype="uint8",
+                    transform=tf,
+                    crs="EPSG:32617",
+                ) as ds:
+                    ds.write(arr, 1)
+
+            for cls_name, cls_path in (("same", su_cls_same), ("half", su_cls_half)):
+                for tsize in (32, 128):
+                    out_dir = os.path.join(tmpdir, f"out_su_{cls_name}_{tsize}")
+                    st = export_geotiff_tiles(
+                        su_img64,
+                        out_dir,
+                        cls_path,
+                        tile_size=tsize,
+                        stride=tsize,
+                        skip_empty_tiles=True,
+                        quiet=True,
+                    )
+                    self.assertEqual(st["errors"], 0, f"south-up {cls_name} {tsize}")
+                    label_dir = os.path.join(out_dir, "labels")
+                    total_px = 0
+                    for fname in sorted(os.listdir(label_dir)):
+                        if fname.endswith(".tif"):
+                            with rasterio.open(os.path.join(label_dir, fname)) as ds:
+                                total_px += int(ds.read(1).sum())
+                    self.assertEqual(
+                        total_px, expected_px, f"south-up {cls_name} {tsize}"
+                    )
+
     def test_load_class_data_raster_scans_blocks_for_rare_class(self):
         from geoai.utils.training import _load_class_data_raster
 
