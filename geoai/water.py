@@ -340,18 +340,28 @@ def segment_water(
             output_raster = str(scene_paths[0].parent / f"{stem}_water_mask.tif")
         raster_paths = [str(output_raster)]
 
-    # Check overwrite for output files (single input only; multi checked per-file)
-    if not multi_input and not overwrite:
-        if Path(raster_paths[0]).exists():
-            raise FileExistsError(
-                f"Output raster '{raster_paths[0]}' already exists and "
-                "overwrite is set to False."
-            )
-        if output_vector is not None and Path(output_vector).exists():
-            raise FileExistsError(
-                f"Output vector '{output_vector}' already exists and "
-                "overwrite is set to False."
-            )
+    # Determine output vector path(s)
+    vector_paths = []
+    if output_vector is not None:
+        if multi_input:
+            # Derive per-file vector names from each input stem
+            vec_ext = Path(output_vector).suffix or ".geojson"
+            vector_paths = [
+                str(Path(raster_path).parent / f"{p.stem}_water_bodies{vec_ext}")
+                for p, raster_path in zip(scene_paths, raster_paths)
+            ]
+        else:
+            vector_paths = [str(output_vector)]
+
+    # Check every output file before running inference
+    if not overwrite:
+        for kind, paths in (("raster", raster_paths), ("vector", vector_paths)):
+            for path in paths:
+                if Path(path).exists():
+                    raise FileExistsError(
+                        f"Output {kind} '{path}' already exists and "
+                        "overwrite is set to False."
+                    )
 
     # Map dtype string to torch.dtype
     dtype_map = {
@@ -437,19 +447,9 @@ def segment_water(
 
         # Vectorize if requested
         if output_vector is not None:
-            if multi_input:
-                # Derive per-file vector name from input stem
-                vec_ext = Path(output_vector).suffix or ".geojson"
-                vec_path = str(
-                    Path(dst_raster).parent
-                    / f"{scene_paths[i].stem}_water_bodies{vec_ext}"
-                )
-            else:
-                vec_path = str(output_vector)
-
             gdf = _vectorize_mask(
                 raster_path=dst_raster,
-                output_vector=vec_path,
+                output_vector=vector_paths[i],
                 min_size=min_size,
                 smooth=smooth,
                 smooth_iterations=smooth_iterations,

@@ -5,8 +5,10 @@
 import inspect
 import json
 import os
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
 
 import numpy as np
@@ -66,6 +68,46 @@ class TestSegmentWaterSignature(unittest.TestCase):
         sig = inspect.signature(segment_water)
         self.assertIn("input_path", sig.parameters)
         self.assertIn("band_order", sig.parameters)
+
+
+class TestSegmentWaterOverwrite(unittest.TestCase):
+    """Tests for ``overwrite=False`` with multiple inputs in segment_water."""
+
+    def _assert_refuses_to_overwrite(self, existing_name, **kwargs):
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+
+        from geoai.water import segment_water
+
+        fake_owm = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = [os.path.join(tmp, "scene1.tif"), os.path.join(tmp, "scene2.tif")]
+            for path in inputs:
+                Path(path).touch()
+            existing = Path(tmp) / existing_name
+            existing.write_text("hand-corrected")
+
+            with patch.dict(sys.modules, {"omniwatermask": fake_owm}):
+                with self.assertRaisesRegex(FileExistsError, existing_name):
+                    segment_water(
+                        inputs,
+                        output_raster=tmp,
+                        overwrite=False,
+                        verbose=False,
+                        **kwargs,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+            self.assertEqual(existing.read_text(), "hand-corrected")
+
+    def test_multi_input_existing_raster(self):
+        """An existing per-scene mask raises before inference."""
+        self._assert_refuses_to_overwrite("scene2_water_mask.tif")
+
+    def test_multi_input_existing_vector(self):
+        """An existing per-scene vector file raises before inference."""
+        self._assert_refuses_to_overwrite(
+            "scene2_water_bodies.geojson", output_vector="water.geojson"
+        )
 
 
 class TestExtractWaterBand(unittest.TestCase):
