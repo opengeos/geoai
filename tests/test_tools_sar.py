@@ -2047,6 +2047,15 @@ def test_sar_flood_validation_perm_water_count_and_tile_cap(tmp_path):
             pre_vh_path=vh,
             is_db=True,
         )
+    with pytest.raises(ValueError, match="pre_vh_path cannot be combined with vh_band"):
+        detect_sar_flood(
+            vv,
+            str(tmp_path / "err_pre_vh_with_vh_band.tif"),
+            pre_flood_path=vv,
+            vh_band=2,
+            pre_vh_path=vh,
+            is_db=True,
+        )
 
     # 2. permanent_water_excluded_pixels counts seed, grown fringe, filled hole, and double-bounce
     pre = np.full((24, 24), -9.0, dtype=np.float32)

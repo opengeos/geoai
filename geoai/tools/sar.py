@@ -164,9 +164,14 @@ def _check_aligned_profiles(
     ref_profile: Dict[str, Any],
     other_profile: Dict[str, Any],
     other_name: str,
-    tolerance: float = 1e-6,
+    tolerance: Optional[float] = None,
 ) -> None:
-    """Ensure two raster profiles match in CRS, dimensions, resolution, bounds, and transform."""
+    """Ensure two raster profiles match in CRS, dimensions, resolution, bounds, and transform.
+
+    When *tolerance* is ``None``, a pixel-size-relative tolerance
+    (``max(1e-9, 1e-4 * min(|dx|, |dy|))``) is used so alignment checks scale
+    appropriately for both projected (metre) and geographic (degree) CRS grids.
+    """
     if other_profile["_crs"] != ref_profile["_crs"]:
         raise ValueError(
             f"CRS mismatch for '{other_name}': "
@@ -182,20 +187,25 @@ def _check_aligned_profiles(
             f"{ref_profile['width']}x{ref_profile['height']}."
         )
     res_o, res_r = other_profile["_res"], ref_profile["_res"]
-    if abs(res_o[0] - res_r[0]) > tolerance or abs(res_o[1] - res_r[1]) > tolerance:
+    if tolerance is None:
+        min_px = min(abs(float(res_r[0])), abs(float(res_r[1])))
+        tol = max(1e-9, 1e-4 * min_px)
+    else:
+        tol = float(tolerance)
+    if abs(res_o[0] - res_r[0]) > tol or abs(res_o[1] - res_r[1]) > tol:
         raise ValueError(f"Resolution mismatch for '{other_name}': {res_o} != {res_r}.")
     bo, br = other_profile["_bounds"], ref_profile["_bounds"]
     if (
-        abs(bo.left - br.left) > tolerance
-        or abs(bo.bottom - br.bottom) > tolerance
-        or abs(bo.right - br.right) > tolerance
-        or abs(bo.top - br.top) > tolerance
+        abs(bo.left - br.left) > tol
+        or abs(bo.bottom - br.bottom) > tol
+        or abs(bo.right - br.right) > tol
+        or abs(bo.top - br.top) > tol
     ):
         raise ValueError(f"Bounds mismatch for '{other_name}': {bo} != {br}.")
     if "transform" in ref_profile and "transform" in other_profile:
         to = tuple(other_profile["transform"])[:6]
         tr = tuple(ref_profile["transform"])[:6]
-        if not np.allclose(to, tr, rtol=0.0, atol=tolerance):
+        if not np.allclose(to, tr, rtol=0.0, atol=tol):
             raise ValueError(f"Transform mismatch for '{other_name}': {to} != {tr}.")
 
 
@@ -1579,11 +1589,11 @@ def detect_sar_flood(
                 f"pre_flood_path ({len(pre_paths)})."
             )
     elif during_vh_path is None and vh_band is not None and pre_vh_paths:
-        if len(pre_vh_paths) != len(pre_paths):
-            raise ValueError(
-                f"Length of pre_vh_path ({len(pre_vh_paths)}) must match "
-                f"pre_flood_path ({len(pre_paths)})."
-            )
+        raise ValueError(
+            "pre_vh_path cannot be combined with vh_band when during_vh_path is "
+            "not provided; pass multi-band pre_flood_path rasters or provide "
+            "during_vh_path."
+        )
 
     vh_band_idx = 1 if during_vh_path is not None else int(vh_band or 1)
     if during_vh_path is not None and vh_band is not None:
@@ -1814,7 +1824,8 @@ def detect_sar_flood(
             signal_main, during_vv_db, max_flood_db, "VV"
         )
     elif dual_pol_norm == "fused":
-        assert during_vh_db is not None
+        if during_vh_db is None:
+            raise RuntimeError("during_vh_db was not loaded for dual-pol mode.")
         during_fused = 0.5 * (during_vv_db + during_vh_db)
         signal_fused, valid, pre_vv_ref_db, pre_vh_ref_db = _pair_baseline_signal(
             during_fused, valid, pre_paths, vh_paths_opt=pre_vh_for_load, band_idx=band
@@ -1829,7 +1840,8 @@ def detect_sar_flood(
             seed_raw &= vh_cap_ok
             grow_raw &= vh_cap_ok
     else:  # dual_pol_mode in ("union", "intersection")
-        assert during_vh_db is not None
+        if during_vh_db is None:
+            raise RuntimeError("during_vh_db was not loaded for dual-pol mode.")
         signal_vv, valid_vv, pre_vv_ref_db, _ = _pair_baseline_signal(
             during_vv_db, valid, pre_paths, band_idx=band
         )
