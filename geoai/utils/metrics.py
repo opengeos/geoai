@@ -21,12 +21,15 @@ MAX_CONFUSION_MATRIX_CLASSES = 4096
 
 
 def _load_mask_array(
-    mask: Union[str, os.PathLike, np.ndarray, torch.Tensor], band: int = 1
+    mask: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    band: int = 1,
+    *,
+    masked: bool = False,
 ) -> np.ndarray:
     """Load a mask from a raster path, NumPy array (preserving MaskedArray), or PyTorch tensor."""
     if isinstance(mask, (str, os.PathLike)):
         with rasterio.open(mask) as src:
-            return src.read(band)
+            return src.read(band, masked=masked)
     if isinstance(mask, torch.Tensor):
         return mask.detach().cpu().numpy()
     return np.asanyarray(mask)
@@ -103,8 +106,8 @@ def _load_mask_pair(
             _validate_raster_alignment(gt_src, pred_src, require_crs=require_crs)
             return gt_src.read(band, masked=masked), pred_src.read(band, masked=masked)
     return (
-        _load_mask_array(ground_truth, band=band),
-        _load_mask_array(prediction, band=band),
+        _load_mask_array(ground_truth, band=band, masked=masked),
+        _load_mask_array(prediction, band=band, masked=masked),
     )
 
 

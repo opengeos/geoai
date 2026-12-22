@@ -969,7 +969,7 @@ class TestRasterGridAlignment(unittest.TestCase):
                 utils.compute_confusion_matrix_report(paths["a"], paths["c"])
 
     def test_raster_nodata_is_ignored(self):
-        """Exclude raster NoData pixels when both inputs are file paths."""
+        """Exclude raster NoData pixels for both raster and mixed inputs."""
         import tempfile
 
         import rasterio
@@ -995,9 +995,20 @@ class TestRasterGridAlignment(unittest.TestCase):
                 ) as dst:
                     dst.write(data, 1)
                 paths.append(path)
-            report = utils.compute_confusion_matrix_report(*paths)
-            self.assertEqual(np.asarray(report["confusion_matrix"]).sum(), 3)
-            self.assertEqual(report["overall_accuracy"], 1.0)
+            labels = np.array([[0, 1, 0, 1]], dtype=np.uint8)
+            for inputs, num_classes in (
+                (paths, None),
+                ((paths[0], labels), None),
+                ((torch.from_numpy(labels), paths[1]), 2),
+            ):
+                with self.subTest(inputs=inputs):
+                    report = utils.compute_confusion_matrix_report(
+                        *inputs, num_classes=num_classes
+                    )
+                    np.testing.assert_array_equal(
+                        report["confusion_matrix"], [[1, 0], [0, 2]]
+                    )
+                    self.assertEqual(report["overall_accuracy"], 1.0)
 
     def test_numpy_integer_num_classes(self):
         """Accept NumPy integer class counts without overflow."""
