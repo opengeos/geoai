@@ -1097,6 +1097,15 @@ def _read_tile_array(src, window, indexes=None):
     return src.read(indexes, window=window, boundless=True)
 
 
+def _transform_is_rotated(transform):
+    """True when the affine has a rotation or shear term.
+
+    A north-up raster stores that term as exact zeros. A 180° affine from
+    ``sin(pi)`` is about 1e-16 and still has to take the rotated path.
+    """
+    return transform is not None and (transform[1] != 0 or transform[3] != 0)
+
+
 def _rasterize_label_from_raster(
     class_raster_path,
     minx,
@@ -1107,6 +1116,7 @@ def _rasterize_label_from_raster(
     class_to_id,
     window=None,
     image_transform=None,
+    window_transform=None,
 ):
     """Read and remap a label tile from a raster classification source.
 
@@ -1122,6 +1132,8 @@ def _rasterize_label_from_raster(
         window: Optional pixel window of the tile in the image grid.
         image_transform: Optional transform of the image. When it matches
             the class raster, ``window`` is read directly.
+        window_transform: Affine transform of the tile. Used to reproject a
+            rotated class raster that is not on the image grid.
 
     Returns:
         Tuple[np.ndarray, bool]: ``(label_mask, has_features)``.
@@ -1141,15 +1153,34 @@ def _rasterize_label_from_raster(
         ):
             return np.zeros((tile_size, tile_size), dtype=np.uint8), False
 
-        if (
+        same_grid = (
             window is not None
             and image_transform is not None
             and class_src.transform == image_transform
-        ):
+        )
+        rotated = _transform_is_rotated(class_src.transform) or _transform_is_rotated(
+            image_transform
+        )
+        if same_grid:
             # Same pixel grid as the image. from_bounds on the tile's
             # geographic bounding box would resample a rotated tile
             # instead of reading its pixels.
             label_data = _read_tile_array(class_src, window, indexes=1)
+        elif rotated and window_transform is not None:
+            # from_bounds on a rotated affine raises at 90° ("Wrong values
+            # in DstRect") and samples the wrong pixels at other angles,
+            # including a 180° affine whose b/d terms are only ~1e-16.
+            # Nearest neighbor onto the tile grid keeps class ids.
+            from rasterio.warp import Resampling, reproject
+
+            label_data = np.zeros((tile_size, tile_size), dtype=class_src.dtypes[0])
+            reproject(
+                rasterio.band(class_src, 1),
+                label_data,
+                dst_transform=window_transform,
+                dst_crs=class_src.crs,
+                resampling=Resampling.nearest,
+            )
         else:
             window_class = rasterio.windows.from_bounds(
                 minx, miny, maxx, maxy, class_src.transform
@@ -1246,6 +1277,46 @@ def _rasterize_label_from_vector(
     return label_mask, has_features, window_features, errors
 
 
+def _clipped_geom_pixel_bounds(geom, window_transform):
+    """Pixel bounds of a geometry already clipped to the tile.
+
+    Returns ``(col_min, row_min, col_max, row_max)`` as floats, or ``None``
+    when *geom* has no coordinates. A north-up window keeps the historical
+    two-corner mapping, so boxes at 0° do not change. On a rotated window
+    those corners are not corners of the feature: every vertex is mapped
+    into pixel space. Values within 1e-6 of an integer are snapped so
+    ``int()`` does not turn ``12 - 1e-14`` into 11.
+    """
+    inv = ~window_transform
+    if inv.b == 0 and inv.d == 0 and inv.a > 0 and inv.e < 0:
+        minx_f, miny_f, maxx_f, maxy_f = geom.bounds
+        col_min, row_min = inv * (minx_f, maxy_f)
+        col_max, row_max = inv * (maxx_f, miny_f)
+        return col_min, row_min, col_max, row_max
+
+    import shapely
+
+    coords = shapely.get_coordinates(geom)
+    if len(coords) == 0:
+        return None
+    cols = inv.a * coords[:, 0] + inv.b * coords[:, 1] + inv.c
+    rows = inv.d * coords[:, 0] + inv.e * coords[:, 1] + inv.f
+
+    def _snap(value):
+        value = float(value)
+        nearest = round(value)
+        if abs(value - nearest) <= 1e-6:
+            return float(nearest)
+        return value
+
+    return (
+        _snap(cols.min()),
+        _snap(rows.min()),
+        _snap(cols.max()),
+        _snap(rows.max()),
+    )
+
+
 def _create_pascal_voc_annotation(
     window_features,
     tile_index,
@@ -1300,9 +1371,10 @@ def _create_pascal_voc_annotation(
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
-            minx_f, miny_f, maxx_f, maxy_f = geom.bounds
-            col_min, row_min = ~window_transform * (minx_f, maxy_f)
-            col_max, row_max = ~window_transform * (maxx_f, miny_f)
+            pixel_bounds = _clipped_geom_pixel_bounds(geom, window_transform)
+            if pixel_bounds is None:
+                continue
+            col_min, row_min, col_max, row_max = pixel_bounds
 
             xmin = max(0, min(tile_size, int(col_min)))
             ymin = max(0, min(tile_size, int(row_min)))
@@ -1375,9 +1447,10 @@ def _create_coco_annotation(
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
-            minx_f, miny_f, maxx_f, maxy_f = geom.bounds
-            col_min, row_min = ~window_transform * (minx_f, maxy_f)
-            col_max, row_max = ~window_transform * (maxx_f, miny_f)
+            pixel_bounds = _clipped_geom_pixel_bounds(geom, window_transform)
+            if pixel_bounds is None:
+                continue
+            col_min, row_min, col_max, row_max = pixel_bounds
 
             xmin = max(0, min(tile_size, int(col_min)))
             ymin = max(0, min(tile_size, int(row_min)))
@@ -1438,9 +1511,10 @@ def _create_yolo_annotation(
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
-            minx_f, miny_f, maxx_f, maxy_f = geom.bounds
-            col_min, row_min = ~window_transform * (minx_f, maxy_f)
-            col_max, row_max = ~window_transform * (maxx_f, miny_f)
+            pixel_bounds = _clipped_geom_pixel_bounds(geom, window_transform)
+            if pixel_bounds is None:
+                continue
+            col_min, row_min, col_max, row_max = pixel_bounds
 
             xmin = max(0, min(tile_size, col_min))
             ymin = max(0, min(tile_size, row_min))
@@ -1894,6 +1968,7 @@ def export_geotiff_tiles(
                             class_to_id,
                             window=window,
                             image_transform=src.transform,
+                            window_transform=window_transform,
                         )
                         if (
                             has_features
@@ -2973,6 +3048,7 @@ def _process_image_mask_pair(
                             class_to_id,
                             window=window,
                             image_transform=src.transform,
+                            window_transform=window_transform,
                         )
                     except Exception as e:
                         if not quiet:

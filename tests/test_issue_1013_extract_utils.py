@@ -1282,6 +1282,194 @@ class TestTrainingUtilsFixes(unittest.TestCase):
             ) as ds:
                 self.assertEqual(int(np.count_nonzero(ds.read(1))), side * side)
 
+    def test_rotated_raster_annotations_and_other_grid(self):
+        """Boxes and a class raster on another grid stay on the source pixels."""
+        import math
+        import xml.etree.ElementTree as ET
+
+        from rasterio.transform import Affine
+
+        from geoai.utils.training import export_geotiff_tiles
+
+        def rotated_transform(angle_deg, side):
+            rad = math.radians(angle_deg)
+            return Affine(
+                math.cos(rad),
+                math.sin(rad),
+                0.0,
+                math.sin(rad),
+                -math.cos(rad),
+                float(side),
+            )
+
+        def write_raster(path, data, transform):
+            with rasterio.open(
+                path,
+                "w",
+                driver="GTiff",
+                height=data.shape[0],
+                width=data.shape[1],
+                count=1,
+                dtype="uint8",
+                crs="EPSG:32617",
+                transform=transform,
+            ) as dst:
+                dst.write(data[np.newaxis, ...])
+
+        def yolo_line(class_id, xmin, ymin, xmax, ymax, tile_size):
+            x_center = ((xmin + xmax) / 2) / tile_size
+            y_center = ((ymin + ymax) / 2) / tile_size
+            width = (xmax - xmin) / tile_size
+            height = (ymax - ymin) / tile_size
+            return (
+                f"{class_id} {x_center:.6f} {y_center:.6f} " f"{width:.6f} {height:.6f}"
+            )
+
+        src_side = 96
+        tile = 48
+        # Two rectangles that sit inside tiles 1 and 2 of a 2x2 grid.
+        pattern = np.zeros((src_side, src_side), dtype=np.uint8)
+        pattern[10:30, 60:80] = 1
+        pattern[60:90, 5:20] = 2
+        image_arr = np.arange(src_side * src_side, dtype=np.uint8).reshape(
+            src_side, src_side
+        )
+        windows = ((0, 0), (0, tile), (tile, 0), (tile, tile))
+        # (xmin, ymin, xmax, ymax) in the tile that owns each rectangle.
+        expected_voc = [(12, 10, 32, 30), (5, 12, 20, 42)]
+        expected_coco = [[12, 10, 20, 20], [5, 12, 15, 30]]
+        expected_yolo = [
+            yolo_line(0, 12, 10, 32, 30, tile),
+            yolo_line(1, 5, 12, 20, 42, tile),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for angle in (0.0, 20.0, 90.0, -20.0, 180.0):
+                transform = rotated_transform(angle, src_side)
+                slug = str(int(angle)).replace("-", "m")
+                image_path = os.path.join(tmpdir, f"img_{slug}.tif")
+                write_raster(image_path, image_arr, transform)
+
+                gdf = gpd.GeoDataFrame(
+                    {"cls": ["a", "b"]},
+                    geometry=[
+                        Polygon(
+                            [
+                                transform * (60, 10),
+                                transform * (80, 10),
+                                transform * (80, 30),
+                                transform * (60, 30),
+                            ]
+                        ),
+                        Polygon(
+                            [
+                                transform * (5, 60),
+                                transform * (20, 60),
+                                transform * (20, 90),
+                                transform * (5, 90),
+                            ]
+                        ),
+                    ],
+                    crs="EPSG:32617",
+                )
+                vec = os.path.join(tmpdir, f"vec_{slug}.geojson")
+                gdf.to_file(vec, driver="GeoJSON")
+
+                for fmt, check in (
+                    ("PASCAL_VOC", "voc"),
+                    ("COCO", "coco"),
+                    ("YOLO", "yolo"),
+                ):
+                    out = os.path.join(tmpdir, f"out_{check}_{slug}")
+                    stats = export_geotiff_tiles(
+                        image_path,
+                        out,
+                        vec,
+                        tile_size=tile,
+                        stride=tile,
+                        class_value_field="cls",
+                        metadata_format=fmt,
+                        quiet=True,
+                    )
+                    self.assertEqual(stats["errors"], 0, f"angle {angle}")
+                    if fmt == "COCO":
+                        with open(
+                            os.path.join(out, "annotations", "instances.json")
+                        ) as fh:
+                            coco = json.load(fh)
+                        self.assertEqual(
+                            [ann["bbox"] for ann in coco["annotations"]],
+                            expected_coco,
+                            f"coco angle {angle}",
+                        )
+                    elif fmt == "PASCAL_VOC":
+                        boxes = []
+                        ann_dir = os.path.join(out, "annotations")
+                        for name in sorted(os.listdir(ann_dir)):
+                            root = ET.parse(os.path.join(ann_dir, name)).getroot()
+                            for obj in root.findall("object"):
+                                bb = obj.find("bndbox")
+                                boxes.append(
+                                    (
+                                        int(bb.find("xmin").text),
+                                        int(bb.find("ymin").text),
+                                        int(bb.find("xmax").text),
+                                        int(bb.find("ymax").text),
+                                    )
+                                )
+                        self.assertEqual(boxes, expected_voc, f"voc angle {angle}")
+                    else:
+                        lines = []
+                        label_dir = os.path.join(out, "labels")
+                        for name in sorted(os.listdir(label_dir)):
+                            if not name.endswith(".txt"):
+                                continue
+                            with open(os.path.join(label_dir, name)) as fh:
+                                text = fh.read().strip()
+                            if text:
+                                lines.append(text)
+                        self.assertEqual(lines, expected_yolo, f"yolo angle {angle}")
+
+                same_path = os.path.join(tmpdir, f"same_{slug}.tif")
+                half = np.kron(pattern, np.ones((2, 2), dtype=np.uint8))
+                half_path = os.path.join(tmpdir, f"half_{slug}.tif")
+                write_raster(same_path, pattern, transform)
+                write_raster(half_path, half, transform * Affine.scale(0.5))
+                for kind, mask_path in (
+                    ("same", same_path),
+                    ("half", half_path),
+                ):
+                    out = os.path.join(tmpdir, f"out_{kind}_{slug}")
+                    stats = export_geotiff_tiles(
+                        image_path,
+                        out,
+                        mask_path,
+                        tile_size=tile,
+                        stride=tile,
+                        quiet=True,
+                    )
+                    self.assertEqual(stats["errors"], 0, kind)
+                    for k, (row, col) in enumerate(windows):
+                        with rasterio.open(
+                            os.path.join(out, "images", f"tile_{k:06d}.tif")
+                        ) as ds:
+                            got_image = ds.read(1)
+                        with rasterio.open(
+                            os.path.join(out, "labels", f"tile_{k:06d}.tif")
+                        ) as ds:
+                            got_label = ds.read(1)
+                        expected = pattern[row : row + tile, col : col + tile]
+                        image_expected = image_arr[row : row + tile, col : col + tile]
+                        self.assertTrue(
+                            np.array_equal(got_image, image_expected),
+                            f"{kind} image angle {angle} tile {k}",
+                        )
+                        self.assertEqual(
+                            int(np.count_nonzero(got_label != expected)),
+                            0,
+                            f"{kind} label angle {angle} tile {k}",
+                        )
+
     def test_load_class_data_raster_scans_blocks_for_rare_class(self):
         from geoai.utils.training import _load_class_data_raster
 
