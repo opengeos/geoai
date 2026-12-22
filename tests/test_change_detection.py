@@ -112,9 +112,7 @@ class TestChangeStarSmallImagePrediction(unittest.TestCase):
         from geoai.change_detection import ChangeStarDetection
 
         detector = ChangeStarDetection.__new__(ChangeStarDetection)
-        img1 = np.arange(height * width * 3, dtype=np.uint8).reshape(
-            height, width, 3
-        )
+        img1 = np.arange(height * width * 3, dtype=np.uint8).reshape(height, width, 3)
         img2 = np.flip(img1, axis=1).copy()
         detector._read_and_align_images = MagicMock(
             return_value=(
@@ -133,20 +131,14 @@ class TestChangeStarSmallImagePrediction(unittest.TestCase):
             np.testing.assert_array_equal(tile2[:height, :width], img2)
 
             spatial = (tile_size, tile_size)
-            semantic_shape = (
-                (num_classes, *spatial) if num_classes > 1 else spatial
-            )
+            semantic_shape = (num_classes, *spatial) if num_classes > 1 else spatial
             return {
                 "change_map": np.ones(spatial, dtype=np.uint8),
                 "change_prob": np.full(spatial, 0.75, dtype=np.float32),
                 "t1_semantic": np.ones(spatial, dtype=np.uint8),
                 "t2_semantic": np.ones(spatial, dtype=np.uint8),
-                "t1_semantic_prob": np.full(
-                    semantic_shape, 0.25, dtype=np.float32
-                ),
-                "t2_semantic_prob": np.full(
-                    semantic_shape, 0.75, dtype=np.float32
-                ),
+                "t1_semantic_prob": np.full(semantic_shape, 0.25, dtype=np.float32),
+                "t2_semantic_prob": np.full(semantic_shape, 0.75, dtype=np.float32),
                 "num_semantic_classes": num_classes,
             }
 
