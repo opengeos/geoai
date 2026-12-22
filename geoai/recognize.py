@@ -684,15 +684,22 @@ def train_image_classifier(
 
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    # Trainer
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=[checkpoint_callback, early_stop_callback],
-        logger=csv_logger,
-        log_every_n_steps=10,
+    # Trainer; user kwargs override the defaults and
+    # user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, list):
+        extra_callbacks = [extra_callbacks]
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
         **kwargs,
+    }
+    trainer = pl.Trainer(
+        callbacks=[checkpoint_callback, early_stop_callback] + extra_callbacks,
+        **trainer_kwargs,
     )
 
     # Train

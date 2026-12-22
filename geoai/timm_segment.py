@@ -748,16 +748,20 @@ def train_timm_segmentation(
     # Set up logger
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    # Create trainer
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=callbacks,
-        logger=csv_logger,
-        log_every_n_steps=10,
+    # Create trainer; user kwargs override the defaults and
+    # user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, list):
+        extra_callbacks = [extra_callbacks]
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
         **kwargs,
-    )
+    }
+    trainer = pl.Trainer(callbacks=callbacks + extra_callbacks, **trainer_kwargs)
 
     # Train model
     logger.info(f"Training {encoder_name} {architecture} for {num_epochs} epochs...")

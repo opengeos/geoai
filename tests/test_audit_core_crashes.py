@@ -123,6 +123,60 @@ class TestTimmLoggerShadowing(unittest.TestCase):
             fake_trainer.test.assert_called_once()
 
 
+class TestTimmTrainerKwargsOverride(unittest.TestCase):
+    """Trainer **kwargs must not collide with the internal Trainer defaults."""
+
+    def _check(self, module, train, model_attr, checkpoint_attr):
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+        user_callback = MagicMock()
+        user_logger = MagicMock()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(module, "LIGHTNING_AVAILABLE", True),
+            patch.object(module, model_attr),
+            patch.object(module, checkpoint_attr) as checkpoint_cls,
+            patch.object(module, "EarlyStopping") as early_stop_cls,
+            patch.object(module, "CSVLogger"),
+            patch.object(module.pl, "Trainer") as trainer_cls,
+        ):
+            trainer_cls.return_value.logged_metrics = {}
+            train(
+                train_dataset=dummy_ds,
+                val_dataset=dummy_ds,
+                output_dir=tmpdir,
+                num_workers=0,
+                callbacks=[user_callback],
+                logger=user_logger,
+                max_epochs=3,
+                log_every_n_steps=5,
+            )
+
+        kwargs = trainer_cls.call_args.kwargs
+        self.assertEqual(
+            kwargs["callbacks"],
+            [checkpoint_cls.return_value, early_stop_cls.return_value, user_callback],
+        )
+        self.assertIs(kwargs["logger"], user_logger)
+        self.assertEqual(kwargs["max_epochs"], 3)
+        self.assertEqual(kwargs["log_every_n_steps"], 5)
+
+    def test_train_timm_segmentation(self):
+        import geoai.timm_segment as ts
+
+        self._check(
+            ts,
+            ts.train_timm_segmentation,
+            "TimmSegmentationModel",
+            "_NormalizationModelCheckpoint",
+        )
+
+    def test_train_timm_classifier(self):
+        import geoai.timm_train as tt
+
+        self._check(tt, tt.train_timm_classifier, "TimmClassifier", "ModelCheckpoint")
+
+
 class TestEsrganFixes(unittest.TestCase):
     """Regression tests for geoai.esrgan annotation and checkpoint resume fixes."""
 

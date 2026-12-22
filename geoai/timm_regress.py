@@ -1132,16 +1132,20 @@ def train_pixel_regressor(
 
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=callbacks,
-        logger=csv_logger,
-        log_every_n_steps=10,
-        enable_model_summary=verbose,
+    # User kwargs override the defaults and user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, list):
+        extra_callbacks = [extra_callbacks]
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
+        "enable_model_summary": verbose,
         **kwargs,
-    )
+    }
+    trainer = pl.Trainer(callbacks=callbacks + extra_callbacks, **trainer_kwargs)
 
     if verbose:
         logger.info(
