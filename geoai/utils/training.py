@@ -1119,6 +1119,7 @@ def _rasterize_label_from_raster(
     window=None,
     image_transform=None,
     window_transform=None,
+    image_crs=None,
 ):
     """Read and remap a label tile from a raster classification source.
 
@@ -1136,6 +1137,8 @@ def _rasterize_label_from_raster(
             the class raster, ``window`` is read directly.
         window_transform: Affine transform of the tile. Used to reproject a
             rotated class raster that is not on the image grid.
+        image_crs: Optional CRS of the image, the destination CRS of that
+            reprojection. Defaults to the class raster CRS.
 
     Returns:
         Tuple[np.ndarray, bool]: ``(label_mask, has_features)``.
@@ -1145,15 +1148,6 @@ def _rasterize_label_from_raster(
             class_src = class_raster_path
         else:
             class_src = stack.enter_context(rasterio.open(class_raster_path))
-
-        src_bounds = class_src.bounds
-        if (
-            minx > max(src_bounds.left, src_bounds.right)
-            or maxx < min(src_bounds.left, src_bounds.right)
-            or miny > max(src_bounds.top, src_bounds.bottom)
-            or maxy < min(src_bounds.top, src_bounds.bottom)
-        ):
-            return np.zeros((tile_size, tile_size), dtype=np.uint8), False
 
         same_grid = (
             window is not None
@@ -1166,6 +1160,29 @@ def _rasterize_label_from_raster(
             t is None or (not _transform_is_rotated(t) and t.a > 0 and t.e < 0)
             for t in (class_src.transform, image_transform)
         )
+        src_bounds = class_src.bounds
+        if (
+            not same_grid
+            and not north_up
+            and window_transform is not None
+            and image_crs is not None
+            and class_src.crs is not None
+            and class_src.crs != image_crs
+        ):
+            # The label is reprojected below, so compare in the class CRS.
+            from rasterio.warp import transform_bounds
+
+            minx, miny, maxx, maxy = transform_bounds(
+                image_crs, class_src.crs, minx, miny, maxx, maxy
+            )
+        if (
+            minx > max(src_bounds.left, src_bounds.right)
+            or maxx < min(src_bounds.left, src_bounds.right)
+            or miny > max(src_bounds.top, src_bounds.bottom)
+            or maxy < min(src_bounds.top, src_bounds.bottom)
+        ):
+            return np.zeros((tile_size, tile_size), dtype=np.uint8), False
+
         if same_grid:
             # Same pixel grid as the image. from_bounds on the tile's
             # geographic bounding box would resample a rotated tile
@@ -1183,13 +1200,13 @@ def _rasterize_label_from_raster(
             label_data = np.zeros((tile_size, tile_size), dtype=class_src.dtypes[0])
             # When both rasters lack CRS metadata, supply a planar placeholder
             # CRS so GDAL resamples using the affine transforms alone.
-            reproj_crs = class_src.crs or CRS.from_epsg(3857)
+            src_crs = class_src.crs or image_crs or CRS.from_epsg(3857)
             reproject(
                 rasterio.band(class_src, 1),
                 label_data,
-                src_crs=reproj_crs,
+                src_crs=src_crs,
                 dst_transform=window_transform,
-                dst_crs=reproj_crs,
+                dst_crs=image_crs or src_crs,
                 resampling=Resampling.nearest,
             )
         else:
@@ -1980,6 +1997,7 @@ def export_geotiff_tiles(
                             window=window,
                             image_transform=src.transform,
                             window_transform=window_transform,
+                            image_crs=src.crs,
                         )
                         if (
                             has_features
@@ -3060,6 +3078,7 @@ def _process_image_mask_pair(
                             window=window,
                             image_transform=src.transform,
                             window_transform=window_transform,
+                            image_crs=src.crs,
                         )
                     except Exception as e:
                         if not quiet:

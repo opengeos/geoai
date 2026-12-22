@@ -1691,6 +1691,90 @@ class TestTrainingUtilsFixes(unittest.TestCase):
                         got, expected, err_msg=f"{img_o} {cls_o} T{tsize}"
                     )
 
+    def test_rotated_class_grid_in_another_crs(self):
+        from rasterio.transform import Affine
+        from rasterio.warp import transform as warp_transform
+
+        from geoai.utils.training import _rasterize_label_from_raster
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cls_path = os.path.join(tmpdir, "cls_3857.tif")
+            window_transform = Affine.translation(10.0, 45.0) * (
+                Affine.rotation(20) * Affine.scale(0.001, -0.001)
+            )
+            corners = [window_transform * c for c in ((0, 0), (16, 0), (0, 16))]
+            corners.append(window_transform * (16, 16))
+            xs, ys = zip(*corners)
+            # Class raster in Web Mercator that covers the whole image tile
+            mx, my = warp_transform("EPSG:4326", "EPSG:3857", [9.9, 10.1], [44.9, 45.1])
+            with rasterio.open(
+                cls_path,
+                "w",
+                driver="GTiff",
+                height=64,
+                width=64,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:3857",
+                transform=from_origin(
+                    mx[0], my[1], (mx[1] - mx[0]) / 64, (my[1] - my[0]) / 64
+                ),
+            ) as ds:
+                ds.write(np.ones((64, 64), dtype=np.uint8), 1)
+
+            label, has_features = _rasterize_label_from_raster(
+                cls_path,
+                min(xs),
+                min(ys),
+                max(xs),
+                max(ys),
+                16,
+                {1: 1},
+                image_transform=window_transform,
+                window_transform=window_transform,
+                image_crs=rasterio.crs.CRS.from_epsg(4326),
+            )
+
+            self.assertTrue(has_features)
+            self.assertEqual(int((label == 1).sum()), 256)
+
+            # A class raster far from the tile, with a non-zero nodata value
+            far_path = os.path.join(tmpdir, "far_3857.tif")
+            fx, fy = warp_transform(
+                "EPSG:4326", "EPSG:3857", [20.0, 20.2], [44.9, 45.1]
+            )
+            with rasterio.open(
+                far_path,
+                "w",
+                driver="GTiff",
+                height=64,
+                width=64,
+                count=1,
+                dtype="uint8",
+                crs="EPSG:3857",
+                nodata=255,
+                transform=from_origin(
+                    fx[0], fy[1], (fx[1] - fx[0]) / 64, (fy[1] - fy[0]) / 64
+                ),
+            ) as ds:
+                ds.write(np.ones((64, 64), dtype=np.uint8), 1)
+
+            label, has_features = _rasterize_label_from_raster(
+                far_path,
+                min(xs),
+                min(ys),
+                max(xs),
+                max(ys),
+                16,
+                {1: 1, 255: 2},
+                image_transform=window_transform,
+                window_transform=window_transform,
+                image_crs=rasterio.crs.CRS.from_epsg(4326),
+            )
+
+            self.assertFalse(has_features)
+            self.assertEqual(int((label != 0).sum()), 0)
+
     def test_load_class_data_raster_scans_blocks_for_rare_class(self):
         from geoai.utils.training import _load_class_data_raster
 
