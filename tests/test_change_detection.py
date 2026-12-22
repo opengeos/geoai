@@ -101,6 +101,96 @@ class TestChangeDetectionImport(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# ChangeStar small-image prediction
+# ---------------------------------------------------------------------------
+
+
+class TestChangeStarSmallImagePrediction(unittest.TestCase):
+    def _make_detector(self, height, width, tile_size, num_classes=1):
+        from rasterio.transform import from_origin
+
+        from geoai.change_detection import ChangeStarDetection
+
+        detector = ChangeStarDetection.__new__(ChangeStarDetection)
+        img1 = np.arange(height * width * 3, dtype=np.uint8).reshape(
+            height, width, 3
+        )
+        img2 = np.flip(img1, axis=1).copy()
+        detector._read_and_align_images = MagicMock(
+            return_value=(
+                img1,
+                img2,
+                from_origin(0, height, 1, 1),
+                "EPSG:4326",
+                (height, width),
+            )
+        )
+
+        def predict_tile(tile1, tile2):
+            self.assertEqual(tile1.shape, (tile_size, tile_size, 3))
+            self.assertEqual(tile2.shape, (tile_size, tile_size, 3))
+            np.testing.assert_array_equal(tile1[:height, :width], img1)
+            np.testing.assert_array_equal(tile2[:height, :width], img2)
+
+            spatial = (tile_size, tile_size)
+            semantic_shape = (
+                (num_classes, *spatial) if num_classes > 1 else spatial
+            )
+            return {
+                "change_map": np.ones(spatial, dtype=np.uint8),
+                "change_prob": np.full(spatial, 0.75, dtype=np.float32),
+                "t1_semantic": np.ones(spatial, dtype=np.uint8),
+                "t2_semantic": np.ones(spatial, dtype=np.uint8),
+                "t1_semantic_prob": np.full(
+                    semantic_shape, 0.25, dtype=np.float32
+                ),
+                "t2_semantic_prob": np.full(
+                    semantic_shape, 0.75, dtype=np.float32
+                ),
+                "num_semantic_classes": num_classes,
+            }
+
+        detector._predict_tile = MagicMock(side_effect=predict_tile)
+        return detector
+
+    def test_predict_pads_non_square_small_image_and_crops_arrays(self):
+        height, width, tile_size = 5, 3, 8
+        detector = self._make_detector(height, width, tile_size, num_classes=2)
+
+        result = detector.predict("before.tif", "after.tif", tile_size=tile_size)
+
+        detector._predict_tile.assert_called_once()
+        for key in ("change_map", "change_prob", "t1_semantic", "t2_semantic"):
+            self.assertEqual(result[key].shape, (height, width))
+        for key in ("t1_semantic_prob", "t2_semantic_prob"):
+            self.assertEqual(result[key].shape, (2, height, width))
+
+    def test_predict_writes_cropped_small_image_rasters(self):
+        import rasterio
+
+        height, width, tile_size = 3, 5, 8
+        detector = self._make_detector(height, width, tile_size)
+
+        with tempfile.TemporaryDirectory() as td:
+            outputs = {
+                "output_change": os.path.join(td, "change.tif"),
+                "output_t1_semantic": os.path.join(td, "t1.tif"),
+                "output_t2_semantic": os.path.join(td, "t2.tif"),
+            }
+            result = detector.predict(
+                "before.tif",
+                "after.tif",
+                tile_size=tile_size,
+                **outputs,
+            )
+
+            self.assertEqual(result["change_map"].shape, (height, width))
+            for path in outputs.values():
+                with rasterio.open(path) as src:
+                    self.assertEqual((src.height, src.width), (height, width))
+
+
+# ---------------------------------------------------------------------------
 # Init tests
 # ---------------------------------------------------------------------------
 

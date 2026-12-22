@@ -2157,7 +2157,32 @@ class ChangeStarDetection:
 
         # Decide whether to use tiled processing
         if h <= tile_size and w <= tile_size:
-            result = self._predict_tile(img1, img2)
+            # ChangeStar's SAM ViT encoder requires square inputs.  Match the
+            # tiled path by padding a small image to a full square tile, then
+            # remove the padding from every spatial output.
+            pad_h = tile_size - h
+            pad_w = tile_size - w
+            padded_img1 = np.pad(
+                img1,
+                ((0, pad_h), (0, pad_w), (0, 0)),
+                mode="reflect",
+            )
+            padded_img2 = np.pad(
+                img2,
+                ((0, pad_h), (0, pad_w), (0, 0)),
+                mode="reflect",
+            )
+            result = self._predict_tile(padded_img1, padded_img2)
+            for key in (
+                "change_map",
+                "change_prob",
+                "t1_semantic",
+                "t2_semantic",
+                "t1_semantic_prob",
+                "t2_semantic_prob",
+            ):
+                if key in result:
+                    result[key] = result[key][..., :h, :w]
         else:
             result = self._predict_tiled(
                 img1, img2, tile_size=tile_size, overlap=overlap
