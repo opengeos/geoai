@@ -211,9 +211,15 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out"
-            self.assertFalse(_paths_alias(out / "Straße.tif", out / "Strasse.tif"))
+            ref = Path(tmp) / "ref"
+            ref.mkdir()
+            (ref / "Straße.tif").touch()
+            expected = (ref / "Strasse.tif").exists()
+            self.assertEqual(
+                _paths_alias(out / "Straße.tif", out / "Strasse.tif"), expected
+            )
             self.assertTrue(_paths_alias(out / "scene.tif", out / "scene.tif"))
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.assertEqual(list(Path(tmp).glob(".geoai_*")), [])
 
 
 class TestExtractWaterBand(unittest.TestCase):
