@@ -957,7 +957,7 @@ def train_dinov3_segmentation(
 
     # User kwargs override the defaults and user callbacks are added to ours.
     extra_callbacks = kwargs.pop("callbacks", None) or []
-    if not isinstance(extra_callbacks, list):
+    if not isinstance(extra_callbacks, (list, tuple)):
         extra_callbacks = [extra_callbacks]
     trainer_kwargs = {
         "max_epochs": num_epochs,
@@ -967,7 +967,7 @@ def train_dinov3_segmentation(
         "log_every_n_steps": 10,
         **kwargs,
     }
-    trainer = pl.Trainer(callbacks=callbacks + extra_callbacks, **trainer_kwargs)
+    trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     logger.info("Training DINOv3 segmentation for %d epochs...", num_epochs)
     trainer.fit(

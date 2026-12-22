@@ -41,6 +41,7 @@ class TestTimmLoggerShadowing(unittest.TestCase):
             def __init__(self, save_dir, name="lightning_logs"):
                 self.save_dir = save_dir
                 self.name = name
+                self.log_dir = os.path.join(save_dir, name, "version_0")
 
         fake_trainer = MagicMock()
         fake_trainer.logged_metrics = {}
@@ -146,7 +147,7 @@ class TestTimmTrainerKwargsOverride(unittest.TestCase):
                 val_dataset=dummy_ds,
                 output_dir=tmpdir,
                 num_workers=0,
-                callbacks=[user_callback],
+                callbacks=(user_callback,),
                 logger=user_logger,
                 max_epochs=3,
                 log_every_n_steps=5,
@@ -170,6 +171,36 @@ class TestTimmTrainerKwargsOverride(unittest.TestCase):
             "TimmSegmentationModel",
             "_NormalizationModelCheckpoint",
         )
+
+    def test_history_ignores_earlier_run_when_logger_replaced(self):
+        import geoai.timm_segment as ts
+
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(ts, "LIGHTNING_AVAILABLE", True),
+            patch.object(ts, "TimmSegmentationModel"),
+            patch.object(ts, "_NormalizationModelCheckpoint"),
+            patch.object(ts, "EarlyStopping"),
+            patch.object(ts.pl, "Trainer") as trainer_cls,
+        ):
+            trainer_cls.return_value.logged_metrics = {}
+            old_run = os.path.join(tmpdir, "models", "lightning_logs", "version_0")
+            os.makedirs(old_run)
+            with open(os.path.join(old_run, "metrics.csv"), "w") as f:
+                f.write("epoch,val_loss\n0,0.5\n")
+
+            ts.train_timm_segmentation(
+                train_dataset=dummy_ds,
+                val_dataset=dummy_ds,
+                output_dir=tmpdir,
+                num_workers=0,
+                logger=False,
+            )
+
+            history = torch.load(os.path.join(tmpdir, "models", "training_history.pth"))
+        self.assertEqual(history["val_loss"], [])
 
     def test_train_timm_classifier(self):
         import geoai.timm_train as tt

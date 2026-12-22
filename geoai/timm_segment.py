@@ -751,7 +751,7 @@ def train_timm_segmentation(
     # Create trainer; user kwargs override the defaults and
     # user callbacks are added to ours.
     extra_callbacks = kwargs.pop("callbacks", None) or []
-    if not isinstance(extra_callbacks, list):
+    if not isinstance(extra_callbacks, (list, tuple)):
         extra_callbacks = [extra_callbacks]
     trainer_kwargs = {
         "max_epochs": num_epochs,
@@ -761,7 +761,7 @@ def train_timm_segmentation(
         "log_every_n_steps": 10,
         **kwargs,
     }
-    trainer = pl.Trainer(callbacks=callbacks + extra_callbacks, **trainer_kwargs)
+    trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     # Train model
     logger.info(f"Training {encoder_name} {architecture} for {num_epochs} epochs...")
@@ -799,9 +799,14 @@ def train_timm_segmentation(
     import pandas as pd
     import glob
 
-    csv_files = glob.glob(
-        os.path.join(model_dir, "lightning_logs", "**", "metrics.csv"), recursive=True
-    )
+    # Only read this run's metrics; a reused output_dir holds older ones, and
+    # the user may have replaced our logger.
+    loggers = trainer_kwargs["logger"]
+    if not isinstance(loggers, (list, tuple)):
+        loggers = [loggers]
+    csv_files = []
+    if csv_logger in loggers:
+        csv_files = glob.glob(os.path.join(csv_logger.log_dir, "metrics.csv"))
     if csv_files:
         df = pd.read_csv(csv_files[0])
 

@@ -687,7 +687,7 @@ def train_image_classifier(
     # Trainer; user kwargs override the defaults and
     # user callbacks are added to ours.
     extra_callbacks = kwargs.pop("callbacks", None) or []
-    if not isinstance(extra_callbacks, list):
+    if not isinstance(extra_callbacks, (list, tuple)):
         extra_callbacks = [extra_callbacks]
     trainer_kwargs = {
         "max_epochs": num_epochs,
@@ -698,7 +698,7 @@ def train_image_classifier(
         **kwargs,
     }
     trainer = pl.Trainer(
-        callbacks=[checkpoint_callback, early_stop_callback] + extra_callbacks,
+        callbacks=[checkpoint_callback, early_stop_callback] + list(extra_callbacks),
         **trainer_kwargs,
     )
 

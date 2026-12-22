@@ -1134,7 +1134,7 @@ def train_pixel_regressor(
 
     # User kwargs override the defaults and user callbacks are added to ours.
     extra_callbacks = kwargs.pop("callbacks", None) or []
-    if not isinstance(extra_callbacks, list):
+    if not isinstance(extra_callbacks, (list, tuple)):
         extra_callbacks = [extra_callbacks]
     trainer_kwargs = {
         "max_epochs": num_epochs,
@@ -1145,7 +1145,7 @@ def train_pixel_regressor(
         "enable_model_summary": verbose,
         **kwargs,
     }
-    trainer = pl.Trainer(callbacks=callbacks + extra_callbacks, **trainer_kwargs)
+    trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     if verbose:
         logger.info(
