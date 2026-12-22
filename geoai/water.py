@@ -456,18 +456,9 @@ def segment_water(
 
         # Vectorize if requested
         if output_vector is not None:
-            dst_vector = (
-                vector_paths[i]
-                if i < len(vector_paths)
-                else str(
-                    Path(dst_raster).parent
-                    / f"{scene_paths[i].stem}_water_bodies"
-                    f"{Path(output_vector).suffix or '.geojson'}"
-                )
-            )
             gdf = _vectorize_mask(
                 raster_path=dst_raster,
-                output_vector=dst_vector,
+                output_vector=vector_paths[i],
                 min_size=min_size,
                 smooth=smooth,
                 smooth_iterations=smooth_iterations,
