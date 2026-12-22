@@ -240,6 +240,42 @@ class TestTimmTrainerKwargsOverride(unittest.TestCase):
             any(isinstance(cb, tr._CompactProgressBar) for cb in kwargs["callbacks"])
         )
 
+    def test_train_pixel_regressor_skips_compact_progress_bar_with_user_progress_bar(
+        self,
+    ):
+        import geoai.timm_regress as tr
+
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+        fake_ckpt = MagicMock()
+        fake_ckpt.best_model_path = ""
+        user_pbar = tr.TQDMProgressBar()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(tr, "LIGHTNING_AVAILABLE", True),
+            patch.object(tr, "PixelRegressionModel"),
+            patch.object(tr, "_infer_preprocessing_params", return_value=None),
+            patch.object(tr, "PixelRegressionDataset", return_value=dummy_ds),
+            patch.object(tr, "_NormalizationModelCheckpoint", return_value=fake_ckpt),
+            patch.object(tr, "EarlyStopping"),
+            patch.object(tr, "CSVLogger"),
+            patch.object(tr.pl, "Trainer") as trainer_cls,
+        ):
+            tr.train_pixel_regressor(
+                train_image_paths=["img.tif"],
+                train_target_paths=["tgt.tif"],
+                output_dir=tmpdir,
+                num_workers=0,
+                verbose=False,
+                callbacks=(user_pbar,),
+            )
+
+        kwargs = trainer_cls.call_args.kwargs
+        self.assertIn(user_pbar, kwargs["callbacks"])
+        self.assertFalse(
+            any(isinstance(cb, tr._CompactProgressBar) for cb in kwargs["callbacks"])
+        )
+
 
 class TestEsrganFixes(unittest.TestCase):
     """Regression tests for geoai.esrgan annotation and checkpoint resume fixes."""

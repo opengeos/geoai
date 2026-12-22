@@ -34,6 +34,7 @@ try:
     from lightning.pytorch.callbacks import (
         ModelCheckpoint,
         EarlyStopping,
+        ProgressBar,
         TQDMProgressBar,
     )
     from lightning.pytorch.loggers import CSVLogger
@@ -1123,20 +1124,24 @@ def train_pixel_regressor(
     )
     callbacks.append(early_stop_callback)
 
+    # User kwargs override the defaults and user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, (list, tuple)):
+        extra_callbacks = [extra_callbacks]
+
     if not verbose:
         import logging
 
         logging.getLogger("lightning.pytorch").setLevel(logging.WARNING)
-        if kwargs.get("enable_progress_bar", True):
+        has_user_progress_bar = any(
+            isinstance(cb, ProgressBar) for cb in extra_callbacks
+        )
+        if kwargs.get("enable_progress_bar", True) and not has_user_progress_bar:
             callbacks.append(_CompactProgressBar())
         model._prog_bar_metrics = False
 
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    # User kwargs override the defaults and user callbacks are added to ours.
-    extra_callbacks = kwargs.pop("callbacks", None) or []
-    if not isinstance(extra_callbacks, (list, tuple)):
-        extra_callbacks = [extra_callbacks]
     trainer_kwargs = {
         "max_epochs": num_epochs,
         "accelerator": accelerator,
