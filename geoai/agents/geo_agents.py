@@ -94,13 +94,16 @@ class UICallbackHandler:
     real-time feedback without overwhelming the user.
     """
 
-    def __init__(self, status_widget=None):
+    def __init__(self, status_widget=None, callback_handler=None):
         """Initialize the callback handler.
 
         Args:
             status_widget: Optional ipywidgets.HTML widget to update with status.
+            callback_handler: Optional existing callback handler to also invoke
+                after updating the UI status widget.
         """
         self.status_widget = status_widget
+        self.callback_handler = callback_handler
         self.current_tool = None
 
     def __call__(self, **kwargs):
@@ -123,6 +126,9 @@ class UICallbackHandler:
                     f"<i class='fas fa-spinner fa-spin' style='font-size:1.2em'></i> "
                     f"{friendly_name}...</span>"
                 )
+
+        if callable(self.callback_handler):
+            self.callback_handler(**kwargs)
 
 
 class OllamaModel(_OllamaModel):
@@ -823,7 +829,10 @@ class GeoAgent(Agent):
             old_callback = self.callback_handler
             try:
                 # Create a callback handler that updates the status widget
-                callback_handler = UICallbackHandler(status_widget=self._ui.status)
+                callback_handler = UICallbackHandler(
+                    status_widget=self._ui.status,
+                    callback_handler=old_callback,
+                )
 
                 # Temporarily set callback_handler for this call
                 self.callback_handler = callback_handler
@@ -1416,7 +1425,10 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             old_callback = self.callback_handler
             try:
                 # Create a callback handler that updates the status widget
-                callback_handler = UICallbackHandler(status_widget=self._ui.status)
+                callback_handler = UICallbackHandler(
+                    status_widget=self._ui.status,
+                    callback_handler=old_callback,
+                )
 
                 # Temporarily set callback_handler for this call
                 self.callback_handler = callback_handler

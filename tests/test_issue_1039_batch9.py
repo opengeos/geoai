@@ -780,6 +780,13 @@ class TestGeoAIWorkflowAgent(unittest.TestCase):
 class TestAgentKwargsForwarding(unittest.TestCase):
     """GeoAgent, STACAgent and CatalogAgent forward **kwargs to strands.Agent."""
 
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import pandas  # noqa: F401
+        except ImportError:
+            pass
+
     def test_agents_forward_kwargs(self):
         saved = {
             k: sys.modules.pop(k)
@@ -809,6 +816,56 @@ class TestAgentKwargsForwarding(unittest.TestCase):
                         )
                         default = cls(model="llama3.1", **extra)
                         self.assertIsNone(default.callback_handler)
+        finally:
+            for k in list(sys.modules):
+                if k.startswith("geoai.agents"):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved)
+
+    def test_ui_send_preserves_caller_callback(self):
+        saved = {
+            k: sys.modules.pop(k)
+            for k in list(sys.modules)
+            if k.startswith("geoai.agents")
+        }
+        try:
+            stubs = _build_agent_stubs()
+            stubs["leafmap.maplibregl"].Map = MagicMock
+            stubs["ipywidgets"].__getattr__ = lambda _name: MagicMock
+
+            with patch.dict(sys.modules, stubs):
+                agents = importlib.import_module("geoai.agents")
+                for cls, method_name, return_val in (
+                    (agents.GeoAgent, "ask", "ok"),
+                    (agents.STACAgent, "search_and_get_first_item", None),
+                ):
+                    with self.subTest(agent=cls.__name__):
+                        events = []
+
+                        def user_cb(**kwargs):
+                            events.append((agent._ui.status.value, kwargs))
+
+                        agent = cls(model="llama3.1", callback_handler=user_cb)
+                        agent.show_ui()
+                        on_send = agent._ui.btn_send.on_click.call_args[0][0]
+                        agent._ui.inp.value = "find imagery"
+
+                        def _fake_call(_text):
+                            agent.callback_handler(
+                                current_tool_use={"name": "search_stac"}
+                            )
+                            return return_val
+
+                        with patch.object(agent, method_name, side_effect=_fake_call):
+                            on_send()
+
+                        self.assertEqual(len(events), 1)
+                        status_at_cb, payload = events[0]
+                        self.assertIn("Search Stac", status_at_cb)
+                        self.assertEqual(
+                            payload, {"current_tool_use": {"name": "search_stac"}}
+                        )
+                        self.assertIs(agent.callback_handler, user_cb)
         finally:
             for k in list(sys.modules):
                 if k.startswith("geoai.agents"):
