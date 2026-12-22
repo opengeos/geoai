@@ -578,7 +578,7 @@ class GeoAgent(Agent):
             model: Model identifier (default: "llama3.1").
             map_instance: Optional existing map instance.
             model_args: Additional keyword arguments for the model.
-            **kwargs: Additional keyword arguments for the model.
+            **kwargs: Additional keyword arguments for the Agent.
         """
         self.session: MapSession = MapSession(map_instance)
         self.tools: MapTools = MapTools(self.session)
@@ -613,6 +613,7 @@ class GeoAgent(Agent):
         super().__init__(
             name="Leafmap Visualization Agent",
             model=model,
+            callback_handler=kwargs.pop("callback_handler", None),
             tools=[
                 # Core navigation tools
                 self.tools.fly_to,
@@ -640,7 +641,7 @@ class GeoAgent(Agent):
                 self.tools.set_pitch,
             ],
             system_prompt=system_prompt,
-            callback_handler=None,
+            **kwargs,
         )
 
     def ask(self, prompt: str) -> str:
@@ -1011,6 +1012,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
         super().__init__(
             name="STAC Search Agent",
             model=model,
+            callback_handler=kwargs.pop("callback_handler", None),
             tools=[
                 self.stac_tools.list_collections,
                 self.stac_tools.search_items,
@@ -1019,7 +1021,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
                 self.stac_tools.get_common_collections,
             ],
             system_prompt=system_prompt,
-            callback_handler=None,
+            **kwargs,
         )
 
     def _extract_search_items_payload(
@@ -1666,6 +1668,7 @@ Your response: "Found dataset: USGS/NED - USGS Elevation Data"  ← WRONG! This 
         super().__init__(
             name="Catalog Search Agent",
             model=model,
+            callback_handler=kwargs.pop("callback_handler", None),
             tools=[
                 self.catalog_tools.search_datasets,
                 self.catalog_tools.search_by_region,
@@ -1676,7 +1679,7 @@ Your response: "Found dataset: USGS/NED - USGS Elevation Data"  ← WRONG! This 
                 self.catalog_tools.get_catalog_stats,
             ],
             system_prompt=system_prompt,
-            callback_handler=None,
+            **kwargs,
         )
 
     def ask(self, prompt: str) -> str:

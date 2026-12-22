@@ -40,6 +40,7 @@ def _build_agent_stubs() -> dict[str, types.ModuleType]:
             self.registered_tools = list(kwargs.get("tools", []))
             self.system_prompt = kwargs.get("system_prompt")
             self.callback_handler = kwargs.get("callback_handler")
+            self.agent_kwargs = kwargs
 
         def __call__(self, prompt):
             return types.SimpleNamespace(final_text=f"echo:{prompt}")
@@ -769,6 +770,45 @@ class TestGeoAIWorkflowAgent(unittest.TestCase):
                     headless_names = {fn.__name__ for fn in headless.registered_tools}
                     self.assertIn("run_pipeline", headless_names)
                     self.assertNotIn("add_basemap", headless_names)
+        finally:
+            for k in list(sys.modules):
+                if k.startswith("geoai.agents"):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved)
+
+
+class TestAgentKwargsForwarding(unittest.TestCase):
+    """GeoAgent, STACAgent and CatalogAgent forward **kwargs to strands.Agent."""
+
+    def test_agents_forward_kwargs(self):
+        saved = {
+            k: sys.modules.pop(k)
+            for k in list(sys.modules)
+            if k.startswith("geoai.agents")
+        }
+        try:
+            with patch.dict(sys.modules, _build_agent_stubs()):
+                agents = importlib.import_module("geoai.agents")
+                for cls, extra in (
+                    (agents.GeoAgent, {}),
+                    (agents.STACAgent, {}),
+                    (agents.CatalogAgent, {"catalog_df": MagicMock()}),
+                ):
+                    with self.subTest(agent=cls.__name__):
+                        handler, session_manager = object(), object()
+                        agent = cls(
+                            model="llama3.1",
+                            callback_handler=handler,
+                            session_manager=session_manager,
+                            **extra,
+                        )
+                        self.assertIs(agent.callback_handler, handler)
+                        self.assertIs(
+                            agent.agent_kwargs.get("session_manager"),
+                            session_manager,
+                        )
+                        default = cls(model="llama3.1", **extra)
+                        self.assertIsNone(default.callback_handler)
         finally:
             for k in list(sys.modules):
                 if k.startswith("geoai.agents"):
