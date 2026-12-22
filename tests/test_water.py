@@ -138,6 +138,73 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
 
             fake_owm.make_water_mask.assert_not_called()
 
+    def test_multi_input_case_insensitive_collision_raises_when_fs_is_case_insensitive(
+        self,
+    ):
+        """Case-only collisions raise FileExistsError on case-insensitive filesystems."""
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+        from geoai.water import segment_water
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+
+            inputs = [str(dir_a / "Scene.tif"), str(dir_b / "scene.tif")]
+            for p in inputs:
+                Path(p).touch()
+
+            fake_owm = MagicMock()
+            with (
+                patch.dict(sys.modules, {"omniwatermask": fake_owm}),
+                patch("geoai.water._is_case_insensitive_dir", return_value=True),
+            ):
+                with self.assertRaisesRegex(FileExistsError, "scene_water_mask.tif"):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+
+    def test_multi_input_case_distinct_allowed_when_fs_is_case_sensitive(self):
+        """Case-distinct stems are not rejected on case-sensitive filesystems."""
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+        from geoai.water import segment_water
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+
+            inputs = [str(dir_a / "Scene.tif"), str(dir_b / "scene.tif")]
+            for p in inputs:
+                Path(p).touch()
+
+            fake_owm = MagicMock()
+            fake_owm.make_water_mask.return_value = []
+            with (
+                patch.dict(sys.modules, {"omniwatermask": fake_owm}),
+                patch("geoai.water._is_case_insensitive_dir", return_value=False),
+            ):
+                with self.assertRaises(RuntimeError):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_called_once()
+
 
 class TestExtractWaterBand(unittest.TestCase):
     """Tests for the _extract_water_band function."""

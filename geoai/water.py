@@ -12,6 +12,7 @@ Reference:
 
 import logging
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -34,6 +35,22 @@ Each preset maps to a list of 1-based band indices in the order
 - ``"landsat"``: For Landsat 8/9 (B1-B7), maps Red=B4 (band 4),
   Green=B3 (band 3), Blue=B2 (band 2), NIR=B5 (band 5)
 """
+
+
+def _is_case_insensitive_dir(directory: Path) -> bool:
+    """Return True if *directory* resides on a case-insensitive filesystem."""
+    probe_dir = directory
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=".geoai_case_", dir=probe_dir, delete=True
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            swapped = tmp_path.with_name(tmp_path.name.swapcase())
+            return swapped.exists() and os.path.samefile(tmp_path, swapped)
+    except OSError:
+        return os.path.normcase("A") == os.path.normcase("a")
 
 
 def _extract_water_band(src_path: str, dst_path: str) -> None:
@@ -356,14 +373,24 @@ def segment_water(
     # Check every output file before running inference
     if not overwrite:
         seen = set()
+        seen_folded = set()
+        case_insensitive_cache: Dict[Path, bool] = {}
         for path in raster_paths + vector_paths:
             resolved = Path(path).resolve()
-            if resolved in seen:
+            folded = str(resolved).casefold()
+            duplicate = resolved in seen
+            if not duplicate and folded in seen_folded:
+                parent = resolved.parent
+                if parent not in case_insensitive_cache:
+                    case_insensitive_cache[parent] = _is_case_insensitive_dir(parent)
+                duplicate = case_insensitive_cache[parent]
+            if duplicate:
                 raise FileExistsError(
                     f"Output '{path}' is assigned to more than one input. "
                     "Rename the inputs or use distinct output locations."
                 )
             seen.add(resolved)
+            seen_folded.add(folded)
         for kind, paths in (("raster", raster_paths), ("vector", vector_paths)):
             for path in paths:
                 if Path(path).exists():
