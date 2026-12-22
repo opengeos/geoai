@@ -1058,6 +1058,8 @@ def _compute_tile_window(x, y, stride_x, stride_y, tile_w, tile_h, src):
         maxy = window_transform[5]
         maxx = minx + tile_w * window_transform[0]
         miny = maxy + tile_h * window_transform[4]
+        minx, maxx = min(minx, maxx), max(minx, maxx)
+        miny, maxy = min(miny, maxy), max(miny, maxy)
         window_bounds = box(minx, miny, maxx, maxy)
     else:
         corners = [
@@ -1172,14 +1174,19 @@ def _rasterize_label_from_raster(
             # such as 20° and -20°. A 180° affine already matches the
             # source pixels on that path. Nearest neighbor onto the tile
             # grid keeps class ids.
+            from rasterio.crs import CRS
             from rasterio.warp import Resampling, reproject
 
             label_data = np.zeros((tile_size, tile_size), dtype=class_src.dtypes[0])
+            # When both rasters lack CRS metadata, supply a planar placeholder
+            # CRS so GDAL resamples using the affine transforms alone.
+            reproj_crs = class_src.crs or CRS.from_epsg(3857)
             reproject(
                 rasterio.band(class_src, 1),
                 label_data,
+                src_crs=reproj_crs,
                 dst_transform=window_transform,
-                dst_crs=class_src.crs,
+                dst_crs=reproj_crs,
                 resampling=Resampling.nearest,
             )
         else:

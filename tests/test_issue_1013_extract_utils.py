@@ -1321,9 +1321,7 @@ class TestTrainingUtilsFixes(unittest.TestCase):
             y_center = ((ymin + ymax) / 2) / tile_size
             width = (xmax - xmin) / tile_size
             height = (ymax - ymin) / tile_size
-            return (
-                f"{class_id} {x_center:.6f} {y_center:.6f} " f"{width:.6f} {height:.6f}"
-            )
+            return f"{class_id} {x_center:.6f} {y_center:.6f} {width:.6f} {height:.6f}"
 
         src_side = 96
         tile = 48
@@ -1469,6 +1467,101 @@ class TestTrainingUtilsFixes(unittest.TestCase):
                             0,
                             f"{kind} label angle {angle} tile {k}",
                         )
+
+    def test_rotated_crsless_class_grid_and_south_up_bounds(self):
+        from rasterio.transform import Affine
+
+        from geoai.utils.training import export_geotiff_tiles
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1) CRS-less rotated/sheared image with differing-grid class raster
+            img_path = os.path.join(tmpdir, "img_nocrs.tif")
+            cls_path = os.path.join(tmpdir, "cls_nocrs.tif")
+            img_arr = np.full((16, 16), 100, dtype=np.uint8)
+            cls_arr = np.ones((32, 32), dtype=np.uint8)
+            with rasterio.open(
+                img_path,
+                "w",
+                driver="GTiff",
+                height=16,
+                width=16,
+                count=1,
+                dtype="uint8",
+                transform=Affine(1.0, 1e-16, 0.0, 0.0, -1.0, 16.0),
+            ) as ds:
+                ds.write(img_arr, 1)
+            with rasterio.open(
+                cls_path,
+                "w",
+                driver="GTiff",
+                height=32,
+                width=32,
+                count=1,
+                dtype="uint8",
+                transform=Affine(0.5, 0.0, 0.0, 0.0, -0.5, 16.0),
+            ) as ds:
+                ds.write(cls_arr, 1)
+
+            out_nocrs = os.path.join(tmpdir, "out_nocrs")
+            stats = export_geotiff_tiles(
+                img_path,
+                out_nocrs,
+                cls_path,
+                tile_size=16,
+                stride=16,
+                skip_empty_tiles=True,
+                quiet=True,
+            )
+            self.assertEqual(stats["errors"], 0)
+            self.assertEqual(stats["tiles_with_features"], 1)
+            with rasterio.open(
+                os.path.join(out_nocrs, "labels", "tile_000000.tif")
+            ) as ds:
+                self.assertEqual(int(np.count_nonzero(ds.read(1))), 256)
+
+            # 2) South-up raster (positive y-scale) smaller than tile_size
+            su_img = os.path.join(tmpdir, "su_img.tif")
+            su_cls = os.path.join(tmpdir, "su_cls.tif")
+            su_tf = Affine(1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+            with rasterio.open(
+                su_img,
+                "w",
+                driver="GTiff",
+                height=32,
+                width=32,
+                count=1,
+                dtype="uint8",
+                transform=su_tf,
+                crs="EPSG:32617",
+            ) as ds:
+                ds.write(np.full((32, 32), 50, dtype=np.uint8), 1)
+            with rasterio.open(
+                su_cls,
+                "w",
+                driver="GTiff",
+                height=32,
+                width=32,
+                count=1,
+                dtype="uint8",
+                transform=su_tf,
+                crs="EPSG:32617",
+            ) as ds:
+                ds.write(np.ones((32, 32), dtype=np.uint8), 1)
+
+            out_su = os.path.join(tmpdir, "out_su")
+            stats_su = export_geotiff_tiles(
+                su_img,
+                out_su,
+                su_cls,
+                tile_size=64,
+                stride=64,
+                skip_empty_tiles=True,
+                quiet=True,
+            )
+            self.assertEqual(stats_su["errors"], 0)
+            self.assertEqual(stats_su["tiles_with_features"], 1)
+            with rasterio.open(os.path.join(out_su, "labels", "tile_000000.tif")) as ds:
+                self.assertEqual(int(np.count_nonzero(ds.read(1))), 32 * 32)
 
     def test_load_class_data_raster_scans_blocks_for_rare_class(self):
         from geoai.utils.training import _load_class_data_raster
