@@ -109,6 +109,35 @@ class TestSegmentWaterOverwrite(unittest.TestCase):
             "scene2_water_bodies.geojson", output_vector="water.geojson"
         )
 
+    def test_multi_input_duplicate_output_destinations(self):
+        """Two inputs resolving to the same output path raise before inference."""
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+
+        from geoai.water import segment_water
+
+        fake_owm = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+            inputs = [str(dir_a / "scene.tif"), str(dir_b / "scene.tif")]
+            for path in inputs:
+                Path(path).touch()
+
+            with patch.dict(sys.modules, {"omniwatermask": fake_owm}):
+                with self.assertRaisesRegex(FileExistsError, "scene_water_mask.tif"):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+
 
 class TestExtractWaterBand(unittest.TestCase):
     """Tests for the _extract_water_band function."""

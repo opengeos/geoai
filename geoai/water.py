@@ -355,6 +355,15 @@ def segment_water(
 
     # Check every output file before running inference
     if not overwrite:
+        seen = set()
+        for path in raster_paths + vector_paths:
+            resolved = Path(path).resolve()
+            if resolved in seen:
+                raise FileExistsError(
+                    f"Output '{path}' is assigned to more than one input. "
+                    "Rename the inputs or use distinct output locations."
+                )
+            seen.add(resolved)
         for kind, paths in (("raster", raster_paths), ("vector", vector_paths)):
             for path in paths:
                 if Path(path).exists():
@@ -447,9 +456,18 @@ def segment_water(
 
         # Vectorize if requested
         if output_vector is not None:
+            dst_vector = (
+                vector_paths[i]
+                if i < len(vector_paths)
+                else str(
+                    Path(dst_raster).parent
+                    / f"{scene_paths[i].stem}_water_bodies"
+                    f"{Path(output_vector).suffix or '.geojson'}"
+                )
+            )
             gdf = _vectorize_mask(
                 raster_path=dst_raster,
-                output_vector=vector_paths[i],
+                output_vector=dst_vector,
                 min_size=min_size,
                 smooth=smooth,
                 smooth_iterations=smooth_iterations,
