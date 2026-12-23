@@ -1192,6 +1192,432 @@ class TemporalCompositeStep(PipelineStep):
         return item
 
 
+class TemporalGapFillStep(PipelineStep):
+    """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack.
+
+    Wraps :func:`geoai.tools.timeseries.interpolate_temporal_stack` lazily.
+    """
+
+    def __init__(
+        self,
+        name: str = "temporal_gap_fill",
+        method: str = "linear",
+        mask_type: str = "cloud",
+        bands: Optional[List[int]] = None,
+        dates: Optional[List[str]] = None,
+        nodata: Optional[float] = None,
+        extrapolate: bool = False,
+        max_gap_days: Optional[float] = None,
+        suffix: str = "_filled",
+        input_key: str = "input_paths",
+        cloud_masks_key: str = "cloud_mask_paths",
+        output_key: str = "filled_paths",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.mask_type = mask_type
+        self.bands = bands
+        self.dates = dates
+        self.nodata = nodata
+        self.extrapolate = extrapolate
+        self.max_gap_days = max_gap_days
+        self.suffix = suffix
+        self.input_key = input_key
+        self.cloud_masks_key = cloud_masks_key
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate interpolation and mask interpretation options."""
+        errors: List[str] = []
+        valid_methods = {"linear", "nearest", "cubic"}
+        if self.method not in valid_methods:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{sorted(valid_methods)}, got {self.method!r}"
+            )
+        valid_masks = {"cloud", "clear"}
+        if self.mask_type not in valid_masks:
+            errors.append(
+                f"Step '{self.name}': mask_type must be one of "
+                f"{sorted(valid_masks)}, got {self.mask_type!r}"
+            )
+        return errors
+
+    def setup(self) -> None:
+        """Verify the temporal interpolation helper is importable."""
+        from geoai.tools.timeseries import interpolate_temporal_stack  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Gap-fill an item's aligned temporal raster stack."""
+        from geoai.tools.timeseries import interpolate_temporal_stack
+
+        input_paths = list(item[self.input_key])
+        default_dir = os.path.dirname(input_paths[0]) if input_paths else "."
+        output_dir = item.get("output_dir", default_dir or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        cloud_masks = item.get(self.cloud_masks_key)
+        dates = item.get("dates", self.dates)
+
+        filled_paths = interpolate_temporal_stack(
+            input_paths=input_paths,
+            output_dir=output_dir,
+            dates=dates,
+            cloud_mask_paths=cloud_masks,
+            mask_type=self.mask_type,
+            method=self.method,
+            bands=self.bands,
+            nodata=self.nodata,
+            extrapolate=self.extrapolate,
+            max_gap_days=self.max_gap_days,
+            suffix=self.suffix,
+            verbose=False,
+        )
+        item[self.output_key] = list(filled_paths)
+        return item
+
+
+class SpeckleFilterStep(PipelineStep):
+    """Apply radar speckle filtering to a SAR GeoTIFF.
+
+    Wraps :func:`geoai.tools.sar.speckle_filter` lazily.
+    """
+
+    def __init__(
+        self,
+        name: str = "speckle_filter",
+        method: str = "lee",
+        window_size: int = 5,
+        enl: float = 4.0,
+        nodata: Optional[float] = None,
+        is_db: bool = False,
+        band: Optional[int] = None,
+        suffix: str = "_filtered",
+        input_key: str = "input_path",
+        output_key: str = "filtered_path",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.window_size = window_size
+        self.enl = enl
+        self.nodata = nodata
+        self.is_db = is_db
+        self.band = band
+        self.suffix = suffix
+        self.input_key = input_key
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate speckle filter method and window size."""
+        errors: List[str] = []
+        valid_methods = {"lee", "refined_lee", "median", "boxcar"}
+        if self.method not in valid_methods:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{sorted(valid_methods)}, got {self.method!r}"
+            )
+        if self.window_size < 3 or self.window_size % 2 == 0:
+            errors.append(
+                f"Step '{self.name}': window_size must be an odd integer >= 3, "
+                f"got {self.window_size!r}"
+            )
+        return errors
+
+    def setup(self) -> None:
+        """Verify the SAR speckle filter helper is importable."""
+        from geoai.tools.sar import speckle_filter  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Write a speckle-filtered SAR GeoTIFF for a single item."""
+        from geoai.tools.sar import speckle_filter
+
+        input_path = item[self.input_key]
+        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(input_path))[0]
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+
+        result_path = speckle_filter(
+            image=input_path,
+            method=self.method,
+            window_size=self.window_size,
+            enl=self.enl,
+            nodata=self.nodata,
+            is_db=self.is_db,
+            band=self.band,
+            output_path=output_path,
+        )
+        item[self.output_key] = str(result_path)
+        return item
+
+
+class SARFloodStep(PipelineStep):
+    """Detect open-water and optional double-bounce flood extent from SAR GeoTIFFs.
+
+    Wraps :func:`geoai.tools.sar.detect_sar_flood` lazily.
+    """
+
+    def __init__(
+        self,
+        name: str = "sar_flood",
+        method: str = "auto",
+        threshold: Optional[float] = None,
+        max_flood_db: Optional[float] = None,
+        is_db: bool = False,
+        speckle_method: Optional[str] = "lee",
+        speckle_window: int = 5,
+        enl: float = 4.0,
+        max_slope_deg: float = 10.0,
+        min_area_pixels: int = 0,
+        tile_size: int = 256,
+        min_bimodality: float = 2.0,
+        grow_threshold: Optional[float] = None,
+        max_hole_pixels: int = 0,
+        vh_band: Optional[int] = None,
+        dual_pol_mode: str = "fused",
+        vh_max_flood_db: Optional[float] = None,
+        double_bounce_db: Optional[float] = None,
+        export_vector: bool = False,
+        suffix: str = "_flood",
+        input_key: str = "input_path",
+        pre_flood_key: str = "pre_flood_path",
+        during_vh_key: str = "during_vh_path",
+        pre_vh_key: str = "pre_vh_path",
+        dem_key: str = "dem_path",
+        permanent_water_key: str = "permanent_water_path",
+        output_key: str = "flood_mask_path",
+        vector_output_key: str = "flood_vector_path",
+        metrics_key: str = "flood_metrics",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.threshold = threshold
+        self.max_flood_db = max_flood_db
+        self.is_db = is_db
+        self.speckle_method = speckle_method
+        self.speckle_window = speckle_window
+        self.enl = enl
+        self.max_slope_deg = max_slope_deg
+        self.min_area_pixels = min_area_pixels
+        self.tile_size = tile_size
+        self.min_bimodality = min_bimodality
+        self.grow_threshold = grow_threshold
+        self.max_hole_pixels = max_hole_pixels
+        self.vh_band = vh_band
+        self.dual_pol_mode = dual_pol_mode
+        self.vh_max_flood_db = vh_max_flood_db
+        self.double_bounce_db = double_bounce_db
+        self.export_vector = export_vector
+        self.suffix = suffix
+        self.input_key = input_key
+        self.pre_flood_key = pre_flood_key
+        self.during_vh_key = during_vh_key
+        self.pre_vh_key = pre_vh_key
+        self.dem_key = dem_key
+        self.permanent_water_key = permanent_water_key
+        self.output_key = output_key
+        self.vector_output_key = vector_output_key
+        self.metrics_key = metrics_key
+
+    def validate(self) -> List[str]:
+        """Validate SAR flood detection method and dual-pol mode."""
+        errors: List[str] = []
+        valid_methods = {
+            "auto",
+            "otsu",
+            "tiled_otsu",
+            "log_ratio",
+            "zscore",
+            "threshold",
+        }
+        if self.method not in valid_methods:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{sorted(valid_methods)}, got {self.method!r}"
+            )
+        valid_dp = {"fused", "union", "intersection"}
+        if self.dual_pol_mode not in valid_dp:
+            errors.append(
+                f"Step '{self.name}': dual_pol_mode must be one of "
+                f"{sorted(valid_dp)}, got {self.dual_pol_mode!r}"
+            )
+        return errors
+
+    def setup(self) -> None:
+        """Verify the SAR flood detection helper is importable."""
+        from geoai.tools.sar import detect_sar_flood  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Run SAR flood detection for a single item."""
+        from geoai.tools.sar import detect_sar_flood
+
+        during_path = item[self.input_key]
+        output_dir = item.get("output_dir", os.path.dirname(during_path) or ".")
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(during_path))[0]
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        vector_path = (
+            os.path.join(output_dir, f"{base_name}{self.suffix}.gpkg")
+            if self.export_vector
+            else None
+        )
+
+        result = detect_sar_flood(
+            during_flood_path=during_path,
+            output_path=output_path,
+            pre_flood_path=item.get(self.pre_flood_key),
+            method=self.method,
+            threshold=self.threshold,
+            max_flood_db=self.max_flood_db,
+            is_db=self.is_db,
+            speckle_method=self.speckle_method,
+            speckle_window=self.speckle_window,
+            enl=self.enl,
+            dem_path=item.get(self.dem_key),
+            max_slope_deg=self.max_slope_deg,
+            permanent_water_path=item.get(self.permanent_water_key),
+            min_area_pixels=self.min_area_pixels,
+            vector_output_path=vector_path,
+            verbose=False,
+            tile_size=self.tile_size,
+            min_bimodality=self.min_bimodality,
+            grow_threshold=self.grow_threshold,
+            max_hole_pixels=self.max_hole_pixels,
+            during_vh_path=item.get(self.during_vh_key),
+            pre_vh_path=item.get(self.pre_vh_key),
+            vh_band=self.vh_band,
+            dual_pol_mode=self.dual_pol_mode,
+            vh_max_flood_db=self.vh_max_flood_db,
+            double_bounce_db=self.double_bounce_db,
+        )
+        item[self.output_key] = result["output_path"]
+        if vector_path:
+            item[self.vector_output_key] = result.get("vector_output_path")
+        item[self.metrics_key] = result
+        return item
+
+
+class AccuracyAssessmentStep(PipelineStep):
+    """Evaluate predicted raster masks or vector polygons against ground truth.
+
+    Wraps :func:`geoai.utils.metrics.compute_confusion_matrix_report` (raster)
+    or :func:`geoai.utils.metrics.evaluate_vector_predictions` (vector) lazily
+    and optionally writes a JSON report.
+    """
+
+    def __init__(
+        self,
+        name: str = "accuracy_assessment",
+        mode: str = "raster",
+        num_classes: Optional[int] = None,
+        class_names: Optional[List[str]] = None,
+        ignore_index: Optional[int] = None,
+        boundary_tolerance: Optional[int] = 2,
+        iou_threshold: float = 0.5,
+        class_col: Optional[str] = None,
+        compute_hausdorff: bool = True,
+        save_json: bool = True,
+        suffix: str = "_accuracy",
+        prediction_key: str = "prediction_path",
+        ground_truth_key: str = "ground_truth_path",
+        output_key: str = "accuracy_report",
+        report_path_key: str = "accuracy_report_path",
+    ) -> None:
+        super().__init__(name)
+        self.mode = mode
+        self.num_classes = num_classes
+        self.class_names = class_names
+        self.ignore_index = ignore_index
+        self.boundary_tolerance = boundary_tolerance
+        self.iou_threshold = iou_threshold
+        self.class_col = class_col
+        self.compute_hausdorff = compute_hausdorff
+        self.save_json = save_json
+        self.suffix = suffix
+        self.prediction_key = prediction_key
+        self.ground_truth_key = ground_truth_key
+        self.output_key = output_key
+        self.report_path_key = report_path_key
+
+    def validate(self) -> List[str]:
+        """Validate evaluation mode and IoU threshold."""
+        errors: List[str] = []
+        if self.mode not in {"raster", "vector"}:
+            errors.append(
+                f"Step '{self.name}': mode must be 'raster' or 'vector', "
+                f"got {self.mode!r}"
+            )
+        if not (0.0 < self.iou_threshold <= 1.0):
+            errors.append(
+                f"Step '{self.name}': iou_threshold must be in (0, 1], "
+                f"got {self.iou_threshold!r}"
+            )
+        return errors
+
+    def setup(self) -> None:
+        """Verify the metrics module is importable."""
+        from geoai.utils import metrics  # noqa: F401
+
+    @staticmethod
+    def _to_json_safe(obj: Any) -> Any:
+        import math
+
+        if obj is None or isinstance(obj, (bool, str, int)):
+            return obj
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else None
+        if isinstance(obj, dict):
+            return {
+                str(k): AccuracyAssessmentStep._to_json_safe(v) for k, v in obj.items()
+            }
+        if isinstance(obj, (list, tuple)):
+            return [AccuracyAssessmentStep._to_json_safe(v) for v in obj]
+        if hasattr(obj, "tolist") and callable(obj.tolist):
+            return AccuracyAssessmentStep._to_json_safe(obj.tolist())
+        if hasattr(obj, "item") and callable(obj.item):
+            return AccuracyAssessmentStep._to_json_safe(obj.item())
+        return obj
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute raster or vector accuracy metrics for an item."""
+        pred_path = item[self.prediction_key]
+        gt_path = item[self.ground_truth_key]
+
+        if self.mode == "raster":
+            from geoai.utils.metrics import compute_confusion_matrix_report
+
+            raw_report = compute_confusion_matrix_report(
+                ground_truth=gt_path,
+                prediction=pred_path,
+                num_classes=self.num_classes,
+                class_names=self.class_names,
+                ignore_index=self.ignore_index,
+                boundary_tolerance=self.boundary_tolerance,
+            )
+        else:
+            from geoai.utils.metrics import evaluate_vector_predictions
+
+            raw_report = evaluate_vector_predictions(
+                pred_gdf=pred_path,
+                gt_gdf=gt_path,
+                iou_threshold=self.iou_threshold,
+                class_col=self.class_col,
+                compute_hausdorff=self.compute_hausdorff,
+            )
+
+        report = self._to_json_safe(raw_report)
+        item[self.output_key] = report
+
+        if self.save_json:
+            output_dir = item.get("output_dir", os.path.dirname(pred_path) or ".")
+            os.makedirs(output_dir, exist_ok=True)
+            base_name = os.path.splitext(os.path.basename(pred_path))[0]
+            report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
+            with open(report_path, "w", encoding="utf-8") as handle:
+                json.dump(report, handle, indent=2, allow_nan=False)
+            item[self.report_path_key] = report_path
+        return item
+
+
 class RegularizeVectorStep(PipelineStep):
     """Regularize building or polygon footprints in a vector file.
 
@@ -1807,6 +2233,10 @@ register_step(CleanMaskStep)
 register_step(STACDownloadStep)
 register_step(CloudMaskStep)
 register_step(TemporalCompositeStep)
+register_step(TemporalGapFillStep)
+register_step(SpeckleFilterStep)
+register_step(SARFloodStep)
+register_step(AccuracyAssessmentStep)
 register_step(RegularizeVectorStep)
 register_step(SmoothVectorStep)
 register_step(MosaicStep)
@@ -2558,6 +2988,10 @@ __all__ = [
     "STACDownloadStep",
     "CloudMaskStep",
     "TemporalCompositeStep",
+    "TemporalGapFillStep",
+    "SpeckleFilterStep",
+    "SARFloodStep",
+    "AccuracyAssessmentStep",
     "RegularizeVectorStep",
     "SmoothVectorStep",
     "MosaicStep",
