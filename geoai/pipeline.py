@@ -1564,6 +1564,13 @@ class TemporalGapFillStep(PipelineStep):
         output_dir = item.get("output_dir") or default_dir or "."
         os.makedirs(output_dir, exist_ok=True)
         cloud_masks = item.get(self.cloud_masks_key)
+        if cloud_masks is not None:
+            if isinstance(cloud_masks, (str, bytes, os.PathLike)):
+                raise TypeError(
+                    f"Step '{self.name}': '{self.cloud_masks_key}' must be a sequence "
+                    f"of file paths, not {type(cloud_masks).__name__}."
+                )
+            cloud_masks = list(cloud_masks)
         dates = item.get("dates")
         if dates is None:
             dates = self.dates
@@ -1723,7 +1730,9 @@ class SARFloodStep(PipelineStep):
     """Detect open-water and optional double-bounce flood extent from SAR GeoTIFFs.
 
     Wraps :func:`geoai.tools.sar.detect_sar_flood` lazily. Items sharing an
-    ``output_dir`` should have unique input basenames.
+    ``output_dir`` should have unique input basenames. When checkpointing items
+    that share ``input_path`` with different auxiliary inputs or
+    ``output_dir``, pass a custom ``item_key_fn`` to :class:`Pipeline`.
     """
 
     def __init__(

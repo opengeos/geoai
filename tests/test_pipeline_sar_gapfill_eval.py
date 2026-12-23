@@ -169,6 +169,10 @@ def test_json_safe_and_overwrite_guards(tmp_path):
         gap_step.process({"input_paths": [sar_in]})
     with pytest.raises(TypeError, match="sequence of file paths"):
         TemporalGapFillStep().process({"input_paths": sar_in})
+    with pytest.raises(TypeError, match="sequence of file paths"):
+        TemporalGapFillStep().process(
+            {"input_paths": [sar_in], "cloud_mask_paths": sar_in}
+        )
 
 
 def test_sar_flood_step_dual_pol_vh_thresholds_and_json_safe_metrics(tmp_path):
