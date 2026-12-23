@@ -27,7 +27,6 @@ import os
 import tempfile
 import threading
 import time
-import unicodedata
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -1195,28 +1194,97 @@ class TemporalCompositeStep(PipelineStep):
         return item
 
 
+def _coerce_int(value: Any) -> Any:
+    """Convert non-bool Integral scalars (e.g. NumPy integers) to builtin ``int``."""
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+    return value
+
+
+def _encode_date_key(val: Any) -> Any:
+    """Encode a date/offset value while preserving numeric vs. calendar distinction."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return [
+            (
+                ["num", float(d)]
+                if isinstance(d, numbers.Real) and not isinstance(d, bool)
+                else ["str", str(d)]
+            )
+            for d in val
+        ]
+    return [type(val).__name__, str(val)]
+
+
+def _norm_path_list(val: Any) -> Any:
+    """Normalize a path or sequence of paths to strings for checkpoint keys."""
+    if val is None:
+        return None
+    if isinstance(val, (str, os.PathLike)):
+        return os.fspath(val)
+    return [os.fspath(p) for p in val]
+
+
 def _default_item_key(item: Dict[str, Any]) -> Any:
-    """Return checkpoint key from ``input_path`` or full temporal stack metadata."""
-    if "input_paths" not in item:
+    """Return checkpoint key from ``input_path`` or the ``input_paths`` stack."""
+    if "input_path" in item:
         return item["input_path"]
-
-    def _norm_paths(val: Any) -> Any:
-        if val is None:
-            return None
-        if isinstance(val, (str, os.PathLike)):
-            return os.fspath(val)
-        return [os.fspath(p) for p in val]
-
     payload = {
-        "input_path": _norm_paths(item.get("input_path")),
-        "input_paths": _norm_paths(item["input_paths"]),
-        "cloud_mask_paths": _norm_paths(item.get("cloud_mask_paths")),
-        "dates": (
-            [str(d) for d in item["dates"]] if item.get("dates") is not None else None
-        ),
-        "output_dir": _norm_paths(item.get("output_dir")),
+        "input_paths": _norm_path_list(item["input_paths"]),
+        "cloud_mask_paths": _norm_path_list(item.get("cloud_mask_paths")),
+        "dates": _encode_date_key(item.get("dates")),
+        "output_dir": _norm_path_list(item.get("output_dir")),
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _paths_refer_to_same_file(dest: str, source: str) -> bool:
+    """Return True if ``dest`` and ``source`` resolve to the same path or inode."""
+    if os.path.normcase(os.path.realpath(dest)) == os.path.normcase(
+        os.path.realpath(source)
+    ):
+        return True
+    try:
+        return (
+            os.path.exists(dest)
+            and os.path.exists(source)
+            and os.path.samefile(dest, source)
+        )
+    except OSError:
+        return False
+
+
+def _make_temporal_item_key_fn(
+    temporal_steps: Sequence["TemporalGapFillStep"],
+) -> Callable[[Dict[str, Any]], Any]:
+    """Build a checkpoint key function aware of configured temporal step keys."""
+    key_pairs = tuple(
+        dict.fromkeys((step.input_key, step.cloud_masks_key) for step in temporal_steps)
+    )
+
+    def _item_key(item: Dict[str, Any]) -> Any:
+        stacks: Dict[str, Any] = {}
+        masks: Dict[str, Any] = {}
+        found_stack = False
+        for in_key, mask_key in key_pairs:
+            if in_key in item:
+                found_stack = True
+                stacks[in_key] = _norm_path_list(item[in_key])
+            if mask_key in item:
+                masks[mask_key] = _norm_path_list(item[mask_key])
+        if not found_stack:
+            return _default_item_key(item)
+        payload = {
+            "input_path": _norm_path_list(item.get("input_path")),
+            "stacks": stacks,
+            "masks": masks,
+            "dates": _encode_date_key(item.get("dates")),
+            "output_dir": _norm_path_list(item.get("output_dir")),
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+    return _item_key
 
 
 def _to_json_safe(obj: Any) -> Any:
@@ -1248,6 +1316,7 @@ class TemporalGapFillStep(PipelineStep):
     """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack.
 
     Wraps :func:`geoai.tools.timeseries.interpolate_temporal_stack` lazily.
+    Items sharing an ``output_dir`` should have unique input basenames.
     """
 
     def __init__(
@@ -1328,6 +1397,23 @@ class TemporalGapFillStep(PipelineStep):
         if dates is None:
             dates = self.dates
 
+        filled_paths_planned = [
+            os.path.join(
+                output_dir,
+                f"{os.path.splitext(os.path.basename(p))[0]}{self.suffix}.tif",
+            )
+            for p in input_paths
+        ]
+        protected_sources = list(input_paths)
+        if cloud_masks:
+            protected_sources.extend(p for p in cloud_masks if p)
+        for dest in filled_paths_planned:
+            for src in protected_sources:
+                if _paths_refer_to_same_file(dest, src):
+                    raise ValueError(
+                        f"Temporal gap-fill output '{dest}' would overwrite input '{src}'."
+                    )
+
         filled_paths = interpolate_temporal_stack(
             input_paths=input_paths,
             output_dir=output_dir,
@@ -1351,9 +1437,7 @@ class TemporalGapFillStep(PipelineStep):
         seen_names = set()
         seen_inodes = set()
         for out_path in filled_list:
-            norm_out = unicodedata.normalize(
-                "NFC", os.path.normcase(os.path.realpath(out_path))
-            )
+            norm_out = os.path.normcase(os.path.realpath(out_path))
             if norm_out in seen_names:
                 raise ValueError(f"Temporal gap-fill outputs collide at '{out_path}'.")
             seen_names.add(norm_out)
@@ -1373,7 +1457,8 @@ class TemporalGapFillStep(PipelineStep):
 class SpeckleFilterStep(PipelineStep):
     """Apply radar speckle filtering to a SAR GeoTIFF.
 
-    Wraps :func:`geoai.tools.sar.speckle_filter` lazily.
+    Wraps :func:`geoai.tools.sar.speckle_filter` lazily. Items sharing an
+    ``output_dir`` should have unique input basenames.
     """
 
     def __init__(
@@ -1391,22 +1476,17 @@ class SpeckleFilterStep(PipelineStep):
     ) -> None:
         super().__init__(name)
         self.method = method
-        self.window_size = (
-            int(window_size)
-            if isinstance(window_size, numbers.Integral)
-            and not isinstance(window_size, bool)
-            else window_size
-        )
+        self.window_size = _coerce_int(window_size)
         self.enl = enl
         self.nodata = nodata
         self.is_db = is_db
-        self.band = band
+        self.band = _coerce_int(band)
         self.suffix = suffix
         self.input_key = input_key
         self.output_key = output_key
 
     def validate(self) -> List[str]:
-        """Validate speckle filter method and window size."""
+        """Validate speckle filter method, window size, and ENL."""
         errors: List[str] = []
         valid_methods = {"lee", "refined_lee", "median", "boxcar"}
         if self.method not in valid_methods:
@@ -1423,6 +1503,15 @@ class SpeckleFilterStep(PipelineStep):
             errors.append(
                 f"Step '{self.name}': window_size must be an odd integer >= 3, "
                 f"got {self.window_size!r}"
+            )
+        if (
+            isinstance(self.enl, bool)
+            or not isinstance(self.enl, numbers.Real)
+            or not math.isfinite(float(self.enl))
+            or float(self.enl) <= 0.0
+        ):
+            errors.append(
+                f"Step '{self.name}': enl must be finite and > 0, got {self.enl!r}"
             )
         if not self.suffix or not str(self.suffix).strip():
             errors.append(
@@ -1444,9 +1533,7 @@ class SpeckleFilterStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        if os.path.normcase(os.path.realpath(output_path)) == os.path.normcase(
-            os.path.realpath(input_path)
-        ):
+        if _paths_refer_to_same_file(output_path, input_path):
             raise ValueError(
                 f"Speckle output '{output_path}' would overwrite the input raster."
             )
@@ -1468,7 +1555,8 @@ class SpeckleFilterStep(PipelineStep):
 class SARFloodStep(PipelineStep):
     """Detect open-water and optional double-bounce flood extent from SAR GeoTIFFs.
 
-    Wraps :func:`geoai.tools.sar.detect_sar_flood` lazily.
+    Wraps :func:`geoai.tools.sar.detect_sar_flood` lazily. Items sharing an
+    ``output_dir`` should have unique input basenames.
     """
 
     def __init__(
@@ -1509,43 +1597,23 @@ class SARFloodStep(PipelineStep):
         metrics_key: str = "flood_metrics",
     ) -> None:
         super().__init__(name)
-        self.band = band
+        self.band = _coerce_int(band)
         self.method = method
         self.threshold = threshold
         self.max_flood_db = max_flood_db
         self.is_db = is_db
         self.speckle_method = speckle_method
-        self.speckle_window = (
-            int(speckle_window)
-            if isinstance(speckle_window, numbers.Integral)
-            and not isinstance(speckle_window, bool)
-            else speckle_window
-        )
+        self.speckle_window = _coerce_int(speckle_window)
         self.enl = enl
         self.max_slope_deg = max_slope_deg
         self.exclude_dem_nodata = exclude_dem_nodata
-        self.min_area_pixels = (
-            int(min_area_pixels)
-            if isinstance(min_area_pixels, numbers.Integral)
-            and not isinstance(min_area_pixels, bool)
-            else min_area_pixels
-        )
+        self.min_area_pixels = _coerce_int(min_area_pixels)
         self.nodata = nodata
-        self.tile_size = (
-            int(tile_size)
-            if isinstance(tile_size, numbers.Integral)
-            and not isinstance(tile_size, bool)
-            else tile_size
-        )
+        self.tile_size = _coerce_int(tile_size)
         self.min_bimodality = min_bimodality
         self.grow_threshold = grow_threshold
-        self.max_hole_pixels = (
-            int(max_hole_pixels)
-            if isinstance(max_hole_pixels, numbers.Integral)
-            and not isinstance(max_hole_pixels, bool)
-            else max_hole_pixels
-        )
-        self.vh_band = vh_band
+        self.max_hole_pixels = _coerce_int(max_hole_pixels)
+        self.vh_band = _coerce_int(vh_band)
         self.dual_pol_mode = dual_pol_mode
         self.vh_threshold = vh_threshold
         self.vh_grow_threshold = vh_grow_threshold
@@ -1629,6 +1697,32 @@ class SARFloodStep(PipelineStep):
                 f"got {self.max_hole_pixels!r}"
             )
         if (
+            isinstance(self.band, bool)
+            or not isinstance(self.band, numbers.Integral)
+            or self.band < 1
+        ):
+            errors.append(
+                f"Step '{self.name}': band must be an integer >= 1, got {self.band!r}"
+            )
+        if self.vh_band is not None and (
+            isinstance(self.vh_band, bool)
+            or not isinstance(self.vh_band, numbers.Integral)
+            or self.vh_band < 1
+        ):
+            errors.append(
+                f"Step '{self.name}': vh_band must be None or an integer >= 1, "
+                f"got {self.vh_band!r}"
+            )
+        if self.threshold is not None and (
+            isinstance(self.threshold, bool)
+            or not isinstance(self.threshold, numbers.Real)
+            or not math.isfinite(float(self.threshold))
+        ):
+            errors.append(
+                f"Step '{self.name}': threshold must be a finite number, "
+                f"got {self.threshold!r}"
+            )
+        if self.speckle_method is not None and (
             isinstance(self.enl, bool)
             or not isinstance(self.enl, numbers.Real)
             or not math.isfinite(float(self.enl))
@@ -1686,7 +1780,7 @@ class SARFloodStep(PipelineStep):
             if self.export_vector
             else None
         )
-        protected: set[str] = set()
+        protected_sources: List[str] = []
         for val in (
             during_path,
             item.get(self.pre_flood_key),
@@ -1700,12 +1794,14 @@ class SARFloodStep(PipelineStep):
             paths = [val] if isinstance(val, (str, os.PathLike)) else val
             for p in paths:
                 if isinstance(p, (str, os.PathLike)) and os.fspath(p):
-                    protected.add(os.path.normcase(os.path.realpath(p)))
+                    protected_sources.append(os.fspath(p))
         for dest in (output_path, vector_path):
-            if dest and os.path.normcase(os.path.realpath(dest)) in protected:
-                raise ValueError(
-                    f"SAR flood output '{dest}' would overwrite an input file."
-                )
+            if dest:
+                for src in protected_sources:
+                    if _paths_refer_to_same_file(dest, src):
+                        raise ValueError(
+                            f"SAR flood output '{dest}' would overwrite an input file."
+                        )
 
         result = detect_sar_flood(
             during_flood_path=during_path,
@@ -1753,7 +1849,8 @@ class AccuracyAssessmentStep(PipelineStep):
 
     Wraps :func:`geoai.utils.metrics.compute_confusion_matrix_report` (raster)
     or :func:`geoai.utils.metrics.evaluate_vector_predictions` (vector) lazily
-    and optionally writes a JSON report.
+    and optionally writes a JSON report. Items sharing an ``output_dir``
+    should have unique prediction basenames.
     """
 
     def __init__(
@@ -1800,7 +1897,12 @@ class AccuracyAssessmentStep(PipelineStep):
                 f"Step '{self.name}': mode must be 'raster' or 'vector', "
                 f"got {self.mode!r}"
             )
-        if self.mode == "vector" and not (0.0 < self.iou_threshold <= 1.0):
+        if self.mode == "vector" and (
+            isinstance(self.iou_threshold, bool)
+            or not isinstance(self.iou_threshold, numbers.Real)
+            or not math.isfinite(float(self.iou_threshold))
+            or not (0.0 < float(self.iou_threshold) <= 1.0)
+        ):
             errors.append(
                 f"Step '{self.name}': iou_threshold must be in (0, 1], "
                 f"got {self.iou_threshold!r}"
@@ -1815,10 +1917,6 @@ class AccuracyAssessmentStep(PipelineStep):
     def setup(self) -> None:
         """Verify the metrics module is importable."""
         from geoai.utils import metrics  # noqa: F401
-
-    @staticmethod
-    def _to_json_safe(obj: Any) -> Any:
-        return _to_json_safe(obj)
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Compute raster or vector accuracy metrics for an item."""
@@ -1882,6 +1980,9 @@ class AccuracyAssessmentStep(PipelineStep):
             try:
                 with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                     handle.write(payload)
+                if os.name != "nt":
+                    # Avoid mutating process-wide umask in threaded pipelines.
+                    os.chmod(tmp_path, 0o644)
                 validate_destination_path(pinned_out, check_sidecars=False)
                 os.replace(tmp_path, pinned_out)
             except BaseException:
@@ -2592,7 +2693,17 @@ class Pipeline:
         self.executor_type = executor_type
         self.on_error = ErrorPolicy(on_error)
         self.checkpoint_dir = checkpoint_dir
-        self.item_key_fn = item_key_fn or _default_item_key
+        if item_key_fn is not None:
+            self.item_key_fn = item_key_fn
+        else:
+            temporal_steps = [
+                s for s in self.steps if isinstance(s, TemporalGapFillStep)
+            ]
+            self.item_key_fn = (
+                _make_temporal_item_key_fn(temporal_steps)
+                if temporal_steps
+                else _default_item_key
+            )
         self.name = name or "pipeline"
         self.quiet = quiet
         self._checkpoint: Optional[CheckpointManager] = None

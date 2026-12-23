@@ -18,6 +18,8 @@ from geoai.pipeline import (
     SARFloodStep,
     SpeckleFilterStep,
     TemporalGapFillStep,
+    _default_item_key,
+    _to_json_safe,
     load_pipeline,
 )
 
@@ -53,12 +55,16 @@ def test_step_validation():
     sp_np = SpeckleFilterStep(window_size=np.int64(3))  # type: ignore[arg-type]
     assert sp_np.validate() == []
     assert type(sp_np.window_size) is int
+    assert SpeckleFilterStep(enl=0.0).validate()
     assert SpeckleFilterStep(suffix="").validate()
     assert SARFloodStep(method="bad").validate()
     assert SARFloodStep(dual_pol_mode="bad").validate()
+    assert SARFloodStep(band=0).validate()
+    assert SARFloodStep(vh_band=0).validate()
+    assert SARFloodStep(threshold=float("nan")).validate()
     assert SARFloodStep(speckle_method="bad").validate()
     assert SARFloodStep(speckle_window=4).validate()
-    assert SARFloodStep(speckle_method=None, speckle_window=4).validate() == []
+    assert SARFloodStep(speckle_method=None, speckle_window=4, enl=0.0).validate() == []
     assert SARFloodStep(tile_size=8).validate()
     assert SARFloodStep(min_area_pixels=-1).validate()
     assert SARFloodStep(max_hole_pixels=-1).validate()
@@ -75,6 +81,7 @@ def test_step_validation():
     assert SARFloodStep(method="threshold", threshold=-16.0).validate() == []
     assert AccuracyAssessmentStep(mode="bad").validate()
     assert AccuracyAssessmentStep(mode="vector", iou_threshold=0.0).validate()
+    assert AccuracyAssessmentStep(mode="vector", iou_threshold="bad").validate()  # type: ignore[arg-type]
     assert AccuracyAssessmentStep(mode="raster", iou_threshold=0.0).validate() == []
     assert AccuracyAssessmentStep(save_json=True, suffix="").validate()
     assert AccuracyAssessmentStep(save_json=False, suffix="").validate() == []
@@ -88,13 +95,11 @@ def test_step_validation():
 def test_json_safe_and_overwrite_guards(tmp_path):
     from pathlib import Path as _P
 
-    safe = AccuracyAssessmentStep._to_json_safe(
-        {"p": _P("foo/bar.tif"), "nan": float("nan"), "tup": (1, 2)}
-    )
+    safe = _to_json_safe({"p": _P("foo/bar.tif"), "nan": float("nan"), "tup": (1, 2)})
     assert safe == {"p": str(_P("foo/bar.tif")), "nan": None, "tup": [1, 2]}
 
     with pytest.raises(ValueError, match="collide"):
-        AccuracyAssessmentStep._to_json_safe({1: "int", "1": "str"})
+        _to_json_safe({1: "int", "1": "str"})
 
     pred_json = str(tmp_path / "pred.json")
     gt_json = str(tmp_path / "gt.json")
@@ -122,6 +127,10 @@ def test_json_safe_and_overwrite_guards(tmp_path):
     flood_step = SARFloodStep(suffix="", speckle_method=None)
     with pytest.raises(ValueError, match="overwrite an input file"):
         flood_step.process({"input_path": sar_in})
+
+    gap_step = TemporalGapFillStep(suffix="")
+    with pytest.raises(ValueError, match="overwrite input"):
+        gap_step.process({"input_paths": [sar_in]})
 
 
 def test_sar_flood_step_dual_pol_vh_thresholds_and_json_safe_metrics(tmp_path):
@@ -311,3 +320,52 @@ def test_temporal_checkpoint_keys_and_shared_first_scene(tmp_path):
     res2 = pipe.run(items=items)
     assert len(res2.completed) == 0
     assert len(res2.skipped) == 4
+
+    # Isolated key-identity assertions (no shared-output collision needed)
+    fn = pipe.item_key_fn
+    out_same = str(tmp_path / "same_out")
+    assert fn(
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": ["2024-01-01", "2024-01-11", "2024-01-21"],
+            "output_dir": out_same,
+        }
+    ) != fn(
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": ["2024-01-01", "2024-01-15", "2024-01-21"],
+            "output_dir": out_same,
+        }
+    )
+    # Numeric offsets vs ISO calendar date strings must not collide
+    assert fn(
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": [20240130, 20240131, 20240201],
+            "output_dir": out_same,
+        }
+    ) != fn(
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": ["20240130", "20240131", "20240201"],
+            "output_dir": out_same,
+        }
+    )
+    # Explicit input_path must not mask distinct temporal stacks
+    assert fn(
+        {"input_path": p1, "input_paths": [p1, p2, p3], "output_dir": out_same}
+    ) != fn({"input_path": p1, "input_paths": [p1, p2, p4], "output_dir": out_same})
+    # Custom input_key / cloud_masks_key supported automatically
+    custom_pipe = Pipeline(
+        steps=[TemporalGapFillStep(input_key="stack", cloud_masks_key="masks")],
+        max_workers=1,
+        quiet=True,
+    )
+    assert custom_pipe.item_key_fn(
+        {"stack": [p1, p2], "masks": ["m1", "m2"]}
+    ) != custom_pipe.item_key_fn({"stack": [p1, p2], "masks": ["m1", "m3"]})
+    # Legacy items without TemporalGapFillStep keep raw input_path key (incl. scalar dates)
+    assert (
+        _default_item_key({"input_path": p1, "input_paths": [p1, p2], "dates": 2024})
+        == p1
+    )
