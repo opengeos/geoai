@@ -61,6 +61,15 @@ def test_step_validation():
     assert SARFloodStep(speckle_method=None, speckle_window=4).validate() == []
     assert SARFloodStep(tile_size=8).validate()
     assert SARFloodStep(min_area_pixels=-1).validate()
+    assert SARFloodStep(max_hole_pixels=-1).validate()
+    assert SARFloodStep(max_hole_pixels=True).validate()  # type: ignore[arg-type]
+    sar_np = SARFloodStep(max_hole_pixels=np.int64(4))  # type: ignore[arg-type]
+    assert sar_np.validate() == []
+    assert type(sar_np.max_hole_pixels) is int
+    assert SARFloodStep(enl=0.0).validate()
+    assert SARFloodStep(enl=float("nan")).validate()
+    assert SARFloodStep(max_slope_deg=-1.0).validate()
+    assert SARFloodStep(min_bimodality=0.0).validate()
     assert SARFloodStep(suffix="").validate()
     assert SARFloodStep(method="threshold").validate()
     assert SARFloodStep(method="threshold", threshold=-16.0).validate() == []
@@ -109,6 +118,10 @@ def test_json_safe_and_overwrite_guards(tmp_path):
     sp_step = SpeckleFilterStep(suffix="")
     with pytest.raises(ValueError, match="overwrite the input raster"):
         sp_step.process({"input_path": sar_in})
+
+    flood_step = SARFloodStep(suffix="", speckle_method=None)
+    with pytest.raises(ValueError, match="overwrite an input file"):
+        flood_step.process({"input_path": sar_in})
 
 
 def test_sar_flood_step_dual_pol_vh_thresholds_and_json_safe_metrics(tmp_path):
@@ -240,3 +253,61 @@ def test_temporal_gapfill_and_vector_accuracy_steps(tmp_path):
         Path(ev_item["accuracy_report_path"]).read_text(encoding="utf-8")
     )
     assert saved["f1"] == pytest.approx(1.0)
+
+    pred_gdf = gpd.GeoDataFrame(geometry=[box(0, 0, 10, 10)], crs="EPSG:32648")
+    gt_gdf = gpd.GeoDataFrame(geometry=[box(1, 0, 11, 10)], crs="EPSG:32648")
+    with pytest.raises(TypeError, match="save_json=True requires"):
+        AccuracyAssessmentStep(mode="vector", save_json=True).process(
+            {"prediction_path": pred_gdf, "ground_truth_path": gt_gdf}
+        )
+    gdf_res = AccuracyAssessmentStep(mode="vector", save_json=False).process(
+        {"prediction_path": pred_gdf, "ground_truth_path": gt_gdf}
+    )
+    assert gdf_res["accuracy_report"]["tp"] == 1
+
+
+def test_temporal_checkpoint_keys_and_shared_first_scene(tmp_path):
+    s1 = np.full((1, 8, 8), 0.1, dtype=np.float32)
+    s2 = np.full((1, 8, 8), 0.2, dtype=np.float32)
+    s2[0, 2:4, 2:4] = np.nan
+    s3 = np.full((1, 8, 8), 0.3, dtype=np.float32)
+    s4 = np.full((1, 8, 8), 0.5, dtype=np.float32)
+
+    p1 = _write_tif(tmp_path / "s2_20240101.tif", s1)
+    p2 = _write_tif(tmp_path / "s2_20240111.tif", s2)
+    p3 = _write_tif(tmp_path / "s2_20240121.tif", s3)
+    p4 = _write_tif(tmp_path / "s2_20240131.tif", s4)
+
+    ckpt_dir = str(tmp_path / "ckpts")
+    items = [
+        {"input_paths": [p1, p2, p3], "output_dir": str(tmp_path / "out_a")},
+        # Same first scene, different later scene
+        {"input_paths": [p1, p2, p4], "output_dir": str(tmp_path / "out_b")},
+        # Same input_paths, different output_dir and dates
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": ["2024-01-01", "2024-01-11", "2024-01-21"],
+            "output_dir": str(tmp_path / "out_c"),
+        },
+        # input_path present alongside input_paths must not mask stack identity
+        {
+            "input_path": p1,
+            "input_paths": [p1, p2, p4],
+            "output_dir": str(tmp_path / "out_d"),
+        },
+    ]
+    pipe = Pipeline(
+        steps=[TemporalGapFillStep(method="linear")],
+        max_workers=1,
+        checkpoint_dir=ckpt_dir,
+        quiet=True,
+    )
+    res1 = pipe.run(items=items)
+    assert len(res1.completed) == 4
+    assert len(res1.skipped) == 0
+    for out_item in res1.completed:
+        assert len(out_item["filled_paths"]) == 3
+
+    res2 = pipe.run(items=items)
+    assert len(res2.completed) == 0
+    assert len(res2.skipped) == 4

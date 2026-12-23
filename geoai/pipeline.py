@@ -21,11 +21,13 @@ import glob as glob_module
 import hashlib
 import json
 import logging
+import math
 import numbers
 import os
 import tempfile
 import threading
 import time
+import unicodedata
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -1194,16 +1196,31 @@ class TemporalCompositeStep(PipelineStep):
 
 
 def _default_item_key(item: Dict[str, Any]) -> Any:
-    """Return checkpoint key from ``input_path`` or the full ``input_paths`` stack."""
-    if "input_path" in item:
+    """Return checkpoint key from ``input_path`` or full temporal stack metadata."""
+    if "input_paths" not in item:
         return item["input_path"]
-    return "\x00".join(os.fspath(p) for p in item["input_paths"])
+
+    def _norm_paths(val: Any) -> Any:
+        if val is None:
+            return None
+        if isinstance(val, (str, os.PathLike)):
+            return os.fspath(val)
+        return [os.fspath(p) for p in val]
+
+    payload = {
+        "input_path": _norm_paths(item.get("input_path")),
+        "input_paths": _norm_paths(item["input_paths"]),
+        "cloud_mask_paths": _norm_paths(item.get("cloud_mask_paths")),
+        "dates": (
+            [str(d) for d in item["dates"]] if item.get("dates") is not None else None
+        ),
+        "output_dir": _norm_paths(item.get("output_dir")),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
 def _to_json_safe(obj: Any) -> Any:
     """Recursively convert values into RFC 8259 JSON-safe Python types."""
-    import math
-
     if obj is None or isinstance(obj, (bool, str, int)):
         return obj
     if isinstance(obj, float):
@@ -1282,11 +1299,9 @@ class TemporalGapFillStep(PipelineStep):
                 "to avoid overwriting input rasters."
             )
         if self.max_gap_days is not None:
-            import math
-
             if (
                 isinstance(self.max_gap_days, bool)
-                or not isinstance(self.max_gap_days, (int, float, numbers.Real))
+                or not isinstance(self.max_gap_days, numbers.Real)
                 or not math.isfinite(float(self.max_gap_days))
                 or float(self.max_gap_days) <= 0.0
             ):
@@ -1327,7 +1342,31 @@ class TemporalGapFillStep(PipelineStep):
             suffix=self.suffix,
             verbose=False,
         )
-        item[self.output_key] = list(filled_paths)
+        filled_list = list(filled_paths)
+        if len(filled_list) != len(input_paths):
+            raise ValueError(
+                f"Temporal gap-fill returned {len(filled_list)} outputs for "
+                f"{len(input_paths)} inputs."
+            )
+        seen_names = set()
+        seen_inodes = set()
+        for out_path in filled_list:
+            norm_out = unicodedata.normalize(
+                "NFC", os.path.normcase(os.path.realpath(out_path))
+            )
+            if norm_out in seen_names:
+                raise ValueError(f"Temporal gap-fill outputs collide at '{out_path}'.")
+            seen_names.add(norm_out)
+            if os.path.exists(out_path):
+                st = os.stat(out_path)
+                if st.st_ino != 0:
+                    inode_key = (st.st_dev, st.st_ino)
+                    if inode_key in seen_inodes:
+                        raise ValueError(
+                            f"Temporal gap-fill outputs share the same file at '{out_path}'."
+                        )
+                    seen_inodes.add(inode_key)
+        item[self.output_key] = filled_list
         return item
 
 
@@ -1500,7 +1539,12 @@ class SARFloodStep(PipelineStep):
         )
         self.min_bimodality = min_bimodality
         self.grow_threshold = grow_threshold
-        self.max_hole_pixels = max_hole_pixels
+        self.max_hole_pixels = (
+            int(max_hole_pixels)
+            if isinstance(max_hole_pixels, numbers.Integral)
+            and not isinstance(max_hole_pixels, bool)
+            else max_hole_pixels
+        )
         self.vh_band = vh_band
         self.dual_pol_mode = dual_pol_mode
         self.vh_threshold = vh_threshold
@@ -1575,6 +1619,44 @@ class SARFloodStep(PipelineStep):
                 f"Step '{self.name}': min_area_pixels must be a non-negative integer, "
                 f"got {self.min_area_pixels!r}"
             )
+        if (
+            isinstance(self.max_hole_pixels, bool)
+            or not isinstance(self.max_hole_pixels, numbers.Integral)
+            or self.max_hole_pixels < 0
+        ):
+            errors.append(
+                f"Step '{self.name}': max_hole_pixels must be a non-negative integer, "
+                f"got {self.max_hole_pixels!r}"
+            )
+        if (
+            isinstance(self.enl, bool)
+            or not isinstance(self.enl, numbers.Real)
+            or not math.isfinite(float(self.enl))
+            or float(self.enl) <= 0.0
+        ):
+            errors.append(
+                f"Step '{self.name}': enl must be finite and > 0, got {self.enl!r}"
+            )
+        if (
+            isinstance(self.max_slope_deg, bool)
+            or not isinstance(self.max_slope_deg, numbers.Real)
+            or not math.isfinite(float(self.max_slope_deg))
+            or float(self.max_slope_deg) < 0.0
+        ):
+            errors.append(
+                f"Step '{self.name}': max_slope_deg must be finite and >= 0, "
+                f"got {self.max_slope_deg!r}"
+            )
+        if (
+            isinstance(self.min_bimodality, bool)
+            or not isinstance(self.min_bimodality, numbers.Real)
+            or not math.isfinite(float(self.min_bimodality))
+            or float(self.min_bimodality) <= 0.0
+        ):
+            errors.append(
+                f"Step '{self.name}': min_bimodality must be finite and > 0, "
+                f"got {self.min_bimodality!r}"
+            )
         if self.method == "threshold" and self.threshold is None:
             errors.append(
                 f"Step '{self.name}': method='threshold' requires threshold to be set."
@@ -1604,6 +1686,26 @@ class SARFloodStep(PipelineStep):
             if self.export_vector
             else None
         )
+        protected: set[str] = set()
+        for val in (
+            during_path,
+            item.get(self.pre_flood_key),
+            item.get(self.during_vh_key),
+            item.get(self.pre_vh_key),
+            item.get(self.dem_key),
+            item.get(self.permanent_water_key),
+        ):
+            if val is None:
+                continue
+            paths = [val] if isinstance(val, (str, os.PathLike)) else val
+            for p in paths:
+                if isinstance(p, (str, os.PathLike)) and os.fspath(p):
+                    protected.add(os.path.normcase(os.path.realpath(p)))
+        for dest in (output_path, vector_path):
+            if dest and os.path.normcase(os.path.realpath(dest)) in protected:
+                raise ValueError(
+                    f"SAR flood output '{dest}' would overwrite an input file."
+                )
 
         result = detect_sar_flood(
             during_flood_path=during_path,
@@ -1748,6 +1850,12 @@ class AccuracyAssessmentStep(PipelineStep):
 
         report = _to_json_safe(raw_report)
         if self.save_json:
+            if not isinstance(pred_path, (str, os.PathLike)):
+                raise TypeError(
+                    f"Step '{self.name}': save_json=True requires "
+                    f"{self.prediction_key!r} to be a file path, "
+                    f"got {type(pred_path).__name__}."
+                )
             from geoai.tools._io import pin_destination_path, validate_destination_path
 
             output_dir = item.get("output_dir", os.path.dirname(pred_path) or ".")
@@ -1756,7 +1864,9 @@ class AccuracyAssessmentStep(PipelineStep):
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
 
             protected = {
-                os.path.normcase(os.path.realpath(p)) for p in (pred_path, gt_path) if p
+                os.path.normcase(os.path.realpath(p))
+                for p in (pred_path, gt_path)
+                if isinstance(p, (str, os.PathLike)) and os.fspath(p)
             }
             if os.path.normcase(os.path.realpath(report_path)) in protected:
                 raise ValueError(
