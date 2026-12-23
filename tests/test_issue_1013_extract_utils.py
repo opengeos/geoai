@@ -1753,6 +1753,36 @@ class TestTrainingUtilsFixes(unittest.TestCase):
             expected[8:, :8] = 1
             np.testing.assert_array_equal(label, expected)
 
+    def test_class_nodata_is_background_on_unwarped_reads(self):
+        from geoai.utils.training import _rasterize_label_from_raster
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = np.ones((16, 16), dtype=np.uint8)
+            data[:8] = 255
+            cls_path = _write_geotiff(os.path.join(tmpdir, "cls.tif"), data, nodata=255)
+            transform = from_origin(500000.0, 4000000.0, 1.0, 1.0)
+            expected = np.zeros((16, 16), dtype=np.uint8)
+            expected[8:] = 1
+
+            # Same pixel grid as the image, then the from_bounds read
+            same_grid = {
+                "window": Window(0, 0, 16, 16),
+                "image_transform": transform,
+                "window_transform": transform,
+            }
+            for kwargs in (same_grid, {}):
+                label, _ = _rasterize_label_from_raster(
+                    cls_path,
+                    500000.0,
+                    3999984.0,
+                    500016.0,
+                    4000000.0,
+                    16,
+                    {1: 1, 255: 2},
+                    **kwargs,
+                )
+                np.testing.assert_array_equal(label, expected)
+
     def test_rotated_class_grid_in_another_crs(self):
         from rasterio.transform import Affine
         from rasterio.warp import transform as warp_transform

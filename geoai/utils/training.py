@@ -1208,10 +1208,6 @@ def _rasterize_label_from_raster(
                 dst_crs=image_crs or src_crs,
                 resampling=Resampling.nearest,
             )
-            # The warp fills pixels with no source coverage with the nodata
-            # value, which may be a positive class id.
-            if class_src.nodata is not None:
-                label_data[label_data == class_src.nodata] = 0
         else:
             window_class = rasterio.windows.from_bounds(
                 minx, miny, maxx, maxy, class_src.transform
@@ -1222,6 +1218,11 @@ def _rasterize_label_from_raster(
                 boundless=True,
                 out_shape=(tile_size, tile_size),
             )
+
+        # Nodata pixels, including uncovered ones, are background on every
+        # read path; a positive nodata value is not a class id.
+        if class_src.nodata is not None:
+            label_data[label_data == class_src.nodata] = 0
 
         if class_to_id:
             remapped = np.zeros_like(label_data)
