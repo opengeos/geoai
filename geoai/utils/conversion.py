@@ -356,6 +356,9 @@ def bbox_to_xy(
 ) -> Optional[Union[List[float], List[List[float]]]]:
     """Converts map bounds to pixel boxes in (col, row) coordinates.
 
+    All four box corners are transformed into pixel space so rotated,
+    south-up, and reprojected rasters produce an enclosing
+    ``[left, top, right, bottom]`` box around the four transformed corners.
     Edges within 1e-6 pixels of the corresponding raster boundary snap to
     that boundary to account for floating-point error during reprojection.
 
@@ -401,28 +404,26 @@ def bbox_to_xy(
         height = src.height
 
         for coord in coords:
+            if not np.all(np.isfinite(coord)):
+                continue
             minx, miny, maxx, maxy = coord
+            xs = [minx, minx, maxx, maxx]
+            ys = [miny, maxy, miny, maxy]
 
             if coord_crs is not None and src.crs is not None and coord_crs != src.crs:
                 from rasterio.warp import transform as transform_coords
 
-                minx_list, miny_list = transform_coords(
-                    coord_crs, src.crs, [minx], [miny]
-                )
-                maxx_list, maxy_list = transform_coords(
-                    coord_crs, src.crs, [maxx], [maxy]
-                )
+                xs, ys = transform_coords(coord_crs, src.crs, xs, ys)
 
-                minx, miny = minx_list[0], miny_list[0]
-                maxx, maxy = maxx_list[0], maxy_list[0]
-
-            # Check unrounded edges so a custom op cannot hide an overhang.
-            bottom_row, left_col = rasterio.transform.rowcol(
-                src.transform, minx, miny, op=float
-            )
-            top_row, right_col = rasterio.transform.rowcol(
-                src.transform, maxx, maxy, op=float
-            )
+            # Check unrounded edges across all four corners so rotation,
+            # south-up transforms, or a custom op cannot hide an overhang.
+            rows_f, cols_f = rasterio.transform.rowcol(src.transform, xs, ys, op=float)
+            if not (np.all(np.isfinite(rows_f)) and np.all(np.isfinite(cols_f))):
+                continue
+            left_col = float(min(cols_f))
+            right_col = float(max(cols_f))
+            top_row = float(min(rows_f))
+            bottom_row = float(max(rows_f))
             if not (
                 left_col >= -edge_tol
                 and top_row >= -edge_tol
@@ -431,10 +432,11 @@ def bbox_to_xy(
             ):
                 continue
 
-            bottom, left = rasterio.transform.rowcol(
-                src.transform, minx, miny, **kwargs
-            )
-            top, right = rasterio.transform.rowcol(src.transform, maxx, maxy, **kwargs)
+            rows, cols = rasterio.transform.rowcol(src.transform, xs, ys, **kwargs)
+            left = min(cols)
+            right = max(cols)
+            top = min(rows)
+            bottom = max(rows)
 
             # A tiny reprojection error can floor zero to -1 or width to width - 1.
             if abs(left_col) <= edge_tol:

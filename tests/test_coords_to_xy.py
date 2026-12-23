@@ -186,6 +186,104 @@ def test_bbox_to_xy_rejects_fractional_near_edges_before_rounding(raster, bbox):
     assert bbox_to_xy(raster, bbox, coord_crs="EPSG:32633", op=math.ceil) is None
 
 
+def test_bbox_to_xy_south_up_raster(tmp_path):
+    path = tmp_path / "south_up.tif"
+    south_up = Affine(10, 0, 500000, 0, 10, 3999800)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=20,
+        width=30,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32633",
+        transform=south_up,
+    ) as dst:
+        dst.write(np.zeros((1, 20, 30), dtype="uint8"))
+
+    assert bbox_to_xy(
+        str(path), [500000, 3999800, 500300, 4000000], coord_crs="EPSG:32633"
+    ) == [0, 0, 30, 20]
+    assert bbox_to_xy(
+        str(path), [500020, 3999820, 500080, 3999880], coord_crs="EPSG:32633"
+    ) == [2, 2, 8, 8]
+
+
+def test_bbox_to_xy_rotated_raster_encloses_all_four_corners(tmp_path):
+    path = tmp_path / "rot45.tif"
+    rot = (
+        Affine.translation(500000, 4000000)
+        * Affine.rotation(45)
+        * Affine.scale(10, -10)
+    )
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=20,
+        width=20,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32633",
+        transform=rot,
+    ) as dst:
+        dst.write(np.zeros((1, 20, 20), dtype="uint8"))
+
+    cx, cy = rot * (10, 10)
+    box_inside = [cx - 20, cy - 20, cx + 20, cy + 20]
+    result = bbox_to_xy(str(path), box_inside, coord_crs="EPSG:32633")
+    assert result == [7, 7, 12, 12]
+
+    # Reprojected WGS84 bbox matches direct 4-corner conversion.
+    lon, lat = transform(
+        "EPSG:32633",
+        "EPSG:4326",
+        [cx - 20, cx + 20],
+        [cy - 20, cy + 20],
+    )
+    reproj_bbox = [min(lon), min(lat), max(lon), max(lat)]
+    reproj_result = bbox_to_xy(str(path), reproj_bbox, coord_crs="EPSG:4326")
+    assert reproj_result == result
+
+    # Non-finite coordinates in a reprojected batch are skipped without raising.
+    mixed = [reproj_bbox, [float("nan"), min(lat), max(lon), max(lat)]]
+    assert bbox_to_xy(str(path), mixed, coord_crs="EPSG:4326") == result
+
+    # Off-diagonal corner sticks past row < 0 while (minx, miny) and (maxx, maxy) stay inside.
+    edge_x, edge_y = rot * (10, 2)
+    overhang_box = [edge_x - 30, edge_y - 30, edge_x + 30, edge_y + 30]
+    assert bbox_to_xy(str(path), overhang_box, coord_crs="EPSG:32633") is None
+
+
+def test_bbox_to_xy_90_degree_rotated_raster(tmp_path):
+    path = tmp_path / "rot90.tif"
+    rot90 = (
+        Affine.translation(500000, 4000000)
+        * Affine.rotation(90)
+        * Affine.scale(10, -10)
+    )
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=20,
+        width=20,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32633",
+        transform=rot90,
+    ) as dst:
+        dst.write(np.zeros((1, 20, 20), dtype="uint8"))
+
+    assert bbox_to_xy(
+        str(path), [500000, 4000000, 500200, 4000200], coord_crs="EPSG:32633"
+    ) == [0, 0, 20, 20]
+    assert bbox_to_xy(
+        str(path), [500020, 4000030, 500080, 4000110], coord_crs="EPSG:32633"
+    ) == [3, 2, 11, 8]
+
+
 def test_rowcol_kwargs_work_when_coord_crs_differs(raster):
     # Centre of pixel (col 2, row 3), given in lon/lat instead of the raster CRS.
     lon, lat = transform("EPSG:32633", "EPSG:4326", [500025], [3999965])
