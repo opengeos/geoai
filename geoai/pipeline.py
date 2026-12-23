@@ -1192,6 +1192,33 @@ class TemporalCompositeStep(PipelineStep):
         return item
 
 
+def _to_json_safe(obj: Any) -> Any:
+    """Recursively convert values into RFC 8259 JSON-safe Python types."""
+    import math
+
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key = str(k)
+            if key in out:
+                raise ValueError(
+                    f"Dictionary keys collide after converting to string: {key!r}."
+                )
+            out[key] = _to_json_safe(v)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_to_json_safe(v) for v in obj]
+    if hasattr(obj, "tolist") and callable(obj.tolist):
+        return _to_json_safe(obj.tolist())
+    if hasattr(obj, "item") and callable(obj.item):
+        return _to_json_safe(obj.item())
+    return str(obj)
+
+
 class TemporalGapFillStep(PipelineStep):
     """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack.
 
@@ -1229,7 +1256,7 @@ class TemporalGapFillStep(PipelineStep):
     def validate(self) -> List[str]:
         """Validate interpolation and mask interpretation options."""
         errors: List[str] = []
-        valid_methods = {"linear", "nearest", "cubic"}
+        valid_methods = {"linear", "nearest"}
         if self.method not in valid_methods:
             errors.append(
                 f"Step '{self.name}': method must be one of "
@@ -1315,7 +1342,12 @@ class SpeckleFilterStep(PipelineStep):
                 f"Step '{self.name}': method must be one of "
                 f"{sorted(valid_methods)}, got {self.method!r}"
             )
-        if self.window_size < 3 or self.window_size % 2 == 0:
+        if (
+            isinstance(self.window_size, bool)
+            or not isinstance(self.window_size, int)
+            or self.window_size < 3
+            or self.window_size % 2 == 0
+        ):
             errors.append(
                 f"Step '{self.name}': window_size must be an odd integer >= 3, "
                 f"got {self.window_size!r}"
@@ -1359,6 +1391,7 @@ class SARFloodStep(PipelineStep):
     def __init__(
         self,
         name: str = "sar_flood",
+        band: int = 1,
         method: str = "auto",
         threshold: Optional[float] = None,
         max_flood_db: Optional[float] = None,
@@ -1367,13 +1400,17 @@ class SARFloodStep(PipelineStep):
         speckle_window: int = 5,
         enl: float = 4.0,
         max_slope_deg: float = 10.0,
+        exclude_dem_nodata: bool = True,
         min_area_pixels: int = 0,
+        nodata: Optional[float] = None,
         tile_size: int = 256,
         min_bimodality: float = 2.0,
         grow_threshold: Optional[float] = None,
         max_hole_pixels: int = 0,
         vh_band: Optional[int] = None,
         dual_pol_mode: str = "fused",
+        vh_threshold: Optional[float] = None,
+        vh_grow_threshold: Optional[float] = None,
         vh_max_flood_db: Optional[float] = None,
         double_bounce_db: Optional[float] = None,
         export_vector: bool = False,
@@ -1389,6 +1426,7 @@ class SARFloodStep(PipelineStep):
         metrics_key: str = "flood_metrics",
     ) -> None:
         super().__init__(name)
+        self.band = band
         self.method = method
         self.threshold = threshold
         self.max_flood_db = max_flood_db
@@ -1397,13 +1435,17 @@ class SARFloodStep(PipelineStep):
         self.speckle_window = speckle_window
         self.enl = enl
         self.max_slope_deg = max_slope_deg
+        self.exclude_dem_nodata = exclude_dem_nodata
         self.min_area_pixels = min_area_pixels
+        self.nodata = nodata
         self.tile_size = tile_size
         self.min_bimodality = min_bimodality
         self.grow_threshold = grow_threshold
         self.max_hole_pixels = max_hole_pixels
         self.vh_band = vh_band
         self.dual_pol_mode = dual_pol_mode
+        self.vh_threshold = vh_threshold
+        self.vh_grow_threshold = vh_grow_threshold
         self.vh_max_flood_db = vh_max_flood_db
         self.double_bounce_db = double_bounce_db
         self.export_vector = export_vector
@@ -1465,6 +1507,7 @@ class SARFloodStep(PipelineStep):
             during_flood_path=during_path,
             output_path=output_path,
             pre_flood_path=item.get(self.pre_flood_key),
+            band=self.band,
             method=self.method,
             threshold=self.threshold,
             max_flood_db=self.max_flood_db,
@@ -1474,9 +1517,11 @@ class SARFloodStep(PipelineStep):
             enl=self.enl,
             dem_path=item.get(self.dem_key),
             max_slope_deg=self.max_slope_deg,
+            exclude_dem_nodata=self.exclude_dem_nodata,
             permanent_water_path=item.get(self.permanent_water_key),
             min_area_pixels=self.min_area_pixels,
             vector_output_path=vector_path,
+            nodata=self.nodata,
             verbose=False,
             tile_size=self.tile_size,
             min_bimodality=self.min_bimodality,
@@ -1486,13 +1531,16 @@ class SARFloodStep(PipelineStep):
             pre_vh_path=item.get(self.pre_vh_key),
             vh_band=self.vh_band,
             dual_pol_mode=self.dual_pol_mode,
+            vh_threshold=self.vh_threshold,
+            vh_grow_threshold=self.vh_grow_threshold,
             vh_max_flood_db=self.vh_max_flood_db,
             double_bounce_db=self.double_bounce_db,
         )
         item[self.output_key] = result["output_path"]
-        if vector_path:
-            item[self.vector_output_key] = result.get("vector_output_path")
-        item[self.metrics_key] = result
+        vec_written = result.get("vector_output_path")
+        if vector_path and vec_written:
+            item[self.vector_output_key] = vec_written
+        item[self.metrics_key] = _to_json_safe(result)
         return item
 
 
@@ -1508,6 +1556,7 @@ class AccuracyAssessmentStep(PipelineStep):
         self,
         name: str = "accuracy_assessment",
         mode: str = "raster",
+        band: int = 1,
         num_classes: Optional[int] = None,
         class_names: Optional[List[str]] = None,
         ignore_index: Optional[int] = None,
@@ -1524,6 +1573,7 @@ class AccuracyAssessmentStep(PipelineStep):
     ) -> None:
         super().__init__(name)
         self.mode = mode
+        self.band = band
         self.num_classes = num_classes
         self.class_names = class_names
         self.ignore_index = ignore_index
@@ -1539,17 +1589,22 @@ class AccuracyAssessmentStep(PipelineStep):
         self.report_path_key = report_path_key
 
     def validate(self) -> List[str]:
-        """Validate evaluation mode and IoU threshold."""
+        """Validate evaluation mode, IoU threshold, and report suffix."""
         errors: List[str] = []
         if self.mode not in {"raster", "vector"}:
             errors.append(
                 f"Step '{self.name}': mode must be 'raster' or 'vector', "
                 f"got {self.mode!r}"
             )
-        if not (0.0 < self.iou_threshold <= 1.0):
+        if self.mode == "vector" and not (0.0 < self.iou_threshold <= 1.0):
             errors.append(
                 f"Step '{self.name}': iou_threshold must be in (0, 1], "
                 f"got {self.iou_threshold!r}"
+            )
+        if self.save_json and (not self.suffix or not str(self.suffix).strip()):
+            errors.append(
+                f"Step '{self.name}': suffix must be non-empty when save_json=True "
+                "to avoid overwriting input files."
             )
         return errors
 
@@ -1559,23 +1614,7 @@ class AccuracyAssessmentStep(PipelineStep):
 
     @staticmethod
     def _to_json_safe(obj: Any) -> Any:
-        import math
-
-        if obj is None or isinstance(obj, (bool, str, int)):
-            return obj
-        if isinstance(obj, float):
-            return obj if math.isfinite(obj) else None
-        if isinstance(obj, dict):
-            return {
-                str(k): AccuracyAssessmentStep._to_json_safe(v) for k, v in obj.items()
-            }
-        if isinstance(obj, (list, tuple)):
-            return [AccuracyAssessmentStep._to_json_safe(v) for v in obj]
-        if hasattr(obj, "tolist") and callable(obj.tolist):
-            return AccuracyAssessmentStep._to_json_safe(obj.tolist())
-        if hasattr(obj, "item") and callable(obj.item):
-            return AccuracyAssessmentStep._to_json_safe(obj.item())
-        return obj
+        return _to_json_safe(obj)
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Compute raster or vector accuracy metrics for an item."""
@@ -1592,6 +1631,7 @@ class AccuracyAssessmentStep(PipelineStep):
                 class_names=self.class_names,
                 ignore_index=self.ignore_index,
                 boundary_tolerance=self.boundary_tolerance,
+                band=self.band,
             )
         else:
             from geoai.utils.metrics import evaluate_vector_predictions
@@ -1604,17 +1644,46 @@ class AccuracyAssessmentStep(PipelineStep):
                 compute_hausdorff=self.compute_hausdorff,
             )
 
-        report = self._to_json_safe(raw_report)
-        item[self.output_key] = report
-
+        report = _to_json_safe(raw_report)
         if self.save_json:
+            import tempfile
+
+            from geoai.tools._io import pin_destination_path, validate_destination_path
+
             output_dir = item.get("output_dir", os.path.dirname(pred_path) or ".")
             os.makedirs(output_dir, exist_ok=True)
             base_name = os.path.splitext(os.path.basename(pred_path))[0]
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
-            with open(report_path, "w", encoding="utf-8") as handle:
-                json.dump(report, handle, indent=2, allow_nan=False)
+
+            protected = {
+                os.path.normcase(os.path.realpath(p)) for p in (pred_path, gt_path) if p
+            }
+            if os.path.normcase(os.path.realpath(report_path)) in protected:
+                raise ValueError(
+                    f"Accuracy report path '{report_path}' would overwrite an input file."
+                )
+
+            parent, pinned_out = pin_destination_path(report_path)
+            validate_destination_path(pinned_out, check_sidecars=False)
+            payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+            fd, tmp_path = tempfile.mkstemp(
+                dir=parent or None, prefix=".geoai_acc_", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(payload)
+                validate_destination_path(pinned_out, check_sidecars=False)
+                os.replace(tmp_path, pinned_out)
+            except BaseException:
+                if os.path.lexists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
             item[self.report_path_key] = report_path
+
+        item[self.output_key] = report
         return item
 
 

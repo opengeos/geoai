@@ -42,18 +42,85 @@ def _write_tif(path: Path, arr: np.ndarray, nodata=np.nan) -> str:
 
 def test_step_validation():
     assert TemporalGapFillStep(method="bad").validate()
+    assert TemporalGapFillStep(method="cubic").validate()
     assert TemporalGapFillStep(mask_type="bad").validate()
     assert SpeckleFilterStep(method="bad").validate()
     assert SpeckleFilterStep(window_size=4).validate()
+    assert SpeckleFilterStep(window_size="5").validate()  # type: ignore[arg-type]
+    assert SpeckleFilterStep(window_size=True).validate()  # type: ignore[arg-type]
     assert SARFloodStep(method="bad").validate()
     assert SARFloodStep(dual_pol_mode="bad").validate()
     assert AccuracyAssessmentStep(mode="bad").validate()
-    assert AccuracyAssessmentStep(iou_threshold=0.0).validate()
+    assert AccuracyAssessmentStep(mode="vector", iou_threshold=0.0).validate()
+    assert AccuracyAssessmentStep(mode="raster", iou_threshold=0.0).validate() == []
+    assert AccuracyAssessmentStep(save_json=True, suffix="").validate()
+    assert AccuracyAssessmentStep(save_json=False, suffix="").validate() == []
 
     assert TemporalGapFillStep().validate() == []
     assert SpeckleFilterStep().validate() == []
     assert SARFloodStep().validate() == []
     assert AccuracyAssessmentStep().validate() == []
+
+
+def test_json_safe_and_overwrite_guards(tmp_path):
+    from pathlib import Path as _P
+
+    safe = AccuracyAssessmentStep._to_json_safe(
+        {"p": _P("foo/bar.tif"), "nan": float("nan"), "tup": (1, 2)}
+    )
+    assert safe == {"p": str(_P("foo/bar.tif")), "nan": None, "tup": [1, 2]}
+
+    with pytest.raises(ValueError, match="collide"):
+        AccuracyAssessmentStep._to_json_safe({1: "int", "1": "str"})
+
+    pred_json = str(tmp_path / "pred.json")
+    gt_json = str(tmp_path / "gt.json")
+    gpd.GeoDataFrame(geometry=[box(0, 0, 10, 10)], crs="EPSG:32648").to_file(
+        pred_json, driver="GeoJSON"
+    )
+    gpd.GeoDataFrame(geometry=[box(0, 0, 10, 10)], crs="EPSG:32648").to_file(
+        gt_json, driver="GeoJSON"
+    )
+    step = AccuracyAssessmentStep(mode="vector", suffix="")
+    with pytest.raises(ValueError, match="overwrite an input"):
+        step.process(
+            {
+                "prediction_path": pred_json,
+                "ground_truth_path": gt_json,
+                "output_dir": str(tmp_path),
+            }
+        )
+
+
+def test_sar_flood_step_dual_pol_vh_thresholds_and_json_safe_metrics(tmp_path):
+    rng = np.random.default_rng(5)
+    vv = rng.normal(-9.0, 0.5, size=(24, 24)).astype(np.float32)
+    vh = rng.normal(-16.0, 0.5, size=(24, 24)).astype(np.float32)
+    vv[4:10, 4:10] = -22.0
+    vh[4:10, 12:18] = -28.0
+    vv_p = _write_tif(tmp_path / "dp_vv.tif", vv)
+    vh_p = _write_tif(tmp_path / "dp_vh.tif", vh)
+
+    step = SARFloodStep(
+        method="threshold",
+        threshold=-16.0,
+        vh_threshold=-23.0,
+        dual_pol_mode="union",
+        is_db=True,
+        speckle_method=None,
+        export_vector=False,
+    )
+    out = step.process(
+        {
+            "input_path": vv_p,
+            "during_vh_path": vh_p,
+            "output_dir": str(tmp_path / "dp_out"),
+        }
+    )
+    assert "flood_vector_path" not in out
+    assert out["flood_metrics"]["dual_pol_mode"] == "union"
+    assert out["flood_metrics"]["flood_pixels"] == 72
+    json.dumps(out["flood_metrics"], allow_nan=False)
 
 
 def test_sar_speckle_flood_and_raster_accuracy_pipeline(tmp_path):
