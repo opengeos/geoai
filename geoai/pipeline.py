@@ -1206,7 +1206,7 @@ def _validate_int_param(
     step_name: str,
     param_name: str,
     value: Any,
-    min_value: int,
+    min_value: Optional[int] = None,
     *,
     allow_none: bool = False,
     odd: bool = False,
@@ -1217,13 +1217,14 @@ def _validate_int_param(
     if (
         isinstance(value, bool)
         or not isinstance(value, numbers.Integral)
-        or value < min_value
+        or (min_value is not None and value < min_value)
         or (odd and value % 2 == 0)
     ):
         kind = "an odd integer" if odd else "an integer"
         prefix = "None or " if allow_none else ""
+        bound = f" >= {min_value}" if min_value is not None else ""
         errors.append(
-            f"Step '{step_name}': {param_name} must be {prefix}{kind} >= {min_value}, "
+            f"Step '{step_name}': {param_name} must be {prefix}{kind}{bound}, "
             f"got {value!r}"
         )
 
@@ -1295,7 +1296,10 @@ def _default_item_key(item: Dict[str, Any]) -> Any:
     if "input_path" in item:
         return item["input_path"]
     if "input_paths" not in item:
-        raise KeyError("Item must contain 'input_path' or 'input_paths'.")
+        raise KeyError(
+            "Item must contain 'input_path' or 'input_paths'; "
+            "pass a custom item_key_fn for other item schemas."
+        )
     payload = {
         "input_paths": _norm_path_list(item["input_paths"]),
         "cloud_mask_paths": _norm_path_list(item.get("cloud_mask_paths")),
@@ -1433,17 +1437,16 @@ class TemporalGapFillStep(PipelineStep):
                 f"Step '{self.name}': suffix must be non-empty "
                 "to avoid overwriting input rasters."
             )
-        if self.max_gap_days is not None:
-            if (
-                isinstance(self.max_gap_days, bool)
-                or not isinstance(self.max_gap_days, numbers.Real)
-                or not math.isfinite(float(self.max_gap_days))
-                or float(self.max_gap_days) <= 0.0
-            ):
-                errors.append(
-                    f"Step '{self.name}': max_gap_days must be finite and > 0, "
-                    f"got {self.max_gap_days!r}"
-                )
+        _validate_real_param(
+            errors,
+            self.name,
+            "max_gap_days",
+            self.max_gap_days,
+            min_value=0.0,
+            strict_min=True,
+            allow_none=True,
+        )
+        _validate_real_param(errors, self.name, "nodata", self.nodata, allow_none=True)
         return errors
 
     def setup(self) -> None:
@@ -1560,25 +1563,14 @@ class SpeckleFilterStep(PipelineStep):
                 f"Step '{self.name}': method must be one of "
                 f"{sorted(valid_methods)}, got {self.method!r}"
             )
-        if (
-            isinstance(self.window_size, bool)
-            or not isinstance(self.window_size, numbers.Integral)
-            or self.window_size < 3
-            or self.window_size % 2 == 0
-        ):
-            errors.append(
-                f"Step '{self.name}': window_size must be an odd integer >= 3, "
-                f"got {self.window_size!r}"
-            )
-        if (
-            isinstance(self.enl, bool)
-            or not isinstance(self.enl, numbers.Real)
-            or not math.isfinite(float(self.enl))
-            or float(self.enl) <= 0.0
-        ):
-            errors.append(
-                f"Step '{self.name}': enl must be finite and > 0, got {self.enl!r}"
-            )
+        _validate_int_param(
+            errors, self.name, "window_size", self.window_size, 3, odd=True
+        )
+        _validate_real_param(
+            errors, self.name, "enl", self.enl, min_value=0.0, strict_min=True
+        )
+        _validate_int_param(errors, self.name, "band", self.band, 1, allow_none=True)
+        _validate_real_param(errors, self.name, "nodata", self.nodata, allow_none=True)
         if not self.suffix or not str(self.suffix).strip():
             errors.append(
                 f"Step '{self.name}': suffix must be non-empty "
@@ -1920,6 +1912,9 @@ class AccuracyAssessmentStep(PipelineStep):
         _validate_int_param(errors, self.name, "band", self.band, 1)
         _validate_int_param(
             errors, self.name, "num_classes", self.num_classes, 1, allow_none=True
+        )
+        _validate_int_param(
+            errors, self.name, "ignore_index", self.ignore_index, allow_none=True
         )
         _validate_int_param(
             errors,

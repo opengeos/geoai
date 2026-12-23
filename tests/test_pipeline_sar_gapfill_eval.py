@@ -47,6 +47,7 @@ def test_step_validation():
     assert TemporalGapFillStep(method="cubic").validate()
     assert TemporalGapFillStep(suffix="").validate()
     assert TemporalGapFillStep(max_gap_days=0).validate()
+    assert TemporalGapFillStep(nodata=float("nan")).validate()
     assert TemporalGapFillStep(mask_type="bad").validate()
     assert SpeckleFilterStep(method="bad").validate()
     assert SpeckleFilterStep(window_size=4).validate()
@@ -56,6 +57,8 @@ def test_step_validation():
     assert sp_np.validate() == []
     assert type(sp_np.window_size) is int
     assert SpeckleFilterStep(enl=0.0).validate()
+    assert SpeckleFilterStep(band=0).validate()
+    assert SpeckleFilterStep(nodata=float("inf")).validate()
     assert SpeckleFilterStep(suffix="").validate()
     assert SARFloodStep(method="bad").validate()
     assert SARFloodStep(dual_pol_mode="bad").validate()
@@ -86,6 +89,8 @@ def test_step_validation():
     assert AccuracyAssessmentStep(mode="bad").validate()
     assert AccuracyAssessmentStep(band=0).validate()
     assert AccuracyAssessmentStep(num_classes=0).validate()
+    assert AccuracyAssessmentStep(ignore_index=True).validate()  # type: ignore[arg-type]
+    assert AccuracyAssessmentStep(ignore_index=-1).validate() == []
     assert AccuracyAssessmentStep(boundary_tolerance=-1).validate()
     assert AccuracyAssessmentStep(num_classes=2, class_names=["only_one"]).validate()
     assert AccuracyAssessmentStep(mode="vector", iou_threshold=0.0).validate()
