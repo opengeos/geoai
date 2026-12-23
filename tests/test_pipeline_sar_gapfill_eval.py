@@ -62,6 +62,13 @@ def test_step_validation():
         TemporalGapFillStep(bands=[1], dates=["2024-01-01", "2024-01-11"]).validate()
         == []
     )
+    assert (
+        TemporalGapFillStep(
+            dates=["2024-01-01T00:00:00Z", "2024-01-11T00:00:00+00:00"]
+        ).validate()
+        == []
+    )
+    assert TemporalGapFillStep(dates=["20240101", "20240111"]).validate() == []
     assert TemporalGapFillStep(mask_type="bad").validate()
     assert SpeckleFilterStep(method="bad").validate()
     assert SpeckleFilterStep(window_size=4).validate()

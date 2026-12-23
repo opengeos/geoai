@@ -1294,6 +1294,16 @@ def _validate_real_param(
         )
 
 
+def _parse_iso_datetime(text: str) -> datetime:
+    """Parse an ISO-8601 date/datetime string consistently on Python 3.9+."""
+    cleaned = text.strip()
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    if len(cleaned) == 8 and cleaned.isdigit():
+        return datetime.strptime(cleaned, "%Y%m%d")
+    return datetime.fromisoformat(cleaned)
+
+
 def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
     """Append a validation error if ``dates`` is not a valid date/offset sequence."""
     if dates is None:
@@ -1319,7 +1329,7 @@ def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
             continue
         if isinstance(d, str) and d.strip():
             try:
-                parsed_dts.append(datetime.fromisoformat(d.strip()))
+                parsed_dts.append(_parse_iso_datetime(d))
                 continue
             except ValueError:
                 pass
@@ -1349,9 +1359,7 @@ def _encode_date_key(val: Any) -> Any:
                 encoded.append(["dt", d.isoformat()])
             elif isinstance(d, str):
                 try:
-                    encoded.append(
-                        ["dt", datetime.fromisoformat(d.strip()).isoformat()]
-                    )
+                    encoded.append(["dt", _parse_iso_datetime(d).isoformat()])
                 except ValueError:
                     encoded.append(["str", d])
             else:
