@@ -1561,6 +1561,16 @@ class TemporalGapFillStep(PipelineStep):
         dates = item.get("dates")
         if dates is None:
             dates = self.dates
+        if dates is not None:
+            date_errors: List[str] = []
+            _validate_dates(date_errors, self.name, dates)
+            if date_errors:
+                raise ValueError(date_errors[0])
+            if len(dates) != len(input_paths):
+                raise ValueError(
+                    f"Step '{self.name}': length of dates ({len(dates)}) must match "
+                    f"input_paths ({len(input_paths)})."
+                )
 
         filled_paths_planned = [
             os.path.join(
