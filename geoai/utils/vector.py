@@ -716,52 +716,19 @@ def add_geometric_properties(
                 if len(coords) < 4:
                     return None, None, None, None, None
 
-                # Calculate lengths of all four sides
+                # Two adjacent sides give both dimensions of the rectangle
                 sides = []
-                for i in range(len(coords)):
-                    p1 = coords[i]
-                    p2 = coords[(i + 1) % len(coords)]
+                for p1, p2 in zip(coords[:2], coords[1:3]):
                     dx = p2[0] - p1[0]
                     dy = p2[1] - p1[1]
                     length = np.sqrt(dx**2 + dy**2)
                     angle = np.degrees(np.arctan2(dy, dx)) % 180
-                    sides.append((length, angle, p1, p2))
+                    sides.append((length, angle))
 
-                # Group sides by length (allowing for small differences due to floating point precision)
-                # This ensures we correctly identify the rectangle's dimensions
-                sides_grouped = {}
-                tolerance = 1e-6  # Tolerance for length comparison
-
-                for s in sides:
-                    length, angle = s[0], s[1]
-                    matched = False
-
-                    for key in sides_grouped:
-                        if abs(length - key) < tolerance:
-                            sides_grouped[key].append(s)
-                            matched = True
-                            break
-
-                    if not matched:
-                        sides_grouped[length] = [s]
-
-                # Get unique lengths (should be 2 for a rectangle, parallel sides have equal length)
-                unique_lengths = sorted(sides_grouped.keys(), reverse=True)
-
-                if len(unique_lengths) != 2:
-                    # If we don't get exactly 2 unique lengths, something is wrong with the rectangle
-                    # Fall back to simpler method using bounds
-                    bounds = rect.bounds
-                    width = bounds[2] - bounds[0]
-                    height = bounds[3] - bounds[1]
-                    major_length = max(width, height)
-                    minor_length = min(width, height)
-                    orientation = 0 if width > height else 90
-                else:
-                    major_length = unique_lengths[0]
-                    minor_length = unique_lengths[1]
-                    # Get orientation from the major axis
-                    orientation = sides_grouped[major_length][0][1]
+                # The longer side is the major axis and sets the orientation
+                (major_length, orientation), (minor_length, _) = sorted(
+                    sides, reverse=True
+                )
 
                 # Calculate eccentricity
                 if major_length > 0:
