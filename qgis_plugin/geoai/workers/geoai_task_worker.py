@@ -669,6 +669,18 @@ def _load_aligned_probability_raster(ground_truth_path: str, probabilities_path:
         return prob_arr, 0
 
 
+def _fmt_metric(value: Any) -> str:
+    """Format a metric for a progress line.
+
+    Args:
+        value: Metric value, or None when it is undefined.
+
+    Returns:
+        The value with four decimals, or ``"n/a"`` for None.
+    """
+    return "n/a" if value is None else f"{value:.4f}"
+
+
 def _task_compute_confusion_matrix_report(params: Dict[str, Any]) -> Dict[str, Any]:
     """Compute a pixel confusion-matrix accuracy report on raster layers."""
     from geoai.utils.metrics import compute_confusion_matrix_report
@@ -721,13 +733,13 @@ def _task_compute_confusion_matrix_report(params: Dict[str, Any]) -> Dict[str, A
         _accuracy_utils.write_raster_accuracy_csv(report, output_csv)
 
     summary = (
-        f"OA={report.get('overall_accuracy', 0.0):.4f}, "
-        f"Kappa={report.get('cohen_kappa', 0.0):.4f}, "
-        f"mIoU={report.get('mean_iou', 0.0):.4f}, "
-        f"mF1={report.get('mean_f1', 0.0):.4f}"
+        f"OA={_fmt_metric(report.get('overall_accuracy'))}, "
+        f"Kappa={_fmt_metric(report.get('cohen_kappa'))}, "
+        f"mIoU={_fmt_metric(report.get('mean_iou'))}, "
+        f"mF1={_fmt_metric(report.get('mean_f1'))}"
     )
     if report.get("ece") is not None:
-        summary += f", ECE={report['ece']:.4f}"
+        summary += f", ECE={_fmt_metric(report['ece'])}"
     _progress(f"Raster accuracy complete: {summary}")
     return {
         "report": report,
@@ -873,8 +885,38 @@ def _write_diagnostic_vector(
     return output_path
 
 
+def _check_class_types(pred_gdf: Any, gt_gdf: Any, pred_col: Any, gt_col: Any) -> None:
+    """Reject numeric vs. text class fields, whose values can never match.
+
+    Args:
+        pred_gdf: Prediction GeoDataFrame.
+        gt_gdf: Ground-truth GeoDataFrame.
+        pred_col: Prediction class column, or None.
+        gt_col: Ground-truth class column, or None.
+
+    Raises:
+        ValueError: If one class column is numeric and the other is not.
+    """
+    from pandas.api.types import is_numeric_dtype
+
+    if pred_col not in pred_gdf.columns or gt_col not in gt_gdf.columns:
+        return
+    if pred_gdf.empty or gt_gdf.empty:
+        return
+    pred_numeric = is_numeric_dtype(pred_gdf[pred_col])
+    if pred_numeric != is_numeric_dtype(gt_gdf[gt_col]):
+        kinds = ("numeric", "text") if pred_numeric else ("text", "numeric")
+        raise ValueError(
+            f"Class fields have different types: prediction '{pred_col}' is "
+            f"{kinds[0]} but ground truth '{gt_col}' is {kinds[1]}. Convert one "
+            "of them so the class values can match."
+        )
+
+
 def _task_evaluate_vector_predictions(params: Dict[str, Any]) -> Dict[str, Any]:
     """Evaluate predicted vector polygons against ground-truth polygons."""
+    import warnings
+
     import geopandas as gpd
 
     from geoai.utils.metrics import evaluate_vector_predictions
@@ -911,24 +953,32 @@ def _task_evaluate_vector_predictions(params: Dict[str, Any]) -> Dict[str, Any]:
     pred_gdf = _read_vector(pred_path, pred_layer, pred_where)
     gt_gdf = _read_vector(gt_path, gt_layer, gt_where)
 
+    eff_pred_col = pred_class_col if pred_class_col is not None else class_col
+    eff_gt_col = gt_class_col if gt_class_col is not None else class_col
+    _check_class_types(pred_gdf, gt_gdf, eff_pred_col, eff_gt_col)
+
     _progress("Evaluating vector predictions...")
-    raw_report = _run_with_progress(
-        lambda: evaluate_vector_predictions(
-            pred_gdf=pred_gdf,
-            gt_gdf=gt_gdf,
-            iou_threshold=iou_threshold,
-            class_col=class_col,
-            pred_class_col=pred_class_col,
-            gt_class_col=gt_class_col,
-            compute_hausdorff=compute_hausdorff,
-            return_matches=bool(output_diagnostic_vector),
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", UserWarning)
+        raw_report = _run_with_progress(
+            lambda: evaluate_vector_predictions(
+                pred_gdf=pred_gdf,
+                gt_gdf=gt_gdf,
+                iou_threshold=iou_threshold,
+                class_col=class_col,
+                pred_class_col=pred_class_col,
+                gt_class_col=gt_class_col,
+                compute_hausdorff=compute_hausdorff,
+                return_matches=bool(output_diagnostic_vector),
+            )
         )
-    )
+    # e.g. Hausdorff distances in degrees; stderr is not shown in QGIS.
+    for item in caught:
+        if issubclass(item.category, UserWarning):
+            _progress(f"Warning: {item.message}")
 
     if output_diagnostic_vector:
         _progress("Writing TP/FP/FN diagnostic polygons...")
-        eff_pred_col = pred_class_col if pred_class_col is not None else class_col
-        eff_gt_col = gt_class_col if gt_class_col is not None else class_col
         _write_diagnostic_vector(
             pred_gdf,
             gt_gdf,
@@ -955,10 +1005,10 @@ def _task_evaluate_vector_predictions(params: Dict[str, Any]) -> Dict[str, Any]:
 
     _progress(
         "Vector accuracy complete: "
-        f"P={report.get('precision', 0.0):.4f}, "
-        f"R={report.get('recall', 0.0):.4f}, "
-        f"F1={report.get('f1', 0.0):.4f}, "
-        f"Mean IoU={report.get('mean_matched_iou', 0.0):.4f}, "
+        f"P={_fmt_metric(report.get('precision'))}, "
+        f"R={_fmt_metric(report.get('recall'))}, "
+        f"F1={_fmt_metric(report.get('f1'))}, "
+        f"Mean IoU={_fmt_metric(report.get('mean_matched_iou'))}, "
         f"TP/FP/FN={report.get('tp', 0)}/{report.get('fp', 0)}/{report.get('fn', 0)}"
     )
     return {

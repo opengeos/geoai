@@ -61,6 +61,7 @@ from ..core.processing_monitor import get_processing_monitor
 from ..processing.algorithms import (
     _extract_layer_subset,
     _parse_layer_uri,
+    _require_saved_layer,
     _strip_layer_uri,
 )
 from .processing_monitor import cancel_monitored_worker, monitor_qthread_worker
@@ -331,7 +332,7 @@ class AccuracyAssessmentDockWidget(QDockWidget):
         layers_group.setLayout(layers_layout)
         layout.addWidget(layers_group)
 
-        opts_group = QGroupBox("Matching & Attributes")
+        opts_group = QGroupBox("Matching && Attributes")
         opts_layout = QVBoxLayout()
 
         iou_row = QHBoxLayout()
@@ -558,11 +559,7 @@ class AccuracyAssessmentDockWidget(QDockWidget):
                     f"'{lyr.name()}' is not a raster file on disk. "
                     "Export it to GeoTIFF first."
                 )
-            if lyr.crs() != lyr.dataProvider().crs():
-                raise ValueError(
-                    f"The CRS of '{lyr.name()}' is set only in QGIS and not saved "
-                    "in the file."
-                )
+            _require_saved_layer(lyr)
 
         pred_path = os.path.abspath(_strip_layer_uri(str(pred.source())))
         gt_path = os.path.abspath(_strip_layer_uri(str(gt.source())))
@@ -626,6 +623,8 @@ class AccuracyAssessmentDockWidget(QDockWidget):
                 "Please select both a prediction and a ground-truth vector layer."
             )
 
+        _require_saved_layer(pred)
+        _require_saved_layer(gt)
         pred_path_raw, pred_layer, pred_uri_sub = _parse_layer_uri(str(pred.source()))
         gt_path_raw, gt_layer, gt_uri_sub = _parse_layer_uri(str(gt.source()))
         pred_where = _extract_layer_subset(pred, pred_uri_sub)
@@ -927,7 +926,12 @@ class AccuracyAssessmentDockWidget(QDockWidget):
         self.cm_table.setColumnCount(0)
 
     def _load_diagnostic_layer(self, diag_path: str) -> None:
-        layer = QgsVectorLayer(diag_path, "Accuracy Diagnostic (TP/FP/FN)", "ogr")
+        source = diag_path
+        stem, ext = os.path.splitext(os.path.basename(diag_path))
+        if ext.lower() == ".gpkg":
+            # An existing multi-layer GeoPackage keeps its other layers.
+            source = f"{diag_path}|layername={stem}"
+        layer = QgsVectorLayer(source, "Accuracy Diagnostic (TP/FP/FN)", "ogr")
         if not layer.isValid():
             self.log_message(
                 f"Failed to load diagnostic layer: {diag_path}", level=Qgis.Warning
@@ -973,7 +977,16 @@ class AccuracyAssessmentDockWidget(QDockWidget):
             layer.triggerRepaint()
         except Exception:
             pass
-        QgsProject.instance().addMapLayer(layer)
+        project = QgsProject.instance()
+        # A rerun replaces the file, so drop the layer that showed the old results.
+        stale = [
+            lyr.id()
+            for lyr in project.mapLayers().values()
+            if _is_vector_layer(lyr) and str(lyr.source()) == source
+        ]
+        if stale:
+            project.removeMapLayers(stale)
+        project.addMapLayer(layer)
 
     # ---- Export ----
 

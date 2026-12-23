@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
@@ -238,19 +238,33 @@ def _parse_progress_percent(message: str) -> Optional[float]:
     return None
 
 
-def _parse_layer_uri(source: str) -> Tuple[str, Optional[str], Optional[str]]:
-    """Split a QGIS layer URI into ``(file_path, layer_name, subset_sql)``."""
+def _parse_layer_uri(
+    source: str,
+) -> Tuple[str, Optional[Union[str, int]], Optional[str]]:
+    """Split a QGIS layer URI into ``(file_path, layer, subset_sql)``.
+
+    Args:
+        source: Layer source, e.g. ``data.gpkg|layername=roads``.
+
+    Returns:
+        The file path, the sublayer (its name, or its index for ``layerid=``
+        sources) and the subset filter. The last two are None when absent.
+    """
     if not source:
         return "", None, None
     parts = source.split("|")
     path = parts[0]
-    layer_name: Optional[str] = None
+    layer_name: Optional[Union[str, int]] = None
     subset_sql: Optional[str] = None
     for part in parts[1:]:
         if part.startswith("layername=") and layer_name is None:
             value = part[len("layername=") :].strip()
             if value:
                 layer_name = value
+        elif part.startswith("layerid=") and layer_name is None:
+            value = part[len("layerid=") :].strip()
+            if value.isdigit():
+                layer_name = int(value)
         elif part.startswith("subset=") and subset_sql is None:
             value = part[len("subset=") :].strip()
             if value:
@@ -275,6 +289,37 @@ def _extract_layer_subset(layer: Any, uri_subset: Optional[str]) -> Optional[str
         except Exception:
             pass  # nosec B110
     return uri_subset
+
+
+def _require_saved_layer(layer: Any) -> None:
+    """Reject a layer whose QGIS state differs from the file the worker reads.
+
+    Args:
+        layer: Map layer, or a plain path or None, which are accepted as is.
+
+    Raises:
+        ValueError: If the layer is in memory only, has unsaved edits, or has a
+            CRS that was assigned in QGIS but is not stored in the file.
+    """
+    if layer is None or isinstance(layer, str):
+        return
+    provider = layer.dataProvider()
+    if provider is None:
+        return
+    if provider.name() == "memory":
+        raise ValueError(
+            f"'{layer.name()}' is a temporary scratch layer. Save it to a file first."
+        )
+    is_modified = getattr(layer, "isModified", None)
+    if callable(is_modified) and is_modified():
+        raise ValueError(
+            f"'{layer.name()}' has unsaved edits. Save or discard them first."
+        )
+    if layer.crs() != provider.crs():
+        raise ValueError(
+            f"The CRS of '{layer.name()}' is set only in QGIS and not saved "
+            "in the file."
+        )
 
 
 def _strip_layer_uri(source: str) -> str:
@@ -1528,6 +1573,13 @@ class GeoAIRasterAccuracyAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
+        try:
+            for name in (self.PREDICTION, self.GROUND_TRUTH, self.PROBABILITIES):
+                _require_saved_layer(
+                    self.parameterAsRasterLayer(parameters, name, context)
+                )
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
         pred_path = self._resolve_raster_path(parameters, self.PREDICTION, context)
         gt_path = self._resolve_raster_path(parameters, self.GROUND_TRUTH, context)
         if not pred_path or not gt_path:
@@ -1712,6 +1764,13 @@ class GeoAIVectorAccuracyAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
+        try:
+            for name in (self.PREDICTION, self.GROUND_TRUTH):
+                _require_saved_layer(
+                    self.parameterAsVectorLayer(parameters, name, context)
+                )
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
         pred_path, pred_layer, pred_where = self._resolve_vector_source(
             parameters, self.PREDICTION, context
         )

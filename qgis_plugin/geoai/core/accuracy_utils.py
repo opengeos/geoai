@@ -7,10 +7,11 @@ never loads NumPy, GDAL, GeoPandas, or PyTorch.
 from __future__ import annotations
 
 import csv
+import io
 import json
 import math
 import os
-import tempfile
+import uuid
 from typing import Any, Dict, List, Optional, Sequence
 
 RASTER_CSV_COLUMNS = (
@@ -112,11 +113,10 @@ def _atomic_write_text(output_path: str, content: str) -> str:
     parent = os.path.dirname(target)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        dir=parent or None, prefix=".geoai_acc_", suffix=".tmp"
-    )
+    # Plain open() (not mkstemp, which forces mode 0600) so reports follow the umask.
+    tmp_path = os.path.join(parent, f".geoai_acc_{uuid.uuid4().hex}.tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        with open(tmp_path, "x", encoding="utf-8", newline="") as handle:
             handle.write(content)
         os.replace(tmp_path, target)
     except BaseException:
@@ -144,14 +144,31 @@ def _csv_cell(value: Any) -> Any:
     return value
 
 
+def _csv_label(label: Any) -> str:
+    """Quote a class label that a spreadsheet would evaluate as a formula.
+
+    Args:
+        label: Class label read from the data.
+
+    Returns:
+        The label, prefixed with ``'`` when it is formula-like text. Numbers
+        such as ``-1`` are left alone.
+    """
+    text = str(label)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        try:
+            float(text)
+        except ValueError:
+            return f"'{text}"
+    return text
+
+
 def write_raster_accuracy_csv(report: Dict[str, Any], output_path: str) -> str:
     """Write a raster confusion-matrix report as a flat CSV table."""
     safe = serialize_accuracy_report(report)
     class_names: List[str] = list(safe.get("class_names") or [])
     per_class: Dict[str, Any] = safe.get("per_class") or {}
     support_list: List[Any] = list(safe.get("support") or [])
-
-    import io
 
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=RASTER_CSV_COLUMNS, lineterminator="\n")
@@ -169,7 +186,7 @@ def write_raster_accuracy_csv(report: Dict[str, Any], output_path: str) -> str:
             {
                 "scope": "per_class",
                 "class_id": idx,
-                "class_name": name,
+                "class_name": _csv_label(name),
                 "iou": _csv_cell(entry.get("iou")),
                 "f1": _csv_cell(entry.get("f1")),
                 "producers_accuracy": _csv_cell(entry.get("producers_accuracy")),
@@ -208,8 +225,6 @@ def write_vector_accuracy_csv(report: Dict[str, Any], output_path: str) -> str:
     safe = serialize_accuracy_report(report)
     iou_thr = _csv_cell(safe.get("iou_threshold"))
 
-    import io
-
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=VECTOR_CSV_COLUMNS, lineterminator="\n")
     writer.writeheader()
@@ -217,7 +232,7 @@ def write_vector_accuracy_csv(report: Dict[str, Any], output_path: str) -> str:
     def _row(scope: str, class_name: str, data: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "scope": scope,
-            "class_name": class_name,
+            "class_name": _csv_label(class_name),
             "tp": _csv_cell(data.get("tp")),
             "fp": _csv_cell(data.get("fp")),
             "fn": _csv_cell(data.get("fn")),

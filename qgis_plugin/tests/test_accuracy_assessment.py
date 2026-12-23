@@ -62,6 +62,16 @@ class _FakeField:
         return self._name
 
 
+class _FakeCrs:
+    """Minimal CRS stand-in compared by its authority ID."""
+
+    def __init__(self, authid: str):
+        self._authid = authid
+
+    def __eq__(self, other) -> bool:
+        return self._authid == other._authid
+
+
 class _FakeIface:
     def __init__(self):
         self._main_window = QMainWindow()
@@ -114,6 +124,11 @@ def test_serialize_and_validate_output_paths(tmp_path):
     accuracy_utils.write_accuracy_json(raw, str(out_json))
     parsed = json.loads(out_json.read_text(encoding="utf-8"))
     assert parsed["nan_val"] is None
+    # Reports follow the umask like any other file, and leave no temp file behind
+    plain = tmp_path / "plain.txt"
+    plain.write_text("x", encoding="utf-8")
+    assert out_json.stat().st_mode == plain.stat().st_mode
+    assert not list(tmp_path.glob(".geoai_acc_*"))
 
     in_file = tmp_path / "in.tif"
     in_file.write_text("x", encoding="utf-8")
@@ -373,7 +388,11 @@ def test_accuracy_dock_panel_and_plugin_toggle(monkeypatch, tmp_path):
     gpkg = tmp_path / "layers.gpkg"
     gpkg.write_text("dummy", encoding="utf-8")
 
+    utm = _FakeCrs("EPSG:32648")
+    provider = SimpleNamespace(crs=lambda: utm, name=lambda: "ogr")
     vec_pred = SimpleNamespace(
+        crs=lambda: utm,
+        dataProvider=lambda: provider,
         id=lambda: "vp",
         name=lambda: "Pred Layer",
         source=lambda: f"{gpkg}|layername=pred",
@@ -382,6 +401,8 @@ def test_accuracy_dock_panel_and_plugin_toggle(monkeypatch, tmp_path):
         type=lambda: 0,
     )
     vec_gt = SimpleNamespace(
+        crs=lambda: utm,
+        dataProvider=lambda: provider,
         id=lambda: "vg",
         name=lambda: "GT Layer",
         source=lambda: f"{gpkg}|layername=gt",
@@ -417,6 +438,12 @@ def test_accuracy_dock_panel_and_plugin_toggle(monkeypatch, tmp_path):
         assert action == "evaluate_vector_predictions"
         assert params["pred_layer"] == "pred"
         assert params["gt_layer"] == "gt"
+
+        # Unsaved edits would be missing from the file the worker reads
+        vec_gt.isModified = lambda: True
+        with pytest.raises(ValueError, match="unsaved edits"):
+            dock._build_vector_request()
+        vec_gt.isModified = lambda: False
 
         # Populate raster & vector report tables
         dock._on_finished(
@@ -498,3 +525,109 @@ def test_accuracy_dock_panel_and_plugin_toggle(monkeypatch, tmp_path):
     finally:
         plugin.unload()
         iface.mainWindow().close()
+
+
+def test_reloading_diagnostic_layer_replaces_the_previous_one(monkeypatch, tmp_path):
+    """A rerun to the same file leaves one diagnostic layer in the project."""
+    layers = {}
+
+    class _Layer:
+        def __init__(self, source, _name, _provider):
+            self._source = source
+            self._id = f"layer{len(layers)}_{id(self)}"
+
+        def id(self):
+            return self._id
+
+        def source(self):
+            return self._source
+
+        def fields(self):
+            return []
+
+        def isValid(self):
+            return True
+
+    project = SimpleNamespace(
+        mapLayers=lambda: dict(layers),
+        addMapLayer=lambda lyr: layers.__setitem__(lyr.id(), lyr),
+        removeMapLayers=lambda ids: [layers.pop(i) for i in ids],
+    )
+    monkeypatch.setattr(
+        acc_dialog, "QgsProject", SimpleNamespace(instance=lambda: project)
+    )
+    monkeypatch.setattr(acc_dialog, "QgsVectorLayer", _Layer)
+
+    path = str(tmp_path / "diag.gpkg")
+    load = acc_dialog.AccuracyAssessmentDockWidget._load_diagnostic_layer
+    load(SimpleNamespace(), path)
+    first = next(iter(layers))
+    load(SimpleNamespace(), path)
+    assert len(layers) == 1
+    assert first not in layers
+    assert next(iter(layers.values())).source() == f"{path}|layername=diag"
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"isModified": lambda: True}, "unsaved edits"),
+        ({"crs": lambda: _FakeCrs("EPSG:4326")}, "set only in QGIS"),
+        (
+            {"dataProvider": lambda: SimpleNamespace(name=lambda: "memory")},
+            "temporary scratch layer",
+        ),
+    ],
+)
+def test_vector_algorithm_rejects_layers_that_differ_from_their_file(
+    tmp_path, overrides, message
+):
+    """Layer state that only exists in QGIS is refused instead of ignored."""
+
+    def _layer(name, **changes):
+        utm = _FakeCrs("EPSG:32648")
+        attrs = {
+            "name": lambda: name,
+            "source": lambda: str(tmp_path / f"{name}.gpkg"),
+            "crs": lambda: utm,
+            "isModified": lambda: False,
+            "dataProvider": lambda: SimpleNamespace(
+                name=lambda: "ogr", crs=lambda: utm
+            ),
+        }
+        return SimpleNamespace(**{**attrs, **changes})
+
+    alg = GeoAIVectorAccuracyAlgorithm()
+    alg.initAlgorithm()
+    params = {
+        "PREDICTION": _layer("pred"),
+        "GROUND_TRUTH": _layer("gt"),
+        "OUTPUT_JSON": str(tmp_path / "out.json"),
+    }
+    alg._build_task(params, None)
+    params["GROUND_TRUTH"] = _layer("gt", **overrides)
+    with pytest.raises(alg_mod.QgsProcessingException, match=message):
+        alg._build_task(params, None)
+
+
+def test_parse_layer_uri_keeps_numeric_sublayer_ids():
+    """``layerid=`` sources select that sublayer instead of the first one."""
+    assert alg_mod._parse_layer_uri("a.gpkg|layerid=1") == ("a.gpkg", 1, None)
+    assert alg_mod._parse_layer_uri("a.gpkg|layername=x") == ("a.gpkg", "x", None)
+
+
+def test_csv_labels_are_not_spreadsheet_formulas(tmp_path):
+    """Formula-like class labels are quoted, while negative numbers are not."""
+    out = tmp_path / "v.csv"
+    accuracy_utils.write_vector_accuracy_csv(
+        {"per_class": {"=1+1": {"tp": 1}, "-1": {"tp": 2}}}, str(out)
+    )
+    accuracy_utils.write_raster_accuracy_csv(
+        {"class_names": ["@cmd"], "per_class": {"@cmd": {"support": 3}}},
+        str(tmp_path / "r.csv"),
+    )
+    with open(out, encoding="utf-8", newline="") as handle:
+        names = [row["class_name"] for row in csv.DictReader(handle)]
+    assert names == ["ALL", "-1", "'=1+1"]
+    with open(tmp_path / "r.csv", encoding="utf-8", newline="") as handle:
+        assert next(csv.DictReader(handle))["class_name"] == "'@cmd"

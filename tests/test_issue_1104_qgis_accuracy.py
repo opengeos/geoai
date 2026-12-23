@@ -219,3 +219,52 @@ def test_vector_accuracy_worker_sublayers_where_and_diagnostic(tmp_path, monkeyp
     ok_msgs = [m for m in messages if m.get("type") == "ok"]
     assert len(ok_msgs) == 1
     assert ok_msgs[0]["result"]["report"]["tp"] == 1
+
+
+def test_vector_worker_rejects_mixed_class_types_and_reports_warnings(
+    tmp_path, monkeypatch
+):
+    """Numeric vs. text classes fail loudly, and library warnings reach the user."""
+    messages = []
+    monkeypatch.setattr(WORKER, "_emit", messages.append)
+    pred_path = str(tmp_path / "pred.gpkg")
+    gt_path = str(tmp_path / "gt.gpkg")
+    geometry = [box(0, 0, 1, 1), box(5, 5, 6, 6)]
+    gpd.GeoDataFrame({"cls": ["1", "2"]}, geometry=geometry, crs="EPSG:4326").to_file(
+        pred_path
+    )
+    gpd.GeoDataFrame({"cls": [1, 2]}, geometry=geometry, crs="EPSG:4326").to_file(
+        gt_path
+    )
+    params = {"pred_path": pred_path, "gt_path": gt_path}
+
+    with pytest.raises(ValueError, match="different types"):
+        WORKER._task_evaluate_vector_predictions({**params, "class_col": "cls"})
+
+    report = WORKER._task_evaluate_vector_predictions(params)["report"]
+    assert report["tp"] == 2
+    assert any("degrees" in m.get("message", "") for m in messages)
+
+
+def test_raster_worker_handles_fully_ignored_input(tmp_path, monkeypatch):
+    """A raster pair without valid pixels still produces a report."""
+    monkeypatch.setattr(WORKER, "_emit", lambda _msg: None)
+    path = str(tmp_path / "empty.tif")
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=4,
+        width=4,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32648",
+        transform=from_origin(0, 40, 10, 10),
+        nodata=255,
+    ) as dst:
+        dst.write(np.full((1, 4, 4), 255, dtype=np.uint8))
+    report = WORKER._task_compute_confusion_matrix_report(
+        {"ground_truth_path": path, "prediction_path": path}
+    )["report"]
+    assert sum(report["support"]) == 0
+    assert WORKER._fmt_metric(None) == "n/a"
