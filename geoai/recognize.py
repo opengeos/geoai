@@ -546,7 +546,9 @@ def train_image_classifier(
         devices: Devices to use (``"auto"`` for automatic selection).
         patience: Early-stopping patience (epochs without improvement).
         extensions: Image file extensions to include.
-        **kwargs: Extra arguments forwarded to ``lightning.pytorch.Trainer``.
+        **kwargs: Extra arguments forwarded to ``lightning.pytorch.Trainer``. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         Dictionary with keys:
@@ -703,7 +705,9 @@ def train_image_classifier(
     )
 
     # Train
-    logger.info(f"Training {model_name} for up to {num_epochs} epochs...")
+    logger.info(
+        f"Training {model_name} for up to {trainer_kwargs['max_epochs']} epochs..."
+    )
     trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader)
 
     # Test

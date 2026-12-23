@@ -1015,7 +1015,9 @@ def train_pixel_regressor(
         input_bands: Band indices to use (1-indexed).
         verbose: Whether to show detailed training logs, progress bars,
             and callback messages. Defaults to True.
-        **kwargs: Additional arguments for Trainer.
+        **kwargs: Additional arguments for Trainer. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         PixelRegressionModel: Trained model.
@@ -1155,10 +1157,10 @@ def train_pixel_regressor(
 
     if verbose:
         logger.info(
-            "Training %s with %s encoder for %d epochs...",
+            "Training %s with %s encoder for %s epochs...",
             architecture,
             encoder_name,
-            num_epochs,
+            trainer_kwargs["max_epochs"],
         )
         logger.info("Loss function: %s", loss_type.upper())
 

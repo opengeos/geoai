@@ -191,13 +191,15 @@ class TestTimmTrainerKwargsOverride(unittest.TestCase):
             with open(os.path.join(old_run, "metrics.csv"), "w") as f:
                 f.write("epoch,val_loss\n0,0.5\n")
 
-            ts.train_timm_segmentation(
-                train_dataset=dummy_ds,
-                val_dataset=dummy_ds,
-                output_dir=tmpdir,
-                num_workers=0,
-                logger=False,
-            )
+            with self.assertLogs(ts.logger, level="WARNING") as logs:
+                ts.train_timm_segmentation(
+                    train_dataset=dummy_ds,
+                    val_dataset=dummy_ds,
+                    output_dir=tmpdir,
+                    num_workers=0,
+                    logger=False,
+                )
+            self.assertIn("training_history.pth", logs.output[0])
 
             history = torch.load(os.path.join(tmpdir, "models", "training_history.pth"))
         self.assertEqual(history["val_loss"], [])
@@ -206,6 +208,31 @@ class TestTimmTrainerKwargsOverride(unittest.TestCase):
         import geoai.timm_train as tt
 
         self._check(tt, tt.train_timm_classifier, "TimmClassifier", "ModelCheckpoint")
+
+    def test_train_dinov3_segmentation(self):
+        """DINOv3 training accepts Trainer overrides and extra callbacks."""
+        import geoai.dinov3_finetune as df
+
+        self._check(
+            df, df.train_dinov3_segmentation, "DINOv3Segmenter", "ModelCheckpoint"
+        )
+
+    def test_train_image_classifier(self):
+        """Image classifier training accepts Trainer overrides and callbacks."""
+        import geoai.recognize as rec
+
+        info = {
+            "image_paths": [f"{i}.png" for i in range(20)],
+            "labels": [i % 2 for i in range(20)],
+            "class_names": ["a", "b"],
+        }
+
+        def train(train_dataset, val_dataset, **kwargs):
+            """Adapt the directory-based API to the shared check."""
+            return rec.train_image_classifier(data_dir="unused", **kwargs)
+
+        with patch.object(rec, "load_image_dataset", return_value=info):
+            self._check(rec, train, "TimmClassifier", "_NormalizationModelCheckpoint")
 
     def test_train_pixel_regressor_skips_compact_progress_bar_when_disabled(self):
         import geoai.timm_regress as tr

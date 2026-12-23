@@ -470,7 +470,9 @@ def train_timm_classifier(
         patience (int): Early stopping patience.
         save_top_k (int): Number of best models to save.
         checkpoint_path (str, optional): Path to checkpoint to resume from.
-        **kwargs: Additional arguments for PyTorch Lightning Trainer.
+        **kwargs: Additional arguments for PyTorch Lightning Trainer. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         TimmClassifier: Trained model.
@@ -567,7 +569,9 @@ def train_timm_classifier(
     trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     # Train model
-    logger.info("Training %s for %s epochs...", model_name, num_epochs)
+    logger.info(
+        "Training %s for %s epochs...", model_name, trainer_kwargs["max_epochs"]
+    )
     trainer.fit(
         model,
         train_dataloaders=train_loader,

@@ -865,7 +865,9 @@ def train_dinov3_segmentation(
             batches with more bands are truncated to this count.
         normalize_input: When ``True`` (default), integer image batches are
             divided by 255. Float batches are assumed to be model-ready.
-        **kwargs: Extra arguments forwarded to ``pl.Trainer``.
+        **kwargs: Extra arguments forwarded to ``pl.Trainer``. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         The trained :class:`DINOv3Segmenter` model.
@@ -969,7 +971,9 @@ def train_dinov3_segmentation(
     }
     trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
-    logger.info("Training DINOv3 segmentation for %d epochs...", num_epochs)
+    logger.info(
+        "Training DINOv3 segmentation for %s epochs...", trainer_kwargs["max_epochs"]
+    )
     trainer.fit(
         model,
         train_dataloaders=train_loader,
