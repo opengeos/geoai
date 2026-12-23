@@ -1136,7 +1136,7 @@ def _rasterize_label_from_raster(
         image_transform: Optional transform of the image. When it matches
             the class raster, ``window`` is read directly.
         window_transform: Affine transform of the tile. Used to reproject a
-            rotated class raster that is not on the image grid.
+            class raster that is rotated or in another CRS.
         image_crs: Optional CRS of the image, the destination CRS of that
             reprojection. Defaults to the class raster CRS.
 
@@ -1149,10 +1149,16 @@ def _rasterize_label_from_raster(
         else:
             class_src = stack.enter_context(rasterio.open(class_raster_path))
 
+        crs_differs = (
+            image_crs is not None
+            and class_src.crs is not None
+            and class_src.crs != image_crs
+        )
         same_grid = (
             window is not None
             and image_transform is not None
             and class_src.transform == image_transform
+            and not crs_differs
         )
         # from_bounds + read never flips an axis, so only a pair of north-up
         # grids can use it.
@@ -1161,14 +1167,7 @@ def _rasterize_label_from_raster(
             for t in (class_src.transform, image_transform)
         )
         src_bounds = class_src.bounds
-        if (
-            not same_grid
-            and not north_up
-            and window_transform is not None
-            and image_crs is not None
-            and class_src.crs is not None
-            and class_src.crs != image_crs
-        ):
+        if crs_differs and window_transform is not None:
             # The label is reprojected below, so compare in the class CRS.
             from rasterio.warp import transform_bounds
 
@@ -1188,12 +1187,12 @@ def _rasterize_label_from_raster(
             # geographic bounding box would resample a rotated tile
             # instead of reading its pixels.
             label_data = _read_tile_array(class_src, window, indexes=1)
-        elif not north_up and window_transform is not None:
+        elif (crs_differs or not north_up) and window_transform is not None:
             # from_bounds on a rotated affine raises at 90° ("Wrong values
             # in DstRect") and samples the wrong pixels at other angles
             # such as 20° and -20°. A 180° affine already matches the
-            # source pixels on that path. Nearest neighbor onto the tile
-            # grid keeps class ids.
+            # source pixels on that path. It cannot change CRS either.
+            # Nearest neighbor onto the tile grid keeps class ids.
             from rasterio.crs import CRS
             from rasterio.warp import Resampling, reproject
 
@@ -1209,6 +1208,10 @@ def _rasterize_label_from_raster(
                 dst_crs=image_crs or src_crs,
                 resampling=Resampling.nearest,
             )
+            # The warp fills pixels with no source coverage with the nodata
+            # value, which may be a positive class id.
+            if class_src.nodata is not None:
+                label_data[label_data == class_src.nodata] = 0
         else:
             window_class = rasterio.windows.from_bounds(
                 minx, miny, maxx, maxy, class_src.transform

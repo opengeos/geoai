@@ -16,6 +16,7 @@ import numpy as np
 import rasterio
 import torch
 from rasterio.transform import from_origin
+from rasterio.windows import Window
 from shapely.affinity import rotate as shapely_rotate
 from shapely.geometry import Point, Polygon, box
 
@@ -1690,6 +1691,67 @@ class TestTrainingUtilsFixes(unittest.TestCase):
                     np.testing.assert_array_equal(
                         got, expected, err_msg=f"{img_o} {cls_o} T{tsize}"
                     )
+
+    def test_class_grid_with_same_affine_in_another_crs(self):
+        from geoai.utils.training import _rasterize_label_from_raster
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cls_path = _write_geotiff(
+                os.path.join(tmpdir, "cls.tif"),
+                np.ones((16, 16), dtype=np.uint8),
+                crs="EPSG:32618",
+            )
+            transform = from_origin(500000.0, 4000000.0, 1.0, 1.0)
+
+            label, has_features = _rasterize_label_from_raster(
+                cls_path,
+                500000.0,
+                3999984.0,
+                500016.0,
+                4000000.0,
+                16,
+                {1: 1},
+                window=Window(0, 0, 16, 16),
+                image_transform=transform,
+                window_transform=transform,
+                image_crs=rasterio.crs.CRS.from_epsg(32617),
+            )
+
+            # The class raster is one UTM zone away from the image
+            self.assertFalse(has_features)
+            self.assertEqual(int(label.sum()), 0)
+
+    def test_warped_class_grid_leaves_uncovered_pixels_empty(self):
+        from rasterio.transform import Affine
+
+        from geoai.utils.training import _rasterize_label_from_raster
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = np.ones((16, 16), dtype=np.uint8)
+            data[:8] = 0
+            # A positive nodata value, covering only the west half of the tile
+            cls_path = _write_geotiff(
+                os.path.join(tmpdir, "cls.tif"), data[:, :8], nodata=255
+            )
+            window_transform = Affine(1.0, 0.0, 500000.0, 0.0, -1.0, 4000000.0)
+            rotated = window_transform * Affine.rotation(1e-9)
+
+            label, _ = _rasterize_label_from_raster(
+                cls_path,
+                500000.0,
+                3999984.0,
+                500016.0,
+                4000000.0,
+                16,
+                {1: 1, 255: 2},
+                image_transform=rotated,
+                window_transform=rotated,
+                image_crs=rasterio.crs.CRS.from_epsg(32617),
+            )
+
+            expected = np.zeros((16, 16), dtype=np.uint8)
+            expected[8:, :8] = 1
+            np.testing.assert_array_equal(label, expected)
 
     def test_rotated_class_grid_in_another_crs(self):
         from rasterio.transform import Affine
