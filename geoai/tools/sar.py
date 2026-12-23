@@ -1153,6 +1153,7 @@ def _classify_channel(
     tile_size: int,
     min_bimodality: float,
     channel_label: str,
+    grow_name: str = "grow_threshold",
 ) -> Tuple[np.ndarray, np.ndarray, float, int]:
     """Classify one SAR signal into ``(seed_mask, grow_mask, thr, bimodal_tiles)``."""
     thr_used, use_strict, bimodal_tiles = _resolve_channel_threshold(
@@ -1168,7 +1169,7 @@ def _classify_channel(
     )
     if grow_threshold is not None and float(grow_threshold) < thr_used:
         raise ValueError(
-            f"grow_threshold ({grow_threshold}) must be >= effective threshold "
+            f"{grow_name} ({grow_threshold}) must be >= effective threshold "
             f"({thr_used:.4f}) for {channel_label}."
         )
     seed = valid & ((signal < thr_used) if use_strict else (signal <= thr_used))
@@ -1297,6 +1298,8 @@ def detect_sar_flood(
     pre_vh_path: Optional[Union[_PathLike, Sequence[_PathLike]]] = None,
     vh_band: Optional[int] = None,
     dual_pol_mode: str = "fused",
+    vh_threshold: Optional[float] = None,
+    vh_grow_threshold: Optional[float] = None,
     vh_max_flood_db: Optional[float] = None,
     double_bounce_db: Optional[float] = None,
 ) -> Dict[str, Any]:
@@ -1334,6 +1337,10 @@ def detect_sar_flood(
     - **Dual-polarization VV + VH**: pass ``during_vh_path`` (and ``pre_vh_path``
       when using pre-flood scenes) or ``vh_band`` for multi-band GeoTIFFs. Modes:
       ``'fused'`` (mean dB), ``'union'`` (VV | VH), ``'intersection'`` (VV & VH).
+      In ``'fused'`` mode ``threshold`` and ``grow_threshold`` apply to the mean
+      of VV and VH in dB (or to its change), not to VV alone. In ``'union'`` and
+      ``'intersection'`` modes VH has its own ``vh_threshold`` and
+      ``vh_grow_threshold``, because VH is usually several dB darker than VV.
     - **Double-bounce flooded vegetation/urban** (``double_bounce_db``): flags
       co-pol backscatter increases ``>= double_bounce_db`` (e.g. ``3.0`` dB)
       outside open water as class ``2`` in the output mask.
@@ -1354,7 +1361,8 @@ def detect_sar_flood(
             for ``'zscore'``). When ``pre_flood_path`` is set and ``threshold``
             is ``None``, automatic detection additionally enforces a negative
             backscatter drop (``signal < 0``); an explicit ``threshold`` is
-            evaluated directly via ``signal <= threshold``.
+            evaluated directly via ``signal <= threshold``. Applies to the mean
+            of VV and VH in ``'fused'`` dual-pol mode.
         max_flood_db: Optional upper dB cap on during-flood VV backscatter
             (e.g. ``-14.0``) to ensure flood candidates also appear dark in SAR.
         is_db: Set ``True`` if input GeoTIFFs are already in decibels (dB).
@@ -1390,6 +1398,7 @@ def detect_sar_flood(
             contribute to ``tiled_otsu``. Defaults to ``2.0``.
         grow_threshold: Optional relaxed hysteresis threshold (``>=`` core
             threshold) for 8-connected region growing from confident flood seeds.
+            Applies to the mean of VV and VH in ``'fused'`` dual-pol mode.
         max_hole_pixels: Maximum interior non-flood hole area (in pixels) to
             fill inside detected open-water flood polygons. Defaults to ``0``.
         during_vh_path: Optional aligned during-flood VH GeoTIFF path for
@@ -1400,6 +1409,16 @@ def detect_sar_flood(
             multi-band GeoTIFF(s).
         dual_pol_mode: How to combine VV and VH in dual-pol mode: ``'fused'``
             (default), ``'union'``, or ``'intersection'``.
+        vh_threshold: Optional explicit VH threshold for ``'union'`` and
+            ``'intersection'`` modes, in the same units as ``threshold``.
+            Required without ``pre_flood_path`` when ``threshold`` is set; with
+            ``pre_flood_path`` it defaults to ``threshold``. Raises
+            ``ValueError`` in ``'fused'`` mode or without VH input.
+        vh_grow_threshold: Optional VH hysteresis threshold (``>=`` the VH core
+            threshold) for ``'union'`` and ``'intersection'`` modes. Required
+            without ``pre_flood_path`` when ``grow_threshold`` is set; with
+            ``pre_flood_path`` it defaults to ``grow_threshold``. Raises
+            ``ValueError`` in ``'fused'`` mode or without VH input.
         vh_max_flood_db: Optional upper dB cap on during-flood VH backscatter.
         double_bounce_db: Optional positive VV backscatter increase threshold
             (dB, e.g. ``3.0``) to detect flooded vegetation/urban double-bounce
@@ -1492,6 +1511,16 @@ def detect_sar_flood(
         or not np.isfinite(float(grow_threshold))
     ):
         raise ValueError(f"grow_threshold must be finite, got {grow_threshold!r}.")
+    for vh_name, vh_value in (
+        ("vh_threshold", vh_threshold),
+        ("vh_grow_threshold", vh_grow_threshold),
+    ):
+        if vh_value is not None and (
+            isinstance(vh_value, bool)
+            or not isinstance(vh_value, (int, float, np.number))
+            or not np.isfinite(float(vh_value))
+        ):
+            raise ValueError(f"{vh_name} must be finite, got {vh_value!r}.")
     if max_flood_db is not None and (
         isinstance(max_flood_db, bool)
         or not isinstance(max_flood_db, (int, float, np.number))
@@ -1567,6 +1596,38 @@ def detect_sar_flood(
                 f"dual_pol_mode='{dual_pol_norm}' requires dual-polarization "
                 "input (during_vh_path or vh_band)."
             )
+
+    for vv_name, vv_value, vh_name, vh_value in (
+        ("threshold", threshold, "vh_threshold", vh_threshold),
+        ("grow_threshold", grow_threshold, "vh_grow_threshold", vh_grow_threshold),
+    ):
+        if vh_value is not None:
+            if not use_dual_pol:
+                raise ValueError(
+                    f"{vh_name} requires dual-polarization input "
+                    "(during_vh_path or vh_band)."
+                )
+            if dual_pol_norm == "fused":
+                raise ValueError(
+                    f"{vh_name} is not used in dual_pol_mode='fused', where "
+                    f"{vv_name} applies to the mean of VV and VH. Use "
+                    "dual_pol_mode='union' or 'intersection' for separate "
+                    "VH thresholds."
+                )
+        elif (
+            vv_value is not None
+            and use_dual_pol
+            and dual_pol_norm != "fused"
+            and not pre_paths
+        ):
+            raise ValueError(
+                f"{vh_name} is required when {vv_name} is set in "
+                f"dual_pol_mode='{dual_pol_norm}' without pre_flood_path, "
+                "because VV and VH have different absolute dB levels."
+            )
+    # Baseline change signals are comparable across channels, so VH defaults to VV
+    vh_thr = threshold if vh_threshold is None else vh_threshold
+    vh_grow = grow_threshold if vh_grow_threshold is None else vh_grow_threshold
 
     pre_vh_paths: List[_PathLike] = []
     if pre_vh_path is not None:
@@ -1791,19 +1852,23 @@ def detect_sar_flood(
         dur_db: np.ndarray,
         cap_db: Optional[float],
         label: str,
+        thr: Optional[float] = threshold,
+        grow_thr: Optional[float] = grow_threshold,
+        grow_name: str = "grow_threshold",
     ) -> Tuple[np.ndarray, np.ndarray, float, int]:
         return _classify_channel(
             signal=sig,
             during_db=dur_db,
             valid=valid,
             effective_method=effective_method,
-            threshold=threshold,
-            grow_threshold=grow_threshold,
+            threshold=thr,
+            grow_threshold=grow_thr,
             cap_db=cap_db,
             pre_paths=pre_paths,
             tile_size=int(tile_size),
             min_bimodality=float(min_bimodality),
             channel_label=label,
+            grow_name=grow_name,
         )
 
     pre_vh_for_load: Optional[Sequence[_PathLike]] = None
@@ -1856,7 +1921,15 @@ def detect_sar_flood(
             signal_vv, during_vv_db, max_flood_db, "VV"
         )
         seed_vh, grow_vh, vh_thr_used, bt_vh = _run_channel(
-            signal_vh, during_vh_db, vh_max_flood_db, "VH"
+            signal_vh,
+            during_vh_db,
+            vh_max_flood_db,
+            "VH",
+            thr=vh_thr,
+            grow_thr=vh_grow,
+            grow_name=(
+                "grow_threshold" if vh_grow_threshold is None else "vh_grow_threshold"
+            ),
         )
         bimodal_tiles_used = bt_vv + bt_vh
         if dual_pol_norm == "union":
@@ -1884,7 +1957,7 @@ def detect_sar_flood(
         _check_aligned_profiles(ref_profile, pw_prof, os.fspath(permanent_water_path))
         perm_water = pw_v[0] & (pw_3d[0] > 0)
 
-    use_hyst = grow_threshold is not None
+    use_hyst = grow_threshold is not None or vh_grow_threshold is not None
     allowed = slope_ok & (~perm_water)
     open_water = _postprocess_open_water(
         seed_raw & (~perm_water),

@@ -2178,3 +2178,129 @@ def test_alignment_tolerance_keeps_absolute_floor(tmp_path):
         speckle_method=None,
     )
     assert res["flood_pixels"] == 16
+
+
+def _dual_pol_scene(tmp_path):
+    """Write a VV/VH pair with 8,000 flood pixels and VH 7 dB darker than VV.
+
+    Args:
+        tmp_path: Directory to write the GeoTIFFs to.
+
+    Returns:
+        Tuple of VV path, VH path, and the boolean flood truth mask.
+    """
+    rng = np.random.default_rng(0)
+    truth = np.zeros((256, 256), dtype=bool)
+    truth[100:180, 100:200] = True
+    noise = rng.normal(0.0, 1.0, size=(2, 256, 256))
+    vv = (np.where(truth, -20.0, -9.0) + noise[0]).astype(np.float32)
+    vh = (np.where(truth, -27.0, -16.0) + noise[1]).astype(np.float32)
+    return (
+        _write_tif(tmp_path / "vv.tif", vv),
+        _write_tif(tmp_path / "vh.tif", vh),
+        truth,
+    )
+
+
+@pytest.mark.parametrize("mode", ["union", "intersection"])
+@pytest.mark.parametrize(
+    "thresholds",
+    [
+        {},
+        {"threshold": -15.0, "vh_threshold": -22.0},
+        {"vh_threshold": -22.0},
+        {"grow_threshold": -13.0, "vh_grow_threshold": -20.0},
+        {"vh_grow_threshold": -20.0},
+        {
+            "threshold": -17.0,
+            "vh_threshold": -24.0,
+            "grow_threshold": -13.0,
+            "vh_grow_threshold": -20.0,
+        },
+    ],
+)
+def test_dual_pol_separate_vh_thresholds(tmp_path, mode, thresholds):
+    """Separate VH thresholds recover the flood extent in single-scene modes."""
+    vv, vh, truth = _dual_pol_scene(tmp_path)
+    out = str(tmp_path / "out.tif")
+    res = detect_sar_flood(
+        vv,
+        out,
+        during_vh_path=vh,
+        dual_pol_mode=mode,
+        is_db=True,
+        speckle_method=None,
+        **thresholds,
+    )
+    with rasterio.open(out) as src:
+        errors = np.count_nonzero((src.read(1) == 1) != truth)
+    assert errors <= 80  # within 1% of the 8,000 flood pixels
+    if "vh_threshold" in thresholds:
+        assert res["vh_threshold_used"] == thresholds["vh_threshold"]
+
+
+def test_dual_pol_vh_threshold_validation(tmp_path):
+    """Missing, meaningless, or inconsistent VH thresholds raise ValueError."""
+    vv, vh, _ = _dual_pol_scene(tmp_path)
+
+    def run(**kwargs):
+        return detect_sar_flood(
+            vv,
+            str(tmp_path / "out.tif"),
+            is_db=True,
+            speckle_method=None,
+            **kwargs,
+        )
+
+    for mode in ("union", "intersection"):
+        dual = {"during_vh_path": vh, "dual_pol_mode": mode}
+        with pytest.raises(ValueError, match="vh_threshold is required"):
+            run(threshold=-15.0, **dual)
+        with pytest.raises(ValueError, match="vh_grow_threshold is required"):
+            run(grow_threshold=-12.0, **dual)
+        with pytest.raises(ValueError, match=r"vh_grow_threshold \(-26.0\) must be"):
+            run(vh_threshold=-24.0, vh_grow_threshold=-26.0, **dual)
+    for name in ("vh_threshold", "vh_grow_threshold"):
+        with pytest.raises(ValueError, match=f"{name} requires dual-pol"):
+            run(**{name: -20.0})
+        with pytest.raises(ValueError, match=f"{name} is not used"):
+            run(during_vh_path=vh, **{name: -20.0})
+        for bad in (float("nan"), True, "x"):
+            with pytest.raises(ValueError, match=f"{name} must be finite"):
+                run(during_vh_path=vh, dual_pol_mode="union", **{name: bad})
+
+
+def test_dual_pol_baseline_vh_threshold_defaults_to_shared(tmp_path):
+    """Baseline mode shares thresholds unless VH values are given."""
+    pre = np.full((20, 20), -8.0, dtype=np.float32)
+    vv = pre.copy()
+    vh = pre - 7.0
+    vv[2:6, 2:6] -= 6.0
+    vh[2:6, 2:6] -= 6.0
+    vh[2:6, 6:8] -= 2.5  # weaker VH-only drop next to the core flood
+    paths = {
+        "pre_flood_path": _write_tif(tmp_path / "pre_vv.tif", pre),
+        "pre_vh_path": _write_tif(tmp_path / "pre_vh.tif", pre - 7.0),
+        "during_vh_path": _write_tif(tmp_path / "vh.tif", vh),
+    }
+    during = _write_tif(tmp_path / "vv.tif", vv)
+
+    def run(**kwargs):
+        return detect_sar_flood(
+            during,
+            str(tmp_path / "out.tif"),
+            method="log_ratio",
+            dual_pol_mode="union",
+            is_db=True,
+            speckle_method=None,
+            **paths,
+            **kwargs,
+        )
+
+    shared = run(threshold=-4.0)
+    assert (shared["flood_pixels"], shared["vh_threshold_used"]) == (16, -4.0)
+    separate = run(threshold=-4.0, vh_threshold=-2.0)
+    assert (separate["flood_pixels"], separate["vh_threshold_used"]) == (24, -2.0)
+    assert run(threshold=-4.0, grow_threshold=-2.0)["flood_pixels"] == 24
+    grown = run(threshold=-4.0, grow_threshold=-3.0, vh_grow_threshold=-2.0)
+    assert grown["flood_pixels"] == 24
