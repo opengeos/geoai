@@ -37,7 +37,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .progress import tqdm
 
 logger = logging.getLogger(__name__)
-_UMASK_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -2106,7 +2105,12 @@ class AccuracyAssessmentStep(PipelineStep):
 
         report = _to_json_safe(raw_report)
         if self.save_json:
-            from geoai.tools._io import pin_destination_path, validate_destination_path
+            from geoai.tools._io import (
+                create_temp_path,
+                pin_destination_path,
+                preserve_existing_mode,
+                validate_destination_path,
+            )
 
             output_dir = item.get("output_dir") or os.path.dirname(pred_path) or "."
             os.makedirs(output_dir, exist_ok=True)
@@ -2126,17 +2130,15 @@ class AccuracyAssessmentStep(PipelineStep):
             parent, pinned_out = pin_destination_path(report_path)
             validate_destination_path(pinned_out, check_sidecars=False)
             payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
-            fd, tmp_path = tempfile.mkstemp(
-                dir=parent or None, prefix=".geoai_acc_", suffix=".tmp"
-            )
+            tmp_path = create_temp_path(parent or ".", ".geoai_acc_", ".tmp")
             try:
+                fd = os.open(
+                    tmp_path,
+                    os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                )
                 with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                     handle.write(payload)
-                if os.name != "nt":
-                    with _UMASK_LOCK:
-                        current_umask = os.umask(0)
-                        os.umask(current_umask)
-                    os.chmod(tmp_path, 0o666 & ~current_umask)
+                preserve_existing_mode(tmp_path, pinned_out)
                 validate_destination_path(pinned_out, check_sidecars=False)
                 os.replace(tmp_path, pinned_out)
             except BaseException:
