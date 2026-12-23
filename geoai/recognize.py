@@ -546,7 +546,9 @@ def train_image_classifier(
         devices: Devices to use (``"auto"`` for automatic selection).
         patience: Early-stopping patience (epochs without improvement).
         extensions: Image file extensions to include.
-        **kwargs: Extra arguments forwarded to ``lightning.pytorch.Trainer``.
+        **kwargs: Extra arguments forwarded to ``lightning.pytorch.Trainer``. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         Dictionary with keys:
@@ -684,19 +686,28 @@ def train_image_classifier(
 
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    # Trainer
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=[checkpoint_callback, early_stop_callback],
-        logger=csv_logger,
-        log_every_n_steps=10,
+    # Trainer; user kwargs override the defaults and
+    # user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, (list, tuple)):
+        extra_callbacks = [extra_callbacks]
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
         **kwargs,
+    }
+    trainer = pl.Trainer(
+        callbacks=[checkpoint_callback, early_stop_callback] + list(extra_callbacks),
+        **trainer_kwargs,
     )
 
     # Train
-    logger.info(f"Training {model_name} for up to {num_epochs} epochs...")
+    logger.info(
+        f"Training {model_name} for up to {trainer_kwargs['max_epochs']} epochs..."
+    )
     trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader)
 
     # Test

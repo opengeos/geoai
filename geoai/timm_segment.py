@@ -616,7 +616,10 @@ def train_timm_segmentation(
         save_normalization (bool): If True and resolved normalization stats are
             available, write ``normalization.json`` alongside saved checkpoints.
             Defaults to True.
-        **kwargs: Additional arguments for PyTorch Lightning Trainer.
+        **kwargs: Additional arguments for PyTorch Lightning Trainer. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks. If
+            ``logger`` is replaced, ``training_history.pth`` has no curves.
 
     Returns:
         TimmSegmentationModel: Trained model.
@@ -748,19 +751,26 @@ def train_timm_segmentation(
     # Set up logger
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    # Create trainer
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=callbacks,
-        logger=csv_logger,
-        log_every_n_steps=10,
+    # Create trainer; user kwargs override the defaults and
+    # user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, (list, tuple)):
+        extra_callbacks = [extra_callbacks]
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
         **kwargs,
-    )
+    }
+    trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     # Train model
-    logger.info(f"Training {encoder_name} {architecture} for {num_epochs} epochs...")
+    logger.info(
+        f"Training {encoder_name} {architecture} for "
+        f"{trainer_kwargs['max_epochs']} epochs..."
+    )
     trainer.fit(
         model,
         train_dataloaders=train_loader,
@@ -795,9 +805,19 @@ def train_timm_segmentation(
     import pandas as pd
     import glob
 
-    csv_files = glob.glob(
-        os.path.join(model_dir, "lightning_logs", "**", "metrics.csv"), recursive=True
-    )
+    # Only read this run's metrics; a reused output_dir holds older ones, and
+    # the user may have replaced our logger.
+    loggers = trainer_kwargs["logger"]
+    if not isinstance(loggers, (list, tuple)):
+        loggers = [loggers]
+    csv_files = []
+    if csv_logger in loggers:
+        csv_files = glob.glob(os.path.join(csv_logger.log_dir, "metrics.csv"))
+    else:
+        logger.warning(
+            "The default CSV logger was replaced, so training_history.pth will "
+            "contain no training curves."
+        )
     if csv_files:
         df = pd.read_csv(csv_files[0])
 

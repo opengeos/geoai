@@ -241,7 +241,7 @@ class TestTrainPixelRegressor(unittest.TestCase):
         mock_trainer_class.assert_called_once()
         self.assertIs(mock_trainer_class.call_args.kwargs["logger"], csv_logger)
         mock_logger.info.assert_any_call(
-            "Training %s with %s encoder for %d epochs...",
+            "Training %s with %s encoder for %s epochs...",
             "unet",
             "resnet50",
             1,

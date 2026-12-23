@@ -34,6 +34,7 @@ try:
     from lightning.pytorch.callbacks import (
         ModelCheckpoint,
         EarlyStopping,
+        ProgressBar,
         TQDMProgressBar,
     )
     from lightning.pytorch.loggers import CSVLogger
@@ -1014,7 +1015,9 @@ def train_pixel_regressor(
         input_bands: Band indices to use (1-indexed).
         verbose: Whether to show detailed training logs, progress bars,
             and callback messages. Defaults to True.
-        **kwargs: Additional arguments for Trainer.
+        **kwargs: Additional arguments for Trainer. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         PixelRegressionModel: Trained model.
@@ -1123,32 +1126,41 @@ def train_pixel_regressor(
     )
     callbacks.append(early_stop_callback)
 
+    # User kwargs override the defaults and user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, (list, tuple)):
+        extra_callbacks = [extra_callbacks]
+
     if not verbose:
         import logging
 
         logging.getLogger("lightning.pytorch").setLevel(logging.WARNING)
-        callbacks.append(_CompactProgressBar())
+        has_user_progress_bar = any(
+            isinstance(cb, ProgressBar) for cb in extra_callbacks
+        )
+        if kwargs.get("enable_progress_bar", True) and not has_user_progress_bar:
+            callbacks.append(_CompactProgressBar())
         model._prog_bar_metrics = False
 
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=callbacks,
-        logger=csv_logger,
-        log_every_n_steps=10,
-        enable_model_summary=verbose,
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
+        "enable_model_summary": verbose,
         **kwargs,
-    )
+    }
+    trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     if verbose:
         logger.info(
-            "Training %s with %s encoder for %d epochs...",
+            "Training %s with %s encoder for %s epochs...",
             architecture,
             encoder_name,
-            num_epochs,
+            trainer_kwargs["max_epochs"],
         )
         logger.info("Loss function: %s", loss_type.upper())
 

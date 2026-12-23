@@ -41,6 +41,7 @@ class TestTimmLoggerShadowing(unittest.TestCase):
             def __init__(self, save_dir, name="lightning_logs"):
                 self.save_dir = save_dir
                 self.name = name
+                self.log_dir = os.path.join(save_dir, name, "version_0")
 
         fake_trainer = MagicMock()
         fake_trainer.logged_metrics = {}
@@ -121,6 +122,186 @@ class TestTimmLoggerShadowing(unittest.TestCase):
             self.assertIsInstance(trainer_kwargs["logger"], FakeCSVLogger)
             fake_trainer.fit.assert_called_once()
             fake_trainer.test.assert_called_once()
+
+
+class TestTimmTrainerKwargsOverride(unittest.TestCase):
+    """Trainer **kwargs must not collide with the internal Trainer defaults."""
+
+    def _check(self, module, train, model_attr, checkpoint_attr):
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+        user_callback = MagicMock()
+        user_logger = MagicMock()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(module, "LIGHTNING_AVAILABLE", True),
+            patch.object(module, model_attr),
+            patch.object(module, checkpoint_attr) as checkpoint_cls,
+            patch.object(module, "EarlyStopping") as early_stop_cls,
+            patch.object(module, "CSVLogger"),
+            patch.object(module.pl, "Trainer") as trainer_cls,
+        ):
+            trainer_cls.return_value.logged_metrics = {}
+            train(
+                train_dataset=dummy_ds,
+                val_dataset=dummy_ds,
+                output_dir=tmpdir,
+                num_workers=0,
+                callbacks=(user_callback,),
+                logger=user_logger,
+                max_epochs=3,
+                log_every_n_steps=5,
+            )
+
+        kwargs = trainer_cls.call_args.kwargs
+        self.assertEqual(
+            kwargs["callbacks"],
+            [checkpoint_cls.return_value, early_stop_cls.return_value, user_callback],
+        )
+        self.assertIs(kwargs["logger"], user_logger)
+        self.assertEqual(kwargs["max_epochs"], 3)
+        self.assertEqual(kwargs["log_every_n_steps"], 5)
+
+    def test_train_timm_segmentation(self):
+        import geoai.timm_segment as ts
+
+        self._check(
+            ts,
+            ts.train_timm_segmentation,
+            "TimmSegmentationModel",
+            "_NormalizationModelCheckpoint",
+        )
+
+    def test_history_ignores_earlier_run_when_logger_replaced(self):
+        import geoai.timm_segment as ts
+
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(ts, "LIGHTNING_AVAILABLE", True),
+            patch.object(ts, "TimmSegmentationModel"),
+            patch.object(ts, "_NormalizationModelCheckpoint"),
+            patch.object(ts, "EarlyStopping"),
+            patch.object(ts.pl, "Trainer") as trainer_cls,
+        ):
+            trainer_cls.return_value.logged_metrics = {}
+            old_run = os.path.join(tmpdir, "models", "lightning_logs", "version_0")
+            os.makedirs(old_run)
+            with open(os.path.join(old_run, "metrics.csv"), "w") as f:
+                f.write("epoch,val_loss\n0,0.5\n")
+
+            with self.assertLogs(ts.logger, level="WARNING") as logs:
+                ts.train_timm_segmentation(
+                    train_dataset=dummy_ds,
+                    val_dataset=dummy_ds,
+                    output_dir=tmpdir,
+                    num_workers=0,
+                    logger=False,
+                )
+            self.assertIn("training_history.pth", logs.output[0])
+
+            history = torch.load(os.path.join(tmpdir, "models", "training_history.pth"))
+        self.assertEqual(history["val_loss"], [])
+
+    def test_train_timm_classifier(self):
+        import geoai.timm_train as tt
+
+        self._check(tt, tt.train_timm_classifier, "TimmClassifier", "ModelCheckpoint")
+
+    def test_train_dinov3_segmentation(self):
+        """DINOv3 training accepts Trainer overrides and extra callbacks."""
+        import geoai.dinov3_finetune as df
+
+        self._check(
+            df, df.train_dinov3_segmentation, "DINOv3Segmenter", "ModelCheckpoint"
+        )
+
+    def test_train_image_classifier(self):
+        """Image classifier training accepts Trainer overrides and callbacks."""
+        import geoai.recognize as rec
+
+        info = {
+            "image_paths": [f"{i}.png" for i in range(20)],
+            "labels": [i % 2 for i in range(20)],
+            "class_names": ["a", "b"],
+        }
+
+        def train(train_dataset, val_dataset, **kwargs):
+            """Adapt the directory-based API to the shared check."""
+            return rec.train_image_classifier(data_dir="unused", **kwargs)
+
+        with patch.object(rec, "load_image_dataset", return_value=info):
+            self._check(rec, train, "TimmClassifier", "_NormalizationModelCheckpoint")
+
+    def test_train_pixel_regressor_skips_compact_progress_bar_when_disabled(self):
+        import geoai.timm_regress as tr
+
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+        fake_ckpt = MagicMock()
+        fake_ckpt.best_model_path = ""
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(tr, "LIGHTNING_AVAILABLE", True),
+            patch.object(tr, "PixelRegressionModel"),
+            patch.object(tr, "_infer_preprocessing_params", return_value=None),
+            patch.object(tr, "PixelRegressionDataset", return_value=dummy_ds),
+            patch.object(tr, "_NormalizationModelCheckpoint", return_value=fake_ckpt),
+            patch.object(tr, "EarlyStopping"),
+            patch.object(tr, "CSVLogger"),
+            patch.object(tr.pl, "Trainer") as trainer_cls,
+        ):
+            tr.train_pixel_regressor(
+                train_image_paths=["img.tif"],
+                train_target_paths=["tgt.tif"],
+                output_dir=tmpdir,
+                num_workers=0,
+                verbose=False,
+                enable_progress_bar=False,
+            )
+
+        kwargs = trainer_cls.call_args.kwargs
+        self.assertIs(kwargs["enable_progress_bar"], False)
+        self.assertFalse(
+            any(isinstance(cb, tr._CompactProgressBar) for cb in kwargs["callbacks"])
+        )
+
+    def test_train_pixel_regressor_skips_compact_progress_bar_with_user_progress_bar(
+        self,
+    ):
+        import geoai.timm_regress as tr
+
+        dummy_ds = torch.utils.data.TensorDataset(torch.zeros(2, 3, 8, 8))
+        fake_ckpt = MagicMock()
+        fake_ckpt.best_model_path = ""
+        user_pbar = tr.TQDMProgressBar()
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(tr, "LIGHTNING_AVAILABLE", True),
+            patch.object(tr, "PixelRegressionModel"),
+            patch.object(tr, "_infer_preprocessing_params", return_value=None),
+            patch.object(tr, "PixelRegressionDataset", return_value=dummy_ds),
+            patch.object(tr, "_NormalizationModelCheckpoint", return_value=fake_ckpt),
+            patch.object(tr, "EarlyStopping"),
+            patch.object(tr, "CSVLogger"),
+            patch.object(tr.pl, "Trainer") as trainer_cls,
+        ):
+            tr.train_pixel_regressor(
+                train_image_paths=["img.tif"],
+                train_target_paths=["tgt.tif"],
+                output_dir=tmpdir,
+                num_workers=0,
+                verbose=False,
+                callbacks=(user_pbar,),
+            )
+
+        kwargs = trainer_cls.call_args.kwargs
+        self.assertIn(user_pbar, kwargs["callbacks"])
+        self.assertFalse(
+            any(isinstance(cb, tr._CompactProgressBar) for cb in kwargs["callbacks"])
+        )
 
 
 class TestEsrganFixes(unittest.TestCase):

@@ -470,7 +470,9 @@ def train_timm_classifier(
         patience (int): Early stopping patience.
         save_top_k (int): Number of best models to save.
         checkpoint_path (str, optional): Path to checkpoint to resume from.
-        **kwargs: Additional arguments for PyTorch Lightning Trainer.
+        **kwargs: Additional arguments for PyTorch Lightning Trainer. These
+            override the defaults set here; ``callbacks`` are added to the
+            built-in checkpoint and early-stopping callbacks.
 
     Returns:
         TimmClassifier: Trained model.
@@ -551,19 +553,25 @@ def train_timm_classifier(
     # Set up logger
     csv_logger = CSVLogger(model_dir, name="lightning_logs")
 
-    # Create trainer
-    trainer = pl.Trainer(
-        max_epochs=num_epochs,
-        accelerator=accelerator,
-        devices=devices,
-        callbacks=callbacks,
-        logger=csv_logger,
-        log_every_n_steps=10,
+    # Create trainer; user kwargs override the defaults and
+    # user callbacks are added to ours.
+    extra_callbacks = kwargs.pop("callbacks", None) or []
+    if not isinstance(extra_callbacks, (list, tuple)):
+        extra_callbacks = [extra_callbacks]
+    trainer_kwargs = {
+        "max_epochs": num_epochs,
+        "accelerator": accelerator,
+        "devices": devices,
+        "logger": csv_logger,
+        "log_every_n_steps": 10,
         **kwargs,
-    )
+    }
+    trainer = pl.Trainer(callbacks=callbacks + list(extra_callbacks), **trainer_kwargs)
 
     # Train model
-    logger.info("Training %s for %s epochs...", model_name, num_epochs)
+    logger.info(
+        "Training %s for %s epochs...", model_name, trainer_kwargs["max_epochs"]
+    )
     trainer.fit(
         model,
         train_dataloaders=train_loader,
