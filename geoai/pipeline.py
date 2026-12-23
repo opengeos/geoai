@@ -37,6 +37,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from .progress import tqdm
 
 logger = logging.getLogger(__name__)
+_UMASK_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -1553,7 +1554,13 @@ class TemporalGapFillStep(PipelineStep):
         """Gap-fill an item's aligned temporal raster stack."""
         from geoai.tools.timeseries import interpolate_temporal_stack
 
-        input_paths = list(item[self.input_key])
+        raw_inputs = item[self.input_key]
+        if isinstance(raw_inputs, (str, bytes, os.PathLike)):
+            raise TypeError(
+                f"Step '{self.name}': '{self.input_key}' must be a sequence of "
+                f"file paths, not {type(raw_inputs).__name__}."
+            )
+        input_paths = list(raw_inputs)
         default_dir = os.path.dirname(input_paths[0]) if input_paths else "."
         output_dir = item.get("output_dir") or default_dir or "."
         os.makedirs(output_dir, exist_ok=True)
@@ -1603,7 +1610,7 @@ class TemporalGapFillStep(PipelineStep):
             suffix=self.suffix,
             verbose=False,
         )
-        # Verify distinct outputs after helper disambiguates duplicate stems (PR #1114).
+        # Verify distinct outputs after the helper disambiguates duplicate stems.
         filled_list = list(filled_paths)
         if len(filled_list) != len(input_paths):
             raise ValueError(
@@ -2126,8 +2133,10 @@ class AccuracyAssessmentStep(PipelineStep):
                 with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                     handle.write(payload)
                 if os.name != "nt":
-                    # Avoid mutating process-wide umask in threaded pipelines.
-                    os.chmod(tmp_path, 0o644)
+                    with _UMASK_LOCK:
+                        current_umask = os.umask(0)
+                        os.umask(current_umask)
+                    os.chmod(tmp_path, 0o666 & ~current_umask)
                 validate_destination_path(pinned_out, check_sidecars=False)
                 os.replace(tmp_path, pinned_out)
             except BaseException:
