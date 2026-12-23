@@ -689,7 +689,7 @@ class ONNXInferenceStep(PipelineStep):
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run ONNX inference on a single work item."""
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
+        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -787,7 +787,7 @@ class CanopyHeightStep(PipelineStep):
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run canopy height prediction on a single work item."""
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
+        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -1098,7 +1098,7 @@ class CloudMaskStep(PipelineStep):
         from geoai.tools.cloudmask import predict_cloud_mask_from_raster
 
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
+        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -1312,12 +1312,14 @@ def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
     )
     if all_num:
         return
+    parsed_dts: List[datetime] = []
     for d in dates:
         if isinstance(d, datetime):
+            parsed_dts.append(d)
             continue
         if isinstance(d, str) and d.strip():
             try:
-                datetime.fromisoformat(d.strip())
+                parsed_dts.append(datetime.fromisoformat(d.strip()))
                 continue
             except ValueError:
                 pass
@@ -1326,6 +1328,12 @@ def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
             f"or all be datetime/ISO strings, got {dates!r}"
         )
         return
+    tz_flags = {dt.tzinfo is not None for dt in parsed_dts}
+    if len(tz_flags) > 1:
+        errors.append(
+            f"Step '{step_name}': dates must not mix naive and timezone-aware "
+            f"datetimes, got {dates!r}"
+        )
 
 
 def _encode_date_key(val: Any) -> Any:

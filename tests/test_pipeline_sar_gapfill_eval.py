@@ -55,6 +55,9 @@ def test_step_validation():
     assert TemporalGapFillStep(dates=[float("nan")]).validate()
     assert TemporalGapFillStep(dates=["not-a-date", "2024-01-11"]).validate()
     assert TemporalGapFillStep(dates=[0, "2024-01-11"]).validate()
+    assert TemporalGapFillStep(
+        dates=["2024-01-01", "2024-01-11T00:00:00+00:00"]
+    ).validate()
     assert (
         TemporalGapFillStep(bands=[1], dates=["2024-01-01", "2024-01-11"]).validate()
         == []
