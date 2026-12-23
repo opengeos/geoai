@@ -5,8 +5,10 @@
 import inspect
 import json
 import os
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, mock_open, patch
 
 import numpy as np
@@ -66,6 +68,195 @@ class TestSegmentWaterSignature(unittest.TestCase):
         sig = inspect.signature(segment_water)
         self.assertIn("input_path", sig.parameters)
         self.assertIn("band_order", sig.parameters)
+
+
+class TestSegmentWaterOverwrite(unittest.TestCase):
+    """Tests for ``overwrite=False`` with multiple inputs in segment_water."""
+
+    def _assert_refuses_to_overwrite(self, existing_name, **kwargs):
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+
+        from geoai.water import segment_water
+
+        fake_owm = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = [os.path.join(tmp, "scene1.tif"), os.path.join(tmp, "scene2.tif")]
+            for path in inputs:
+                Path(path).touch()
+            existing = Path(tmp) / existing_name
+            existing.write_text("hand-corrected")
+
+            with patch.dict(sys.modules, {"omniwatermask": fake_owm}):
+                with self.assertRaisesRegex(FileExistsError, existing_name):
+                    segment_water(
+                        inputs,
+                        output_raster=tmp,
+                        overwrite=False,
+                        verbose=False,
+                        **kwargs,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+            self.assertEqual(existing.read_text(), "hand-corrected")
+
+    def test_multi_input_existing_raster(self):
+        """An existing per-scene mask raises before inference."""
+        self._assert_refuses_to_overwrite("scene2_water_mask.tif")
+
+    def test_multi_input_existing_vector(self):
+        """An existing per-scene vector file raises before inference."""
+        self._assert_refuses_to_overwrite(
+            "scene2_water_bodies.geojson", output_vector="water.geojson"
+        )
+
+    def test_multi_input_duplicate_output_destinations(self):
+        """Two inputs resolving to the same output path raise before inference."""
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+
+        from geoai.water import segment_water
+
+        fake_owm = MagicMock()
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+            inputs = [str(dir_a / "scene.tif"), str(dir_b / "scene.tif")]
+            for path in inputs:
+                Path(path).touch()
+
+            with patch.dict(sys.modules, {"omniwatermask": fake_owm}):
+                with self.assertRaisesRegex(ValueError, "scene_water_mask.tif"):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+
+    def test_multi_input_case_insensitive_collision_raises_when_fs_is_case_insensitive(
+        self,
+    ):
+        """Case-only collisions raise ValueError on case-insensitive filesystems."""
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+        from geoai.water import segment_water
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+
+            inputs = [str(dir_a / "Scene.tif"), str(dir_b / "scene.tif")]
+            for p in inputs:
+                Path(p).touch()
+
+            fake_owm = MagicMock()
+            with (
+                patch.dict(sys.modules, {"omniwatermask": fake_owm}),
+                patch("geoai.water._paths_alias", return_value=True),
+            ):
+                with self.assertRaisesRegex(ValueError, "scene_water_mask.tif"):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+
+    def test_multi_input_unicode_norm_collision_rejected_when_fs_aliases(self):
+        """NFC/NFD stems that alias on the filesystem are rejected before inference."""
+        import unicodedata
+
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+
+        from geoai.water import segment_water
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+
+            nfc = unicodedata.normalize("NFC", "café.tif")
+            nfd = unicodedata.normalize("NFD", "café.tif")
+            inputs = [str(dir_a / nfc), str(dir_b / nfd)]
+            for p in inputs:
+                Path(p).touch()
+
+            fake_owm = MagicMock()
+            with (
+                patch.dict(sys.modules, {"omniwatermask": fake_owm}),
+                patch("geoai.water._paths_alias", return_value=True),
+            ):
+                with self.assertRaisesRegex(ValueError, "more than one input"):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_not_called()
+
+    def test_multi_input_case_distinct_allowed_when_fs_is_case_sensitive(self):
+        """Case-distinct stems are not rejected on case-sensitive filesystems."""
+        import torch  # noqa: F401  (patch.dict would drop a first-time import)
+        from geoai.water import segment_water
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "a"
+            dir_b = Path(tmp) / "b"
+            out_dir = Path(tmp) / "out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            out_dir.mkdir()
+
+            inputs = [str(dir_a / "Scene.tif"), str(dir_b / "scene.tif")]
+            for p in inputs:
+                Path(p).touch()
+
+            fake_owm = MagicMock()
+            fake_owm.make_water_mask.return_value = []
+            with (
+                patch.dict(sys.modules, {"omniwatermask": fake_owm}),
+                patch("geoai.water._paths_alias", return_value=False),
+            ):
+                with self.assertRaises(RuntimeError):
+                    segment_water(
+                        inputs,
+                        output_raster=str(out_dir),
+                        overwrite=False,
+                        verbose=False,
+                    )
+
+            fake_owm.make_water_mask.assert_called_once()
+
+    def test_paths_alias_follows_the_filesystem(self):
+        """Names are compared by the filesystem, not by Unicode case folding."""
+        from geoai.water import _paths_alias
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            ref = Path(tmp) / "ref"
+            ref.mkdir()
+            (ref / "Straße.tif").touch()
+            expected = (ref / "Strasse.tif").exists()
+            self.assertEqual(
+                _paths_alias(out / "Straße.tif", out / "Strasse.tif"), expected
+            )
+            self.assertTrue(_paths_alias(out / "scene.tif", out / "scene.tif"))
+            self.assertEqual(list(Path(tmp).glob(".geoai_*")), [])
 
 
 class TestExtractWaterBand(unittest.TestCase):
