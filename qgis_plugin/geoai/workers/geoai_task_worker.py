@@ -19,6 +19,14 @@ try:
 except ImportError:
     from worker_common import collect_worker_metrics as _collect_worker_metrics
 
+try:
+    from ..core import accuracy_utils as _accuracy_utils
+except ImportError:
+    _core_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "core")
+    if _core_dir not in sys.path:
+        sys.path.insert(0, _core_dir)
+    import accuracy_utils as _accuracy_utils
+
 _PROTO_STDOUT = sys.stdout
 _EMIT_LOCK = threading.Lock()
 
@@ -635,6 +643,332 @@ def _task_hf_whoami(params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _load_aligned_probability_raster(ground_truth_path: str, probabilities_path: str):
+    """Load an aligned 1-band or multi-band probability raster as float64."""
+    import numpy as np
+    import rasterio
+
+    from geoai.utils.metrics import _validate_raster_alignment
+
+    with (
+        rasterio.open(ground_truth_path) as gt_src,
+        rasterio.open(probabilities_path) as prob_src,
+    ):
+        if (prob_src.height, prob_src.width) != (gt_src.height, gt_src.width):
+            raise ValueError(
+                f"Probability raster shape {(prob_src.height, prob_src.width)} "
+                f"does not match ground-truth shape {(gt_src.height, gt_src.width)}."
+            )
+        _validate_raster_alignment(gt_src, prob_src, require_crs=True)
+        if prob_src.count == 1:
+            prob_masked = prob_src.read(1, masked=True)
+            prob_arr = np.ma.filled(prob_masked.astype(np.float64), np.nan)
+            return prob_arr, None
+        prob_masked = prob_src.read(masked=True)
+        prob_arr = np.ma.filled(prob_masked.astype(np.float64), np.nan)
+        return prob_arr, 0
+
+
+def _task_compute_confusion_matrix_report(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute a pixel confusion-matrix accuracy report on raster layers."""
+    from geoai.utils.metrics import compute_confusion_matrix_report
+
+    ground_truth_path = params["ground_truth_path"]
+    prediction_path = params["prediction_path"]
+    probabilities_path = params.get("probabilities_path") or None
+    band = int(params.get("band", 1))
+    num_classes = params.get("num_classes")
+    class_names = params.get("class_names")
+    ignore_index = params.get("ignore_index")
+    n_bins = int(params.get("n_bins", 10))
+    boundary_tolerance = params.get("boundary_tolerance", 2)
+    output_json = params.get("output_json") or ""
+    output_csv = params.get("output_csv") or ""
+
+    _accuracy_utils.validate_output_paths(
+        [ground_truth_path, prediction_path, probabilities_path],
+        [output_json, output_csv],
+    )
+
+    prob_arr = None
+    prob_channel_axis = None
+    if probabilities_path:
+        _progress("Loading probability raster for ECE...")
+        prob_arr, prob_channel_axis = _load_aligned_probability_raster(
+            ground_truth_path, probabilities_path
+        )
+
+    _progress("Computing raster confusion matrix and accuracy metrics...")
+    raw_report = _run_with_progress(
+        lambda: compute_confusion_matrix_report(
+            ground_truth=ground_truth_path,
+            prediction=prediction_path,
+            num_classes=num_classes,
+            class_names=class_names,
+            ignore_index=ignore_index,
+            probabilities=prob_arr,
+            n_bins=n_bins,
+            boundary_tolerance=boundary_tolerance,
+            band=band,
+            prob_channel_axis=prob_channel_axis,
+        )
+    )
+    report = _accuracy_utils.serialize_accuracy_report(raw_report)
+
+    if output_json:
+        _accuracy_utils.write_accuracy_json(report, output_json)
+    if output_csv:
+        _accuracy_utils.write_raster_accuracy_csv(report, output_csv)
+
+    summary = (
+        f"OA={report.get('overall_accuracy', 0.0):.4f}, "
+        f"Kappa={report.get('cohen_kappa', 0.0):.4f}, "
+        f"mIoU={report.get('mean_iou', 0.0):.4f}, "
+        f"mF1={report.get('mean_f1', 0.0):.4f}"
+    )
+    if report.get("ece") is not None:
+        summary += f", ECE={report['ece']:.4f}"
+    _progress(f"Raster accuracy complete: {summary}")
+    return {
+        "report": report,
+        "output_json": output_json,
+        "output_csv": output_csv,
+    }
+
+
+def _write_diagnostic_vector(
+    pred_gdf: Any,
+    gt_gdf: Any,
+    matches: list,
+    output_path: str,
+    *,
+    pred_class_col: Any = None,
+    gt_class_col: Any = None,
+) -> str:
+    """Export TP / FP / FN diagnostic polygons to *output_path*."""
+    import geopandas as gpd
+    import pandas as pd
+    from shapely import make_valid
+
+    from geoai.utils.metrics import _extract_polygonal_geometry
+
+    pred = pred_gdf.copy()
+    gt = gt_gdf.copy()
+    if pred.crs is not None and gt.crs is not None and pred.crs != gt.crs:
+        if gt.crs.is_geographic and not pred.crs.is_geographic:
+            gt = gt.to_crs(pred.crs)
+        else:
+            pred = pred.to_crs(gt.crs)
+    target_crs = gt.crs if gt.crs is not None else pred.crs
+
+    def _clean_rows(df: Any, col: Any) -> Dict[int, Dict[str, Any]]:
+        rows: Dict[int, Dict[str, Any]] = {}
+        for idx in range(len(df)):
+            geom = df.geometry.iloc[idx]
+            if geom is None or geom.is_empty:
+                continue
+            if not geom.is_valid:
+                geom = make_valid(geom)
+            geom = _extract_polygonal_geometry(geom)
+            if geom is None:
+                continue
+            cls_val = None
+            if col is not None and col in df.columns:
+                raw_val = df[col].iloc[idx]
+                if not pd.isna(raw_val):
+                    cls_val = (
+                        raw_val.item() if hasattr(raw_val, "item") else str(raw_val)
+                    )
+            rows[idx] = {"geometry": geom, "class_label": cls_val}
+        return rows
+
+    pred_rows = _clean_rows(pred, pred_class_col)
+    gt_rows = _clean_rows(gt, gt_class_col)
+
+    matched_pred: Dict[int, Dict[str, Any]] = {}
+    matched_gt: set = set()
+    for match in matches or []:
+        p_idx = int(match["pred_index"])
+        g_idx = int(match["gt_index"])
+        matched_pred[p_idx] = match
+        matched_gt.add(g_idx)
+
+    records = []
+    for p_idx in sorted(pred_rows.keys()):
+        info = pred_rows[p_idx]
+        if p_idx in matched_pred:
+            m = matched_pred[p_idx]
+            cls_label = m.get("class", info["class_label"])
+            records.append(
+                {
+                    "status": "TP",
+                    "source": "prediction",
+                    "pred_index": p_idx,
+                    "gt_index": int(m["gt_index"]),
+                    "match_iou": float(m["iou"]),
+                    "hausdorff_dist": (
+                        float(m["hausdorff_distance"])
+                        if m.get("hausdorff_distance") is not None
+                        else None
+                    ),
+                    "class_label": "" if cls_label is None else str(cls_label),
+                    "geometry": info["geometry"],
+                }
+            )
+        else:
+            cls_label = info["class_label"]
+            records.append(
+                {
+                    "status": "FP",
+                    "source": "prediction",
+                    "pred_index": p_idx,
+                    "gt_index": -1,
+                    "match_iou": None,
+                    "hausdorff_dist": None,
+                    "class_label": "" if cls_label is None else str(cls_label),
+                    "geometry": info["geometry"],
+                }
+            )
+    for g_idx in sorted(gt_rows.keys()):
+        if g_idx in matched_gt:
+            continue
+        info = gt_rows[g_idx]
+        cls_label = info["class_label"]
+        records.append(
+            {
+                "status": "FN",
+                "source": "ground_truth",
+                "pred_index": -1,
+                "gt_index": g_idx,
+                "match_iou": None,
+                "hausdorff_dist": None,
+                "class_label": "" if cls_label is None else str(cls_label),
+                "geometry": info["geometry"],
+            }
+        )
+
+    if records:
+        diag_gdf = gpd.GeoDataFrame(records, crs=target_crs)
+    else:
+        diag_gdf = gpd.GeoDataFrame(
+            {
+                "status": pd.Series(dtype="object"),
+                "source": pd.Series(dtype="object"),
+                "pred_index": pd.Series(dtype="int64"),
+                "gt_index": pd.Series(dtype="int64"),
+                "match_iou": pd.Series(dtype="float64"),
+                "hausdorff_dist": pd.Series(dtype="float64"),
+                "class_label": pd.Series(dtype="object"),
+            },
+            geometry=gpd.GeoSeries([], dtype="geometry", crs=target_crs),
+        )
+
+    target = os.path.abspath(output_path)
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    driver = _driver_for_path(target)
+    save_kwargs: Dict[str, Any] = {"driver": driver} if driver else {}
+    diag_gdf.to_file(target, **save_kwargs)
+    return output_path
+
+
+def _task_evaluate_vector_predictions(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Evaluate predicted vector polygons against ground-truth polygons."""
+    import geopandas as gpd
+
+    from geoai.utils.metrics import evaluate_vector_predictions
+
+    pred_path = params["pred_path"]
+    gt_path = params["gt_path"]
+    pred_layer = params.get("pred_layer")
+    pred_where = params.get("pred_where")
+    gt_layer = params.get("gt_layer")
+    gt_where = params.get("gt_where")
+    iou_threshold = float(params.get("iou_threshold", 0.5))
+    class_col = params.get("class_col") or None
+    pred_class_col = params.get("pred_class_col") or None
+    gt_class_col = params.get("gt_class_col") or None
+    compute_hausdorff = bool(params.get("compute_hausdorff", True))
+    output_json = params.get("output_json") or ""
+    output_csv = params.get("output_csv") or ""
+    output_diagnostic_vector = params.get("output_diagnostic_vector") or ""
+
+    _accuracy_utils.validate_output_paths(
+        [pred_path, gt_path],
+        [output_json, output_csv, output_diagnostic_vector],
+    )
+
+    def _read_vector(path: str, layer: Any, where: Any):
+        kwargs: Dict[str, Any] = {}
+        if layer:
+            kwargs["layer"] = layer
+        if where:
+            kwargs["where"] = where
+        return gpd.read_file(path, **kwargs)
+
+    _progress("Loading prediction and ground-truth vector layers...")
+    pred_gdf = _read_vector(pred_path, pred_layer, pred_where)
+    gt_gdf = _read_vector(gt_path, gt_layer, gt_where)
+
+    _progress("Evaluating vector predictions...")
+    raw_report = _run_with_progress(
+        lambda: evaluate_vector_predictions(
+            pred_gdf=pred_gdf,
+            gt_gdf=gt_gdf,
+            iou_threshold=iou_threshold,
+            class_col=class_col,
+            pred_class_col=pred_class_col,
+            gt_class_col=gt_class_col,
+            compute_hausdorff=compute_hausdorff,
+            return_matches=bool(output_diagnostic_vector),
+        )
+    )
+
+    if output_diagnostic_vector:
+        _progress("Writing TP/FP/FN diagnostic polygons...")
+        eff_pred_col = pred_class_col if pred_class_col is not None else class_col
+        eff_gt_col = gt_class_col if gt_class_col is not None else class_col
+        _write_diagnostic_vector(
+            pred_gdf,
+            gt_gdf,
+            raw_report.get("matches") or [],
+            output_diagnostic_vector,
+            pred_class_col=eff_pred_col,
+            gt_class_col=eff_gt_col,
+        )
+
+    compact_report = dict(raw_report)
+    compact_report.pop("matches", None)
+    if isinstance(compact_report.get("per_class"), dict):
+        compact_report["per_class"] = {
+            k: {mk: mv for mk, mv in v.items() if mk != "matches"}
+            for k, v in compact_report["per_class"].items()
+            if isinstance(v, dict)
+        }
+    report = _accuracy_utils.serialize_accuracy_report(compact_report)
+
+    if output_json:
+        _accuracy_utils.write_accuracy_json(report, output_json)
+    if output_csv:
+        _accuracy_utils.write_vector_accuracy_csv(report, output_csv)
+
+    _progress(
+        "Vector accuracy complete: "
+        f"P={report.get('precision', 0.0):.4f}, "
+        f"R={report.get('recall', 0.0):.4f}, "
+        f"F1={report.get('f1', 0.0):.4f}, "
+        f"Mean IoU={report.get('mean_matched_iou', 0.0):.4f}, "
+        f"TP/FP/FN={report.get('tp', 0)}/{report.get('fp', 0)}/{report.get('fn', 0)}"
+    )
+    return {
+        "report": report,
+        "output_json": output_json,
+        "output_csv": output_csv,
+        "output_diagnostic_vector": output_diagnostic_vector,
+    }
+
+
 _TASKS = {
     "train_segmentation_model": _task_train_segmentation_model,
     "train_instance_segmentation_model": _task_train_instance_segmentation_model,
@@ -651,6 +985,8 @@ _TASKS = {
     "segment_water": _task_segment_water,
     "detect_changes": _task_detect_changes,
     "detect_changestar": _task_detect_changestar,
+    "compute_confusion_matrix_report": _task_compute_confusion_matrix_report,
+    "evaluate_vector_predictions": _task_evaluate_vector_predictions,
     "hf_login": _task_hf_login,
     "hf_whoami": _task_hf_whoami,
 }

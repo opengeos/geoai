@@ -40,7 +40,9 @@ from geoai.processing import (
     GeoAIMaskToVectorAlgorithm,
     GeoAIObjectDetectionAlgorithm,
     GeoAIProcessingProvider,
+    GeoAIRasterAccuracyAlgorithm,
     GeoAISemanticSegmentationAlgorithm,
+    GeoAIVectorAccuracyAlgorithm,
     GeoAIVectorRegularizationAlgorithm,
 )
 from geoai.processing import algorithms as alg_mod
@@ -123,8 +125,8 @@ def test_provider_metadata_and_all_seven_algorithms():
 
     provider.loadAlgorithms()
     loaded = provider.algorithms()
-    assert len(loaded) == 7
-    assert len(ALL_ALGORITHMS) == 7
+    assert len(loaded) == 9
+    assert len(ALL_ALGORITHMS) == 9
 
     names = {alg.name() for alg in loaded}
     expected_names = {
@@ -135,6 +137,8 @@ def test_provider_metadata_and_all_seven_algorithms():
         "regularize_buildings",
         "mask_to_vector",
         "export_training_tiles",
+        "raster_accuracy_assessment",
+        "vector_accuracy_assessment",
     }
     assert names == expected_names
 

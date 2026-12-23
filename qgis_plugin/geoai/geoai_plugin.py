@@ -39,6 +39,7 @@ class GeoAIPlugin:
         self._deepforest_dock = None
         self._water_segmentation_dock = None
         self._change_detection_dock = None
+        self._accuracy_assessment_dock = None
         self._processing_monitor_dock = None
 
         # Dependency installation state
@@ -175,6 +176,10 @@ class GeoAIPlugin:
         if not os.path.exists(diagnostics_icon):
             diagnostics_icon = ":/images/themes/default/mActionIdentify.svg"
 
+        accuracy_icon = os.path.join(icon_base, "accuracy_assessment.svg")
+        if not os.path.exists(accuracy_icon):
+            accuracy_icon = ":/images/themes/default/mActionSum.svg"
+
         # Add Tree Segmentation action (checkable for dock toggle)
         self.deepforest_action = self.add_action(
             deepforest_icon,
@@ -251,6 +256,16 @@ class GeoAIPlugin:
             "Instance Segmentation",
             self.toggle_instance_segmentation_dock,
             status_tip="Toggle Instance Segmentation panel (Mask R-CNN training & inference)",
+            checkable=True,
+            parent=self.iface.mainWindow(),
+        )
+
+        # Add Accuracy Assessment action (checkable for dock toggle)
+        self.accuracy_assessment_action = self.add_action(
+            accuracy_icon,
+            "Accuracy Assessment",
+            self.toggle_accuracy_assessment_dock,
+            status_tip="Toggle Accuracy Assessment panel (Raster & Vector metrics)",
             checkable=True,
             parent=self.iface.mainWindow(),
         )
@@ -431,6 +446,7 @@ class GeoAIPlugin:
             "_water_segmentation_dock",
             "_change_detection_dock",
             "_instance_segmentation_dock",
+            "_accuracy_assessment_dock",
             "_processing_monitor_dock",
         ):
             dock = getattr(self, dock_attr, None)
@@ -575,6 +591,7 @@ class GeoAIPlugin:
                     "deepforest": self.toggle_deepforest_dock,
                     "water_segmentation": self.toggle_water_segmentation_dock,
                     "change_detection": self.toggle_change_detection_dock,
+                    "accuracy_assessment": self.toggle_accuracy_assessment_dock,
                 }
                 callback = action_map.get(self._pending_dock_action)
                 self._pending_dock_action = None
@@ -936,6 +953,50 @@ class GeoAIPlugin:
         """Handle Instance Segmentation dock visibility change."""
         self.instance_segmentation_action.setChecked(visible)
 
+    def toggle_accuracy_assessment_dock(self):
+        """Toggle the Accuracy Assessment dock widget visibility."""
+        if not self._ensure_dependencies("accuracy_assessment"):
+            return
+
+        if self._accuracy_assessment_dock is None:
+            try:
+                from .dialogs.accuracy_assessment import AccuracyAssessmentDockWidget
+
+                self._accuracy_assessment_dock = AccuracyAssessmentDockWidget(
+                    self.iface, self.iface.mainWindow()
+                )
+                self._accuracy_assessment_dock.setObjectName(
+                    "GeoAIAccuracyAssessmentDock"
+                )
+                self._accuracy_assessment_dock.visibilityChanged.connect(
+                    self._on_accuracy_assessment_visibility_changed
+                )
+                self.iface.addDockWidget(
+                    Qt.DockWidgetArea.RightDockWidgetArea,
+                    self._accuracy_assessment_dock,
+                )
+                self._accuracy_assessment_dock.show()
+                self._accuracy_assessment_dock.raise_()
+                return
+            except Exception as e:
+                QMessageBox.critical(
+                    self.iface.mainWindow(),
+                    "Error",
+                    f"Failed to create Accuracy Assessment panel:\n{str(e)}",
+                )
+                self.accuracy_assessment_action.setChecked(False)
+                return
+
+        if self._accuracy_assessment_dock.isVisible():
+            self._accuracy_assessment_dock.hide()
+        else:
+            self._accuracy_assessment_dock.show()
+            self._accuracy_assessment_dock.raise_()
+
+    def _on_accuracy_assessment_visibility_changed(self, visible):
+        """Handle Accuracy Assessment dock visibility change."""
+        self.accuracy_assessment_action.setChecked(visible)
+
     def clear_gpu_memory(self):
         """Clear accelerator memory and release model resources."""
         import gc
@@ -1247,6 +1308,7 @@ class GeoAIPlugin:
 <li><b>Tree Segmentation:</b> Tree crown detection and forest analysis using pretrained DeepForest models</li>
 <li><b>Water Segmentation:</b> Water body detection from satellite/aerial imagery using OmniWaterMask</li>
 <li><b>Change Detection:</b> Bi-temporal change detection between two images using AnyChange</li>
+<li><b>Accuracy Assessment:</b> Raster confusion matrix (OA, Kappa, IoU, F1, Boundary F1/IoU, ECE) and Vector object-level evaluation (Precision/Recall/F1, splits/merges, Hausdorff distance) with CSV/JSON export</li>
 </ul>
 
 <h3>Links:</h3>

@@ -16,6 +16,7 @@ try:
 except ImportError:
     _qgis_core = None
 
+from ..core.accuracy_utils import validate_output_paths
 from ..core.geoai_task_subprocess import TaskCancelledError, run_geoai_task
 from ..core.processing_monitor import get_processing_monitor
 
@@ -199,6 +200,9 @@ QgsProcessingParameterVectorDestination = _make_param_factory(
 )
 QgsProcessingParameterFolderDestination = _make_param_factory(
     "QgsProcessingParameterFolderDestination"
+)
+QgsProcessingParameterFileDestination = _make_param_factory(
+    "QgsProcessingParameterFileDestination"
 )
 
 
@@ -1407,6 +1411,405 @@ class GeoAIExportTrainingTilesAlgorithm(_BaseGeoAIAlgorithm):
         return {self.OUTPUT_FOLDER: output_dir}
 
 
+class GeoAIRasterAccuracyAlgorithm(_BaseGeoAIAlgorithm):
+    """Evaluate a predicted classification raster against ground truth."""
+
+    _NAME = "raster_accuracy_assessment"
+    _DISPLAY_NAME = "Raster Accuracy Assessment"
+    _GROUP = "Accuracy Assessment"
+    _GROUP_ID = "accuracy_assessment"
+    _TASK_ACTION = "compute_confusion_matrix_report"
+    _SHORT_HELP = (
+        "Compute pixel confusion matrix, Overall Accuracy, Cohen's Kappa, "
+        "Producer's/User's Accuracy, per-class and mean IoU/F1, Boundary "
+        "F1/IoU, and optional Expected Calibration Error (ECE) comparing a "
+        "predicted classification raster to ground truth."
+    )
+
+    PREDICTION = "PREDICTION"
+    GROUND_TRUTH = "GROUND_TRUTH"
+    BAND = "BAND"
+    NUM_CLASSES = "NUM_CLASSES"
+    CLASS_NAMES = "CLASS_NAMES"
+    IGNORE_INDEX = "IGNORE_INDEX"
+    BOUNDARY_TOLERANCE = "BOUNDARY_TOLERANCE"
+    PROBABILITIES = "PROBABILITIES"
+    ECE_BINS = "ECE_BINS"
+    OUTPUT_JSON = "OUTPUT_JSON"
+    OUTPUT_CSV = "OUTPUT_CSV"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.PREDICTION, self.tr("Prediction raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.GROUND_TRUTH, self.tr("Ground-truth raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.BAND,
+                self.tr("Band index (1-based)"),
+                type=_number_type("Integer"),
+                defaultValue=1,
+                minValue=1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.NUM_CLASSES,
+                self.tr("Number of classes (0 = auto-infer)"),
+                type=_number_type("Integer"),
+                defaultValue=0,
+                minValue=0,
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.CLASS_NAMES,
+                self.tr("Class names (comma-separated, optional)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.IGNORE_INDEX,
+                self.tr("Ignore class index (blank = none)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.BOUNDARY_TOLERANCE,
+                self.tr("Boundary tolerance in pixels (-1 disables)"),
+                type=_number_type("Integer"),
+                defaultValue=2,
+                minValue=-1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.PROBABILITIES,
+                self.tr("Probability raster for ECE (optional)"),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.ECE_BINS,
+                self.tr("Number of ECE calibration bins"),
+                type=_number_type("Integer"),
+                defaultValue=10,
+                minValue=1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_JSON,
+                self.tr("Output JSON report"),
+                fileFilter="JSON files (*.json)",
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_CSV,
+                self.tr("Output CSV report (optional)"),
+                fileFilter="CSV files (*.csv)",
+                optional=True,
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        pred_path = self._resolve_raster_path(parameters, self.PREDICTION, context)
+        gt_path = self._resolve_raster_path(parameters, self.GROUND_TRUTH, context)
+        if not pred_path or not gt_path:
+            raise QgsProcessingException(
+                "Both PREDICTION and GROUND_TRUTH raster inputs are required."
+            )
+        prob_path = self._resolve_raster_path(parameters, self.PROBABILITIES, context)
+        band = self.parameterAsInt(parameters, self.BAND, context)
+        raw_num_classes = self.parameterAsInt(parameters, self.NUM_CLASSES, context)
+        if raw_num_classes == 1:
+            raise QgsProcessingException(
+                "NUM_CLASSES must be 0 (auto-infer) or >= 2, got 1."
+            )
+        num_classes: Optional[int] = raw_num_classes if raw_num_classes >= 2 else None
+
+        names_raw = self.parameterAsString(
+            parameters, self.CLASS_NAMES, context
+        ).strip()
+        class_names: Optional[List[str]] = None
+        if names_raw:
+            class_names = [
+                part.strip() for part in names_raw.split(",") if part.strip()
+            ]
+            if num_classes is not None and len(class_names) != num_classes:
+                raise QgsProcessingException(
+                    f"CLASS_NAMES count ({len(class_names)}) must match "
+                    f"NUM_CLASSES ({num_classes})."
+                )
+
+        ignore_raw = self.parameterAsString(
+            parameters, self.IGNORE_INDEX, context
+        ).strip()
+        ignore_index: Optional[int] = None
+        if ignore_raw:
+            try:
+                ignore_index = int(ignore_raw)
+            except ValueError as exc:
+                raise QgsProcessingException(
+                    f"IGNORE_INDEX must be an integer, got {ignore_raw!r}."
+                ) from exc
+
+        btol_raw = self.parameterAsInt(parameters, self.BOUNDARY_TOLERANCE, context)
+        boundary_tolerance: Optional[int] = None if btol_raw < 0 else btol_raw
+        n_bins = self.parameterAsInt(parameters, self.ECE_BINS, context)
+        output_json = self.parameterAsFileOutput(parameters, self.OUTPUT_JSON, context)
+        output_csv = self.parameterAsFileOutput(parameters, self.OUTPUT_CSV, context)
+
+        try:
+            validate_output_paths(
+                [pred_path, gt_path, prob_path or None],
+                [output_json or None, output_csv or None],
+            )
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        params: Dict[str, Any] = {
+            "prediction_path": pred_path,
+            "ground_truth_path": gt_path,
+            "probabilities_path": prob_path or None,
+            "band": band,
+            "num_classes": num_classes,
+            "class_names": class_names,
+            "ignore_index": ignore_index,
+            "boundary_tolerance": boundary_tolerance,
+            "n_bins": n_bins,
+            "output_json": output_json,
+            "output_csv": output_csv,
+        }
+        return self._TASK_ACTION, params
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out_json = (
+            result.get("output_json")
+            if isinstance(result, dict) and result.get("output_json")
+            else self.parameterAsFileOutput(parameters, self.OUTPUT_JSON, context)
+        )
+        out_csv = (
+            result.get("output_csv")
+            if isinstance(result, dict) and result.get("output_csv")
+            else self.parameterAsFileOutput(parameters, self.OUTPUT_CSV, context)
+        )
+        return {self.OUTPUT_JSON: out_json, self.OUTPUT_CSV: out_csv}
+
+
+class GeoAIVectorAccuracyAlgorithm(_BaseGeoAIAlgorithm):
+    """Evaluate predicted vector polygons against ground-truth polygons."""
+
+    _NAME = "vector_accuracy_assessment"
+    _DISPLAY_NAME = "Vector Accuracy Assessment"
+    _GROUP = "Accuracy Assessment"
+    _GROUP_ID = "accuracy_assessment"
+    _TASK_ACTION = "evaluate_vector_predictions"
+    _SHORT_HELP = (
+        "Perform 1-to-1 IoU polygon matching between predicted and ground-truth "
+        "vector layers, reporting object-level Precision/Recall/F1, mean matched "
+        "IoU, over/under-segmentation error, split/merge counts, Hausdorff "
+        "distance, and optional TP/FP/FN diagnostic polygons."
+    )
+
+    PREDICTION = "PREDICTION"
+    GROUND_TRUTH = "GROUND_TRUTH"
+    IOU_THRESHOLD = "IOU_THRESHOLD"
+    CLASS_FIELD = "CLASS_FIELD"
+    GT_CLASS_FIELD = "GT_CLASS_FIELD"
+    COMPUTE_HAUSDORFF = "COMPUTE_HAUSDORFF"
+    OUTPUT_JSON = "OUTPUT_JSON"
+    OUTPUT_CSV = "OUTPUT_CSV"
+    OUTPUT_DIAGNOSTIC = "OUTPUT_DIAGNOSTIC"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterVectorLayer(
+                self.PREDICTION, self.tr("Prediction vector layer")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterVectorLayer(
+                self.GROUND_TRUTH, self.tr("Ground-truth vector layer")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.IOU_THRESHOLD,
+                self.tr("IoU matching threshold"),
+                type=_number_type("Double"),
+                defaultValue=0.5,
+                minValue=0.01,
+                maxValue=1.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.CLASS_FIELD,
+                self.tr("Class attribute field (prediction or shared, optional)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.GT_CLASS_FIELD,
+                self.tr(
+                    "Ground-truth class attribute field "
+                    "(optional; defaults to CLASS_FIELD)"
+                ),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.COMPUTE_HAUSDORFF,
+                self.tr("Compute Hausdorff boundary distance"),
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_JSON,
+                self.tr("Output JSON report"),
+                fileFilter="JSON files (*.json)",
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_CSV,
+                self.tr("Output CSV report (optional)"),
+                fileFilter="CSV files (*.csv)",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterVectorDestination(
+                self.OUTPUT_DIAGNOSTIC,
+                self.tr("Output TP/FP/FN diagnostic polygons (optional)"),
+                optional=True,
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        pred_path, pred_layer, pred_where = self._resolve_vector_source(
+            parameters, self.PREDICTION, context
+        )
+        gt_path, gt_layer, gt_where = self._resolve_vector_source(
+            parameters, self.GROUND_TRUTH, context
+        )
+        if not pred_path or not gt_path:
+            raise QgsProcessingException(
+                "Both PREDICTION and GROUND_TRUTH vector inputs are required."
+            )
+        iou_thr = self.parameterAsDouble(parameters, self.IOU_THRESHOLD, context)
+        if not (0.0 < iou_thr <= 1.0):
+            raise QgsProcessingException(
+                f"IOU_THRESHOLD must be in (0, 1], got {iou_thr}."
+            )
+
+        pred_cls = self.parameterAsString(parameters, self.CLASS_FIELD, context).strip()
+        gt_cls = self.parameterAsString(
+            parameters, self.GT_CLASS_FIELD, context
+        ).strip()
+        if gt_cls and not pred_cls:
+            raise QgsProcessingException(
+                "GT_CLASS_FIELD cannot be set without CLASS_FIELD."
+            )
+        class_col: Optional[str] = None
+        pred_class_col: Optional[str] = None
+        gt_class_col: Optional[str] = None
+        if pred_cls and gt_cls:
+            pred_class_col = pred_cls
+            gt_class_col = gt_cls
+        elif pred_cls:
+            class_col = pred_cls
+
+        output_json = self.parameterAsFileOutput(parameters, self.OUTPUT_JSON, context)
+        output_csv = self.parameterAsFileOutput(parameters, self.OUTPUT_CSV, context)
+        output_diag = self.parameterAsOutputLayer(
+            parameters, self.OUTPUT_DIAGNOSTIC, context
+        )
+
+        try:
+            validate_output_paths(
+                [pred_path, gt_path],
+                [output_json or None, output_csv or None, output_diag or None],
+            )
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        params: Dict[str, Any] = {
+            "pred_path": pred_path,
+            "gt_path": gt_path,
+            "iou_threshold": iou_thr,
+            "class_col": class_col,
+            "pred_class_col": pred_class_col,
+            "gt_class_col": gt_class_col,
+            "compute_hausdorff": self.parameterAsBool(
+                parameters, self.COMPUTE_HAUSDORFF, context
+            ),
+            "output_json": output_json,
+            "output_csv": output_csv,
+            "output_diagnostic_vector": output_diag,
+        }
+        if pred_layer:
+            params["pred_layer"] = pred_layer
+        if pred_where:
+            params["pred_where"] = pred_where
+        if gt_layer:
+            params["gt_layer"] = gt_layer
+        if gt_where:
+            params["gt_where"] = gt_where
+        return self._TASK_ACTION, params
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out_json = (
+            result.get("output_json")
+            if isinstance(result, dict) and result.get("output_json")
+            else self.parameterAsFileOutput(parameters, self.OUTPUT_JSON, context)
+        )
+        out_csv = (
+            result.get("output_csv")
+            if isinstance(result, dict) and result.get("output_csv")
+            else self.parameterAsFileOutput(parameters, self.OUTPUT_CSV, context)
+        )
+        out_diag = (
+            result.get("output_diagnostic_vector")
+            if isinstance(result, dict) and result.get("output_diagnostic_vector")
+            else self.parameterAsOutputLayer(
+                parameters, self.OUTPUT_DIAGNOSTIC, context
+            )
+        )
+        return {
+            self.OUTPUT_JSON: out_json,
+            self.OUTPUT_CSV: out_csv,
+            self.OUTPUT_DIAGNOSTIC: out_diag,
+        }
+
+
 ALL_ALGORITHMS = (
     GeoAISemanticSegmentationAlgorithm,
     GeoAIObjectDetectionAlgorithm,
@@ -1415,4 +1818,6 @@ ALL_ALGORITHMS = (
     GeoAIVectorRegularizationAlgorithm,
     GeoAIMaskToVectorAlgorithm,
     GeoAIExportTrainingTilesAlgorithm,
+    GeoAIRasterAccuracyAlgorithm,
+    GeoAIVectorAccuracyAlgorithm,
 )
