@@ -2103,3 +2103,78 @@ def test_sar_flood_validation_perm_water_count_and_tile_cap(tmp_path):
     thr, n_tiles = _tiled_otsu_threshold(big, valid, tile_size=16, min_bimodality=2.0)
     assert 1 <= n_tiles <= _TILED_OTSU_MAX_TILES
     assert thr < -12.0
+
+
+def test_permanent_water_count_ignores_min_area(tmp_path):
+    """Excluded permanent-water pixels are counted before min-area filtering."""
+    scene = np.full((20, 20), -8.0, dtype=np.float32)
+    scene[2:8, 2:8] = -21.0
+    scene[15, 15:17] = -21.0  # 2-px patch on permanent water, below min area
+    water = np.zeros((20, 20), dtype=np.uint8)
+    water[14:17, 14:18] = 1
+    res = detect_sar_flood(
+        _write_tif(tmp_path / "scene.tif", scene),
+        str(tmp_path / "out.tif"),
+        method="threshold",
+        threshold=-18.0,
+        is_db=True,
+        speckle_method=None,
+        permanent_water_path=_write_tif(tmp_path / "water.tif", water),
+        min_area_pixels=5,
+    )
+    assert res["flood_pixels"] == 36
+    assert res["permanent_water_excluded_pixels"] == 2
+
+
+def test_hole_fill_respects_min_area(tmp_path):
+    """Hole filling must not create isolated patches below min_area_pixels."""
+    scene = np.full((7, 7), -21.0, dtype=np.float32)
+    scene[2:5, 2:5] = -8.0
+    water = np.zeros((7, 7), dtype=np.uint8)
+    water[2:5, 2:5] = 1
+    water[3, 3] = 0
+    out = str(tmp_path / "out.tif")
+    res = detect_sar_flood(
+        _write_tif(tmp_path / "scene.tif", scene),
+        out,
+        method="threshold",
+        threshold=-18.0,
+        is_db=True,
+        speckle_method=None,
+        permanent_water_path=_write_tif(tmp_path / "water.tif", water),
+        min_area_pixels=4,
+        max_hole_pixels=9,
+    )
+    assert res["flood_pixels"] == 40
+    with rasterio.open(out) as src:
+        assert src.read(1)[3, 3] == 0
+
+
+def test_alignment_tolerance_keeps_absolute_floor(tmp_path):
+    """Sub-1e-6 degree offsets on fine geographic grids stay accepted."""
+    scene = np.full((16, 16), -8.0, dtype=np.float32)
+    scene[4:8, 4:8] = -21.0
+    paths = []
+    for name, left in (("during.tif", 105.0), ("pre.tif", 105.0 + 5e-7)):
+        path = str(tmp_path / name)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=16,
+            width=16,
+            count=1,
+            dtype="float32",
+            crs="EPSG:4326",
+            transform=from_origin(left, 10.0, 1e-4, 1e-4),
+        ) as dst:
+            dst.write(scene if name == "during.tif" else np.full_like(scene, -8.0), 1)
+        paths.append(path)
+    res = detect_sar_flood(
+        paths[0],
+        str(tmp_path / "out.tif"),
+        pre_flood_path=paths[1],
+        is_db=True,
+        speckle_method=None,
+    )
+    assert res["flood_pixels"] == 16

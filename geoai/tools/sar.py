@@ -169,8 +169,8 @@ def _check_aligned_profiles(
     """Ensure two raster profiles match in CRS, dimensions, resolution, bounds, and transform.
 
     When *tolerance* is ``None``, a pixel-size-relative tolerance
-    (``max(1e-9, 1e-4 * min(|dx|, |dy|))``) is used so alignment checks scale
-    appropriately for both projected (metre) and geographic (degree) CRS grids.
+    (``max(1e-6, 1e-4 * min(|dx|, |dy|))``) is used so alignment checks scale
+    with coarse grids while never being stricter than ``1e-6`` CRS units.
     """
     if other_profile["_crs"] != ref_profile["_crs"]:
         raise ValueError(
@@ -189,7 +189,7 @@ def _check_aligned_profiles(
     res_o, res_r = other_profile["_res"], ref_profile["_res"]
     if tolerance is None:
         min_px = min(abs(float(res_r[0])), abs(float(res_r[1])))
-        tol = max(1e-9, 1e-4 * min_px)
+        tol = max(1e-6, 1e-4 * min_px)
     else:
         tol = float(tolerance)
     if abs(res_o[0] - res_r[0]) > tol or abs(res_o[1] - res_r[1]) > tol:
@@ -1048,6 +1048,8 @@ def _postprocess_open_water(
     out = _filter_min_area(out, min_area_pixels)
     if max_hole_pixels > 0:
         out = _fill_small_flood_holes(out, fillable, int(max_hole_pixels))
+        # A partially fillable hole can leave new isolated undersized patches
+        out = _filter_min_area(out, min_area_pixels)
     return out
 
 
@@ -1317,8 +1319,9 @@ def detect_sar_flood(
 
     Additional accuracy enhancements:
     - **Split-based bimodal Otsu** (``method='tiled_otsu'``): splits the raster
-      into overlapping tiles of size ``tile_size`` (stride capped to evaluate
-      at most ``_TILED_OTSU_MAX_TILES`` = 1024 tiles on very large scenes),
+      into overlapping tiles of size ``tile_size`` (at most 1024 tiles are
+      evaluated, so very large scenes are sampled with a wider stride that can
+      leave gaps between tiles; increase ``tile_size`` for full coverage),
       keeps only bimodal water/land tiles passing the minor-class fraction
       (``>= 0.10``), normalized between-class variance ratio (``>= 0.72``), and
       Ashman's D >= ``min_bimodality`` gates, and takes the median threshold
@@ -1421,9 +1424,9 @@ def detect_sar_flood(
         - ``flood_area_m2``: Total flood area in square metres across classes
           ``1`` and ``2`` (or ``None`` if CRS is unknown).
         - ``permanent_water_excluded_pixels``: Count of permanent-water pixels
-          that would otherwise have been classified as flood after full
-          post-processing (including hysteresis, hole filling, min-area
-          filtering, and double-bounce detection).
+          that would otherwise have been flood candidates (including hysteresis
+          growth, hole filling, and double-bounce detection), counted before
+          min-area filtering.
         - ``bimodal_tiles_used``: Number of bimodal tiles selected by
           ``tiled_otsu`` (``0`` for other methods or global Otsu fallback).
         - ``dual_pol_mode``: Dual-polarization mode used, or ``None``.
@@ -1595,9 +1598,7 @@ def detect_sar_flood(
             "during_vh_path."
         )
 
-    vh_band_idx = 1 if during_vh_path is not None else int(vh_band or 1)
-    if during_vh_path is not None and vh_band is not None:
-        vh_band_idx = int(vh_band)
+    vh_band_idx = int(vh_band) if vh_band is not None else 1
 
     input_paths_to_protect = [during_flood_path, *pre_paths]
     if during_vh_path is not None:
@@ -1908,27 +1909,28 @@ def detect_sar_flood(
 
     perm_excluded = 0
     if permanent_water_path is not None and np.any(perm_water):
-        open_unmasked = _postprocess_open_water(
+        # Count candidates before min-area filtering
+        candidates = _postprocess_open_water(
             seed_raw,
             grow_raw,
             valid & slope_ok,
             use_hysteresis=use_hyst,
-            min_area_pixels=int(min_area_pixels),
+            min_area_pixels=0,
             max_hole_pixels=int(max_hole_pixels),
         )
-        db_unmasked = _detect_double_bounce(
+        db_candidates = _detect_double_bounce(
             during_vv_db,
             pre_vv_ref_db,
             during_vh_db,
             pre_vh_ref_db,
             valid=valid,
-            open_water=open_unmasked,
-            allowed=slope_ok,
+            open_water=candidates,
+            allowed=slope_ok & perm_water,
             use_dual_pol=use_dual_pol,
             double_bounce_db=double_bounce_db,
-            min_area_pixels=int(min_area_pixels),
+            min_area_pixels=0,
         )
-        perm_excluded = int(np.sum((open_unmasked | db_unmasked) & perm_water))
+        perm_excluded = int(np.sum((candidates & perm_water) | db_candidates))
 
     out_mask = np.full(open_water.shape, 255, dtype=np.uint8)
     out_mask[valid] = 0
