@@ -1747,6 +1747,11 @@ def list_changestar_models() -> Dict[str, str]:
     return dict(CHANGESTAR_MODELS)
 
 
+# The ChangeStar encoder only accepts square inputs whose side is a multiple
+# of this size.
+CHANGESTAR_SIZE_STEP = 32
+
+
 class ChangeStarDetection:
     """Change detection using ChangeStar models from the torchange package.
 
@@ -2118,8 +2123,8 @@ class ChangeStarDetection:
                 segmentation as a GeoTIFF. Defaults to ``None``.
             output_vector (str or None): Path to save change polygons as
                 a vector file (e.g., GeoJSON, GPKG). Defaults to ``None``.
-            tile_size (int): Size of tiles for processing large images.
-                Defaults to ``1024``.
+            tile_size (int): Size of tiles for processing large images. Must
+                be a multiple of 32. Defaults to ``1024``.
             overlap (int): Overlap between tiles in pixels. Defaults to
                 ``64``.
             threshold (float): Probability threshold for binary change map.
@@ -2157,7 +2162,7 @@ class ChangeStarDetection:
 
         # Decide whether to use tiled processing
         if h <= tile_size and w <= tile_size:
-            result = self._predict_tile(img1, img2)
+            result = self._predict_single_tile(img1, img2)
         else:
             result = self._predict_tiled(
                 img1, img2, tile_size=tile_size, overlap=overlap
@@ -2205,6 +2210,38 @@ class ChangeStarDetection:
 
         return result
 
+    def _predict_single_tile(
+        self, img1: np.ndarray, img2: np.ndarray
+    ) -> Dict[str, Any]:
+        """Run an image that fits in one tile, padding it to a valid input.
+
+        The encoder only accepts square inputs whose side is a multiple of
+        ``CHANGESTAR_SIZE_STEP``, so the image is padded to the smallest such
+        square and the outputs are cropped back to the image size.
+
+        Args:
+            img1 (np.ndarray): First image as (H, W, 3) uint8 array.
+            img2 (np.ndarray): Second image as (H, W, 3) uint8 array.
+
+        Returns:
+            Dict[str, Any]: The same keys as :meth:`_predict_tile`, with
+            arrays of the image size.
+        """
+        h, w = img1.shape[:2]
+        side = -(-max(h, w) // CHANGESTAR_SIZE_STEP) * CHANGESTAR_SIZE_STEP
+        if h == w == side:
+            return self._predict_tile(img1, img2)
+
+        padding = ((0, side - h), (0, side - w), (0, 0))
+        result = self._predict_tile(
+            np.pad(img1, padding, mode="reflect"),
+            np.pad(img2, padding, mode="reflect"),
+        )
+        return {
+            key: value[..., :h, :w] if isinstance(value, np.ndarray) else value
+            for key, value in result.items()
+        }
+
     def _predict_tiled(
         self,
         img1: np.ndarray,
@@ -2217,7 +2254,8 @@ class ChangeStarDetection:
         Args:
             img1 (np.ndarray): First image as (H, W, 3) uint8 array.
             img2 (np.ndarray): Second image as (H, W, 3) uint8 array.
-            tile_size (int): Size of each tile. Defaults to ``1024``.
+            tile_size (int): Size of each tile. Must be a multiple of 32.
+                Defaults to ``1024``.
             overlap (int): Number of pixels to overlap between tiles.
                 Defaults to ``64``.
 
@@ -2229,6 +2267,11 @@ class ChangeStarDetection:
                 f"Invalid tiling parameters: requires tile_size > 0 and "
                 f"0 <= overlap < tile_size, got tile_size={tile_size}, "
                 f"overlap={overlap}."
+            )
+        if tile_size % CHANGESTAR_SIZE_STEP != 0:
+            raise ValueError(
+                f"tile_size must be a multiple of {CHANGESTAR_SIZE_STEP} for "
+                f"ChangeStar, got {tile_size}."
             )
 
         h, w = img1.shape[:2]
@@ -2621,8 +2664,8 @@ def changestar_detect(
             segmentation as a GeoTIFF. Defaults to ``None``.
         output_vector (str or None): Path to save change polygons as a
             vector file. Defaults to ``None``.
-        tile_size (int): Size of tiles for processing large images.
-            Defaults to ``1024``.
+        tile_size (int): Size of tiles for processing large images. Must be
+            a multiple of 32. Defaults to ``1024``.
         overlap (int): Overlap between tiles in pixels. Defaults to
             ``64``.
         threshold (float): Probability threshold for binary change map.
