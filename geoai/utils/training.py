@@ -1053,7 +1053,7 @@ def _compute_tile_window(x, y, stride_x, stride_y, tile_w, tile_h, src):
     # Rotation lives in the b/d terms. Axis-aligned rasters keep the
     # historical edge formula; rotated ones use the quadrilateral through
     # all four corners (see ``vector.export_tiles_to_geojson``).
-    if window_transform[1] == 0 and window_transform[3] == 0:
+    if not _transform_is_rotated(window_transform):
         minx = window_transform[2]
         maxy = window_transform[5]
         maxx = minx + tile_w * window_transform[0]
@@ -1078,25 +1078,37 @@ def _compute_tile_window(x, y, stride_x, stride_y, tile_w, tile_h, src):
 
 
 def _read_tile_array(src, window, indexes=None):
-    """Read ``window`` from ``src``.
+    """Read a tile, padding the part that hangs off the dataset.
 
-    ``boundless=True`` is only for a window that hangs off the dataset. On a
-    rotated raster it resamples an in-range window, and a 90° affine makes
-    that path divide by zero.
+    Rasterio's ``boundless=True`` ignores the rotation terms of the affine: it
+    shifts the pixels of a rotated raster and divides by zero at 90°. It is
+    only used for axis-aligned rasters; a rotated one is padded here.
+
+    Args:
+        src: Open rasterio dataset.
+        window: Integer-aligned pixel window to read.
+        indexes: Band index or indexes to read. Reads all bands when None.
+
+    Returns:
+        np.ndarray: The tile, padded with the dataset nodata value (or 0).
     """
-    fits = (
-        window.col_off >= 0
-        and window.row_off >= 0
-        and window.col_off + window.width <= src.width
-        and window.row_off + window.height <= src.height
-    )
-    if indexes is None:
-        if fits:
-            return src.read(window=window)
-        return src.read(window=window, boundless=True)
-    if fits:
+    row0, col0 = int(window.row_off), int(window.col_off)
+    height, width = int(window.height), int(window.width)
+    top, left = max(row0, 0), max(col0, 0)
+    bottom, right = min(row0 + height, src.height), min(col0 + width, src.width)
+    if (top, left, bottom, right) == (row0, col0, row0 + height, col0 + width):
         return src.read(indexes, window=window)
-    return src.read(indexes, window=window, boundless=True)
+    if not _transform_is_rotated(src.transform):
+        return src.read(indexes, window=window, boundless=True)
+
+    inside = src.read(
+        indexes,
+        window=Window(left, top, max(right - left, 0), max(bottom - top, 0)),
+    )
+    fill = 0 if src.nodata is None else src.nodata
+    tile = np.full(inside.shape[:-2] + (height, width), fill, dtype=inside.dtype)
+    tile[..., top - row0 : bottom - row0, left - col0 : right - col0] = inside
+    return tile
 
 
 def _transform_is_rotated(transform):
@@ -1104,6 +1116,12 @@ def _transform_is_rotated(transform):
 
     A north-up raster stores that term as exact zeros. A 180° affine from
     ``sin(pi)`` is about 1e-16, so this check is true for it as well.
+
+    Args:
+        transform: Affine transform, or None.
+
+    Returns:
+        bool: Whether the transform is rotated or sheared.
     """
     return transform is not None and (transform[1] != 0 or transform[3] != 0)
 
@@ -1150,9 +1168,15 @@ def _rasterize_label_from_raster(
             class_src = stack.enter_context(rasterio.open(class_raster_path))
 
         crs_differs = (
-            image_crs is not None
+            window_transform is not None
+            and image_crs is not None
             and class_src.crs is not None
             and class_src.crs != image_crs
+            # A local/engineering CRS cannot be transformed; its coordinates
+            # are compared as they are.
+            and all(
+                c.is_projected or c.is_geographic for c in (image_crs, class_src.crs)
+            )
         )
         same_grid = (
             window is not None
@@ -1167,7 +1191,7 @@ def _rasterize_label_from_raster(
             for t in (class_src.transform, image_transform)
         )
         src_bounds = class_src.bounds
-        if crs_differs and window_transform is not None:
+        if crs_differs:
             # The label is reprojected below, so compare in the class CRS.
             from rasterio.warp import transform_bounds
 
@@ -1187,7 +1211,7 @@ def _rasterize_label_from_raster(
             # geographic bounding box would resample a rotated tile
             # instead of reading its pixels.
             label_data = _read_tile_array(class_src, window, indexes=1)
-        elif (crs_differs or not north_up) and window_transform is not None:
+        elif crs_differs or (not north_up and window_transform is not None):
             # from_bounds on a rotated affine raises at 90° ("Wrong values
             # in DstRect") and samples the wrong pixels at other angles
             # such as 20° and -20°. A 180° affine already matches the
@@ -1205,7 +1229,7 @@ def _rasterize_label_from_raster(
                 label_data,
                 src_crs=src_crs,
                 dst_transform=window_transform,
-                dst_crs=image_crs or src_crs,
+                dst_crs=image_crs if crs_differs else src_crs,
                 resampling=Resampling.nearest,
             )
         else:
@@ -1219,10 +1243,12 @@ def _rasterize_label_from_raster(
                 out_shape=(tile_size, tile_size),
             )
 
-        # Nodata pixels, including uncovered ones, are background on every
-        # read path; a positive nodata value is not a class id.
-        if class_src.nodata is not None:
-            label_data[label_data == class_src.nodata] = 0
+        # The warp and the padding of a rotated tile fill uncovered pixels with
+        # nodata, which must not become a class. North-up reads keep mapping a
+        # nodata value like any other class value.
+        nodata_mask = None
+        if class_src.nodata is not None and (crs_differs or not north_up):
+            nodata_mask = label_data == class_src.nodata
 
         if class_to_id:
             remapped = np.zeros_like(label_data)
@@ -1231,6 +1257,8 @@ def _rasterize_label_from_raster(
             label_mask = remapped
         else:
             label_mask = label_data
+        if nodata_mask is not None:
+            label_mask[nodata_mask] = 0
 
         has_features = bool(np.any(label_mask > 0))
         return label_mask, has_features
@@ -1318,6 +1346,13 @@ def _clipped_geom_pixel_bounds(geom, window_transform):
     those corners are not corners of the feature: every vertex is mapped
     into pixel space. Values within 1e-6 of an integer are snapped so
     ``int()`` does not turn ``12 - 1e-14`` into 11.
+
+    Args:
+        geom: Shapely geometry in the coordinates of *window_transform*.
+        window_transform: Affine transform of the tile window.
+
+    Returns:
+        Optional[Tuple[float, float, float, float]]: The pixel bounds.
     """
     inv = ~window_transform
     if inv.b == 0 and inv.d == 0 and inv.a > 0 and inv.e < 0:

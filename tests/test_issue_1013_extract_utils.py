@@ -1679,11 +1679,11 @@ class TestTrainingUtilsFixes(unittest.TestCase):
                     )
                     self.assertEqual(st["errors"], 0, f"{img_o} {cls_o} T{tsize}")
                     label_dir = os.path.join(out_dir, "labels")
-                    tiles = [
-                        rasterio.open(os.path.join(label_dir, f)).read(1)
-                        for f in sorted(os.listdir(label_dir))
-                        if f.endswith(".tif")
-                    ]
+                    tiles = []
+                    for fname in sorted(os.listdir(label_dir)):
+                        if fname.endswith(".tif"):
+                            with rasterio.open(os.path.join(label_dir, fname)) as ds:
+                                tiles.append(ds.read(1))
                     if tsize == 32:
                         got = np.block([[tiles[0], tiles[1]], [tiles[2], tiles[3]]])
                     else:
@@ -1753,35 +1753,115 @@ class TestTrainingUtilsFixes(unittest.TestCase):
             expected[8:, :8] = 1
             np.testing.assert_array_equal(label, expected)
 
-    def test_class_nodata_is_background_on_unwarped_reads(self):
+    def test_class_nodata_on_rotated_and_north_up_reads(self):
+        """Nodata is background on a rotated grid; north-up mapping is kept."""
+        from rasterio.transform import Affine
+
         from geoai.utils.training import _rasterize_label_from_raster
 
+        data = np.ones((16, 16), dtype=np.int16)
+        data[:8] = -1
+        north_up = from_origin(500000.0, 4000000.0, 1.0, 1.0)
+        # 0 is a real class here, so nodata must not be folded into it
+        class_to_id = {0: 3, 1: 1, -1: 2}
         with tempfile.TemporaryDirectory() as tmpdir:
-            data = np.ones((16, 16), dtype=np.uint8)
-            data[:8] = 255
-            cls_path = _write_geotiff(os.path.join(tmpdir, "cls.tif"), data, nodata=255)
-            transform = from_origin(500000.0, 4000000.0, 1.0, 1.0)
-            expected = np.zeros((16, 16), dtype=np.uint8)
-            expected[8:] = 1
-
-            # Same pixel grid as the image, then the from_bounds read
-            same_grid = {
-                "window": Window(0, 0, 16, 16),
-                "image_transform": transform,
-                "window_transform": transform,
-            }
-            for kwargs in (same_grid, {}):
+            for angle, nodata_id in ((0, 2), (20, 0)):
+                transform = north_up * Affine.rotation(angle)
+                cls_path = os.path.join(tmpdir, f"cls_{angle}.tif")
+                with rasterio.open(
+                    cls_path,
+                    "w",
+                    driver="GTiff",
+                    height=16,
+                    width=16,
+                    count=1,
+                    dtype="int16",
+                    crs="EPSG:32617",
+                    nodata=-1,
+                    transform=transform,
+                ) as ds:
+                    ds.write(data, 1)
+                    bounds = ds.bounds
                 label, _ = _rasterize_label_from_raster(
                     cls_path,
-                    500000.0,
-                    3999984.0,
-                    500016.0,
-                    4000000.0,
+                    *bounds,
                     16,
-                    {1: 1, 255: 2},
-                    **kwargs,
+                    class_to_id,
+                    window=Window(0, 0, 16, 16),
+                    image_transform=transform,
+                    window_transform=transform,
+                    image_crs=rasterio.crs.CRS.from_epsg(32617),
                 )
-                np.testing.assert_array_equal(label, expected)
+                expected = np.full((16, 16), nodata_id)
+                expected[8:] = 1
+                np.testing.assert_array_equal(label, expected, err_msg=str(angle))
+
+    def test_rotated_raster_narrower_than_tile(self):
+        """Tiles that overhang a rotated raster are padded, not shifted."""
+        from rasterio.transform import Affine
+
+        from geoai.utils.training import export_geotiff_tiles
+
+        rng = np.random.default_rng(0)
+        data = rng.integers(1, 200, (100, 30), dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for angle in (0, 20, 90, -20, 180):
+                for nodata in (None, 255):
+                    path = os.path.join(tmpdir, f"img_{angle}_{nodata}.tif")
+                    with rasterio.open(
+                        path,
+                        "w",
+                        driver="GTiff",
+                        height=100,
+                        width=30,
+                        count=1,
+                        dtype="uint8",
+                        crs="EPSG:32617",
+                        nodata=nodata,
+                        transform=from_origin(500000.0, 4000000.0, 1.0, 1.0)
+                        * Affine.rotation(angle),
+                    ) as ds:
+                        ds.write(data, 1)
+                    out = os.path.join(tmpdir, f"out_{angle}_{nodata}")
+                    stats = export_geotiff_tiles(
+                        path, out, path, tile_size=48, stride=48, quiet=True
+                    )
+                    self.assertEqual(stats["errors"], 0)
+                    for k, row in enumerate((0, 48, 52)):
+                        expected = np.full((48, 48), nodata or 0, dtype=np.uint8)
+                        expected[:, :30] = data[row : row + 48]
+                        name = f"tile_{k:06d}.tif"
+                        with rasterio.open(os.path.join(out, "images", name)) as ds:
+                            np.testing.assert_array_equal(
+                                ds.read(1), expected, err_msg=f"{angle} {nodata} {k}"
+                            )
+                        with rasterio.open(os.path.join(out, "labels", name)) as ds:
+                            label = ds.read(1)
+                        self.assertTrue(np.all(label[:, :30] > 0))
+                        self.assertFalse(label[:, 30:].any())
+
+    def test_class_raster_with_untransformable_crs(self):
+        """A local CRS on one side must not empty the labels."""
+        from geoai.utils.training import export_geotiff_tiles
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = np.ones((32, 32), dtype=np.uint8)
+            img = _write_geotiff(
+                os.path.join(tmpdir, "img.tif"),
+                data,
+                crs='LOCAL_CS["Unknown",UNIT["metre",1]]',
+            )
+            cls_path = _write_geotiff(os.path.join(tmpdir, "cls.tif"), data)
+            stats = export_geotiff_tiles(
+                img,
+                os.path.join(tmpdir, "out"),
+                cls_path,
+                tile_size=32,
+                stride=32,
+                quiet=True,
+            )
+            self.assertEqual(stats["errors"], 0)
+            self.assertEqual(stats["feature_pixels"], 32 * 32)
 
     def test_rotated_class_grid_in_another_crs(self):
         from rasterio.transform import Affine
