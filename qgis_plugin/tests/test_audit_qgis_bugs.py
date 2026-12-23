@@ -64,6 +64,7 @@ def test_unload_calls_cleanup_on_all_dock_widgets():
         "_water_segmentation_dock",
         "_change_detection_dock",
         "_instance_segmentation_dock",
+        "_accuracy_assessment_dock",
         "_processing_monitor_dock",
     ]
     cleaned = []

@@ -401,6 +401,7 @@ def test_run_geoai_task_cooperative_cancel_terminates_worker(tmp_path, monkeypat
 def test_no_qthread_terminate_or_dead_output_capture_in_dialogs():
     dialogs_dir = Path(__file__).resolve().parents[1] / "geoai" / "dialogs"
     for name in (
+        "accuracy_assessment.py",
         "change_detection.py",
         "deepforest_panel.py",
         "instance_segmentation.py",

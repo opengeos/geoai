@@ -7,7 +7,9 @@ from .algorithms import (
     GeoAIInstanceSegmentationAlgorithm,
     GeoAIMaskToVectorAlgorithm,
     GeoAIObjectDetectionAlgorithm,
+    GeoAIRasterAccuracyAlgorithm,
     GeoAISemanticSegmentationAlgorithm,
+    GeoAIVectorAccuracyAlgorithm,
     GeoAIVectorRegularizationAlgorithm,
 )
 from .provider import GeoAIProcessingProvider
@@ -22,4 +24,6 @@ __all__ = [
     "GeoAIVectorRegularizationAlgorithm",
     "GeoAIMaskToVectorAlgorithm",
     "GeoAIExportTrainingTilesAlgorithm",
+    "GeoAIRasterAccuracyAlgorithm",
+    "GeoAIVectorAccuracyAlgorithm",
 ]

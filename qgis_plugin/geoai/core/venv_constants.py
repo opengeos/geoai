@@ -16,7 +16,7 @@ VENV_DIR = os.path.join(CACHE_DIR, f"venv_{PYTHON_VERSION}")
 REQUIRED_PACKAGES = [
     ("torch", ">=2.0.0"),
     ("torchvision", ">=0.15.0"),
-    ("geoai-py", ">=0.39.0"),
+    ("geoai-py", ">=0.45.0"),
     ("segment-geospatial[samgeo3]", ""),
     ("sam3", ""),
     ("deepforest", ">=2.1.0"),

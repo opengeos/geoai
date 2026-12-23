@@ -91,15 +91,21 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 - **Tab 2 - Train Models**: Train Mask R-CNN instance segmentation models with configurable number of channels, classes, batch size, epochs, learning rate, and validation split
 - **Tab 3 - Run Inference**: Apply trained Mask R-CNN models to new imagery and vectorize results with optional smoothing
 
+### Accuracy Assessment Panel (Raster & Vector)
+
+- **Raster Tab**: Evaluate predicted classification rasters against ground-truth layers with configurable band, class count/names, `ignore_index`, boundary tolerance (`Boundary F1/IoU`), and optional probability raster (`ECE`)
+- **Vector Tab**: Evaluate predicted polygons against ground-truth vector layers with configurable IoU threshold, optional class fields, Hausdorff boundary distance, and optional styled `TP`/`FP`/`FN` diagnostic layer loaded onto the map
+- **Export**: View summary metrics, per-class tables, and the confusion matrix in the panel and export results directly to **JSON** or **CSV**
+
 ### AI Processing Monitor Panel
 
-- **Unified Cross-Panel Task Tracking**: Open **GeoAI → AI Processing Monitor** to observe tasks across all 7 GeoAI dock panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, and Instance Segmentation) as well as native **QGIS Processing Toolbox** algorithms without blocking the QGIS map canvas
+- **Unified Cross-Panel Task Tracking**: Open **GeoAI → AI Processing Monitor** to observe tasks across all 8 GeoAI dock panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, Instance Segmentation, and Accuracy Assessment) as well as native **QGIS Processing Toolbox** algorithms without blocking the QGIS map canvas
 - **Lifecycle and Progress**: Displays task states (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED`), monotonic elapsed time, start and end timestamps, percentage progress bars when reported by workers, and indeterminate progress indicators for message-only operations
 - **Live Worker GPU/VRAM Telemetry and Cancellation**: Reports real-time GPU memory (`allocated`, `reserved`, `peak_allocated`, and total VRAM) plus worker process RAM directly from the isolated subprocess worker, categorizes failures with preserved technical tracebacks, supports cooperative cancellation via the **Cancel Task** button, and lets you remove finished entries with **Clear finished**
 
 ### QGIS Processing Toolbox Provider
 
-- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 7 algorithms across three groups (**Deep Learning**, **Vector Post-processing**, and **Training Data**) directly inside the **Processing Toolbox**
+- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 9 algorithms across four groups (**Deep Learning**, **Vector Post-processing**, **Training Data**, and **Accuracy Assessment**) directly inside the **Processing Toolbox**
 - **Graphical Modeler, Batch Processing, and PyQGIS**: Chain GeoAI algorithms with native QGIS, GDAL, and GRASS tools in the Graphical Modeler, run them in Batch Processing mode, or invoke them from the QGIS Python Console with `processing.run("geoai:...", ...)`
 - **Isolated Subprocess Execution and Unified Monitoring**: Every Processing algorithm executes inside the managed GeoAI virtual environment subprocess (`~/.qgis_geoai/`), forwards progress and cancellation to `QgsProcessingFeedback`, and appears automatically in the **AI Processing Monitor** panel
 
@@ -716,6 +722,8 @@ When the GeoAI plugin is enabled, `GeoAIProcessingProvider` (`hasProcessingProvi
 | `geoai:regularize_buildings` | Regularize Building Footprints | Vector Post-processing | Align polygon edges to parallel, perpendicular, and optional 45-degree directions while preserving circular structures. |
 | `geoai:mask_to_vector` | Mask to Vector Polygons | Vector Post-processing | Convert a binary or multi-class segmentation mask raster into vector polygons (GeoJSON, GeoPackage, or Shapefile) with area filtering, simplification, or building orthogonalization. |
 | `geoai:export_training_tiles` | Export Training Tiles | Training Data | Slice a raster and optional vector or raster labels into georeferenced GeoTIFF chips with `PASCAL_VOC`, `COCO`, or `YOLO` metadata. |
+| `geoai:raster_accuracy_assessment` | Raster Accuracy Assessment | Accuracy Assessment | Compute pixel confusion matrix, Overall Accuracy, Cohen's Kappa, Producer's/User's Accuracy, IoU, F1, Boundary F1/IoU, and optional ECE to JSON/CSV. |
+| `geoai:vector_accuracy_assessment` | Vector Accuracy Assessment | Accuracy Assessment | Perform 1-to-1 IoU polygon matching with Precision/Recall/F1, over/under-segmentation error, splits/merges, Hausdorff distance, JSON/CSV reports, and optional TP/FP/FN diagnostic polygons. |
 
 #### Graphical Modeler, Batch Processing, and Python Console
 
@@ -774,7 +782,7 @@ For a walkthrough of the Processing provider and task monitor architecture, see 
 
 ### AI Processing Monitor
 
-Open `GeoAI` menu → `AI Processing Monitor` to monitor tasks across all 7 GeoAI dock panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, and Instance Segmentation) and all native **QGIS Processing Toolbox** algorithms in real time without blocking the QGIS map canvas.
+Open `GeoAI` menu → `AI Processing Monitor` to monitor tasks across all 8 GeoAI dock panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, Instance Segmentation, and Accuracy Assessment) and all native **QGIS Processing Toolbox** algorithms in real time without blocking the QGIS map canvas.
 
 - Each running or completed operation appears in the unified task list with its lifecycle state (`QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, or `CANCELLED`).
 - Selecting a task shows its monotonic elapsed duration, start and end wall-clock timestamps, progress status (percentage bar when epoch/tile/batch progress is reported, or an indeterminate bar for message-only operations), and progress messages.

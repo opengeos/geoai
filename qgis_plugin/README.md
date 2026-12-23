@@ -1,6 +1,6 @@
 # QGIS Plugin for GeoAI
 
-A QGIS plugin that brings [GeoAI](https://github.com/opengeos/geoai) models into dockable panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, Instance Segmentation, and AI Processing Monitor) so you can keep QGIS as your main workspace while running AI-powered geospatial workflows. It supports **QGIS 3.28+ and QGIS 4.0 (PyQt6)** on Linux, Windows, and macOS.
+A QGIS plugin that brings [GeoAI](https://github.com/opengeos/geoai) models into dockable panels (Tree Segmentation, Water Segmentation, Change Detection, Moondream VLM, Segment Anything, Semantic Segmentation, Instance Segmentation, Accuracy Assessment, and AI Processing Monitor) so you can keep QGIS as your main workspace while running AI-powered geospatial workflows. It supports **QGIS 3.28+ and QGIS 4.0 (PyQt6)** on Linux, Windows, and macOS.
 
 ## Quick Start
 
@@ -81,6 +81,12 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 - **Tab 1 - Create Training Data**: Export GeoTIFF tiles with instance-level masks in PASCAL_VOC format, with configurable tile size, stride, and buffer radius
 - **Tab 2 - Train Models**: Train Mask R-CNN models with configurable channels, classes, batch size, epochs, learning rate, and validation split
 - **Tab 3 - Run Inference**: Apply trained Mask R-CNN models to new imagery and vectorize results with optional smoothing
+
+### Accuracy Assessment Panel (Raster & Vector)
+
+- **Raster Evaluation**: Confusion matrix, Overall Accuracy, Cohen's Kappa, Producer's/User's Accuracy, IoU, F1, Boundary F1/IoU, and optional ECE from probability rasters
+- **Vector Evaluation**: 1-to-1 IoU matching, Precision/Recall/F1, over/under-segmentation error, split/merge counts, Hausdorff distance, and optional `TP`/`FP`/`FN` diagnostic polygons
+- **Processing & Export**: Also available as `geoai:raster_accuracy_assessment` and `geoai:vector_accuracy_assessment` in the Processing Toolbox, with JSON/CSV export
 
 ### AI Processing Monitor
 
