@@ -356,11 +356,12 @@ def bbox_to_xy(
 ) -> Optional[Union[List[float], List[List[float]]]]:
     """Converts map bounds to pixel boxes in (col, row) coordinates.
 
-    All four box corners are transformed into pixel space so rotated,
-    south-up, and reprojected rasters produce an enclosing
-    ``[left, top, right, bottom]`` box around the four transformed corners.
-    Edges within 1e-6 pixels of the corresponding raster boundary snap to
-    that boundary to account for floating-point error during reprojection.
+    All four box corners are transformed into pixel space with
+    ``rasterio.transform.rowcol`` (using ``**kwargs``, default ``math.floor``)
+    so rotated, south-up, and reprojected rasters produce an ordered
+    ``[left, top, right, bottom]`` box. Edges within 1e-6 pixels of the
+    corresponding raster boundary snap to that boundary to account for
+    floating-point error during reprojection.
 
     Args:
         src_fp (str): The source raster file path.
