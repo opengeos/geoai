@@ -427,3 +427,62 @@ def test_temporal_checkpoint_keys_and_shared_first_scene(tmp_path):
     )
     with pytest.raises(KeyError, match="input_path.*input_paths"):
         _default_item_key({})
+
+    # Changing step-level config (method, suffix, dates) resets checkpoint via _config_hash
+    cfg_ckpt_dir = str(tmp_path / "cfg_ckpts")
+    step_a = TemporalGapFillStep(
+        method="linear",
+        suffix="_filled",
+        dates=["2024-01-01", "2024-01-11", "2024-01-21"],
+    )
+    pipe_a = Pipeline(
+        steps=[step_a], max_workers=1, checkpoint_dir=cfg_ckpt_dir, quiet=True
+    )
+    cfg_items = [{"input_paths": [p1, p2, p3], "output_dir": str(tmp_path / "cfg_out")}]
+    assert len(pipe_a.run(items=cfg_items).completed) == 1
+    assert len(pipe_a.run(items=cfg_items).skipped) == 1
+
+    pipe_b = Pipeline(
+        steps=[
+            TemporalGapFillStep(
+                method="nearest",
+                suffix="_filled",
+                dates=["2024-01-01", "2024-01-11", "2024-01-21"],
+            )
+        ],
+        max_workers=1,
+        checkpoint_dir=cfg_ckpt_dir,
+        quiet=True,
+    )
+    assert len(pipe_b.run(items=cfg_items).completed) == 1
+
+
+def test_temporal_stack_fs_alias_probe_disambiguates_before_write(
+    tmp_path, monkeypatch
+):
+    """Simulate a normalization-insensitive FS where os.open raises FileExistsError."""
+    import os as _os
+
+    s1 = np.full((1, 4, 4), 1.0, dtype=np.float32)
+    s2 = np.full((1, 4, 4), 2.0, dtype=np.float32)
+    p1 = _write_tif(tmp_path / "scene_a.tif", s1)
+    p2 = _write_tif(tmp_path / "scene_b.tif", s2)
+    out_dir = tmp_path / "probe_out"
+
+    real_open = _os.open
+    probe_calls = 0
+
+    def fake_open(path, flags, mode=0o777, *args, **kwargs):
+        nonlocal probe_calls
+        if "_probe_" in str(path):
+            probe_calls += 1
+            if probe_calls == 2:
+                raise FileExistsError("Simulated APFS NFC/NFD alias collision")
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(_os, "open", fake_open)
+    step = TemporalGapFillStep(method="linear")
+    out = step.process({"input_paths": [p1, p2], "output_dir": str(out_dir)})
+    names = [Path(p).name for p in out["filled_paths"]]
+    assert names == ["0000_scene_a_filled.tif", "0001_scene_b_filled.tif"]
+    assert all(Path(p).exists() for p in out["filled_paths"])

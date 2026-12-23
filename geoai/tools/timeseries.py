@@ -1914,6 +1914,49 @@ def interpolate_temporal_stack(
     stage_dir = tempfile.mkdtemp(dir=real_output_dir, prefix=".geoai_stage_")
     tmp_paths: List[str] = []
     try:
+        # Probe actual destination filesystem uniqueness before staging/publishing
+        # (catches APFS NFC/NFD aliases with zero false positives on Linux ext4).
+        probe_dir = tempfile.mkdtemp(dir=stage_dir, prefix="_probe_")
+        probe_files: List[str] = []
+        fs_collision = False
+        try:
+            for p in pinned_out_paths:
+                probe_path = os.path.join(probe_dir, os.path.basename(p))
+                try:
+                    fd = os.open(
+                        probe_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+                    )
+                except FileExistsError:
+                    fs_collision = True
+                    break
+                os.close(fd)
+                probe_files.append(probe_path)
+        finally:
+            for pf in probe_files:
+                try:
+                    os.remove(pf)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(probe_dir)
+            except OSError:
+                pass
+        if fs_collision:
+            out_paths = [
+                os.path.join(
+                    output_dir,
+                    f"{orig_idx:04d}_{os.path.splitext(os.path.basename(in_path))[0]}"
+                    f"{suffix}{os.path.splitext(os.path.basename(in_path))[1] or '.tif'}",
+                )
+                for orig_idx, in_path in enumerate(input_paths)
+            ]
+            _validate_output_destinations(
+                out_paths, all_inputs, input_resolved, output_dir
+            )
+            pinned_out_paths = [
+                os.path.join(real_output_dir, os.path.basename(p)) for p in out_paths
+            ]
+
         for orig_idx, in_path in enumerate(input_paths):
             with rasterio.open(in_path) as ref:
                 profile = {
