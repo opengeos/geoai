@@ -432,6 +432,7 @@ _LAZY_SYMBOL_MAP = {
     "SPECKLE_METHODS": ("tools", None),
     "SAR_INDICES": ("tools", None),
     "FLOOD_METHODS": ("tools", None),
+    "DUAL_POL_MODES": ("tools", None),
     # --- geoai.onnx ---
     "ONNXGeoModel": ("onnx", None),
     "export_to_onnx": ("onnx", None),

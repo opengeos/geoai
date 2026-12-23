@@ -58,6 +58,7 @@ _LAZY_IMPORTS = {
     "SPECKLE_METHODS": "sar",
     "SAR_INDICES": "sar",
     "FLOOD_METHODS": "sar",
+    "DUAL_POL_MODES": "sar",
 }
 
 _LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries", "sar"}
