@@ -1960,6 +1960,12 @@ class AccuracyAssessmentStep(PipelineStep):
         """Compute raster or vector accuracy metrics for an item."""
         pred_path = item[self.prediction_key]
         gt_path = item[self.ground_truth_key]
+        if self.save_json and not isinstance(pred_path, (str, os.PathLike)):
+            raise TypeError(
+                f"Step '{self.name}': save_json=True requires "
+                f"{self.prediction_key!r} to be a file path, "
+                f"got {type(pred_path).__name__}."
+            )
 
         if self.mode == "raster":
             from geoai.utils.metrics import compute_confusion_matrix_report
@@ -1986,12 +1992,6 @@ class AccuracyAssessmentStep(PipelineStep):
 
         report = _to_json_safe(raw_report)
         if self.save_json:
-            if not isinstance(pred_path, (str, os.PathLike)):
-                raise TypeError(
-                    f"Step '{self.name}': save_json=True requires "
-                    f"{self.prediction_key!r} to be a file path, "
-                    f"got {type(pred_path).__name__}."
-                )
             from geoai.tools._io import pin_destination_path, validate_destination_path
 
             output_dir = item.get("output_dir", os.path.dirname(pred_path) or ".")
