@@ -2373,3 +2373,8 @@ def test_double_bounce_multiband_single_baseline(tmp_path, mode):
     )
     assert res["open_water_pixels"] == 16
     assert res["double_bounce_pixels"] == 16
+    expected = np.zeros((20, 20), dtype=np.uint8)
+    expected[2:6, 2:6] = 1
+    expected[10:14, 2:6] = 2
+    with rasterio.open(tmp_path / "out.tif") as src:
+        np.testing.assert_array_equal(src.read(1), expected)
