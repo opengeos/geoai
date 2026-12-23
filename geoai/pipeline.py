@@ -1201,6 +1201,70 @@ def _coerce_int(value: Any) -> Any:
     return value
 
 
+def _validate_int_param(
+    errors: List[str],
+    step_name: str,
+    param_name: str,
+    value: Any,
+    min_value: int,
+    *,
+    allow_none: bool = False,
+    odd: bool = False,
+) -> None:
+    """Append a validation error if ``value`` is not a valid integer parameter."""
+    if value is None and allow_none:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Integral)
+        or value < min_value
+        or (odd and value % 2 == 0)
+    ):
+        kind = "an odd integer" if odd else "an integer"
+        prefix = "None or " if allow_none else ""
+        errors.append(
+            f"Step '{step_name}': {param_name} must be {prefix}{kind} >= {min_value}, "
+            f"got {value!r}"
+        )
+
+
+def _validate_real_param(
+    errors: List[str],
+    step_name: str,
+    param_name: str,
+    value: Any,
+    *,
+    min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
+    strict_min: bool = False,
+    allow_none: bool = False,
+) -> None:
+    """Append a validation error if ``value`` is not a finite real in bounds."""
+    if value is None and allow_none:
+        return
+    valid = (
+        not isinstance(value, bool)
+        and isinstance(value, numbers.Real)
+        and math.isfinite(float(value))
+    )
+    if valid and min_value is not None:
+        valid = float(value) > min_value if strict_min else float(value) >= min_value
+    if valid and max_value is not None:
+        valid = float(value) <= max_value
+    if not valid:
+        parts = ["finite"]
+        if min_value is not None:
+            op = ">" if strict_min else ">="
+            parts.append(f"{op} {min_value}")
+        if max_value is not None:
+            parts.append(f"<= {max_value}")
+        prefix = "None or " if allow_none else ""
+        errors.append(
+            f"Step '{step_name}': {param_name} must be {prefix}{' and '.join(parts)}, "
+            f"got {value!r}"
+        )
+
+
 def _encode_date_key(val: Any) -> Any:
     """Encode a date/offset value while preserving numeric vs. calendar distinction."""
     if val is None:
@@ -1230,6 +1294,8 @@ def _default_item_key(item: Dict[str, Any]) -> Any:
     """Return checkpoint key from ``input_path`` or the ``input_paths`` stack."""
     if "input_path" in item:
         return item["input_path"]
+    if "input_paths" not in item:
+        raise KeyError("Item must contain 'input_path' or 'input_paths'.")
     payload = {
         "input_paths": _norm_path_list(item["input_paths"]),
         "cloud_mask_paths": _norm_path_list(item.get("cloud_mask_paths")),
@@ -1659,98 +1725,52 @@ class SARFloodStep(PipelineStep):
                 f"Step '{self.name}': speckle_method must be None or one of "
                 f"{sorted(valid_speckle)}, got {self.speckle_method!r}"
             )
-        if self.speckle_method is not None and (
-            isinstance(self.speckle_window, bool)
-            or not isinstance(self.speckle_window, numbers.Integral)
-            or self.speckle_window < 3
-            or self.speckle_window % 2 == 0
-        ):
-            errors.append(
-                f"Step '{self.name}': speckle_window must be an odd integer >= 3, "
-                f"got {self.speckle_window!r}"
+        if self.speckle_method is not None:
+            _validate_int_param(
+                errors, self.name, "speckle_window", self.speckle_window, 3, odd=True
             )
-        if (
-            isinstance(self.tile_size, bool)
-            or not isinstance(self.tile_size, numbers.Integral)
-            or self.tile_size < 16
-        ):
-            errors.append(
-                f"Step '{self.name}': tile_size must be an integer >= 16, "
-                f"got {self.tile_size!r}"
+            _validate_real_param(
+                errors, self.name, "enl", self.enl, min_value=0.0, strict_min=True
             )
-        if (
-            isinstance(self.min_area_pixels, bool)
-            or not isinstance(self.min_area_pixels, numbers.Integral)
-            or self.min_area_pixels < 0
+        _validate_int_param(errors, self.name, "tile_size", self.tile_size, 16)
+        _validate_int_param(
+            errors, self.name, "min_area_pixels", self.min_area_pixels, 0
+        )
+        _validate_int_param(
+            errors, self.name, "max_hole_pixels", self.max_hole_pixels, 0
+        )
+        _validate_int_param(errors, self.name, "band", self.band, 1)
+        _validate_int_param(
+            errors, self.name, "vh_band", self.vh_band, 1, allow_none=True
+        )
+        for param_name in (
+            "threshold",
+            "max_flood_db",
+            "grow_threshold",
+            "vh_threshold",
+            "vh_grow_threshold",
+            "vh_max_flood_db",
+            "double_bounce_db",
+            "nodata",
         ):
-            errors.append(
-                f"Step '{self.name}': min_area_pixels must be a non-negative integer, "
-                f"got {self.min_area_pixels!r}"
+            _validate_real_param(
+                errors,
+                self.name,
+                param_name,
+                getattr(self, param_name),
+                allow_none=True,
             )
-        if (
-            isinstance(self.max_hole_pixels, bool)
-            or not isinstance(self.max_hole_pixels, numbers.Integral)
-            or self.max_hole_pixels < 0
-        ):
-            errors.append(
-                f"Step '{self.name}': max_hole_pixels must be a non-negative integer, "
-                f"got {self.max_hole_pixels!r}"
-            )
-        if (
-            isinstance(self.band, bool)
-            or not isinstance(self.band, numbers.Integral)
-            or self.band < 1
-        ):
-            errors.append(
-                f"Step '{self.name}': band must be an integer >= 1, got {self.band!r}"
-            )
-        if self.vh_band is not None and (
-            isinstance(self.vh_band, bool)
-            or not isinstance(self.vh_band, numbers.Integral)
-            or self.vh_band < 1
-        ):
-            errors.append(
-                f"Step '{self.name}': vh_band must be None or an integer >= 1, "
-                f"got {self.vh_band!r}"
-            )
-        if self.threshold is not None and (
-            isinstance(self.threshold, bool)
-            or not isinstance(self.threshold, numbers.Real)
-            or not math.isfinite(float(self.threshold))
-        ):
-            errors.append(
-                f"Step '{self.name}': threshold must be a finite number, "
-                f"got {self.threshold!r}"
-            )
-        if self.speckle_method is not None and (
-            isinstance(self.enl, bool)
-            or not isinstance(self.enl, numbers.Real)
-            or not math.isfinite(float(self.enl))
-            or float(self.enl) <= 0.0
-        ):
-            errors.append(
-                f"Step '{self.name}': enl must be finite and > 0, got {self.enl!r}"
-            )
-        if (
-            isinstance(self.max_slope_deg, bool)
-            or not isinstance(self.max_slope_deg, numbers.Real)
-            or not math.isfinite(float(self.max_slope_deg))
-            or float(self.max_slope_deg) < 0.0
-        ):
-            errors.append(
-                f"Step '{self.name}': max_slope_deg must be finite and >= 0, "
-                f"got {self.max_slope_deg!r}"
-            )
-        if (
-            isinstance(self.min_bimodality, bool)
-            or not isinstance(self.min_bimodality, numbers.Real)
-            or not math.isfinite(float(self.min_bimodality))
-            or float(self.min_bimodality) <= 0.0
-        ):
-            errors.append(
-                f"Step '{self.name}': min_bimodality must be finite and > 0, "
-                f"got {self.min_bimodality!r}"
-            )
+        _validate_real_param(
+            errors, self.name, "max_slope_deg", self.max_slope_deg, min_value=0.0
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "min_bimodality",
+            self.min_bimodality,
+            min_value=0.0,
+            strict_min=True,
+        )
         if self.method == "threshold" and self.threshold is None:
             errors.append(
                 f"Step '{self.name}': method='threshold' requires threshold to be set."
@@ -1874,11 +1894,11 @@ class AccuracyAssessmentStep(PipelineStep):
     ) -> None:
         super().__init__(name)
         self.mode = mode
-        self.band = band
-        self.num_classes = num_classes
+        self.band = _coerce_int(band)
+        self.num_classes = _coerce_int(num_classes)
         self.class_names = class_names
-        self.ignore_index = ignore_index
-        self.boundary_tolerance = boundary_tolerance
+        self.ignore_index = _coerce_int(ignore_index)
+        self.boundary_tolerance = _coerce_int(boundary_tolerance)
         self.iou_threshold = iou_threshold
         self.class_col = class_col
         self.compute_hausdorff = compute_hausdorff
@@ -1897,15 +1917,38 @@ class AccuracyAssessmentStep(PipelineStep):
                 f"Step '{self.name}': mode must be 'raster' or 'vector', "
                 f"got {self.mode!r}"
             )
-        if self.mode == "vector" and (
-            isinstance(self.iou_threshold, bool)
-            or not isinstance(self.iou_threshold, numbers.Real)
-            or not math.isfinite(float(self.iou_threshold))
-            or not (0.0 < float(self.iou_threshold) <= 1.0)
+        _validate_int_param(errors, self.name, "band", self.band, 1)
+        _validate_int_param(
+            errors, self.name, "num_classes", self.num_classes, 1, allow_none=True
+        )
+        _validate_int_param(
+            errors,
+            self.name,
+            "boundary_tolerance",
+            self.boundary_tolerance,
+            0,
+            allow_none=True,
+        )
+        if (
+            self.class_names is not None
+            and self.num_classes is not None
+            and isinstance(self.num_classes, numbers.Integral)
+            and not isinstance(self.num_classes, bool)
+            and len(self.class_names) != self.num_classes
         ):
             errors.append(
-                f"Step '{self.name}': iou_threshold must be in (0, 1], "
-                f"got {self.iou_threshold!r}"
+                f"Step '{self.name}': class_names length ({len(self.class_names)}) "
+                f"must match num_classes ({self.num_classes})."
+            )
+        if self.mode == "vector":
+            _validate_real_param(
+                errors,
+                self.name,
+                "iou_threshold",
+                self.iou_threshold,
+                min_value=0.0,
+                max_value=1.0,
+                strict_min=True,
             )
         if self.save_json and (not self.suffix or not str(self.suffix).strip()):
             errors.append(
@@ -1961,15 +2004,15 @@ class AccuracyAssessmentStep(PipelineStep):
             base_name = os.path.splitext(os.path.basename(pred_path))[0]
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
 
-            protected = {
-                os.path.normcase(os.path.realpath(p))
-                for p in (pred_path, gt_path)
-                if isinstance(p, (str, os.PathLike)) and os.fspath(p)
-            }
-            if os.path.normcase(os.path.realpath(report_path)) in protected:
-                raise ValueError(
-                    f"Accuracy report path '{report_path}' would overwrite an input file."
-                )
+            for src in (pred_path, gt_path):
+                if (
+                    isinstance(src, (str, os.PathLike))
+                    and os.fspath(src)
+                    and _paths_refer_to_same_file(report_path, os.fspath(src))
+                ):
+                    raise ValueError(
+                        f"Accuracy report path '{report_path}' would overwrite an input file."
+                    )
 
             parent, pinned_out = pin_destination_path(report_path)
             validate_destination_path(pinned_out, check_sidecars=False)

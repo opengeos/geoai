@@ -62,6 +62,10 @@ def test_step_validation():
     assert SARFloodStep(band=0).validate()
     assert SARFloodStep(vh_band=0).validate()
     assert SARFloodStep(threshold=float("nan")).validate()
+    assert SARFloodStep(vh_threshold=float("inf")).validate()
+    assert SARFloodStep(max_flood_db="bad").validate()  # type: ignore[arg-type]
+    assert SARFloodStep(double_bounce_db=True).validate()  # type: ignore[arg-type]
+    assert SARFloodStep(nodata=float("nan")).validate()
     assert SARFloodStep(speckle_method="bad").validate()
     assert SARFloodStep(speckle_window=4).validate()
     assert SARFloodStep(speckle_method=None, speckle_window=4, enl=0.0).validate() == []
@@ -80,6 +84,10 @@ def test_step_validation():
     assert SARFloodStep(method="threshold").validate()
     assert SARFloodStep(method="threshold", threshold=-16.0).validate() == []
     assert AccuracyAssessmentStep(mode="bad").validate()
+    assert AccuracyAssessmentStep(band=0).validate()
+    assert AccuracyAssessmentStep(num_classes=0).validate()
+    assert AccuracyAssessmentStep(boundary_tolerance=-1).validate()
+    assert AccuracyAssessmentStep(num_classes=2, class_names=["only_one"]).validate()
     assert AccuracyAssessmentStep(mode="vector", iou_threshold=0.0).validate()
     assert AccuracyAssessmentStep(mode="vector", iou_threshold="bad").validate()  # type: ignore[arg-type]
     assert AccuracyAssessmentStep(mode="raster", iou_threshold=0.0).validate() == []
@@ -369,3 +377,5 @@ def test_temporal_checkpoint_keys_and_shared_first_scene(tmp_path):
         _default_item_key({"input_path": p1, "input_paths": [p1, p2], "dates": 2024})
         == p1
     )
+    with pytest.raises(KeyError, match="input_path.*input_paths"):
+        _default_item_key({})
