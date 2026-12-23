@@ -48,8 +48,16 @@ def test_step_validation():
     assert SpeckleFilterStep(window_size=4).validate()
     assert SpeckleFilterStep(window_size="5").validate()  # type: ignore[arg-type]
     assert SpeckleFilterStep(window_size=True).validate()  # type: ignore[arg-type]
+    assert SpeckleFilterStep(window_size=np.int64(3)).validate() == []  # type: ignore[arg-type]
+    assert SpeckleFilterStep(suffix="").validate()
     assert SARFloodStep(method="bad").validate()
     assert SARFloodStep(dual_pol_mode="bad").validate()
+    assert SARFloodStep(speckle_method="bad").validate()
+    assert SARFloodStep(speckle_window=4).validate()
+    assert SARFloodStep(tile_size=8).validate()
+    assert SARFloodStep(min_area_pixels=-1).validate()
+    assert SARFloodStep(method="threshold").validate()
+    assert SARFloodStep(method="threshold", threshold=-16.0).validate() == []
     assert AccuracyAssessmentStep(mode="bad").validate()
     assert AccuracyAssessmentStep(mode="vector", iou_threshold=0.0).validate()
     assert AccuracyAssessmentStep(mode="raster", iou_threshold=0.0).validate() == []
@@ -90,6 +98,11 @@ def test_json_safe_and_overwrite_guards(tmp_path):
                 "output_dir": str(tmp_path),
             }
         )
+
+    sar_in = _write_tif(tmp_path / "src.tif", np.full((8, 8), -10.0, dtype=np.float32))
+    sp_step = SpeckleFilterStep(suffix="")
+    with pytest.raises(ValueError, match="overwrite the input raster"):
+        sp_step.process({"input_path": sar_in})
 
 
 def test_sar_flood_step_dual_pol_vh_thresholds_and_json_safe_metrics(tmp_path):

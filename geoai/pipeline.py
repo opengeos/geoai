@@ -21,6 +21,7 @@ import glob as glob_module
 import hashlib
 import json
 import logging
+import numbers
 import os
 import tempfile
 import threading
@@ -1283,7 +1284,9 @@ class TemporalGapFillStep(PipelineStep):
         output_dir = item.get("output_dir", default_dir or ".")
         os.makedirs(output_dir, exist_ok=True)
         cloud_masks = item.get(self.cloud_masks_key)
-        dates = item.get("dates", self.dates)
+        dates = item.get("dates")
+        if dates is None:
+            dates = self.dates
 
         filled_paths = interpolate_temporal_stack(
             input_paths=input_paths,
@@ -1344,13 +1347,18 @@ class SpeckleFilterStep(PipelineStep):
             )
         if (
             isinstance(self.window_size, bool)
-            or not isinstance(self.window_size, int)
+            or not isinstance(self.window_size, numbers.Integral)
             or self.window_size < 3
             or self.window_size % 2 == 0
         ):
             errors.append(
                 f"Step '{self.name}': window_size must be an odd integer >= 3, "
                 f"got {self.window_size!r}"
+            )
+        if not self.suffix or not str(self.suffix).strip():
+            errors.append(
+                f"Step '{self.name}': suffix must be non-empty "
+                "to avoid overwriting the input raster."
             )
         return errors
 
@@ -1367,6 +1375,12 @@ class SpeckleFilterStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        if os.path.normcase(os.path.realpath(output_path)) == os.path.normcase(
+            os.path.realpath(input_path)
+        ):
+            raise ValueError(
+                f"Speckle output '{output_path}' would overwrite the input raster."
+            )
 
         result_path = speckle_filter(
             image=input_path,
@@ -1481,6 +1495,44 @@ class SARFloodStep(PipelineStep):
             errors.append(
                 f"Step '{self.name}': dual_pol_mode must be one of "
                 f"{sorted(valid_dp)}, got {self.dual_pol_mode!r}"
+            )
+        valid_speckle = {"lee", "refined_lee", "median", "boxcar"}
+        if self.speckle_method is not None and self.speckle_method not in valid_speckle:
+            errors.append(
+                f"Step '{self.name}': speckle_method must be None or one of "
+                f"{sorted(valid_speckle)}, got {self.speckle_method!r}"
+            )
+        if (
+            isinstance(self.speckle_window, bool)
+            or not isinstance(self.speckle_window, numbers.Integral)
+            or self.speckle_window < 3
+            or self.speckle_window % 2 == 0
+        ):
+            errors.append(
+                f"Step '{self.name}': speckle_window must be an odd integer >= 3, "
+                f"got {self.speckle_window!r}"
+            )
+        if (
+            isinstance(self.tile_size, bool)
+            or not isinstance(self.tile_size, numbers.Integral)
+            or self.tile_size < 16
+        ):
+            errors.append(
+                f"Step '{self.name}': tile_size must be an integer >= 16, "
+                f"got {self.tile_size!r}"
+            )
+        if (
+            isinstance(self.min_area_pixels, bool)
+            or not isinstance(self.min_area_pixels, numbers.Integral)
+            or self.min_area_pixels < 0
+        ):
+            errors.append(
+                f"Step '{self.name}': min_area_pixels must be a non-negative integer, "
+                f"got {self.min_area_pixels!r}"
+            )
+        if self.method == "threshold" and self.threshold is None:
+            errors.append(
+                f"Step '{self.name}': method='threshold' requires threshold to be set."
             )
         return errors
 
@@ -1646,8 +1698,6 @@ class AccuracyAssessmentStep(PipelineStep):
 
         report = _to_json_safe(raw_report)
         if self.save_json:
-            import tempfile
-
             from geoai.tools._io import pin_destination_path, validate_destination_path
 
             output_dir = item.get("output_dir", os.path.dirname(pred_path) or ".")
