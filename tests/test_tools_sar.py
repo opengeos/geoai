@@ -1823,7 +1823,6 @@ def test_hysteresis_region_growing_and_hole_filling(tmp_path):
     # Steep DEM blocking one row of the shallow fringe
     dem = np.zeros((24, 24), dtype=np.float32)
     dem[6:14, 16] = 20.0
-    # Corner touching outer border at -8 dB (must NOT be filled)
     sar_tif = _write_tif(tmp_path / "hyst_sar.tif", db, nodata=np.nan)
     dem_tif = _write_tif(tmp_path / "hyst_dem.tif", dem)
     perm = np.zeros((24, 24), dtype=np.uint8)
@@ -2304,3 +2303,73 @@ def test_dual_pol_baseline_vh_threshold_defaults_to_shared(tmp_path):
     assert run(threshold=-4.0, grow_threshold=-2.0)["flood_pixels"] == 24
     grown = run(threshold=-4.0, grow_threshold=-3.0, vh_grow_threshold=-2.0)
     assert grown["flood_pixels"] == 24
+
+
+def test_min_area_counts_filled_holes(tmp_path):
+    """A ring that reaches min_area_pixels once its hole is filled is kept."""
+    scene = np.full((5, 5), -8.0, dtype=np.float32)
+    scene[1:4, 1:4] = -21.0
+    scene[2, 2] = -8.0
+    res = detect_sar_flood(
+        _write_tif(tmp_path / "ring.tif", scene),
+        str(tmp_path / "out.tif"),
+        threshold=-18.0,
+        is_db=True,
+        speckle_method=None,
+        min_area_pixels=9,
+        max_hole_pixels=1,
+    )
+    assert res["flood_pixels"] == 9
+
+
+@pytest.mark.parametrize("mode, fringe_vv", [("union", -9.0), ("intersection", -14.0)])
+def test_dual_pol_vh_grow_threshold_controls_fringe(tmp_path, mode, fringe_vv):
+    """vh_grow_threshold decides whether a VH fringe joins the flood."""
+    vv = np.full((32, 32), -9.0, dtype=np.float32)
+    vh = np.full((32, 32), -16.0, dtype=np.float32)
+    vv[8:16, 8:16], vh[8:16, 8:16] = -20.0, -27.0
+    vv[8:16, 16:18], vh[8:16, 16:18] = fringe_vv, -21.0
+    vv_path = _write_tif(tmp_path / "vv.tif", vv)
+    vh_path = _write_tif(tmp_path / "vh.tif", vh)
+    counts = [
+        detect_sar_flood(
+            vv_path,
+            str(tmp_path / "out.tif"),
+            during_vh_path=vh_path,
+            dual_pol_mode=mode,
+            is_db=True,
+            speckle_method=None,
+            threshold=-15.0,
+            vh_threshold=-22.0,
+            grow_threshold=-13.0,
+            vh_grow_threshold=vh_grow,
+        )["flood_pixels"]
+        for vh_grow in (-22.0, -20.0)
+    ]
+    assert counts == [64, 80]
+
+
+@pytest.mark.parametrize("mode", ["fused", "union", "intersection"])
+def test_double_bounce_multiband_single_baseline(tmp_path, mode):
+    """vh_band with one multi-band baseline separates double-bounce from canopy."""
+    pre = np.stack([np.full((20, 20), -9.0), np.full((20, 20), -16.0)])
+    pre = pre.astype(np.float32)
+    during = pre.copy()
+    during[:, 2:6, 2:6] -= 11.0  # open water
+    during[0, 10:14, 2:6] += 5.0  # double-bounce: VV rises more than VH
+    during[1, 10:14, 2:6] += 1.0
+    during[0, 10:14, 10:14] += 3.5  # canopy growth: VH rises more than VV
+    during[1, 10:14, 10:14] += 5.0
+    res = detect_sar_flood(
+        _write_tif(tmp_path / "during.tif", during),
+        str(tmp_path / "out.tif"),
+        pre_flood_path=_write_tif(tmp_path / "pre.tif", pre),
+        method="log_ratio",
+        vh_band=2,
+        dual_pol_mode=mode,
+        double_bounce_db=3.0,
+        is_db=True,
+        speckle_method=None,
+    )
+    assert res["open_water_pixels"] == 16
+    assert res["double_bounce_pixels"] == 16

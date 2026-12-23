@@ -1039,18 +1039,16 @@ def _postprocess_open_water(
     min_area_pixels: int,
     max_hole_pixels: int,
 ) -> np.ndarray:
-    """Apply optional hysteresis propagation, min-area filtering, and hole fill."""
+    """Apply optional hysteresis propagation, hole filling, and min-area filtering."""
     if use_hysteresis:
         ndimage_prop = _require_scipy_ndimage().binary_propagation
         out = ndimage_prop(seed, mask=grow, structure=np.ones((3, 3), dtype=bool))
     else:
         out = seed
-    out = _filter_min_area(out, min_area_pixels)
     if max_hole_pixels > 0:
         out = _fill_small_flood_holes(out, fillable, int(max_hole_pixels))
-        # A partially fillable hole can leave new isolated undersized patches
-        out = _filter_min_area(out, min_area_pixels)
-    return out
+    # Filter last so patch sizes include filled holes and no undersized patch remains
+    return _filter_min_area(out, min_area_pixels)
 
 
 def _detect_double_bounce(
@@ -1132,11 +1130,16 @@ def _resolve_channel_threshold(
         logger.warning(
             "Single-scene %s (%s) selected a high threshold (%.2f dB > -12.0 dB), "
             "which can over-flag land pixels when little or no open water is "
-            "present. Consider setting max_flood_db (e.g. -14.0) or providing "
+            "present. Consider setting %s or providing "
             "pre_flood_path.",
             effective_method,
             channel_label,
             thr_used,
+            (
+                "vh_max_flood_db (e.g. -20.0)"
+                if channel_label == "VH"
+                else "max_flood_db (e.g. -14.0)"
+            ),
         )
     return thr_used, use_strict_lt, bimodal_tiles
 
@@ -1338,7 +1341,8 @@ def detect_sar_flood(
       when using pre-flood scenes) or ``vh_band`` for multi-band GeoTIFFs. Modes:
       ``'fused'`` (mean dB), ``'union'`` (VV | VH), ``'intersection'`` (VV & VH).
       In ``'fused'`` mode ``threshold`` and ``grow_threshold`` apply to the mean
-      of VV and VH in dB (or to its change), not to VV alone. In ``'union'`` and
+      of VV and VH in dB, or to its change in dB (standard deviations for
+      ``'zscore'``), not to VV alone. In ``'union'`` and
       ``'intersection'`` modes VH has its own ``vh_threshold`` and
       ``vh_grow_threshold``, because VH is usually several dB darker than VV.
     - **Double-bounce flooded vegetation/urban** (``double_bounce_db``): flags
@@ -1365,6 +1369,9 @@ def detect_sar_flood(
             of VV and VH in ``'fused'`` dual-pol mode.
         max_flood_db: Optional upper dB cap on during-flood VV backscatter
             (e.g. ``-14.0``) to ensure flood candidates also appear dark in SAR.
+            Caps apply to seeds and region growing, not to filled holes. In
+            ``'union'`` mode this caps only the VV branch, so pixels detected
+            in VH can exceed it.
         is_db: Set ``True`` if input GeoTIFFs are already in decibels (dB).
         speckle_method: Optional speckle filter applied before dB conversion
             (``'lee'``, ``'refined_lee'``, ``'median'``, ``'boxcar'``, or ``None``).
@@ -1420,9 +1427,12 @@ def detect_sar_flood(
             ``pre_flood_path`` it defaults to ``grow_threshold``. Raises
             ``ValueError`` in ``'fused'`` mode or without VH input.
         vh_max_flood_db: Optional upper dB cap on during-flood VH backscatter.
+            In ``'union'`` mode this caps only the VH branch.
         double_bounce_db: Optional positive VV backscatter increase threshold
             (dB, e.g. ``3.0``) to detect flooded vegetation/urban double-bounce
-            (requires ``pre_flood_path``). Written as class ``2``.
+            (requires ``pre_flood_path``). Written as class ``2``. Pixels must
+            also have during-flood VV ``>= -12`` dB and, with VH input, a VV
+            change no more than ``0.5`` dB below the VH change.
 
     Returns:
         Dictionary with the following keys:
