@@ -105,7 +105,7 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 
 ### QGIS Processing Toolbox Provider
 
-- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 9 algorithms across four groups (**Deep Learning**, **Vector Post-processing**, **Training Data**, and **Accuracy Assessment**) directly inside the **Processing Toolbox**
+- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 13 algorithms across six groups (**Deep Learning**, **Vector Post-processing**, **Training Data**, **Accuracy Assessment**, **SAR**, and **Time Series**) directly inside the **Processing Toolbox**
 - **Graphical Modeler, Batch Processing, and PyQGIS**: Chain GeoAI algorithms with native QGIS, GDAL, and GRASS tools in the Graphical Modeler, run them in Batch Processing mode, or invoke them from the QGIS Python Console with `processing.run("geoai:...", ...)`
 - **Isolated Subprocess Execution and Unified Monitoring**: Every Processing algorithm executes inside the managed GeoAI virtual environment subprocess (`~/.qgis_geoai/`), forwards progress and cancellation to `QgsProcessingFeedback`, and appears automatically in the **AI Processing Monitor** panel
 
@@ -724,6 +724,10 @@ When the GeoAI plugin is enabled, `GeoAIProcessingProvider` (`hasProcessingProvi
 | `geoai:export_training_tiles` | Export Training Tiles | Training Data | Slice a raster and optional vector or raster labels into georeferenced GeoTIFF chips with `PASCAL_VOC`, `COCO`, or `YOLO` metadata. |
 | `geoai:raster_accuracy_assessment` | Raster Accuracy Assessment | Accuracy Assessment | Compute pixel confusion matrix, Overall Accuracy, Cohen's Kappa, Producer's/User's Accuracy, IoU, F1, Boundary F1/IoU, and optional ECE to JSON/CSV. |
 | `geoai:vector_accuracy_assessment` | Vector Accuracy Assessment | Accuracy Assessment | Perform 1-to-1 IoU polygon matching with Precision/Recall/F1, over/under-segmentation error, splits/merges, Hausdorff distance, JSON/CSV reports, and optional TP/FP/FN diagnostic polygons. |
+| `geoai:sar_speckle_filter` | SAR Speckle Filter | SAR | Apply Lee, simplified 8-direction Refined Lee, median, or boxcar speckle filtering to calibrated SAR GeoTIFFs. |
+| `geoai:sar_indices` | SAR Dual-Pol Indices | SAR | Compute `vv_vh_ratio`, `vh_vv_ratio`, `ndi`, or `rvi` dual-polarization SAR indices in linear power scale. |
+| `geoai:sar_flood_detection` | SAR Flood Detection | SAR | Map open-water and double-bounce flood extent with Otsu, `tiled_otsu`, log-ratio, Z-score, hysteresis/hole fill, dual-pol VV+VH, DEM slope masking, and permanent water exclusion. |
+| `geoai:temporal_gap_fill` | Temporal Cloud Gap-Fill | Time Series | Interpolate cloudy or NoData gaps along an aligned multi-temporal GeoTIFF stack (`linear`, `nearest`, `cubic`). |
 
 #### Graphical Modeler, Batch Processing, and Python Console
 

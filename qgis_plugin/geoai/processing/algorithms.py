@@ -147,6 +147,16 @@ class _FallbackProcessingAlgorithm:
     ) -> Any:
         return self._raw_param(parameters, name)
 
+    def parameterAsLayerList(
+        self, parameters: Dict[str, Any], name: str, _context: Any
+    ) -> List[Any]:
+        val = self._raw_param(parameters, name)
+        if val is None:
+            return []
+        if isinstance(val, (list, tuple)):
+            return list(val)
+        return [val]
+
 
 _QgsProcessingAlgorithmBase = (
     _real_class("QgsProcessingAlgorithm") or _FallbackProcessingAlgorithm
@@ -204,6 +214,9 @@ QgsProcessingParameterFolderDestination = _make_param_factory(
 QgsProcessingParameterFileDestination = _make_param_factory(
     "QgsProcessingParameterFileDestination"
 )
+QgsProcessingParameterMultipleLayers = _make_param_factory(
+    "QgsProcessingParameterMultipleLayers"
+)
 
 
 def _number_type(kind: str) -> Any:
@@ -220,6 +233,50 @@ def _file_behavior(kind: str) -> Any:
     if behavior_enum is not None and hasattr(behavior_enum, kind):
         return getattr(behavior_enum, kind)
     return getattr(QgsProcessingParameterFile, kind, 0 if kind == "File" else 1)
+
+
+def _raster_layer_type() -> Any:
+    """Resolve ``Qgis.ProcessingSourceType.TypeRaster`` across QGIS 3 and 4."""
+    if _qgis_core is not None:
+        qgis_cls = getattr(_qgis_core, "Qgis", None)
+        proc_enum = getattr(qgis_cls, "ProcessingSourceType", None)
+        if proc_enum is not None and hasattr(proc_enum, "TypeRaster"):
+            return getattr(proc_enum, "TypeRaster")
+        proc_enum = getattr(_qgis_core, "QgsProcessing", None)
+        source_enum = getattr(proc_enum, "SourceType", None)
+        if source_enum is not None and hasattr(source_enum, "TypeRaster"):
+            return getattr(source_enum, "TypeRaster")
+        if proc_enum is not None and hasattr(proc_enum, "TypeRaster"):
+            return getattr(proc_enum, "TypeRaster")
+    return 3
+
+
+def _parse_optional_float(raw: str, name: str) -> Optional[float]:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError as exc:
+        raise QgsProcessingException(f"{name} must be a number, got {raw!r}.") from exc
+
+
+def _parse_optional_int_list(raw: str, name: str) -> Optional[List[int]]:
+    text = raw.strip()
+    if not text:
+        return None
+    values: List[int] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            values.append(int(token))
+        except ValueError as exc:
+            raise QgsProcessingException(
+                f"{name} must be comma-separated integers, got {raw!r}."
+            ) from exc
+    return values or None
 
 
 def _parse_progress_percent(message: str) -> Optional[float]:
@@ -427,6 +484,22 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
         self, parameters: Dict[str, Any], param_name: str, context: Any
     ) -> str:
         return self._resolve_map_layer_source(parameters, param_name, context)[0]
+
+    def _resolve_layer_list_paths(
+        self, parameters: Dict[str, Any], param_name: str, context: Any
+    ) -> List[str]:
+        layers = self.parameterAsLayerList(parameters, param_name, context)
+        paths: List[str] = []
+        for layer in layers:
+            if layer is None:
+                continue
+            if hasattr(layer, "source"):
+                path = _strip_layer_uri(str(layer.source()))
+            else:
+                path = _strip_layer_uri(str(layer))
+            if path:
+                paths.append(path)
+        return paths
 
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
@@ -1869,6 +1942,840 @@ class GeoAIVectorAccuracyAlgorithm(_BaseGeoAIAlgorithm):
         }
 
 
+class GeoAISARSpeckleFilterAlgorithm(_BaseGeoAIAlgorithm):
+    """Apply speckle filtering (Lee, Refined Lee, median, boxcar) to SAR GeoTIFFs."""
+
+    _NAME = "sar_speckle_filter"
+    _DISPLAY_NAME = "SAR Speckle Filter"
+    _GROUP = "SAR"
+    _GROUP_ID = "sar"
+    _TASK_ACTION = "sar_speckle_filter"
+    _SHORT_HELP = (
+        "Reduce multiplicative radar speckle noise in a calibrated SAR GeoTIFF "
+        "using Lee, simplified 8-direction Refined Lee, median, or boxcar filtering."
+    )
+
+    METHODS = ["lee", "refined_lee", "median", "boxcar"]
+
+    INPUT = "INPUT"
+    METHOD = "METHOD"
+    WINDOW_SIZE = "WINDOW_SIZE"
+    ENL = "ENL"
+    IS_DB = "IS_DB"
+    BAND = "BAND"
+    NODATA = "NODATA"
+    OUTPUT = "OUTPUT"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(self.INPUT, self.tr("Input SAR raster"))
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.METHOD,
+                self.tr("Speckle filter method"),
+                options=self.METHODS,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.WINDOW_SIZE,
+                self.tr("Filter window size (odd integer >= 3)"),
+                type=_number_type("Integer"),
+                defaultValue=5,
+                minValue=3,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.ENL,
+                self.tr("Equivalent Number of Looks (ENL)"),
+                type=_number_type("Double"),
+                defaultValue=4.0,
+                minValue=0.1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.IS_DB,
+                self.tr("Input values are in decibels (dB)"),
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.BAND,
+                self.tr("Band index (0 = all bands)"),
+                type=_number_type("Integer"),
+                defaultValue=0,
+                minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.NODATA,
+                self.tr("Extra NoData value (blank = raster metadata)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterDestination(
+                self.OUTPUT, self.tr("Output filtered SAR raster")
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        input_path = self._resolve_raster_path(parameters, self.INPUT, context)
+        output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        if not input_path or not output_path:
+            raise QgsProcessingException("INPUT and OUTPUT paths are required.")
+        try:
+            validate_output_paths([input_path], [output_path])
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        window_size = self.parameterAsInt(parameters, self.WINDOW_SIZE, context)
+        if window_size < 3 or window_size % 2 == 0:
+            raise QgsProcessingException(
+                f"WINDOW_SIZE must be an odd integer >= 3, got {window_size}."
+            )
+        method_idx = self.parameterAsEnum(parameters, self.METHOD, context)
+        method = (
+            self.METHODS[method_idx]
+            if 0 <= method_idx < len(self.METHODS)
+            else self.METHODS[0]
+        )
+        raw_band = self.parameterAsInt(parameters, self.BAND, context)
+        nodata = _parse_optional_float(
+            self.parameterAsString(parameters, self.NODATA, context), "NODATA"
+        )
+        return self._TASK_ACTION, {
+            "input_path": input_path,
+            "output_path": output_path,
+            "method": method,
+            "window_size": window_size,
+            "enl": self.parameterAsDouble(parameters, self.ENL, context),
+            "is_db": self.parameterAsBool(parameters, self.IS_DB, context),
+            "band": raw_band if raw_band >= 1 else None,
+            "nodata": nodata,
+        }
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out = (
+            result.get("output_path")
+            if isinstance(result, dict) and result.get("output_path")
+            else self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        )
+        return {self.OUTPUT: out}
+
+
+class GeoAISARIndicesAlgorithm(_BaseGeoAIAlgorithm):
+    """Compute dual-polarization SAR indices (VV/VH ratio, VH/VV, NDI, RVI)."""
+
+    _NAME = "sar_indices"
+    _DISPLAY_NAME = "SAR Dual-Pol Indices"
+    _GROUP = "SAR"
+    _GROUP_ID = "sar"
+    _TASK_ACTION = "sar_indices"
+    _SHORT_HELP = (
+        "Compute dual-polarization SAR indices (vv_vh_ratio, vh_vv_ratio, ndi, "
+        "or rvi) in linear power scale from separate VV/VH rasters or a "
+        "multi-band GeoTIFF."
+    )
+
+    INDICES = ["vv_vh_ratio", "vh_vv_ratio", "ndi", "rvi"]
+
+    INPUT_VV = "INPUT_VV"
+    INPUT_VH = "INPUT_VH"
+    INDEX = "INDEX"
+    IS_DB = "IS_DB"
+    VV_BAND = "VV_BAND"
+    VH_BAND = "VH_BAND"
+    NODATA = "NODATA"
+    OUTPUT = "OUTPUT"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.INPUT_VV, self.tr("Input VV (or multi-band VV+VH) raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.INPUT_VH,
+                self.tr("Input VH raster (optional if multi-band)"),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.INDEX,
+                self.tr("SAR index"),
+                options=self.INDICES,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.IS_DB,
+                self.tr("Input values are in decibels (dB)"),
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.VV_BAND,
+                self.tr("VV band index (1-based)"),
+                type=_number_type("Integer"),
+                defaultValue=1,
+                minValue=1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.VH_BAND,
+                self.tr("VH band index (0 = auto)"),
+                type=_number_type("Integer"),
+                defaultValue=0,
+                minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.NODATA,
+                self.tr("Extra NoData value (blank = raster metadata)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterDestination(
+                self.OUTPUT, self.tr("Output SAR index raster")
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        vv_path = self._resolve_raster_path(parameters, self.INPUT_VV, context)
+        vh_path = self._resolve_raster_path(parameters, self.INPUT_VH, context) or None
+        output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        if not vv_path or not output_path:
+            raise QgsProcessingException("INPUT_VV and OUTPUT paths are required.")
+        try:
+            validate_output_paths([vv_path, vh_path], [output_path])
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        idx = self.parameterAsEnum(parameters, self.INDEX, context)
+        index_name = (
+            self.INDICES[idx] if 0 <= idx < len(self.INDICES) else self.INDICES[0]
+        )
+        raw_vh_band = self.parameterAsInt(parameters, self.VH_BAND, context)
+        nodata = _parse_optional_float(
+            self.parameterAsString(parameters, self.NODATA, context), "NODATA"
+        )
+        return self._TASK_ACTION, {
+            "vv_path": vv_path,
+            "vh_path": vh_path,
+            "output_path": output_path,
+            "index": index_name,
+            "is_db": self.parameterAsBool(parameters, self.IS_DB, context),
+            "vv_band": self.parameterAsInt(parameters, self.VV_BAND, context),
+            "vh_band": raw_vh_band if raw_vh_band >= 1 else None,
+            "nodata": nodata,
+        }
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out = (
+            result.get("output_path")
+            if isinstance(result, dict) and result.get("output_path")
+            else self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        )
+        return {self.OUTPUT: out}
+
+
+class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
+    """Detect open-water and double-bounce flood extent from SAR GeoTIFFs."""
+
+    _NAME = "sar_flood_detection"
+    _DISPLAY_NAME = "SAR Flood Detection"
+    _GROUP = "SAR"
+    _GROUP_ID = "sar"
+    _TASK_ACTION = "sar_flood_detection"
+    _SHORT_HELP = (
+        "Map flood extent from calibrated SAR GeoTIFFs using Otsu, split-based "
+        "tiled Otsu, log-ratio, Z-score baseline, or fixed threshold, with "
+        "optional hysteresis region growing, hole filling, dual-pol VV+VH "
+        "fusion, double-bounce detection, DEM slope masking, permanent water "
+        "exclusion, and vector polygon export."
+    )
+
+    METHODS = ["auto", "otsu", "tiled_otsu", "log_ratio", "zscore", "threshold"]
+    SPECKLE_METHODS = ["lee", "refined_lee", "median", "boxcar", "none"]
+    DUAL_POL_MODES = ["fused", "union", "intersection"]
+
+    DURING_FLOOD = "DURING_FLOOD"
+    PRE_FLOOD = "PRE_FLOOD"
+    DURING_VH = "DURING_VH"
+    PRE_VH = "PRE_VH"
+    BAND = "BAND"
+    VH_BAND = "VH_BAND"
+    METHOD = "METHOD"
+    DUAL_POL_MODE = "DUAL_POL_MODE"
+    THRESHOLD = "THRESHOLD"
+    GROW_THRESHOLD = "GROW_THRESHOLD"
+    MAX_FLOOD_DB = "MAX_FLOOD_DB"
+    VH_MAX_FLOOD_DB = "VH_MAX_FLOOD_DB"
+    DOUBLE_BOUNCE_DB = "DOUBLE_BOUNCE_DB"
+    TILE_SIZE = "TILE_SIZE"
+    MIN_BIMODALITY = "MIN_BIMODALITY"
+    MAX_HOLE_PIXELS = "MAX_HOLE_PIXELS"
+    IS_DB = "IS_DB"
+    SPECKLE_METHOD = "SPECKLE_METHOD"
+    SPECKLE_WINDOW = "SPECKLE_WINDOW"
+    ENL = "ENL"
+    DEM = "DEM"
+    MAX_SLOPE_DEG = "MAX_SLOPE_DEG"
+    PERMANENT_WATER = "PERMANENT_WATER"
+    MIN_AREA_PIXELS = "MIN_AREA_PIXELS"
+    OUTPUT = "OUTPUT"
+    OUTPUT_VECTOR = "OUTPUT_VECTOR"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.DURING_FLOOD, self.tr("During-flood SAR VV raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                self.PRE_FLOOD,
+                self.tr("Pre-flood baseline SAR VV raster(s) (optional)"),
+                layerType=_raster_layer_type(),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.DURING_VH,
+                self.tr("During-flood SAR VH raster (optional)"),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                self.PRE_VH,
+                self.tr("Pre-flood baseline SAR VH raster(s) (optional)"),
+                layerType=_raster_layer_type(),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.BAND,
+                self.tr("VV band index (1-based)"),
+                type=_number_type("Integer"),
+                defaultValue=1,
+                minValue=1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.VH_BAND,
+                self.tr("VH band index for multi-band GeoTIFF (0 = unused)"),
+                type=_number_type("Integer"),
+                defaultValue=0,
+                minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.METHOD,
+                self.tr("Flood detection method"),
+                options=self.METHODS,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.DUAL_POL_MODE,
+                self.tr("Dual-polarization VV+VH fusion mode"),
+                options=self.DUAL_POL_MODES,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.THRESHOLD,
+                self.tr("Manual threshold (blank = auto)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.GROW_THRESHOLD,
+                self.tr("Hysteresis grow threshold (blank = disabled)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.MAX_FLOOD_DB,
+                self.tr("Max flood VV backscatter in dB (blank = none)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.VH_MAX_FLOOD_DB,
+                self.tr("Max flood VH backscatter in dB (blank = none)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.DOUBLE_BOUNCE_DB,
+                self.tr("Double-bounce VV increase threshold in dB (blank = disabled)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.TILE_SIZE,
+                self.tr("Tile size for tiled_otsu (pixels)"),
+                type=_number_type("Integer"),
+                defaultValue=256,
+                minValue=16,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_BIMODALITY,
+                self.tr("Minimum Ashman's D bimodality for tiled_otsu"),
+                type=_number_type("Double"),
+                defaultValue=2.0,
+                minValue=0.1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MAX_HOLE_PIXELS,
+                self.tr("Max interior hole size to fill (pixels, 0 = disabled)"),
+                type=_number_type("Integer"),
+                defaultValue=0,
+                minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.IS_DB,
+                self.tr("Input values are in decibels (dB)"),
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.SPECKLE_METHOD,
+                self.tr("Speckle filter method"),
+                options=self.SPECKLE_METHODS,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.SPECKLE_WINDOW,
+                self.tr("Speckle filter window size (odd integer >= 3)"),
+                type=_number_type("Integer"),
+                defaultValue=5,
+                minValue=3,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.ENL,
+                self.tr("Equivalent Number of Looks (ENL)"),
+                type=_number_type("Double"),
+                defaultValue=4.0,
+                minValue=0.1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.DEM,
+                self.tr("Aligned DEM raster for slope masking (optional)"),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MAX_SLOPE_DEG,
+                self.tr("Maximum terrain slope (degrees)"),
+                type=_number_type("Double"),
+                defaultValue=10.0,
+                minValue=0.0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.PERMANENT_WATER,
+                self.tr("Aligned permanent water mask raster (optional)"),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.MIN_AREA_PIXELS,
+                self.tr("Minimum flood patch area (pixels)"),
+                type=_number_type("Integer"),
+                defaultValue=0,
+                minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterDestination(
+                self.OUTPUT, self.tr("Output flood mask raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterVectorDestination(
+                self.OUTPUT_VECTOR,
+                self.tr("Output flood polygons (optional)"),
+                optional=True,
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        during_path = self._resolve_raster_path(parameters, self.DURING_FLOOD, context)
+        output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        if not during_path or not output_path:
+            raise QgsProcessingException("DURING_FLOOD and OUTPUT paths are required.")
+
+        pre_paths = self._resolve_layer_list_paths(parameters, self.PRE_FLOOD, context)
+        during_vh = (
+            self._resolve_raster_path(parameters, self.DURING_VH, context) or None
+        )
+        pre_vh_paths = self._resolve_layer_list_paths(parameters, self.PRE_VH, context)
+        dem_path = self._resolve_raster_path(parameters, self.DEM, context) or None
+        perm_water = (
+            self._resolve_raster_path(parameters, self.PERMANENT_WATER, context) or None
+        )
+        output_vec = (
+            self.parameterAsOutputLayer(parameters, self.OUTPUT_VECTOR, context) or None
+        )
+
+        try:
+            validate_output_paths(
+                [
+                    during_path,
+                    during_vh,
+                    dem_path,
+                    perm_water,
+                    *pre_paths,
+                    *pre_vh_paths,
+                ],
+                [output_path, output_vec],
+            )
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        method_idx = self.parameterAsEnum(parameters, self.METHOD, context)
+        method = (
+            self.METHODS[method_idx]
+            if 0 <= method_idx < len(self.METHODS)
+            else self.METHODS[0]
+        )
+        dp_idx = self.parameterAsEnum(parameters, self.DUAL_POL_MODE, context)
+        dual_pol_mode = (
+            self.DUAL_POL_MODES[dp_idx]
+            if 0 <= dp_idx < len(self.DUAL_POL_MODES)
+            else self.DUAL_POL_MODES[0]
+        )
+        sm_idx = self.parameterAsEnum(parameters, self.SPECKLE_METHOD, context)
+        sm_raw = (
+            self.SPECKLE_METHODS[sm_idx]
+            if 0 <= sm_idx < len(self.SPECKLE_METHODS)
+            else self.SPECKLE_METHODS[0]
+        )
+        speckle_method: Optional[str] = None if sm_raw == "none" else sm_raw
+        raw_vh_band = self.parameterAsInt(parameters, self.VH_BAND, context)
+
+        return self._TASK_ACTION, {
+            "during_flood_path": during_path,
+            "output_path": output_path,
+            "pre_flood_path": pre_paths or None,
+            "band": self.parameterAsInt(parameters, self.BAND, context),
+            "method": method,
+            "threshold": _parse_optional_float(
+                self.parameterAsString(parameters, self.THRESHOLD, context), "THRESHOLD"
+            ),
+            "max_flood_db": _parse_optional_float(
+                self.parameterAsString(parameters, self.MAX_FLOOD_DB, context),
+                "MAX_FLOOD_DB",
+            ),
+            "is_db": self.parameterAsBool(parameters, self.IS_DB, context),
+            "speckle_method": speckle_method,
+            "speckle_window": self.parameterAsInt(
+                parameters, self.SPECKLE_WINDOW, context
+            ),
+            "enl": self.parameterAsDouble(parameters, self.ENL, context),
+            "dem_path": dem_path,
+            "max_slope_deg": self.parameterAsDouble(
+                parameters, self.MAX_SLOPE_DEG, context
+            ),
+            "permanent_water_path": perm_water,
+            "min_area_pixels": self.parameterAsInt(
+                parameters, self.MIN_AREA_PIXELS, context
+            ),
+            "vector_output_path": output_vec,
+            "tile_size": self.parameterAsInt(parameters, self.TILE_SIZE, context),
+            "min_bimodality": self.parameterAsDouble(
+                parameters, self.MIN_BIMODALITY, context
+            ),
+            "grow_threshold": _parse_optional_float(
+                self.parameterAsString(parameters, self.GROW_THRESHOLD, context),
+                "GROW_THRESHOLD",
+            ),
+            "max_hole_pixels": self.parameterAsInt(
+                parameters, self.MAX_HOLE_PIXELS, context
+            ),
+            "during_vh_path": during_vh,
+            "pre_vh_path": pre_vh_paths or None,
+            "vh_band": raw_vh_band if raw_vh_band >= 1 else None,
+            "dual_pol_mode": dual_pol_mode,
+            "vh_max_flood_db": _parse_optional_float(
+                self.parameterAsString(parameters, self.VH_MAX_FLOOD_DB, context),
+                "VH_MAX_FLOOD_DB",
+            ),
+            "double_bounce_db": _parse_optional_float(
+                self.parameterAsString(parameters, self.DOUBLE_BOUNCE_DB, context),
+                "DOUBLE_BOUNCE_DB",
+            ),
+        }
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out_raster = (
+            result.get("output_path")
+            if isinstance(result, dict) and result.get("output_path")
+            else self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        )
+        out_vec = (
+            result.get("vector_output_path")
+            if isinstance(result, dict) and result.get("vector_output_path")
+            else self.parameterAsOutputLayer(parameters, self.OUTPUT_VECTOR, context)
+        )
+        return {self.OUTPUT: out_raster, self.OUTPUT_VECTOR: out_vec}
+
+
+class GeoAITemporalGapFillAlgorithm(_BaseGeoAIAlgorithm):
+    """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack."""
+
+    _NAME = "temporal_gap_fill"
+    _DISPLAY_NAME = "Temporal Cloud Gap-Fill"
+    _GROUP = "Time Series"
+    _GROUP_ID = "time_series"
+    _TASK_ACTION = "interpolate_temporal_stack"
+    _SHORT_HELP = (
+        "Fill cloudy or NoData pixels along an aligned multi-temporal GeoTIFF "
+        "stack using linear, nearest, or cubic temporal interpolation."
+    )
+
+    METHODS = ["linear", "nearest", "cubic"]
+    MASK_TYPES = ["cloud", "clear"]
+
+    INPUTS = "INPUTS"
+    CLOUD_MASKS = "CLOUD_MASKS"
+    MASK_TYPE = "MASK_TYPE"
+    METHOD = "METHOD"
+    BANDS = "BANDS"
+    DATES = "DATES"
+    NODATA = "NODATA"
+    EXTRAPOLATE = "EXTRAPOLATE"
+    MAX_GAP_DAYS = "MAX_GAP_DAYS"
+    SUFFIX = "SUFFIX"
+    OUTPUT_DIR = "OUTPUT_DIR"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                self.INPUTS,
+                self.tr("Input aligned temporal raster stack (>= 2 scenes)"),
+                layerType=_raster_layer_type(),
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                self.CLOUD_MASKS,
+                self.tr("Matching cloud/clear mask rasters (optional)"),
+                layerType=_raster_layer_type(),
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.MASK_TYPE,
+                self.tr("Cloud mask interpretation"),
+                options=self.MASK_TYPES,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.METHOD,
+                self.tr("Temporal interpolation method"),
+                options=self.METHODS,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.BANDS,
+                self.tr("Band indices (comma-separated 1-based, blank = all)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.DATES,
+                self.tr("Scene dates (comma-separated ISO dates, blank = auto)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.NODATA,
+                self.tr("Extra NoData value (blank = raster metadata)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.EXTRAPOLATE,
+                self.tr("Extrapolate edge gaps beyond first/last valid date"),
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.MAX_GAP_DAYS,
+                self.tr("Maximum gap duration in days (blank = unlimited)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.SUFFIX,
+                self.tr("Output filename suffix"),
+                defaultValue="_filled",
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFolderDestination(
+                self.OUTPUT_DIR, self.tr("Output gap-filled folder")
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        input_paths = self._resolve_layer_list_paths(parameters, self.INPUTS, context)
+        if len(input_paths) < 2:
+            raise QgsProcessingException(
+                "INPUTS must contain at least 2 temporal raster layers."
+            )
+        cloud_masks = self._resolve_layer_list_paths(
+            parameters, self.CLOUD_MASKS, context
+        )
+        if cloud_masks and len(cloud_masks) != len(input_paths):
+            raise QgsProcessingException(
+                f"CLOUD_MASKS count ({len(cloud_masks)}) must match INPUTS "
+                f"count ({len(input_paths)})."
+            )
+        output_dir = self.parameterAsString(parameters, self.OUTPUT_DIR, context)
+        if not output_dir:
+            raise QgsProcessingException("OUTPUT_DIR is required.")
+
+        method_idx = self.parameterAsEnum(parameters, self.METHOD, context)
+        method = (
+            self.METHODS[method_idx]
+            if 0 <= method_idx < len(self.METHODS)
+            else self.METHODS[0]
+        )
+        mt_idx = self.parameterAsEnum(parameters, self.MASK_TYPE, context)
+        mask_type = (
+            self.MASK_TYPES[mt_idx]
+            if 0 <= mt_idx < len(self.MASK_TYPES)
+            else self.MASK_TYPES[0]
+        )
+        bands = _parse_optional_int_list(
+            self.parameterAsString(parameters, self.BANDS, context), "BANDS"
+        )
+        dates_raw = self.parameterAsString(parameters, self.DATES, context).strip()
+        dates = (
+            [d.strip() for d in dates_raw.split(",") if d.strip()]
+            if dates_raw
+            else None
+        )
+        if dates is not None and len(dates) != len(input_paths):
+            raise QgsProcessingException(
+                f"DATES count ({len(dates)}) must match INPUTS "
+                f"count ({len(input_paths)})."
+            )
+        nodata = _parse_optional_float(
+            self.parameterAsString(parameters, self.NODATA, context), "NODATA"
+        )
+        max_gap_days = _parse_optional_float(
+            self.parameterAsString(parameters, self.MAX_GAP_DAYS, context),
+            "MAX_GAP_DAYS",
+        )
+        suffix = self.parameterAsString(parameters, self.SUFFIX, context) or "_filled"
+
+        return self._TASK_ACTION, {
+            "input_paths": input_paths,
+            "output_dir": output_dir,
+            "cloud_mask_paths": cloud_masks or None,
+            "mask_type": mask_type,
+            "method": method,
+            "bands": bands,
+            "dates": dates,
+            "nodata": nodata,
+            "extrapolate": self.parameterAsBool(parameters, self.EXTRAPOLATE, context),
+            "max_gap_days": max_gap_days,
+            "suffix": suffix,
+        }
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out_dir = (
+            result.get("output_dir")
+            if isinstance(result, dict) and result.get("output_dir")
+            else self.parameterAsString(parameters, self.OUTPUT_DIR, context)
+        )
+        return {self.OUTPUT_DIR: out_dir}
+
+
 ALL_ALGORITHMS = (
     GeoAISemanticSegmentationAlgorithm,
     GeoAIObjectDetectionAlgorithm,
@@ -1879,4 +2786,8 @@ ALL_ALGORITHMS = (
     GeoAIExportTrainingTilesAlgorithm,
     GeoAIRasterAccuracyAlgorithm,
     GeoAIVectorAccuracyAlgorithm,
+    GeoAISARSpeckleFilterAlgorithm,
+    GeoAISARIndicesAlgorithm,
+    GeoAISARFloodDetectionAlgorithm,
+    GeoAITemporalGapFillAlgorithm,
 )

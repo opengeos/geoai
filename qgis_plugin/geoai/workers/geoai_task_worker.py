@@ -1019,6 +1019,192 @@ def _task_evaluate_vector_predictions(params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _task_sar_speckle_filter(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Apply speckle filtering to a SAR GeoTIFF."""
+    from geoai.tools.sar import speckle_filter
+
+    input_path = params["input_path"]
+    output_path = params["output_path"]
+    _accuracy_utils.validate_output_paths([input_path], [output_path])
+    parent = os.path.dirname(os.path.abspath(output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    _progress(
+        f"Running SAR speckle filter ({params.get('method', 'lee')}, "
+        f"window={params.get('window_size', 5)})..."
+    )
+    out = _run_with_progress(
+        lambda: speckle_filter(
+            image=input_path,
+            method=params.get("method", "lee"),
+            window_size=int(params.get("window_size", 5)),
+            enl=float(params.get("enl", 4.0)),
+            nodata=params.get("nodata"),
+            is_db=bool(params.get("is_db", False)),
+            band=params.get("band"),
+            output_path=output_path,
+        )
+    )
+    return {"output_path": str(out)}
+
+
+def _task_sar_indices(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute a dual-polarization SAR index GeoTIFF."""
+    from geoai.tools.sar import calculate_sar_indices
+
+    vv_path = params["vv_path"]
+    vh_path = params.get("vh_path") or None
+    output_path = params["output_path"]
+    _accuracy_utils.validate_output_paths([vv_path, vh_path], [output_path])
+    parent = os.path.dirname(os.path.abspath(output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    index_name = params.get("index", "vv_vh_ratio")
+    _progress(f"Computing SAR index '{index_name}'...")
+    out = _run_with_progress(
+        lambda: calculate_sar_indices(
+            vv=vv_path,
+            vh=vh_path,
+            index=index_name,
+            is_db=bool(params.get("is_db", False)),
+            nodata=params.get("nodata"),
+            vv_band=int(params.get("vv_band", 1)),
+            vh_band=params.get("vh_band"),
+            output_path=output_path,
+        )
+    )
+    return {"output_path": str(out)}
+
+
+def _task_sar_flood_detection(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Run SAR flood extent detection and return JSON-safe summary metrics."""
+    from geoai.tools.sar import detect_sar_flood
+
+    during_path = params["during_flood_path"]
+    output_path = params["output_path"]
+    pre_paths = params.get("pre_flood_path")
+    if isinstance(pre_paths, list):
+        pre_inputs = pre_paths or None
+    elif pre_paths:
+        pre_inputs = pre_paths
+    else:
+        pre_inputs = None
+
+    during_vh_path = params.get("during_vh_path") or None
+    pre_vh_paths = params.get("pre_vh_path")
+    if isinstance(pre_vh_paths, list):
+        pre_vh_inputs = pre_vh_paths or None
+    elif pre_vh_paths:
+        pre_vh_inputs = pre_vh_paths
+    else:
+        pre_vh_inputs = None
+
+    dem_path = params.get("dem_path") or None
+    perm_water_path = params.get("permanent_water_path") or None
+    vector_output_path = params.get("vector_output_path") or None
+
+    input_list = [during_path, during_vh_path, dem_path, perm_water_path]
+    if isinstance(pre_inputs, list):
+        input_list.extend(pre_inputs)
+    elif pre_inputs:
+        input_list.append(pre_inputs)
+    if isinstance(pre_vh_inputs, list):
+        input_list.extend(pre_vh_inputs)
+    elif pre_vh_inputs:
+        input_list.append(pre_vh_inputs)
+    _accuracy_utils.validate_output_paths(input_list, [output_path, vector_output_path])
+
+    for path in (output_path, vector_output_path):
+        if path:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+
+    _progress(f"Running SAR flood detection (method={params.get('method', 'auto')})...")
+    result = _run_with_progress(
+        lambda: detect_sar_flood(
+            during_flood_path=during_path,
+            output_path=output_path,
+            pre_flood_path=pre_inputs,
+            band=int(params.get("band", 1)),
+            method=params.get("method", "auto"),
+            threshold=params.get("threshold"),
+            max_flood_db=params.get("max_flood_db"),
+            is_db=bool(params.get("is_db", False)),
+            speckle_method=params.get("speckle_method", "lee"),
+            speckle_window=int(params.get("speckle_window", 5)),
+            enl=float(params.get("enl", 4.0)),
+            dem_path=dem_path,
+            max_slope_deg=float(params.get("max_slope_deg", 10.0)),
+            exclude_dem_nodata=bool(params.get("exclude_dem_nodata", True)),
+            permanent_water_path=perm_water_path,
+            min_area_pixels=int(params.get("min_area_pixels", 0)),
+            vector_output_path=vector_output_path,
+            nodata=params.get("nodata"),
+            verbose=False,
+            tile_size=int(params.get("tile_size", 256)),
+            min_bimodality=float(params.get("min_bimodality", 2.0)),
+            grow_threshold=params.get("grow_threshold"),
+            max_hole_pixels=int(params.get("max_hole_pixels", 0)),
+            during_vh_path=during_vh_path,
+            pre_vh_path=pre_vh_inputs,
+            vh_band=params.get("vh_band"),
+            dual_pol_mode=params.get("dual_pol_mode", "fused"),
+            vh_max_flood_db=params.get("vh_max_flood_db"),
+            double_bounce_db=params.get("double_bounce_db"),
+        )
+    )
+    safe = _accuracy_utils.serialize_accuracy_report(result)
+    _progress(
+        f"SAR flood complete: method={safe.get('method')}, "
+        f"thr={_fmt_metric(safe.get('threshold_used'))}, "
+        f"flood_pixels={safe.get('flood_pixels', 0)}"
+    )
+    return safe
+
+
+def _task_interpolate_temporal_stack(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Interpolate cloudy or NoData gaps across a multi-temporal GeoTIFF stack."""
+    from geoai.tools.timeseries import interpolate_temporal_stack
+
+    input_paths = list(params.get("input_paths") or [])
+    output_dir = params["output_dir"]
+    if len(input_paths) < 2:
+        raise ValueError(
+            "interpolate_temporal_stack requires at least 2 input raster paths."
+        )
+    os.makedirs(output_dir, exist_ok=True)
+
+    cloud_mask_paths = params.get("cloud_mask_paths") or None
+    dates = params.get("dates") or None
+    bands = params.get("bands") or None
+
+    _progress(
+        f"Interpolating {len(input_paths)} temporal scenes "
+        f"(method={params.get('method', 'linear')})..."
+    )
+    out_paths = _run_with_progress(
+        lambda: interpolate_temporal_stack(
+            input_paths=input_paths,
+            output_dir=output_dir,
+            dates=dates,
+            cloud_mask_paths=cloud_mask_paths,
+            mask_type=params.get("mask_type", "cloud"),
+            method=params.get("method", "linear"),
+            bands=bands,
+            nodata=params.get("nodata"),
+            extrapolate=bool(params.get("extrapolate", False)),
+            max_gap_days=params.get("max_gap_days"),
+            suffix=params.get("suffix", "_filled"),
+            verbose=False,
+        )
+    )
+    _progress(f"Temporal gap-fill complete: {len(out_paths)} raster(s) written.")
+    return {"output_paths": [str(p) for p in out_paths], "output_dir": output_dir}
+
+
 _TASKS = {
     "train_segmentation_model": _task_train_segmentation_model,
     "train_instance_segmentation_model": _task_train_instance_segmentation_model,
@@ -1037,6 +1223,10 @@ _TASKS = {
     "detect_changestar": _task_detect_changestar,
     "compute_confusion_matrix_report": _task_compute_confusion_matrix_report,
     "evaluate_vector_predictions": _task_evaluate_vector_predictions,
+    "sar_speckle_filter": _task_sar_speckle_filter,
+    "sar_indices": _task_sar_indices,
+    "sar_flood_detection": _task_sar_flood_detection,
+    "interpolate_temporal_stack": _task_interpolate_temporal_stack,
     "hf_login": _task_hf_login,
     "hf_whoami": _task_hf_whoami,
 }
