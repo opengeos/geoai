@@ -94,13 +94,16 @@ class UICallbackHandler:
     real-time feedback without overwhelming the user.
     """
 
-    def __init__(self, status_widget=None):
+    def __init__(self, status_widget=None, callback_handler=None):
         """Initialize the callback handler.
 
         Args:
             status_widget: Optional ipywidgets.HTML widget to update with status.
+            callback_handler: Optional existing callback handler to also invoke
+                after updating the UI status widget.
         """
         self.status_widget = status_widget
+        self.callback_handler = callback_handler
         self.current_tool = None
 
     def __call__(self, **kwargs):
@@ -123,6 +126,9 @@ class UICallbackHandler:
                     f"<i class='fas fa-spinner fa-spin' style='font-size:1.2em'></i> "
                     f"{friendly_name}...</span>"
                 )
+
+        if callable(self.callback_handler):
+            self.callback_handler(**kwargs)
 
 
 class OllamaModel(_OllamaModel):
@@ -578,7 +584,9 @@ class GeoAgent(Agent):
             model: Model identifier (default: "llama3.1").
             map_instance: Optional existing map instance.
             model_args: Additional keyword arguments for the model.
-            **kwargs: Additional keyword arguments for the model.
+            **kwargs: Additional keyword arguments for the Agent. Note that
+                ``name`` and ``tools`` are set internally and cannot be passed
+                through ``**kwargs``.
         """
         self.session: MapSession = MapSession(map_instance)
         self.tools: MapTools = MapTools(self.session)
@@ -613,6 +621,7 @@ class GeoAgent(Agent):
         super().__init__(
             name="Leafmap Visualization Agent",
             model=model,
+            callback_handler=kwargs.pop("callback_handler", None),
             tools=[
                 # Core navigation tools
                 self.tools.fly_to,
@@ -640,7 +649,7 @@ class GeoAgent(Agent):
                 self.tools.set_pitch,
             ],
             system_prompt=system_prompt,
-            callback_handler=None,
+            **kwargs,
         )
 
     def ask(self, prompt: str) -> str:
@@ -820,7 +829,10 @@ class GeoAgent(Agent):
             old_callback = self.callback_handler
             try:
                 # Create a callback handler that updates the status widget
-                callback_handler = UICallbackHandler(status_widget=self._ui.status)
+                callback_handler = UICallbackHandler(
+                    status_widget=self._ui.status,
+                    callback_handler=old_callback,
+                )
 
                 # Temporarily set callback_handler for this call
                 self.callback_handler = callback_handler
@@ -949,7 +961,9 @@ class STACAgent(Agent):
             endpoint: STAC API endpoint URL. Defaults to Microsoft Planetary Computer.
             model_args: Additional keyword arguments for the model.
             map_instance: Optional leafmap.Map instance for visualization. If None, creates a new one.
-            **kwargs: Additional keyword arguments for the Agent.
+            **kwargs: Additional keyword arguments for the Agent. Note that
+                ``name`` and ``tools`` are set internally and cannot be passed
+                through ``**kwargs``.
         """
         self.stac_tools: STACTools = STACTools(endpoint=endpoint)
         self.map_instance = map_instance if map_instance is not None else leafmap.Map()
@@ -1011,6 +1025,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
         super().__init__(
             name="STAC Search Agent",
             model=model,
+            callback_handler=kwargs.pop("callback_handler", None),
             tools=[
                 self.stac_tools.list_collections,
                 self.stac_tools.search_items,
@@ -1019,7 +1034,7 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
                 self.stac_tools.get_common_collections,
             ],
             system_prompt=system_prompt,
-            callback_handler=None,
+            **kwargs,
         )
 
     def _extract_search_items_payload(
@@ -1410,7 +1425,10 @@ CRITICAL: Return ONLY JSON. NO explanatory text, NO made-up data."""
             old_callback = self.callback_handler
             try:
                 # Create a callback handler that updates the status widget
-                callback_handler = UICallbackHandler(status_widget=self._ui.status)
+                callback_handler = UICallbackHandler(
+                    status_widget=self._ui.status,
+                    callback_handler=old_callback,
+                )
 
                 # Temporarily set callback_handler for this call
                 self.callback_handler = callback_handler
@@ -1564,7 +1582,9 @@ class CatalogAgent(Agent):
                 Example: "https://raw.githubusercontent.com/opengeos/Earth-Engine-Catalog/refs/heads/master/gee_catalog.json"
             catalog_df: Pre-loaded catalog as a pandas DataFrame.
             model_args: Additional keyword arguments for the model.
-            **kwargs: Additional keyword arguments for the Agent.
+            **kwargs: Additional keyword arguments for the Agent. Note that
+                ``name`` and ``tools`` are set internally and cannot be passed
+                through ``**kwargs``.
         """
         self.catalog_tools: CatalogTools = CatalogTools(
             catalog_url=catalog_url, catalog_df=catalog_df
@@ -1666,6 +1686,7 @@ Your response: "Found dataset: USGS/NED - USGS Elevation Data"  ← WRONG! This 
         super().__init__(
             name="Catalog Search Agent",
             model=model,
+            callback_handler=kwargs.pop("callback_handler", None),
             tools=[
                 self.catalog_tools.search_datasets,
                 self.catalog_tools.search_by_region,
@@ -1676,7 +1697,7 @@ Your response: "Found dataset: USGS/NED - USGS Elevation Data"  ← WRONG! This 
                 self.catalog_tools.get_catalog_stats,
             ],
             system_prompt=system_prompt,
-            callback_handler=None,
+            **kwargs,
         )
 
     def ask(self, prompt: str) -> str:

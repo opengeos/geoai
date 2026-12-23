@@ -12,6 +12,8 @@ Reference:
 
 import logging
 import os
+import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -34,6 +36,26 @@ Each preset maps to a list of 1-based band indices in the order
 - ``"landsat"``: For Landsat 8/9 (B1-B7), maps Red=B4 (band 4),
   Green=B3 (band 3), Blue=B2 (band 2), NIR=B5 (band 5)
 """
+
+
+def _paths_alias(first: Path, second: Path) -> bool:
+    """Return True if the filesystem treats *first* and *second* as one file.
+
+    The differing parts of both paths are recreated in a temporary directory,
+    so the filesystem applies its own name comparison rules.
+    """
+    common = Path(os.path.commonpath([first, second]))
+    probe_root = common
+    while not probe_root.is_dir() and probe_root != probe_root.parent:
+        probe_root = probe_root.parent
+    try:
+        with tempfile.TemporaryDirectory(prefix=".geoai_", dir=probe_root) as tmp:
+            probe = Path(tmp) / first.relative_to(common)
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.touch()
+            return (Path(tmp) / second.relative_to(common)).exists()
+    except OSError:
+        return os.path.normcase(first) == os.path.normcase(second)
 
 
 def _extract_water_band(src_path: str, dst_path: str) -> None:
@@ -246,7 +268,8 @@ def segment_water(
     Raises:
         ImportError: If omniwatermask is not installed.
         ValueError: If ``band_order`` is an unrecognized string preset or
-            does not contain exactly 4 band indices.
+            does not contain exactly 4 band indices, or if ``overwrite`` is
+            False and two outputs resolve to the same file.
         FileNotFoundError: If the input file(s) do not exist.
 
     Example:
@@ -340,18 +363,45 @@ def segment_water(
             output_raster = str(scene_paths[0].parent / f"{stem}_water_mask.tif")
         raster_paths = [str(output_raster)]
 
-    # Check overwrite for output files (single input only; multi checked per-file)
-    if not multi_input and not overwrite:
-        if Path(raster_paths[0]).exists():
-            raise FileExistsError(
-                f"Output raster '{raster_paths[0]}' already exists and "
-                "overwrite is set to False."
+    # Determine output vector path(s)
+    vector_paths = []
+    if output_vector is not None:
+        if multi_input:
+            # Derive per-file vector names from each input stem
+            vec_ext = Path(output_vector).suffix or ".geojson"
+            vector_paths = [
+                str(Path(raster_path).parent / f"{p.stem}_water_bodies{vec_ext}")
+                for p, raster_path in zip(scene_paths, raster_paths)
+            ]
+        else:
+            vector_paths = [str(output_vector)]
+
+    # Check every output file before running inference
+    if not overwrite:
+        seen: Dict[str, List[Path]] = {}
+        for path in raster_paths + vector_paths:
+            resolved = Path(path).resolve()
+            # Normalization and case folding only find candidates; the FS decides.
+            key = unicodedata.normalize("NFD", str(resolved))
+            candidates = seen.setdefault(
+                unicodedata.normalize("NFD", key.casefold()), []
             )
-        if output_vector is not None and Path(output_vector).exists():
-            raise FileExistsError(
-                f"Output vector '{output_vector}' already exists and "
-                "overwrite is set to False."
-            )
+            if any(
+                other == resolved or _paths_alias(other, resolved)
+                for other in candidates
+            ):
+                raise ValueError(
+                    f"Output '{path}' is assigned to more than one input. "
+                    "Rename the inputs or use distinct output locations."
+                )
+            candidates.append(resolved)
+        for kind, paths in (("raster", raster_paths), ("vector", vector_paths)):
+            for path in paths:
+                if Path(path).exists():
+                    raise FileExistsError(
+                        f"Output {kind} '{path}' already exists and "
+                        "overwrite is set to False."
+                    )
 
     # Map dtype string to torch.dtype
     dtype_map = {
@@ -437,19 +487,9 @@ def segment_water(
 
         # Vectorize if requested
         if output_vector is not None:
-            if multi_input:
-                # Derive per-file vector name from input stem
-                vec_ext = Path(output_vector).suffix or ".geojson"
-                vec_path = str(
-                    Path(dst_raster).parent
-                    / f"{scene_paths[i].stem}_water_bodies{vec_ext}"
-                )
-            else:
-                vec_path = str(output_vector)
-
             gdf = _vectorize_mask(
                 raster_path=dst_raster,
-                output_vector=vec_path,
+                output_vector=vector_paths[i],
                 min_size=min_size,
                 smooth=smooth,
                 smooth_iterations=smooth_iterations,
