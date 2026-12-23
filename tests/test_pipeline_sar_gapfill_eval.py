@@ -48,6 +48,17 @@ def test_step_validation():
     assert TemporalGapFillStep(suffix="").validate()
     assert TemporalGapFillStep(max_gap_days=0).validate()
     assert TemporalGapFillStep(nodata=float("nan")).validate()
+    assert TemporalGapFillStep(bands=[]).validate()
+    assert TemporalGapFillStep(bands=[0]).validate()
+    assert TemporalGapFillStep(dates=[]).validate()
+    assert TemporalGapFillStep(dates=[""]).validate()
+    assert TemporalGapFillStep(dates=[float("nan")]).validate()
+    assert TemporalGapFillStep(dates=["not-a-date", "2024-01-11"]).validate()
+    assert TemporalGapFillStep(dates=[0, "2024-01-11"]).validate()
+    assert (
+        TemporalGapFillStep(bands=[1], dates=["2024-01-01", "2024-01-11"]).validate()
+        == []
+    )
     assert TemporalGapFillStep(mask_type="bad").validate()
     assert SpeckleFilterStep(method="bad").validate()
     assert SpeckleFilterStep(window_size=4).validate()
@@ -93,6 +104,8 @@ def test_step_validation():
     assert AccuracyAssessmentStep(ignore_index=-1).validate() == []
     assert AccuracyAssessmentStep(boundary_tolerance=-1).validate()
     assert AccuracyAssessmentStep(num_classes=2, class_names=["only_one"]).validate()
+    assert AccuracyAssessmentStep(class_names=[]).validate()
+    assert AccuracyAssessmentStep(class_names="land").validate()  # type: ignore[arg-type]
     assert AccuracyAssessmentStep(mode="vector", iou_threshold=0.0).validate()
     assert AccuracyAssessmentStep(mode="vector", iou_threshold="bad").validate()  # type: ignore[arg-type]
     assert AccuracyAssessmentStep(mode="raster", iou_threshold=0.0).validate() == []

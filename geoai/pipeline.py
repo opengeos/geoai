@@ -1194,6 +1194,33 @@ class TemporalCompositeStep(PipelineStep):
         return item
 
 
+_SAR_FLOOD_METRIC_KEYS = (
+    "output_path",
+    "vector_output_path",
+    "method",
+    "threshold_used",
+    "flood_pixels",
+    "open_water_pixels",
+    "double_bounce_pixels",
+    "valid_pixels",
+    "flood_fraction",
+    "flood_area_m2",
+    "permanent_water_excluded_pixels",
+    "bimodal_tiles_used",
+    "dual_pol_mode",
+    "vh_threshold_used",
+)
+
+
+def _validate_non_empty_suffix(errors: List[str], step_name: str, suffix: Any) -> None:
+    """Append a validation error if ``suffix`` is empty or whitespace-only."""
+    if not isinstance(suffix, str) or not suffix.strip():
+        errors.append(
+            f"Step '{step_name}': suffix must be non-empty "
+            "to avoid overwriting input files."
+        )
+
+
 def _coerce_int(value: Any) -> Any:
     """Convert non-bool Integral scalars (e.g. NumPy integers) to builtin ``int``."""
     if isinstance(value, numbers.Integral) and not isinstance(value, bool):
@@ -1432,11 +1459,53 @@ class TemporalGapFillStep(PipelineStep):
                 f"Step '{self.name}': mask_type must be one of "
                 f"{sorted(valid_masks)}, got {self.mask_type!r}"
             )
-        if not self.suffix or not str(self.suffix).strip():
-            errors.append(
-                f"Step '{self.name}': suffix must be non-empty "
-                "to avoid overwriting input rasters."
-            )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
+        if self.bands is not None:
+            if (
+                not isinstance(self.bands, (list, tuple))
+                or len(self.bands) == 0
+                or any(
+                    isinstance(b, bool) or not isinstance(b, numbers.Integral) or b < 1
+                    for b in self.bands
+                )
+            ):
+                errors.append(
+                    f"Step '{self.name}': bands must be None or a non-empty sequence "
+                    f"of integers >= 1, got {self.bands!r}"
+                )
+        if self.dates is not None:
+            from datetime import datetime
+
+            if not isinstance(self.dates, (list, tuple)) or len(self.dates) == 0:
+                errors.append(
+                    f"Step '{self.name}': dates must be None or a non-empty sequence "
+                    f"of datetime, ISO strings, or finite numbers, got {self.dates!r}"
+                )
+            else:
+                all_num = all(
+                    not isinstance(d, bool)
+                    and isinstance(d, numbers.Real)
+                    and math.isfinite(float(d))
+                    for d in self.dates
+                )
+                if not all_num:
+                    bad = False
+                    for d in self.dates:
+                        if isinstance(d, datetime):
+                            continue
+                        if isinstance(d, str) and d.strip():
+                            try:
+                                datetime.fromisoformat(d.strip())
+                                continue
+                            except ValueError:
+                                pass
+                        bad = True
+                        break
+                    if bad:
+                        errors.append(
+                            f"Step '{self.name}': dates must all be finite numbers "
+                            f"or all be datetime/ISO strings, got {self.dates!r}"
+                        )
         _validate_real_param(
             errors,
             self.name,
@@ -1571,11 +1640,7 @@ class SpeckleFilterStep(PipelineStep):
         )
         _validate_int_param(errors, self.name, "band", self.band, 1, allow_none=True)
         _validate_real_param(errors, self.name, "nodata", self.nodata, allow_none=True)
-        if not self.suffix or not str(self.suffix).strip():
-            errors.append(
-                f"Step '{self.name}': suffix must be non-empty "
-                "to avoid overwriting the input raster."
-            )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
         return errors
 
     def setup(self) -> None:
@@ -1767,11 +1832,7 @@ class SARFloodStep(PipelineStep):
             errors.append(
                 f"Step '{self.name}': method='threshold' requires threshold to be set."
             )
-        if not self.suffix or not str(self.suffix).strip():
-            errors.append(
-                f"Step '{self.name}': suffix must be non-empty "
-                "to avoid overwriting the input raster."
-            )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
         return errors
 
     def setup(self) -> None:
@@ -1852,7 +1913,9 @@ class SARFloodStep(PipelineStep):
         vec_written = result.get("vector_output_path")
         if vector_path and vec_written:
             item[self.vector_output_key] = vec_written
-        item[self.metrics_key] = _to_json_safe(result)
+        item[self.metrics_key] = {
+            k: _to_json_safe(result[k]) for k in _SAR_FLOOD_METRIC_KEYS if k in result
+        }
         return item
 
 
@@ -1924,17 +1987,26 @@ class AccuracyAssessmentStep(PipelineStep):
             0,
             allow_none=True,
         )
-        if (
-            self.class_names is not None
-            and self.num_classes is not None
-            and isinstance(self.num_classes, numbers.Integral)
-            and not isinstance(self.num_classes, bool)
-            and len(self.class_names) != self.num_classes
-        ):
-            errors.append(
-                f"Step '{self.name}': class_names length ({len(self.class_names)}) "
-                f"must match num_classes ({self.num_classes})."
-            )
+        if self.class_names is not None:
+            if (
+                not isinstance(self.class_names, (list, tuple))
+                or len(self.class_names) == 0
+                or not all(isinstance(c, str) for c in self.class_names)
+            ):
+                errors.append(
+                    f"Step '{self.name}': class_names must be None or a non-empty "
+                    f"sequence of strings, got {self.class_names!r}"
+                )
+            elif (
+                self.num_classes is not None
+                and isinstance(self.num_classes, numbers.Integral)
+                and not isinstance(self.num_classes, bool)
+                and len(self.class_names) != self.num_classes
+            ):
+                errors.append(
+                    f"Step '{self.name}': class_names length ({len(self.class_names)}) "
+                    f"must match num_classes ({self.num_classes})."
+                )
         if self.mode == "vector":
             _validate_real_param(
                 errors,
@@ -1945,11 +2017,8 @@ class AccuracyAssessmentStep(PipelineStep):
                 max_value=1.0,
                 strict_min=True,
             )
-        if self.save_json and (not self.suffix or not str(self.suffix).strip()):
-            errors.append(
-                f"Step '{self.name}': suffix must be non-empty when save_json=True "
-                "to avoid overwriting input files."
-            )
+        if self.save_json:
+            _validate_non_empty_suffix(errors, self.name, self.suffix)
         return errors
 
     def setup(self) -> None:
