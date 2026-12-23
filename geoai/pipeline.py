@@ -1193,6 +1193,13 @@ class TemporalCompositeStep(PipelineStep):
         return item
 
 
+def _default_item_key(item: Dict[str, Any]) -> Any:
+    """Return checkpoint key from ``input_path`` or the full ``input_paths`` stack."""
+    if "input_path" in item:
+        return item["input_path"]
+    return "\x00".join(os.fspath(p) for p in item["input_paths"])
+
+
 def _to_json_safe(obj: Any) -> Any:
     """Recursively convert values into RFC 8259 JSON-safe Python types."""
     import math
@@ -1269,6 +1276,24 @@ class TemporalGapFillStep(PipelineStep):
                 f"Step '{self.name}': mask_type must be one of "
                 f"{sorted(valid_masks)}, got {self.mask_type!r}"
             )
+        if not self.suffix or not str(self.suffix).strip():
+            errors.append(
+                f"Step '{self.name}': suffix must be non-empty "
+                "to avoid overwriting input rasters."
+            )
+        if self.max_gap_days is not None:
+            import math
+
+            if (
+                isinstance(self.max_gap_days, bool)
+                or not isinstance(self.max_gap_days, (int, float, numbers.Real))
+                or not math.isfinite(float(self.max_gap_days))
+                or float(self.max_gap_days) <= 0.0
+            ):
+                errors.append(
+                    f"Step '{self.name}': max_gap_days must be finite and > 0, "
+                    f"got {self.max_gap_days!r}"
+                )
         return errors
 
     def setup(self) -> None:
@@ -1327,7 +1352,12 @@ class SpeckleFilterStep(PipelineStep):
     ) -> None:
         super().__init__(name)
         self.method = method
-        self.window_size = window_size
+        self.window_size = (
+            int(window_size)
+            if isinstance(window_size, numbers.Integral)
+            and not isinstance(window_size, bool)
+            else window_size
+        )
         self.enl = enl
         self.nodata = nodata
         self.is_db = is_db
@@ -1446,13 +1476,28 @@ class SARFloodStep(PipelineStep):
         self.max_flood_db = max_flood_db
         self.is_db = is_db
         self.speckle_method = speckle_method
-        self.speckle_window = speckle_window
+        self.speckle_window = (
+            int(speckle_window)
+            if isinstance(speckle_window, numbers.Integral)
+            and not isinstance(speckle_window, bool)
+            else speckle_window
+        )
         self.enl = enl
         self.max_slope_deg = max_slope_deg
         self.exclude_dem_nodata = exclude_dem_nodata
-        self.min_area_pixels = min_area_pixels
+        self.min_area_pixels = (
+            int(min_area_pixels)
+            if isinstance(min_area_pixels, numbers.Integral)
+            and not isinstance(min_area_pixels, bool)
+            else min_area_pixels
+        )
         self.nodata = nodata
-        self.tile_size = tile_size
+        self.tile_size = (
+            int(tile_size)
+            if isinstance(tile_size, numbers.Integral)
+            and not isinstance(tile_size, bool)
+            else tile_size
+        )
         self.min_bimodality = min_bimodality
         self.grow_threshold = grow_threshold
         self.max_hole_pixels = max_hole_pixels
@@ -1502,7 +1547,7 @@ class SARFloodStep(PipelineStep):
                 f"Step '{self.name}': speckle_method must be None or one of "
                 f"{sorted(valid_speckle)}, got {self.speckle_method!r}"
             )
-        if (
+        if self.speckle_method is not None and (
             isinstance(self.speckle_window, bool)
             or not isinstance(self.speckle_window, numbers.Integral)
             or self.speckle_window < 3
@@ -1533,6 +1578,11 @@ class SARFloodStep(PipelineStep):
         if self.method == "threshold" and self.threshold is None:
             errors.append(
                 f"Step '{self.name}': method='threshold' requires threshold to be set."
+            )
+        if not self.suffix or not str(self.suffix).strip():
+            errors.append(
+                f"Step '{self.name}': suffix must be non-empty "
+                "to avoid overwriting the input raster."
             )
         return errors
 
@@ -2432,7 +2482,7 @@ class Pipeline:
         self.executor_type = executor_type
         self.on_error = ErrorPolicy(on_error)
         self.checkpoint_dir = checkpoint_dir
-        self.item_key_fn = item_key_fn or (lambda item: item["input_path"])
+        self.item_key_fn = item_key_fn or _default_item_key
         self.name = name or "pipeline"
         self.quiet = quiet
         self._checkpoint: Optional[CheckpointManager] = None

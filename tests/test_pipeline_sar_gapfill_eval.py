@@ -43,19 +43,25 @@ def _write_tif(path: Path, arr: np.ndarray, nodata=np.nan) -> str:
 def test_step_validation():
     assert TemporalGapFillStep(method="bad").validate()
     assert TemporalGapFillStep(method="cubic").validate()
+    assert TemporalGapFillStep(suffix="").validate()
+    assert TemporalGapFillStep(max_gap_days=0).validate()
     assert TemporalGapFillStep(mask_type="bad").validate()
     assert SpeckleFilterStep(method="bad").validate()
     assert SpeckleFilterStep(window_size=4).validate()
     assert SpeckleFilterStep(window_size="5").validate()  # type: ignore[arg-type]
     assert SpeckleFilterStep(window_size=True).validate()  # type: ignore[arg-type]
-    assert SpeckleFilterStep(window_size=np.int64(3)).validate() == []  # type: ignore[arg-type]
+    sp_np = SpeckleFilterStep(window_size=np.int64(3))  # type: ignore[arg-type]
+    assert sp_np.validate() == []
+    assert type(sp_np.window_size) is int
     assert SpeckleFilterStep(suffix="").validate()
     assert SARFloodStep(method="bad").validate()
     assert SARFloodStep(dual_pol_mode="bad").validate()
     assert SARFloodStep(speckle_method="bad").validate()
     assert SARFloodStep(speckle_window=4).validate()
+    assert SARFloodStep(speckle_method=None, speckle_window=4).validate() == []
     assert SARFloodStep(tile_size=8).validate()
     assert SARFloodStep(min_area_pixels=-1).validate()
+    assert SARFloodStep(suffix="").validate()
     assert SARFloodStep(method="threshold").validate()
     assert SARFloodStep(method="threshold", threshold=-16.0).validate() == []
     assert AccuracyAssessmentStep(mode="bad").validate()
@@ -200,10 +206,14 @@ def test_temporal_gapfill_and_vector_accuracy_steps(tmp_path):
     p2 = _write_tif(tmp_path / "s2_20240111.tif", s2)
     p3 = _write_tif(tmp_path / "s2_20240121.tif", s3)
 
-    gap_step = TemporalGapFillStep(method="linear")
-    out_item = gap_step.process(
-        {"input_paths": [p1, p2, p3], "output_dir": str(tmp_path / "filled")}
+    gap_pipe = Pipeline(
+        steps=[TemporalGapFillStep(method="linear")], max_workers=1, quiet=True
     )
+    gap_res = gap_pipe.run(
+        items=[{"input_paths": [p1, p2, p3], "output_dir": str(tmp_path / "filled")}]
+    )
+    assert len(gap_res.completed) == 1
+    out_item = gap_res.completed[0]
     assert len(out_item["filled_paths"]) == 3
     with rasterio.open(out_item["filled_paths"][1]) as src:
         assert np.allclose(src.read(1)[2:4, 2:4], 0.2, atol=1e-4)
