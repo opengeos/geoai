@@ -688,7 +688,7 @@ class ONNXInferenceStep(PipelineStep):
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run ONNX inference on a single work item."""
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
+        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -786,7 +786,7 @@ class CanopyHeightStep(PipelineStep):
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run canopy height prediction on a single work item."""
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
+        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -1097,7 +1097,7 @@ class CloudMaskStep(PipelineStep):
         from geoai.tools.cloudmask import predict_cloud_mask_from_raster
 
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
+        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -1459,7 +1459,7 @@ class TemporalGapFillStep(PipelineStep):
 
         input_paths = list(item[self.input_key])
         default_dir = os.path.dirname(input_paths[0]) if input_paths else "."
-        output_dir = item.get("output_dir", default_dir or ".")
+        output_dir = item.get("output_dir") or default_dir or "."
         os.makedirs(output_dir, exist_ok=True)
         cloud_masks = item.get(self.cloud_masks_key)
         dates = item.get("dates")
@@ -1587,7 +1587,7 @@ class SpeckleFilterStep(PipelineStep):
         from geoai.tools.sar import speckle_filter
 
         input_path = item[self.input_key]
-        output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
+        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -1783,7 +1783,7 @@ class SARFloodStep(PipelineStep):
         from geoai.tools.sar import detect_sar_flood
 
         during_path = item[self.input_key]
-        output_dir = item.get("output_dir", os.path.dirname(during_path) or ".")
+        output_dir = item.get("output_dir") or os.path.dirname(during_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(during_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
@@ -1994,7 +1994,7 @@ class AccuracyAssessmentStep(PipelineStep):
         if self.save_json:
             from geoai.tools._io import pin_destination_path, validate_destination_path
 
-            output_dir = item.get("output_dir", os.path.dirname(pred_path) or ".")
+            output_dir = item.get("output_dir") or os.path.dirname(pred_path) or "."
             os.makedirs(output_dir, exist_ok=True)
             base_name = os.path.splitext(os.path.basename(pred_path))[0]
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
