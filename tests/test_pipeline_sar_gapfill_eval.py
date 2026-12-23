@@ -377,6 +377,26 @@ def test_temporal_checkpoint_keys_and_shared_first_scene(tmp_path):
             "output_dir": out_same,
         }
     )
+    # Equivalent datetime and ISO string dates must produce identical keys
+    from datetime import datetime
+
+    assert fn(
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": [
+                datetime(2024, 1, 1),
+                datetime(2024, 1, 11),
+                datetime(2024, 1, 21),
+            ],
+            "output_dir": out_same,
+        }
+    ) == fn(
+        {
+            "input_paths": [p1, p2, p3],
+            "dates": ["2024-01-01", "2024-01-11", "2024-01-21"],
+            "output_dir": out_same,
+        }
+    )
     # Explicit input_path must not mask distinct temporal stacks
     assert fn(
         {"input_path": p1, "input_paths": [p1, p2, p3], "output_dir": out_same}

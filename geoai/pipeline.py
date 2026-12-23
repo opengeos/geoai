@@ -30,6 +30,7 @@ import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -1293,19 +1294,61 @@ def _validate_real_param(
         )
 
 
+def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
+    """Append a validation error if ``dates`` is not a valid date/offset sequence."""
+    if dates is None:
+        return
+    if not isinstance(dates, (list, tuple)) or len(dates) == 0:
+        errors.append(
+            f"Step '{step_name}': dates must be None or a non-empty sequence "
+            f"of datetime, ISO strings, or finite numbers, got {dates!r}"
+        )
+        return
+    all_num = all(
+        not isinstance(d, bool)
+        and isinstance(d, numbers.Real)
+        and math.isfinite(float(d))
+        for d in dates
+    )
+    if all_num:
+        return
+    for d in dates:
+        if isinstance(d, datetime):
+            continue
+        if isinstance(d, str) and d.strip():
+            try:
+                datetime.fromisoformat(d.strip())
+                continue
+            except ValueError:
+                pass
+        errors.append(
+            f"Step '{step_name}': dates must all be finite numbers "
+            f"or all be datetime/ISO strings, got {dates!r}"
+        )
+        return
+
+
 def _encode_date_key(val: Any) -> Any:
-    """Encode a date/offset value while preserving numeric vs. calendar distinction."""
+    """Encode dates/offsets while preserving numeric vs. calendar semantics."""
     if val is None:
         return None
     if isinstance(val, (list, tuple)):
-        return [
-            (
-                ["num", float(d)]
-                if isinstance(d, numbers.Real) and not isinstance(d, bool)
-                else ["str", str(d)]
-            )
-            for d in val
-        ]
+        encoded = []
+        for d in val:
+            if isinstance(d, numbers.Real) and not isinstance(d, bool):
+                encoded.append(["num", float(d)])
+            elif isinstance(d, datetime):
+                encoded.append(["dt", d.isoformat()])
+            elif isinstance(d, str):
+                try:
+                    encoded.append(
+                        ["dt", datetime.fromisoformat(d.strip()).isoformat()]
+                    )
+                except ValueError:
+                    encoded.append(["str", d])
+            else:
+                encoded.append(["str", str(d)])
+        return encoded
     return [type(val).__name__, str(val)]
 
 
@@ -1473,39 +1516,7 @@ class TemporalGapFillStep(PipelineStep):
                     f"Step '{self.name}': bands must be None or a non-empty sequence "
                     f"of integers >= 1, got {self.bands!r}"
                 )
-        if self.dates is not None:
-            from datetime import datetime
-
-            if not isinstance(self.dates, (list, tuple)) or len(self.dates) == 0:
-                errors.append(
-                    f"Step '{self.name}': dates must be None or a non-empty sequence "
-                    f"of datetime, ISO strings, or finite numbers, got {self.dates!r}"
-                )
-            else:
-                all_num = all(
-                    not isinstance(d, bool)
-                    and isinstance(d, numbers.Real)
-                    and math.isfinite(float(d))
-                    for d in self.dates
-                )
-                if not all_num:
-                    bad = False
-                    for d in self.dates:
-                        if isinstance(d, datetime):
-                            continue
-                        if isinstance(d, str) and d.strip():
-                            try:
-                                datetime.fromisoformat(d.strip())
-                                continue
-                            except ValueError:
-                                pass
-                        bad = True
-                        break
-                    if bad:
-                        errors.append(
-                            f"Step '{self.name}': dates must all be finite numbers "
-                            f"or all be datetime/ISO strings, got {self.dates!r}"
-                        )
+        _validate_dates(errors, self.name, self.dates)
         _validate_real_param(
             errors,
             self.name,
@@ -1566,6 +1577,7 @@ class TemporalGapFillStep(PipelineStep):
             suffix=self.suffix,
             verbose=False,
         )
+        # Verify distinct outputs after helper disambiguates duplicate stems (PR #1114).
         filled_list = list(filled_paths)
         if len(filled_list) != len(input_paths):
             raise ValueError(
