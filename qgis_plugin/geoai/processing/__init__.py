@@ -8,7 +8,11 @@ from .algorithms import (
     GeoAIMaskToVectorAlgorithm,
     GeoAIObjectDetectionAlgorithm,
     GeoAIRasterAccuracyAlgorithm,
+    GeoAISARFloodDetectionAlgorithm,
+    GeoAISARIndicesAlgorithm,
+    GeoAISARSpeckleFilterAlgorithm,
     GeoAISemanticSegmentationAlgorithm,
+    GeoAITemporalGapFillAlgorithm,
     GeoAIVectorAccuracyAlgorithm,
     GeoAIVectorRegularizationAlgorithm,
 )
@@ -26,4 +30,8 @@ __all__ = [
     "GeoAIExportTrainingTilesAlgorithm",
     "GeoAIRasterAccuracyAlgorithm",
     "GeoAIVectorAccuracyAlgorithm",
+    "GeoAISARSpeckleFilterAlgorithm",
+    "GeoAISARIndicesAlgorithm",
+    "GeoAISARFloodDetectionAlgorithm",
+    "GeoAITemporalGapFillAlgorithm",
 ]
