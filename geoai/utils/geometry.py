@@ -426,14 +426,16 @@ def _drop_leading_unit_dims(da: xr.DataArray) -> xr.DataArray:
     return da
 
 
-def _nodata_as_background(da: xr.DataArray) -> np.ndarray:
-    """Return the values of ``da`` with its nodata pixels set to 0."""
-    array = da.values
-    nodata = da.rio.nodata
+def _nodata_mask(da: xr.DataArray) -> Optional[np.ndarray]:
+    """Return a mask of the nodata pixels of ``da``, or None without a nodata value."""
+    nodata = da.rio.encoded_nodata
+    if nodata is None or np.issubdtype(da.dtype, np.floating):
+        # Masked float arrays hold NaN instead of the encoded value. Integer
+        # arrays can't, and ``rio.nodata`` raises for them in that case.
+        nodata = da.rio.nodata
     if nodata is None:
-        return array
-    mask = np.isnan(array) if np.isnan(nodata) else array == nodata
-    return np.where(mask, np.zeros((), dtype=array.dtype), array)
+        return None
+    return np.isnan(da.values) if np.isnan(nodata) else da.values == nodata
 
 
 def region_groups(
@@ -489,18 +491,24 @@ def region_groups(
     if isinstance(image, str):
         ds = rxr.open_rasterio(image)
         da = _drop_leading_unit_dims(ds.sel(band=1))
-        array = _nodata_as_background(da)
+        array = da.values
+        nodata_mask = _nodata_mask(da)
     elif isinstance(image, xr.DataArray):
         # Drop a length-1 band dimension so labels fit back into ``da``,
         # but keep the spatial axes even when one of them has length 1
         da = _drop_leading_unit_dims(image)
-        array = _nodata_as_background(da)
+        array = da.values
+        nodata_mask = _nodata_mask(da)
     elif isinstance(image, np.ndarray):
         array = image
+        nodata_mask = None
     else:
         raise ValueError(
             "The input image must be a file path, xarray DataArray, or numpy array."
         )
+
+    if nodata_mask is not None:
+        array = np.where(nodata_mask, np.zeros((), dtype=array.dtype), array)
 
     if threshold is None:
         threshold = min_size
@@ -623,6 +631,10 @@ def region_groups(
                 )
                 label_image[tuple(coords.T)] = fill_value
 
+    if nodata_mask is not None:
+        # Filled holes must not turn nodata pixels into part of a region
+        label_image[nodata_mask] = 0
+
     label_image, num_labels = measure.label(
         label_image, connectivity=connectivity, return_num=True
     )
@@ -653,10 +665,9 @@ def region_groups(
     if isinstance(image, np.ndarray):
         return label_image, df
     else:
-        has_nodata = da.rio.nodata is not None
         da = da.copy()
         da.values = label_image
-        if has_nodata:
+        if nodata_mask is not None:
             # The nodata value of the input may not fit the dtype of the labels
             # or may be one of them, so mark the background as nodata instead.
             da.encoding.pop("_FillValue", None)
@@ -687,6 +698,9 @@ def region_groups(
                         unique_attribute_value=False,
                     )
                 gdf = gpd.read_file(tmp_vector)
+                if gdf.empty:
+                    # Without any region, the vector file has no attributes
+                    gdf["value"] = pd.Series(dtype="int64")
                 gdf["label"] = gdf["value"].astype(int)
                 gdf.drop(columns=["value"], inplace=True)
                 gdf2 = pd.merge(gdf, df, on="label", how="left")
