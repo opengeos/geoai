@@ -752,7 +752,5 @@ def test_coderabbit_round2_edge_cases(tmp_path):
         return ctx
 
     with patch("rasterio.open", side_effect=_fake_open):
-        out_sel = pansharpen_image(
-            ms_ut_path, pan_ut_path, method="brovey", bands=[2]
-        )
+        out_sel = pansharpen_image(ms_ut_path, pan_ut_path, method="brovey", bands=[2])
     assert out_sel.dtype == np.float32
