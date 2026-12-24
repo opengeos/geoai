@@ -750,10 +750,11 @@ def pansharpen_image(
             ``1024``. Note that two-pass processing reads and warps each window
             twice (once for whole-scene statistics, once to write output) so
             large scenes remain seamless.
-        nodata: Optional NoData value for NumPy array inputs. Note that for
-            in-memory integer arrays, invalid pixels are filled with a sentinel
-            without returning a separate mask (GeoTIFF outputs use an internal
-            GDAL mask when ``output_nodata`` is unset).
+        nodata: Optional fallback NoData value for NumPy array inputs or
+            untagged GeoTIFF rasters (where ``src.nodata`` is ``None``). Note
+            that for in-memory integer arrays, invalid pixels are filled with a
+            sentinel without returning a separate mask (GeoTIFF outputs use an
+            internal GDAL mask when ``output_nodata`` is unset).
         output_nodata: Optional NoData value written to the output raster.
         output_dtype: Optional output dtype (e.g., ``"float32"``, ``"uint16"``).
             Preserves integer MS dtype and uses ``"float32"`` for floats.
@@ -769,6 +770,13 @@ def pansharpen_image(
             f"Unsupported pansharpening method '{method}'. "
             f"Choose from: {', '.join(PANSHARPEN_METHODS)}."
         )
+    if clip_range is not None:
+        lo, hi = float(clip_range[0]), float(clip_range[1])
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            raise ValueError(
+                f"Invalid clip_range ({clip_range[0]}, {clip_range[1]}): "
+                "values must be finite with minimum <= maximum."
+            )
 
     ms_is_path = _is_path_like(ms)
     pan_is_path = _is_path_like(pan)
@@ -887,9 +895,22 @@ def pansharpen_image(
             raise ValueError(f"MS extent {mb} does not overlap PAN extent {pb}.")
 
         pan_h, pan_w = pan_src.height, pan_src.width
-        pan_nodata = pan_src.nodata
-        ms_nodata = ms_src.nodata
-        target_dtype = _resolve_target_dtype(ms_src.dtypes[0], output_dtype)
+        pan_nodata = pan_src.nodata if pan_src.nodata is not None else nodata
+        ms_nodata = ms_src.nodata if ms_src.nodata is not None else nodata
+        if (
+            nodata is not None
+            and pan_src.nodata is not None
+            and ms_src.nodata is not None
+        ):
+            logger.warning(
+                "Both MS and PAN rasters already define NoData tags (%s, %s); "
+                "ignoring fallback nodata=%s.",
+                ms_src.nodata,
+                pan_src.nodata,
+                nodata,
+            )
+        selected_dtype = str(np.result_type(*(ms_src.dtypes[b - 1] for b in band_ids)))
+        target_dtype = _resolve_target_dtype(selected_dtype, output_dtype)
         is_int_target = np.issubdtype(np.dtype(target_dtype), np.integer)
         inferred_nodata = ms_nodata if output_nodata is None else output_nodata
         # Use NaN consistently for all floating-point outputs (both in-memory

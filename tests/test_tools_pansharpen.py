@@ -692,3 +692,67 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     m_zm = evaluate_pansharpening(fused_zm, ref_zm, compute_ssim=False)
     assert math.isnan(m_zm["ergas"])
     assert math.isinf(m_zm["psnr"])
+
+    # [C-8] clip_range is validated up front (before opening rasters or pass 1)
+    with pytest.raises(ValueError, match="Invalid clip_range"):
+        pansharpen_image(
+            tmp_path / "does_not_exist_ms.tif",
+            tmp_path / "does_not_exist_pan.tif",
+            clip_range=(1.0, 0.0),
+        )
+    with pytest.raises(ValueError, match="Invalid clip_range"):
+        pansharpen_image(
+            tmp_path / "does_not_exist_ms.tif",
+            tmp_path / "does_not_exist_pan.tif",
+            clip_range=(float("nan"), 1.0),
+        )
+
+    # [C-9] Fallback nodata masks untagged GeoTIFF inputs
+    ms_ut = np.full((3, 4, 4), 0.5, dtype=np.float32)
+    pan_ut = np.full((4, 4), 0.5, dtype=np.float32)
+    pan_ut[1, 1] = -9999.0
+    ms_ut_path = _write_tif(tmp_path / "ms_ut.tif", ms_ut, nodata=None)
+    pan_ut_path = _write_tif(tmp_path / "pan_ut.tif", pan_ut, nodata=None)
+    out_ut = pansharpen_image(ms_ut_path, pan_ut_path, method="ihs", nodata=-9999.0)
+    assert np.all(np.isnan(out_ut[:, 1, 1]))
+    assert np.all(np.isfinite(out_ut[:, 0, 0]))
+
+    # [C-10] Output dtype comes from the selected bands (mocking per-band dtypes)
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    real_open = rasterio.open
+
+    def _fake_open(path, *args, **kwargs):
+        ctx = real_open(path, *args, **kwargs)
+        if str(path) == ms_ut_path and not args:
+            # Wrap only dtypes attribute to report uint8 for band 1, float32 for bands 2-4
+            src = ctx.__enter__()
+            wrapper = SimpleNamespace(
+                count=src.count,
+                height=src.height,
+                width=src.width,
+                crs=src.crs,
+                bounds=src.bounds,
+                transform=src.transform,
+                nodata=src.nodata,
+                dtypes=("uint8", "float32", "float32"),
+                read=src.read,
+                read_masks=src.read_masks,
+            )
+
+            class _Ctx:
+                def __enter__(self_inner):
+                    return wrapper
+
+                def __exit__(self_inner, *exc):
+                    return ctx.__exit__(*exc)
+
+            return _Ctx()
+        return ctx
+
+    with patch("rasterio.open", side_effect=_fake_open):
+        out_sel = pansharpen_image(
+            ms_ut_path, pan_ut_path, method="brovey", bands=[2]
+        )
+    assert out_sel.dtype == np.float32
