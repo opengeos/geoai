@@ -549,6 +549,27 @@ class TestVectorFixes(unittest.TestCase):
         self.assertEqual(result.crs, gdf.crs)
         self.assertTrue(result.geometry.equals(gdf.geometry))
 
+    def test_add_geometric_properties_measures_rotated_rectangles(self):
+        """Axes of rotated rectangles must be the side lengths, not the bounds."""
+        from shapely.affinity import rotate
+        from shapely.geometry import box
+
+        from geoai.utils.vector import add_geometric_properties
+
+        x, y = 500000, 4000000
+        rectangle = rotate(box(x, y, x + 20, y + 5), 37)
+        square = rotate(box(x, y, x + 10, y + 10), 45)
+        gdf = gpd.GeoDataFrame(geometry=[rectangle, square], crs="EPSG:32633")
+
+        result = add_geometric_properties(gdf)
+
+        assert result.loc[0, "major_length_m"] == pytest.approx(20, abs=1e-2)
+        assert result.loc[0, "minor_length_m"] == pytest.approx(5, abs=1e-2)
+        assert result.loc[0, "orientation"] == pytest.approx(37, abs=0.1)
+        assert result.loc[0, "elongation"] == pytest.approx(4, abs=0.02)
+        assert result.loc[1, "major_length_m"] == pytest.approx(10, abs=1e-2)
+        assert result.loc[1, "minor_length_m"] == pytest.approx(10, abs=1e-2)
+
     def test_add_geometric_properties_preserves_existing_attributes(self):
         """Geometric calculations must not overwrite similarly named attributes."""
         from geoai.utils.vector import add_geometric_properties
