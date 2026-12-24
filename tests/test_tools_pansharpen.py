@@ -586,3 +586,10 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     m_e = evaluate_pansharpening(fused_e, ref_e, compute_ssim=False)
     assert math.isfinite(m_e["ergas"])
     assert m_e["ergas"] == pytest.approx(27.386127875258307, rel=1e-5)
+
+    # [R3-1] ERGAS avoids intermediate overflow when squaring large ratios
+    f_ov = np.ones((1, 2, 2), dtype=np.float64)
+    r_ov = np.full((1, 2, 2), 1e-160, dtype=np.float64)
+    m_ov = evaluate_pansharpening(f_ov, r_ov, compute_ssim=False)
+    assert math.isfinite(m_ov["ergas"])
+    assert m_ov["ergas"] == pytest.approx(2.5e161, rel=1e-6)

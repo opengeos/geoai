@@ -1242,11 +1242,14 @@ def evaluate_pansharpening(
 
         mean_r = float(np.mean(rb))
         if mean_r != 0.0:
-            ergas_terms.append((rmse_b / mean_r) ** 2)
+            ergas_terms.append(rmse_b / abs(mean_r))
 
     global_rmse = math.sqrt(float(np.mean((fv - rv) ** 2)))
     ergas = (
-        float((100.0 / float(resolution_ratio)) * math.sqrt(np.mean(ergas_terms)))
+        float(
+            (100.0 / float(resolution_ratio))
+            * (math.hypot(*ergas_terms) / math.sqrt(len(ergas_terms)))
+        )
         if ergas_terms
         else float("nan")
     )
