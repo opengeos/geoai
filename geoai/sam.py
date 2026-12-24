@@ -764,6 +764,8 @@ class SamGeo:
         input_boxes = None
         if isinstance(boxes, list) and (point_crs is not None):
             coords = bbox_to_xy(self.source, boxes, point_crs)
+            if coords is None:
+                raise ValueError("No input boxes lie within the raster.")
             input_boxes = np.array(coords)
             if isinstance(coords[0], (int, float, np.integer, np.floating)):
                 input_boxes = input_boxes[None, :]
