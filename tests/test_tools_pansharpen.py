@@ -656,3 +656,17 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     # Must also remain evaluable with evaluate_pansharpening (not "No jointly valid pixels")
     m_f0 = evaluate_pansharpening(out_f0_path, out_f0_path, compute_ssim=False)
     assert m_f0["valid_pixels"] == 16
+
+    # [C-4] SAM returns NaN (undefined) when every spectrum is zero
+    zeros = np.zeros((2, 4, 4), dtype=np.float64)
+    m_zero_sam = evaluate_pansharpening(zeros, zeros, compute_ssim=False)
+    assert math.isnan(m_zero_sam["sam"])
+
+    # [C-5] PCA with match_histogram=False flips anti-correlated PAN using pan_pc1_sign
+    ms_anti = (0.5 + 0.05 * rng.normal(size=(3, 16, 16))).astype(np.float32)
+    pan_anti = -(ms_anti[0] + ms_anti[1] + ms_anti[2]) / 3.0
+    out_anti = pansharpen_image(ms_anti, pan_anti, method="pca", match_histogram=False)
+    # Output intensity should correlate positively with MS intensity, not invert
+    ms_int = np.mean(ms_anti, axis=0).ravel()
+    out_int = np.mean(out_anti, axis=0).ravel()
+    assert float(np.corrcoef(ms_int, out_int)[0, 1]) > 0.5

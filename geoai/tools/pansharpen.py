@@ -395,17 +395,17 @@ def _apply_method_window(
     pcs = (x - means) @ eigvecs  # (m, C)
 
     pan_v = pan.ravel()[fv]
+    sign = float(params["pan_pc1_sign"])
     if match_histogram:
         pc1_std = float(params["pc1_std"])
         if pan_std > _EPS and pc1_std > _EPS:
-            sign = float(params["pan_pc1_sign"])
             pan_matched = sign * (pan_v - pan_mean) * (pc1_std / pan_std)
         else:
             pan_matched = np.zeros_like(pan_v)
     else:
-        # PCs are mean-centred; centre raw PAN too so reconstruction has no
-        # spurious pan_mean * v1 offset.
-        pan_matched = pan_v - pan_mean
+        # PCs are mean-centred with arbitrary PC1 sign; centre and align raw
+        # PAN so reconstruction avoids both offset and inverted contrast.
+        pan_matched = sign * (pan_v - pan_mean)
 
     pcs[:, 0] = pan_matched
     reconstructed = pcs @ eigvecs.T + means
@@ -747,7 +747,9 @@ def pansharpen_image(
         window_size: Tile size (in PAN pixels) for two-pass windowed GeoTIFF
             processing (file inputs only; ignored for NumPy arrays). Pass
             ``None`` to process the entire raster in one pass. Defaults to
-            ``1024``.
+            ``1024``. Note that two-pass processing reads and warps each window
+            twice (once for whole-scene statistics, once to write output) so
+            large scenes remain seamless.
         nodata: Optional NoData value for NumPy array inputs. Note that for
             in-memory integer arrays, invalid pixels are filled with a sentinel
             without returning a separate mask (GeoTIFF outputs use an internal
@@ -1215,7 +1217,7 @@ def evaluate_pansharpening(
         cos_ang = np.clip(np.sum(fu_norm * ru_norm, axis=0), -1.0, 1.0)
         sam_deg = float(np.mean(np.degrees(np.arccos(cos_ang))))
     else:
-        sam_deg = 0.0
+        sam_deg = float("nan")
 
     rmse_list: List[float] = []
     psnr_list: List[float] = []
