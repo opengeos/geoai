@@ -178,11 +178,14 @@ def _iter_windows(height: int, width: int, window_size: Optional[int]) -> Iterat
     """Yield rasterio ``Window`` tiles covering ``(height, width)``."""
     from rasterio.windows import Window
 
+    if window_size is not None:
+        if isinstance(window_size, bool) or window_size < 1:
+            raise ValueError(
+                f"window_size must be a positive integer, got {window_size}."
+            )
     if window_size is None or (height <= window_size and width <= window_size):
         yield Window(0, 0, width, height)
         return
-    if window_size < 1:
-        raise ValueError(f"window_size must be a positive integer, got {window_size}.")
     step = int(window_size)
     for row in range(0, height, step):
         h = min(step, height - row)
@@ -345,9 +348,12 @@ def _apply_method_window(
             pan_adj = pan
 
         if method_key == "brovey":
-            safe_denom = np.where(valid & (np.abs(intensity) > _EPS), intensity, np.nan)
-            ratio = np.where(np.isfinite(safe_denom), pan_adj / safe_denom, 0.0)
+            has_intensity = valid & (np.abs(intensity) > _EPS)
+            safe_denom = np.where(has_intensity, intensity, 1.0)
+            ratio = np.where(has_intensity, pan_adj / safe_denom, 1.0)
             for b in range(c):
+                # Preserve original MS pixel where simulated intensity is ~0
+                # instead of silently injecting zeros into valid pixels.
                 out[b] = np.where(valid, ms[b] * ratio, np.nan)
         elif method_key == "ihs":
             delta = pan_adj - intensity
@@ -397,7 +403,9 @@ def _apply_method_window(
         else:
             pan_matched = np.zeros_like(pan_v)
     else:
-        pan_matched = pan_v
+        # PCs are mean-centred; centre raw PAN too so reconstruction has no
+        # spurious pan_mean * v1 offset.
+        pan_matched = pan_v - pan_mean
 
     pcs[:, 0] = pan_matched
     reconstructed = pcs @ eigvecs.T + means

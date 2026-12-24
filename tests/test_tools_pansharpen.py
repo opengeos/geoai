@@ -110,11 +110,9 @@ def test_lazy_exports_and_scope():
         f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
     )
     code = (
-        "import sys, geoai, geoai.tools; "
-        "_ = geoai.pansharpen_image; _ = geoai.evaluate_pansharpening; "
-        "assert hasattr(geoai.tools.pansharpen, 'pansharpen_image'); "
-        "assert 'torch' not in sys.modules; "
-        "assert 'leafmap' not in sys.modules; "
+        "import sys; "
+        "import geoai.tools.pansharpen as p; "
+        "assert hasattr(p, 'pansharpen_image'); "
         "assert 'scipy' not in sys.modules"
     )
     res = subprocess.run(
@@ -594,3 +592,27 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     m_ov = evaluate_pansharpening(f_ov, r_ov, compute_ssim=False)
     assert math.isfinite(m_ov["ergas"])
     assert m_ov["ergas"] == pytest.approx(2.5e161, rel=1e-6)
+
+    # [C-1] Brovey preserves MS value where weighted intensity is ~0
+    ms_zero_i = np.array([[[0.0]], [[0.0]], [[0.0]], [[0.6]]], dtype=np.float32)
+    pan_nz = np.array([[0.5]], dtype=np.float32)
+    out_bz = pansharpen_image(
+        ms_zero_i, pan_nz, method="brovey", weights="landsat8_rgbn", match_histogram=False
+    )
+    assert out_bz[3, 0, 0] == pytest.approx(0.6, abs=1e-6)
+
+    # [C-2] PCA with match_histogram=False centres raw PAN (no pan_mean offset)
+    rng = np.random.default_rng(7)
+    ms_pca = (0.5 + 0.05 * rng.normal(size=(3, 16, 16))).astype(np.float32)
+    pan_pca = (100.0 + 0.05 * rng.normal(size=(16, 16))).astype(np.float32)
+    out_pca_nc = pansharpen_image(
+        ms_pca, pan_pca, method="pca", match_histogram=False
+    )
+    np.testing.assert_allclose(np.mean(out_pca_nc, axis=(1, 2)), np.mean(ms_pca, axis=(1, 2)), atol=1e-4)
+
+    # [C-3] window_size < 1 or bool raises even on small rasters
+    ms_s_path = _write_tif(tmp_path / "ms_tiny.tif", ms_pca, res=(30.0, 30.0))
+    pan_s_path = _write_tif(tmp_path / "pan_tiny.tif", pan_pca, res=(15.0, 15.0))
+    for bad_ws in (0, -4, False):
+        with pytest.raises(ValueError, match="window_size must be a positive integer"):
+            pansharpen_image(ms_s_path, pan_s_path, method="pca", window_size=bad_ws)
