@@ -168,3 +168,36 @@ def test_print_vector_info_preview_reads_geoparquet(tmp_path, monkeypatch):
 
     print_vector_info(str(path), show_preview=True)
     assert shown == [True]
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        vector_utils.analyze_vector_attributes,
+        vector_utils.visualize_vector_by_attribute,
+    ],
+)
+def test_vector_attributes_read_geoparquet(tmp_path, monkeypatch, reader):
+    path = tmp_path / "buildings.geoparquet"
+    gpd.GeoDataFrame(
+        {"height": [10, 20]},
+        geometry=[box(0, 0, 1, 1), box(1, 1, 2, 2)],
+        crs="EPSG:4326",
+    ).to_parquet(path)
+
+    def _fail_read_file(*args, **kwargs):
+        raise AssertionError("GeoParquet attributes should use gpd.read_parquet")
+
+    monkeypatch.setattr(vector_utils.gpd, "read_file", _fail_read_file)
+    shown = []
+
+    def _show():
+        shown.append(True)
+        vector_utils.plt.close()
+
+    monkeypatch.setattr(vector_utils.plt, "show", _show)
+
+    result = reader(str(path), "height")
+    assert shown == [True]
+    if reader is vector_utils.analyze_vector_attributes:
+        assert result["mean"] == 15

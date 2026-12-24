@@ -224,7 +224,7 @@ def analyze_vector_attributes(
         dict: Dictionary containing analysis results for the attribute
     """
     try:
-        gdf = gpd.read_file(vector_path)
+        gdf = _read_vector_file(vector_path)
 
         # Check if attribute exists
         if attribute_name not in gdf.columns:
@@ -308,7 +308,7 @@ def visualize_vector_by_attribute(
     """
     try:
         # Read the vector data
-        gdf = gpd.read_file(vector_path)
+        gdf = _read_vector_file(vector_path)
 
         # Check if attribute exists
         if attribute_name not in gdf.columns:
