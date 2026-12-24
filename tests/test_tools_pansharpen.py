@@ -10,7 +10,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import rasterio
+
+rasterio = pytest.importorskip("rasterio")
 from rasterio.transform import from_origin
 from scipy.ndimage import gaussian_filter
 

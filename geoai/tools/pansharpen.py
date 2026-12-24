@@ -595,7 +595,13 @@ def _resample_array_ms_to_pan(
     zoom_x = w_pan / float(w_ms)
 
     out = np.full((c, h_pan, w_pan), np.nan, dtype=np.float64)
-    out_valid = zoom(valid_ms.astype(np.float64), (1.0, zoom_y, zoom_x), order=0) > 0.5
+    # Use grid_mode=True, mode="nearest" to align pixel areas (not just corner
+    # centres), matching the geotransform resampling convention on file inputs.
+    zoom_kw = {"grid_mode": True, "mode": "nearest"}
+    out_valid = (
+        zoom(valid_ms.astype(np.float64), (1.0, zoom_y, zoom_x), order=0, **zoom_kw)
+        > 0.5
+    )
 
     for i in range(c):
         band = ms[i]
@@ -605,15 +611,17 @@ def _resample_array_ms_to_pan(
             continue
         if order == 0 or bool(np.all(v)):
             safe = np.where(v, band, 0.0)
-            resized = zoom(safe, (zoom_y, zoom_x), order=order)[:h_pan, :w_pan]
+            resized = zoom(safe, (zoom_y, zoom_x), order=order, **zoom_kw)[
+                :h_pan, :w_pan
+            ]
             out[i, : resized.shape[0], : resized.shape[1]] = resized
         else:
             # Exclude invalid/NoData samples via normalized weights so distant
             # valid pixels cannot contaminate neighbours across missing holes.
             vf = v.astype(np.float64)
             safe = np.where(v, band, 0.0)
-            num1 = zoom(safe, (zoom_y, zoom_x), order=1)[:h_pan, :w_pan]
-            den1 = zoom(vf, (zoom_y, zoom_x), order=1)[:h_pan, :w_pan]
+            num1 = zoom(safe, (zoom_y, zoom_x), order=1, **zoom_kw)[:h_pan, :w_pan]
+            den1 = zoom(vf, (zoom_y, zoom_x), order=1, **zoom_kw)[:h_pan, :w_pan]
             norm_lin = np.full(num1.shape, np.nan, dtype=np.float64)
             pos = den1 > 0.0
             norm_lin[pos] = num1[pos] / den1[pos]
@@ -622,7 +630,9 @@ def _resample_array_ms_to_pan(
             else:
                 # Use exact cubic in clean interiors; fall back to normalized
                 # bilinear wherever the cubic support overlaps missing pixels.
-                cub = zoom(safe, (zoom_y, zoom_x), order=order)[:h_pan, :w_pan]
+                cub = zoom(safe, (zoom_y, zoom_x), order=order, **zoom_kw)[
+                    :h_pan, :w_pan
+                ]
                 # Check if cubic support window has any missing pixel using dilated hole mask
                 from scipy.ndimage import binary_dilation
 
@@ -631,6 +641,7 @@ def _resample_array_ms_to_pan(
                         binary_dilation(~v, iterations=2).astype(np.float64),
                         (zoom_y, zoom_x),
                         order=0,
+                        **zoom_kw,
                     )[:h_pan, :w_pan]
                     > 0.5
                 )
@@ -704,11 +715,11 @@ def pansharpen_image(
             When ``None`` with array inputs, returns the fused NumPy array.
         method: Fusion method. One of ``"brovey"``, ``"ihs"``, ``"pca"``, or
             ``"gram_schmidt"``. Defaults to ``"gram_schmidt"``.
-        bands: Optional 1-based MS band indices to read and fuse (file inputs).
-            Required to select exactly 3 bands when ``method="ihs"`` and the
-            MS raster has more than 3 bands.
-        pan_band: 1-based band index of the PAN raster (file inputs). Defaults
-            to 1.
+        bands: Optional 1-based MS band indices to read and fuse (file inputs
+            only; ignored for NumPy arrays). Required to select exactly 3 bands
+            when ``method="ihs"`` and the MS raster has more than 3 bands.
+        pan_band: 1-based band index of the PAN raster (file inputs only;
+            ignored for NumPy arrays). Defaults to 1.
         weights: Optional band weights for ``brovey``, ``ihs``, and
             ``gram_schmidt`` simulated PAN computation. Accepts ``None`` /
             ``"uniform"``, a preset key from :data:`SENSOR_WEIGHTS` (e.g.,
@@ -722,9 +733,13 @@ def pansharpen_image(
         match_histogram: If True (default), gain/offset-match PAN statistics to
             the whole-scene MS intensity / PC1 / simulated PAN over valid pixels.
         window_size: Tile size (in PAN pixels) for two-pass windowed GeoTIFF
-            processing. Pass ``None`` to process the entire raster in one pass.
-            Defaults to ``1024``.
-        nodata: Optional NoData value for NumPy array inputs.
+            processing (file inputs only; ignored for NumPy arrays). Pass
+            ``None`` to process the entire raster in one pass. Defaults to
+            ``1024``.
+        nodata: Optional NoData value for NumPy array inputs. Note that for
+            in-memory integer arrays, invalid pixels are filled with a sentinel
+            without returning a separate mask (GeoTIFF outputs use an internal
+            GDAL mask when ``output_nodata`` is unset).
         output_nodata: Optional NoData value written to the output raster.
         output_dtype: Optional output dtype (e.g., ``"float32"``, ``"uint16"``).
             Preserves integer MS dtype and uses ``"float32"`` for floats.
@@ -859,9 +874,7 @@ def pansharpen_image(
         inferred_nodata = ms_nodata if output_nodata is None else output_nodata
         windows = list(_iter_windows(pan_h, pan_w, window_size))
 
-        # Pass 1: accumulate exact whole-scene statistics across all windows
-        acc = _SceneStatsAccumulator(num_bands)
-        for win in windows:
+        def _read_window(win):
             pan_win = pan_src.read(pan_band, window=win).astype(np.float64)
             pan_valid = (pan_src.read_masks(pan_band, window=win) > 0) & np.isfinite(
                 pan_win
@@ -878,7 +891,12 @@ def pansharpen_image(
                 pan_src.crs,
                 resample_enum,
             )
-            valid = pan_valid & np.all(ms_valid, axis=0)
+            return pan_win, ms_win, pan_valid & np.all(ms_valid, axis=0)
+
+        # Pass 1: accumulate exact whole-scene statistics across all windows
+        acc = _SceneStatsAccumulator(num_bands)
+        for win in windows:
+            pan_win, ms_win, valid = _read_window(win)
             acc.update(ms_win, pan_win, valid, w)
 
         params = acc.finalize(method_key, match_histogram)
@@ -887,23 +905,7 @@ def pansharpen_image(
         if output_path is None:
             result = np.empty((num_bands, pan_h, pan_w), dtype=target_dtype)
             for win in windows:
-                pan_win = pan_src.read(pan_band, window=win).astype(np.float64)
-                pan_valid = (
-                    pan_src.read_masks(pan_band, window=win) > 0
-                ) & np.isfinite(pan_win)
-                if pan_nodata is not None:
-                    pan_valid &= ~_nodata_mask(pan_win, pan_nodata)
-
-                ms_win, ms_valid = _read_ms_aligned_to_window(
-                    ms_src,
-                    band_ids,
-                    ms_nodata,
-                    win,
-                    pan_src.transform,
-                    pan_src.crs,
-                    resample_enum,
-                )
-                valid = pan_valid & np.all(ms_valid, axis=0)
+                pan_win, ms_win, valid = _read_window(win)
                 fused = _apply_method_window(
                     ms_win, pan_win, valid, method_key, w, params
                 )
@@ -950,23 +952,7 @@ def pansharpen_image(
             )
             with env_ctx, rasterio.open(tmp_path, "w", **out_profile) as dst:
                 for win in windows:
-                    pan_win = pan_src.read(pan_band, window=win).astype(np.float64)
-                    pan_valid = (
-                        pan_src.read_masks(pan_band, window=win) > 0
-                    ) & np.isfinite(pan_win)
-                    if pan_nodata is not None:
-                        pan_valid &= ~_nodata_mask(pan_win, pan_nodata)
-
-                    ms_win, ms_valid = _read_ms_aligned_to_window(
-                        ms_src,
-                        band_ids,
-                        ms_nodata,
-                        win,
-                        pan_src.transform,
-                        pan_src.crs,
-                        resample_enum,
-                    )
-                    valid = pan_valid & np.all(ms_valid, axis=0)
+                    pan_win, ms_win, valid = _read_window(win)
                     fused = _apply_method_window(
                         ms_win, pan_win, valid, method_key, w, params
                     )
