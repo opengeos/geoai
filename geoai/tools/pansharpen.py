@@ -822,9 +822,14 @@ def pansharpen_image(
         fused = _apply_method_window(ms_up, pan_arr, valid, method_key, w, params)
 
         target_dtype = _resolve_target_dtype(str(ms_raw.dtype), output_dtype)
-        inferred_nodata = nodata if output_nodata is None else output_nodata
+        is_float_target = np.issubdtype(np.dtype(target_dtype), np.floating)
+        effective_nodata = (
+            float("nan")
+            if (output_nodata is None and is_float_target)
+            else (nodata if output_nodata is None else output_nodata)
+        )
         final_arr, _ = _finalize_dtype(
-            fused, valid, target_dtype, inferred_nodata, clip_range
+            fused, valid, target_dtype, effective_nodata, clip_range
         )
         return final_arr
 
@@ -885,7 +890,16 @@ def pansharpen_image(
         pan_nodata = pan_src.nodata
         ms_nodata = ms_src.nodata
         target_dtype = _resolve_target_dtype(ms_src.dtypes[0], output_dtype)
+        is_int_target = np.issubdtype(np.dtype(target_dtype), np.integer)
         inferred_nodata = ms_nodata if output_nodata is None else output_nodata
+        # Use NaN consistently for all floating-point outputs (both in-memory
+        # and GeoTIFF) when output_nodata is unset so invalid pixels are always
+        # identifiable and valid values equal to the source NoData are preserved.
+        effective_nodata = (
+            float("nan")
+            if (output_nodata is None and not is_int_target)
+            else inferred_nodata
+        )
         windows = list(_iter_windows(pan_h, pan_w, window_size))
 
         def _read_window(win):
@@ -924,7 +938,7 @@ def pansharpen_image(
                     ms_win, pan_win, valid, method_key, w, params
                 )
                 final_win, _ = _finalize_dtype(
-                    fused, valid, target_dtype, inferred_nodata, clip_range
+                    fused, valid, target_dtype, effective_nodata, clip_range
                 )
                 r0, r1 = int(win.row_off), int(win.row_off + win.height)
                 c0, c1 = int(win.col_off), int(win.col_off + win.width)
@@ -933,18 +947,11 @@ def pansharpen_image(
 
         # For integer outputs without an explicit finite output_nodata, store
         # validity in an internal GDAL mask band so valid pixels reaching the
-        # inherited sentinel value are never masked out. For floating-point
-        # outputs with unset output_nodata, use NaN consistently so valid
-        # finite values equal to the inherited NoData are never masked either.
-        is_int_target = np.issubdtype(np.dtype(target_dtype), np.integer)
+        # inherited sentinel value are never masked out.
         use_internal_mask = is_int_target and (
             output_nodata is None or not math.isfinite(float(output_nodata))
         )
-        file_nodata_input = (
-            float("nan")
-            if (output_nodata is None and not is_int_target)
-            else inferred_nodata
-        )
+        file_nodata_input = effective_nodata
         if use_internal_mask:
             final_nodata: Optional[float] = None
         else:
@@ -1258,14 +1265,13 @@ def evaluate_pansharpening(
             (100.0 / float(resolution_ratio))
             * (math.hypot(*ergas_terms) / math.sqrt(len(ergas_terms)))
         )
-        if ergas_terms
+        if len(ergas_terms) == num_bands
         else float("nan")
     )
-    finite_psnr = [p for p in psnr_list if math.isfinite(p)]
     mean_psnr = (
         float("inf")
-        if not finite_psnr and all(math.isinf(p) for p in psnr_list)
-        else (float(np.mean(finite_psnr)) if finite_psnr else float("nan"))
+        if any(math.isinf(p) for p in psnr_list)
+        else float(np.mean(psnr_list))
     )
     if compute_ssim:
         valid_ssim = [s for s in ssim_list if math.isfinite(s)]

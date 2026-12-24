@@ -670,3 +670,25 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     ms_int = np.mean(ms_anti, axis=0).ravel()
     out_int = np.mean(out_anti, axis=0).ravel()
     assert float(np.corrcoef(ms_int, out_int)[0, 1]) > 0.5
+
+    # [C-6] Float array and file-in-memory paths both use NaN when output_nodata is unset
+    ms_nd = np.full((3, 4, 4), 0.5, dtype=np.float32)
+    pan_nd = np.full((4, 4), 0.5, dtype=np.float32)
+    pan_nd[0, 0] = -9999.0
+    arr_nd = pansharpen_image(ms_nd, pan_nd, method="ihs", nodata=-9999.0)
+    assert np.all(np.isnan(arr_nd[:, 0, 0]))
+    arr_nd_exp = pansharpen_image(
+        ms_nd, pan_nd, method="ihs", nodata=-9999.0, output_nodata=-9999.0
+    )
+    assert np.all(arr_nd_exp[:, 0, 0] == -9999.0)
+    ms_nd_path = _write_tif(tmp_path / "ms_nd.tif", ms_nd, nodata=-9999.0)
+    pan_nd_path = _write_tif(tmp_path / "pan_nd.tif", pan_nd, nodata=-9999.0)
+    file_mem_nd = pansharpen_image(ms_nd_path, pan_nd_path, method="ihs")
+    assert np.all(np.isnan(file_mem_nd[:, 0, 0]))
+
+    # [C-7] ERGAS returns NaN if any band has zero mean; mean_psnr preserves inf bands
+    ref_zm = np.stack([np.zeros((2, 2)), np.full((2, 2), 2.0)], axis=0)
+    fused_zm = np.stack([np.zeros((2, 2)), np.full((2, 2), 3.0)], axis=0)
+    m_zm = evaluate_pansharpening(fused_zm, ref_zm, compute_ssim=False)
+    assert math.isnan(m_zm["ergas"])
+    assert math.isinf(m_zm["psnr"])
