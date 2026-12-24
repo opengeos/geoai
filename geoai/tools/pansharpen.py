@@ -361,12 +361,22 @@ def _apply_method_window(
         return out
 
     # PCA (PC1 substitution)
-    if params["n"] < 2 or c == 1:
-        if match_histogram and pan_std > _EPS:
-            ms_std = float(params["int_std"])
-            pan_adj = (pan - pan_mean) * (ms_std / pan_std) + float(
-                params["ms_mean"][0]
-            )
+    if params["n"] < 2 and c > 1:
+        # Cannot fit multi-band PCA covariance with <2 samples; preserve MS spectrum.
+        for b in range(c):
+            out[b] = np.where(valid, ms[b], np.nan)
+        return out
+    if c == 1:
+        if match_histogram:
+            if pan_std > _EPS:
+                ms_std = float(params["int_std"])
+                pan_adj = (pan - pan_mean) * (ms_std / pan_std) + float(
+                    params["ms_mean"][0]
+                )
+            else:
+                pan_adj = np.full_like(
+                    pan, float(params["ms_mean"][0]), dtype=np.float64
+                )
         else:
             pan_adj = pan
         out[0] = np.where(valid, pan_adj, np.nan)
@@ -422,11 +432,17 @@ def _read_ms_aligned_to_window(
     dst_w = int(win.width)
     dst_transform = win_transform(win, pan_src_transform)
 
-    # Compute exact bounding box of the target PAN window
-    x0, y0 = dst_transform * (0, 0)
-    x1, y1 = dst_transform * (dst_w, dst_h)
-    left, right = min(x0, x1), max(x0, x1)
-    bottom, top = min(y0, y1), max(y0, y1)
+    # Compute exact bounding box from all four corners (handles rotated/skewed grids)
+    corners = [
+        dst_transform * (0, 0),
+        dst_transform * (dst_w, 0),
+        dst_transform * (0, dst_h),
+        dst_transform * (dst_w, dst_h),
+    ]
+    xs = [pt[0] for pt in corners]
+    ys = [pt[1] for pt in corners]
+    left, right = min(xs), max(xs)
+    bottom, top = min(ys), max(ys)
 
     # Read a halo of 4 MS pixels so interpolation kernels match full-scene output
     src_win_raw = win_from_bounds(left, bottom, right, top, transform=ms_src.transform)
@@ -504,7 +520,10 @@ def _finalize_dtype(
     np_dtype = np.dtype(target_dtype)
     if np.issubdtype(np_dtype, np.integer):
         info = np.iinfo(np_dtype)
-        fill = int(info.min) if nodata_value is None else int(nodata_value)
+        nodata_is_finite_num = nodata_value is not None and math.isfinite(
+            float(nodata_value)
+        )
+        fill = int(nodata_value) if nodata_is_finite_num else int(info.min)
         if not (info.min <= fill <= info.max):
             fill = int(info.min)
         clipped = np.where(
@@ -552,11 +571,14 @@ def _resample_array_ms_to_pan(
         "nearest": 0,
         "bilinear": 1,
         "cubic": 3,
-        "lanczos": 3,
-        "average": 1,
     }
     key = resampling.lower()
     if key not in order_map:
+        if key in RESAMPLING_METHODS:
+            raise ValueError(
+                f"Resampling method '{resampling}' is only supported for GeoTIFF "
+                "file inputs. For NumPy arrays, use one of: nearest, bilinear, cubic."
+            )
         raise ValueError(
             f"Unsupported resampling method '{resampling}'. "
             f"Choose from: {', '.join(RESAMPLING_METHODS)}."
@@ -658,7 +680,9 @@ def pansharpen_image(
             a non-negative sequence matching the number of selected bands.
         resampling: Resampling method for aligning MS to PAN (``"cubic"``
             default, ``"bilinear"``, ``"nearest"``, ``"lanczos"``,
-            ``"average"``).
+            ``"average"``). ``"lanczos"`` and ``"average"`` are supported for
+            GeoTIFF file inputs only; NumPy arrays accept ``"nearest"``,
+            ``"bilinear"``, and ``"cubic"``.
         match_histogram: If True (default), gain/offset-match PAN statistics to
             the whole-scene MS intensity / PC1 / simulated PAN over valid pixels.
         window_size: Tile size (in PAN pixels) for two-pass windowed GeoTIFF
@@ -855,14 +879,25 @@ def pansharpen_image(
                 result[:, r0:r1, c0:c1] = final_win
             return result
 
-        # Determine final nodata value up-front for GeoTIFF header
-        _, final_nodata = _finalize_dtype(
-            np.zeros((num_bands, 1, 1), dtype=np.float64),
-            np.ones((1, 1), dtype=bool),
-            target_dtype,
-            inferred_nodata,
-            clip_range,
+        # For integer outputs without an explicit NoData value, store validity
+        # in an internal GDAL mask band so valid zeros/boundary ints are never lost.
+        use_internal_mask = (
+            np.issubdtype(np.dtype(target_dtype), np.integer)
+            and (
+                inferred_nodata is None
+                or not math.isfinite(float(inferred_nodata))
+            )
         )
+        if use_internal_mask:
+            final_nodata: Optional[float] = None
+        else:
+            _, final_nodata = _finalize_dtype(
+                np.zeros((num_bands, 1, 1), dtype=np.float64),
+                np.ones((1, 1), dtype=bool),
+                target_dtype,
+                inferred_nodata,
+                clip_range,
+            )
         out_profile = {
             "driver": "GTiff",
             "height": pan_h,
@@ -875,7 +910,12 @@ def pansharpen_image(
             "nodata": final_nodata,
         }
         with _staged_geotiff_path(output_path) as (out_str, pinned_out, tmp_path):
-            with rasterio.open(tmp_path, "w", **out_profile) as dst:
+            env_ctx = (
+                rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True)
+                if use_internal_mask
+                else rasterio.Env()
+            )
+            with env_ctx, rasterio.open(tmp_path, "w", **out_profile) as dst:
                 for win in windows:
                     pan_win = pan_src.read(pan_band, window=win).astype(np.float64)
                     pan_valid = (
@@ -901,6 +941,11 @@ def pansharpen_image(
                         fused, valid, target_dtype, inferred_nodata, clip_range
                     )
                     dst.write(final_win, window=win)
+                    if use_internal_mask:
+                        mask_win = np.where(
+                            valid & np.all(np.isfinite(fused), axis=0), 255, 0
+                        ).astype(np.uint8)
+                        dst.write_mask(mask_win, window=win)
 
             with publish_locks([pinned_out]):
                 validate_destination_path(pinned_out)
@@ -963,14 +1008,19 @@ def _compute_uiqi(x: np.ndarray, y: np.ndarray) -> float:
     """Compute Universal Image Quality Index (Wang & Bovik, 2002)."""
     if x.size < 2:
         return float("nan")
-    mx = float(np.mean(x))
-    my = float(np.mean(y))
-    vx = float(np.var(x))
-    vy = float(np.var(y))
-    cxy = float(np.mean((x - mx) * (y - my)))
+    scale = max(float(np.max(np.abs(x))), float(np.max(np.abs(y))))
+    if scale == 0.0:
+        return 1.0
+    xs = x / scale
+    ys = y / scale
+    mx = float(np.mean(xs))
+    my = float(np.mean(ys))
+    vx = float(np.var(xs))
+    vy = float(np.var(ys))
+    cxy = float(np.mean((xs - mx) * (ys - my)))
     denom = (vx + vy) * (mx * mx + my * my)
-    if denom <= _EPS:
-        return 1.0 if np.allclose(x, y) else 0.0
+    if denom == 0.0:
+        return 1.0 if np.allclose(xs, ys) else 0.0
     return float((4.0 * cxy * mx * my) / denom)
 
 
@@ -981,25 +1031,28 @@ def _compute_band_ssim(
     data_range: float,
     sigma: float = 1.5,
 ) -> float:
-    """Compute NoData-aware SSIM for a single 2D band using SciPy."""
-    if not np.any(valid) or data_range <= _EPS:
+    """Compute scale-invariant NoData-aware SSIM for a single 2D band using SciPy."""
+    if not np.any(valid) or data_range <= 0.0:
         return float("nan")
-    c1 = (0.01 * data_range) ** 2
-    c2 = (0.03 * data_range) ** 2
+    # Normalize by data_range so constants and denominators stay well-scaled at small units.
+    xn = x / data_range
+    yn = y / data_range
+    c1 = 0.01**2
+    c2 = 0.03**2
 
-    mux = _normalized_gaussian_blur(x, valid, sigma)
-    muy = _normalized_gaussian_blur(y, valid, sigma)
+    mux = _normalized_gaussian_blur(xn, valid, sigma)
+    muy = _normalized_gaussian_blur(yn, valid, sigma)
     mux2 = mux * mux
     muy2 = muy * muy
     muxy = mux * muy
 
-    sigx2 = np.maximum(_normalized_gaussian_blur(x * x, valid, sigma) - mux2, 0.0)
-    sigy2 = np.maximum(_normalized_gaussian_blur(y * y, valid, sigma) - muy2, 0.0)
-    sigxy = _normalized_gaussian_blur(x * y, valid, sigma) - muxy
+    sigx2 = np.maximum(_normalized_gaussian_blur(xn * xn, valid, sigma) - mux2, 0.0)
+    sigy2 = np.maximum(_normalized_gaussian_blur(yn * yn, valid, sigma) - muy2, 0.0)
+    sigxy = _normalized_gaussian_blur(xn * yn, valid, sigma) - muxy
 
     num = (2.0 * muxy + c1) * (2.0 * sigxy + c2)
     den = (mux2 + muy2 + c1) * (sigx2 + sigy2 + c2)
-    ssim_map = np.where(valid & np.isfinite(den) & (den > _EPS), num / den, np.nan)
+    ssim_map = np.where(valid & np.isfinite(den) & (den > 0.0), num / den, np.nan)
     vals = ssim_map[np.isfinite(ssim_map)]
     return float(np.mean(vals)) if vals.size > 0 else float("nan")
 
@@ -1103,7 +1156,7 @@ def evaluate_pansharpening(
         r_v_all = r_arr[:, valid]
         span = float(np.max(r_v_all) - np.min(r_v_all))
         peak = float(np.max(np.abs(r_v_all)))
-        dr = span if span > _EPS else (peak if peak > _EPS else 1.0)
+        dr = span if span > 0.0 else (peak if peak > 0.0 else 1.0)
     else:
         dr = float(data_range)
         if dr <= 0.0:
@@ -1111,11 +1164,16 @@ def evaluate_pansharpening(
 
     fv = f_arr[:, valid]
     rv = r_arr[:, valid]
-    dot = np.sum(fv * rv, axis=0)
-    norm_prod = np.linalg.norm(fv, axis=0) * np.linalg.norm(rv, axis=0)
-    good_angle = norm_prod > _EPS
+    # Scale each spectrum by its max magnitude so small nonzero vectors stay accurate
+    f_max = np.max(np.abs(fv), axis=0)
+    r_max = np.max(np.abs(rv), axis=0)
+    good_angle = (f_max > 0.0) & (r_max > 0.0)
     if np.any(good_angle):
-        cos_ang = np.clip(dot[good_angle] / norm_prod[good_angle], -1.0, 1.0)
+        fu = fv[:, good_angle] / f_max[good_angle]
+        ru = rv[:, good_angle] / r_max[good_angle]
+        fu_norm = fu / np.linalg.norm(fu, axis=0)
+        ru_norm = ru / np.linalg.norm(ru, axis=0)
+        cos_ang = np.clip(np.sum(fu_norm * ru_norm, axis=0), -1.0, 1.0)
         sam_deg = float(np.mean(np.degrees(np.arccos(cos_ang))))
     else:
         sam_deg = 0.0
@@ -1134,10 +1192,10 @@ def evaluate_pansharpening(
         rmse_b = math.sqrt(mse)
         rmse_list.append(rmse_b)
         psnr_list.append(
-            float("inf") if mse <= _EPS else float(20.0 * math.log10(dr / rmse_b))
+            float("inf") if mse == 0.0 else float(20.0 * math.log10(dr / rmse_b))
         )
 
-        if float(np.std(fb)) <= _EPS or float(np.std(rb)) <= _EPS:
+        if float(np.std(fb)) == 0.0 or float(np.std(rb)) == 0.0:
             cc_b = 1.0 if np.allclose(fb, rb) else 0.0
         else:
             cc_b = float(np.corrcoef(fb, rb)[0, 1])

@@ -398,3 +398,117 @@ def test_brovey_exact_when_pan_equals_intensity():
         hr_ms, exact_pan, method="brovey", weights=weights, match_histogram=False
     )
     np.testing.assert_allclose(fused, hr_ms, rtol=1e-5, atol=1e-5)
+
+
+def test_coderabbit_edge_cases(tmp_path):
+    """Regression tests for all CodeRabbit PR #1168 review findings."""
+    # [1] Multi-band PCA with a single valid pixel preserves all MS bands
+    ms1 = np.array([[[1.0]], [[2.0]], [[3.0]]], dtype=np.float32)
+    pan1 = np.array([[2.0]], dtype=np.float32)
+    out1 = pansharpen_image(ms1, pan1, method="pca")
+    np.testing.assert_allclose(out1[:, 0, 0], [1.0, 2.0, 3.0])
+
+    # [2] Single-band PCA with constant PAN honors match_histogram=True vs False
+    ms_c = np.ones((1, 4, 4), dtype=np.float32)
+    pan_c = np.full((4, 4), 100.0, dtype=np.float32)
+    out_match = pansharpen_image(ms_c, pan_c, method="pca", match_histogram=True)
+    out_raw = pansharpen_image(ms_c, pan_c, method="pca", match_histogram=False)
+    np.testing.assert_allclose(out_match, 1.0)
+    np.testing.assert_allclose(out_raw, 100.0)
+
+    # [3] Rotated PAN window bounds use all four corners (no missing strips)
+    from affine import Affine
+
+    ms_rot_arr = np.full((3, 64, 64), 0.5, dtype=np.float32)
+    ms_rot_path = _write_tif(
+        tmp_path / "ms_nu.tif", ms_rot_arr, origin=(0.0, 64.0), res=(1.0, 1.0)
+    )
+    pan_rot_path = tmp_path / "pan_rot.tif"
+    with rasterio.open(
+        pan_rot_path,
+        "w",
+        driver="GTiff",
+        height=32,
+        width=32,
+        count=1,
+        dtype="float32",
+        crs="EPSG:32648",
+        transform=Affine(1, 1, 0, 1, -1, 32),
+    ) as dst:
+        dst.write(np.full((1, 32, 32), 0.5, dtype=np.float32))
+    out_rot_full = pansharpen_image(
+        ms_rot_path, pan_rot_path, method="ihs", window_size=None
+    )
+    out_rot_win = pansharpen_image(
+        ms_rot_path, pan_rot_path, method="ihs", window_size=8
+    )
+    assert np.all(np.isfinite(out_rot_full))
+    assert np.all(np.isfinite(out_rot_win))
+    np.testing.assert_allclose(out_rot_win, out_rot_full, rtol=1e-5, atol=1e-5)
+
+    # [4] Float NaN NoData converts cleanly to uint16 without int(nan) ValueError
+    ms_f = np.full((3, 8, 8), 500.0, dtype=np.float32)
+    pan_f = np.full((8, 8), 500.0, dtype=np.float32)
+    out_u16_arr = pansharpen_image(
+        ms_f, pan_f, method="ihs", nodata=np.nan, output_dtype="uint16"
+    )
+    assert out_u16_arr.dtype == np.uint16
+    assert np.all(out_u16_arr == 500)
+
+    ms_fn_path = _write_tif(tmp_path / "ms_fn.tif", ms_f, nodata=np.nan)
+    pan_fn_path = _write_tif(tmp_path / "pan_fn.tif", pan_f, nodata=np.nan)
+    out_fn_path = tmp_path / "out_u16_from_nan.tif"
+    pansharpen_image(
+        ms_fn_path, pan_fn_path, out_fn_path, method="ihs", output_dtype="uint16"
+    )
+    with rasterio.open(out_fn_path) as src:
+        assert src.dtypes == ("uint16", "uint16", "uint16")
+        assert src.nodata is None
+        assert np.all(src.read() == 500)
+        assert np.all(src.read_masks(1) == 255)
+
+    # [5] Array path rejects GeoTIFF-only resampling modes instead of aliasing
+    ms_small = np.full((3, 4, 4), 0.5, dtype=np.float32)
+    pan_small = np.full((8, 8), 0.5, dtype=np.float32)
+    for mode in ("lanczos", "average"):
+        with pytest.raises(ValueError, match="only supported for GeoTIFF"):
+            pansharpen_image(ms_small, pan_small, method="ihs", resampling=mode)
+
+    # [6] Integer raster without NoData keeps valid 0 pixels unmasked via internal mask
+    ms_u16_pos = np.full((3, 8, 8), 100, dtype=np.uint16)
+    pan_u16_zero = np.zeros((8, 8), dtype=np.uint16)
+    ms_z_path = _write_tif(tmp_path / "ms_z.tif", ms_u16_pos, nodata=None)
+    pan_z_path = _write_tif(tmp_path / "pan_z.tif", pan_u16_zero, nodata=None)
+    out_z_path = tmp_path / "out_z.tif"
+    pansharpen_image(
+        ms_z_path, pan_z_path, out_z_path, method="ihs", match_histogram=False
+    )
+    with rasterio.open(out_z_path) as src:
+        assert src.nodata is None
+        data = src.read(masked=True)
+        assert np.all(data.data == 0)
+        assert not np.any(data.mask)
+
+    # [7] Q-index is scale-invariant for small nonzero arrays
+    x = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64) * 1e-4
+    y = 2.0 * x
+    mq = evaluate_pansharpening(x, y, compute_ssim=False)
+    assert mq["q_index"] == pytest.approx(0.64, abs=1e-6)
+
+    # [8] SSIM returns 1.0 (not NaN) for identical tiny constant images
+    tiny = np.full((1, 8, 8), 0.001, dtype=np.float64)
+    ms_tiny = evaluate_pansharpening(tiny, tiny, compute_ssim=True)
+    assert ms_tiny["ssim"] == pytest.approx(1.0, abs=1e-6)
+
+    # [9] SAM handles tiny nonzero orthogonal spectra accurately (90 deg, not 0 deg)
+    f_orth = np.array([[[0.0]], [[1e-7]]], dtype=np.float64)
+    r_orth = np.array([[[1e-7]], [[0.0]]], dtype=np.float64)
+    m_orth = evaluate_pansharpening(f_orth, r_orth, compute_ssim=False)
+    assert m_orth["sam"] == pytest.approx(90.0, abs=1e-6)
+
+    # [10] PSNR returns finite value (not inf) for tiny nonzero error
+    f_err = np.full((1, 4, 4), 1e-7, dtype=np.float64)
+    r_err = np.zeros((1, 4, 4), dtype=np.float64)
+    m_err = evaluate_pansharpening(f_err, r_err, data_range=1e-7, compute_ssim=False)
+    assert m_err["psnr"] == pytest.approx(0.0, abs=1e-6)
+
