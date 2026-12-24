@@ -426,6 +426,16 @@ def _drop_leading_unit_dims(da: xr.DataArray) -> xr.DataArray:
     return da
 
 
+def _nodata_as_background(da: xr.DataArray) -> np.ndarray:
+    """Return the values of ``da`` with its nodata pixels set to 0."""
+    array = da.values
+    nodata = da.rio.nodata
+    if nodata is None:
+        return array
+    mask = np.isnan(array) if np.isnan(nodata) else array == nodata
+    return np.where(mask, np.zeros((), dtype=array.dtype), array)
+
+
 def region_groups(
     image: Union[str, "xr.DataArray", np.ndarray],
     connectivity: int = 1,
@@ -444,7 +454,8 @@ def region_groups(
 
     Args:
         image (Union[str, xr.DataArray, np.ndarray]): Input image, can be a file
-            path, xarray DataArray, or numpy array.
+            path, xarray DataArray, or numpy array. Nodata pixels of a file or
+            DataArray are treated as background.
         connectivity (int, optional): Connectivity for labeling. Defaults to 1
             for 4-connectivity. Use 2 for 8-connectivity.
         min_size (int, optional): Minimum size of regions to keep. Defaults to 10.
@@ -478,12 +489,12 @@ def region_groups(
     if isinstance(image, str):
         ds = rxr.open_rasterio(image)
         da = _drop_leading_unit_dims(ds.sel(band=1))
-        array = da.values
+        array = _nodata_as_background(da)
     elif isinstance(image, xr.DataArray):
         # Drop a length-1 band dimension so labels fit back into ``da``,
         # but keep the spatial axes even when one of them has length 1
         da = _drop_leading_unit_dims(image)
-        array = da.values
+        array = _nodata_as_background(da)
     elif isinstance(image, np.ndarray):
         array = image
     else:
@@ -642,8 +653,14 @@ def region_groups(
     if isinstance(image, np.ndarray):
         return label_image, df
     else:
+        has_nodata = da.rio.nodata is not None
         da = da.copy()
         da.values = label_image
+        if has_nodata:
+            # The nodata value of the input may not fit the dtype of the labels
+            # or may be one of them, so mark the background as nodata instead.
+            da.encoding.pop("_FillValue", None)
+            da = da.rio.write_nodata(0)
         if out_image is not None:
             da.rio.to_raster(out_image, dtype=dtype)
 
