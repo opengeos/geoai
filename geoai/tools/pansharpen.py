@@ -636,13 +636,17 @@ def _resample_array_ms_to_pan(
             if order == 1:
                 out[i, : norm_lin.shape[0], : norm_lin.shape[1]] = norm_lin
             else:
-                # Use exact cubic in clean interiors; fall back to normalized
-                # bilinear wherever the cubic support overlaps missing pixels.
-                cub = zoom(safe, (zoom_y, zoom_x), order=order, **zoom_kw)[
-                    :h_pan, :w_pan
-                ]
-                # Check if cubic support window has any missing pixel using dilated hole mask
-                from scipy.ndimage import binary_dilation
+                # Fill holes with nearest valid sample before the recursive cubic
+                # B-spline prefilter so zero placeholders cannot ring outward,
+                # while keeping normalized bilinear fallback near holes.
+                from scipy.ndimage import binary_dilation, distance_transform_edt
+
+                nearest_idx = distance_transform_edt(
+                    ~v, return_distances=False, return_indices=True
+                )
+                cub = zoom(
+                    safe[tuple(nearest_idx)], (zoom_y, zoom_x), order=order, **zoom_kw
+                )[:h_pan, :w_pan]
 
                 near_hole = (
                     zoom(
@@ -927,9 +931,17 @@ def pansharpen_image(
 
         # For integer outputs without an explicit finite output_nodata, store
         # validity in an internal GDAL mask band so valid pixels reaching the
-        # inherited sentinel value are never masked out.
-        use_internal_mask = np.issubdtype(np.dtype(target_dtype), np.integer) and (
+        # inherited sentinel value are never masked out. For floating-point
+        # outputs with unset output_nodata, use NaN consistently so valid
+        # finite values equal to the inherited NoData are never masked either.
+        is_int_target = np.issubdtype(np.dtype(target_dtype), np.integer)
+        use_internal_mask = is_int_target and (
             output_nodata is None or not math.isfinite(float(output_nodata))
+        )
+        file_nodata_input = (
+            float("nan")
+            if (output_nodata is None and not is_int_target)
+            else inferred_nodata
         )
         if use_internal_mask:
             final_nodata: Optional[float] = None
@@ -938,7 +950,7 @@ def pansharpen_image(
                 np.zeros((num_bands, 1, 1), dtype=np.float64),
                 np.ones((1, 1), dtype=bool),
                 target_dtype,
-                inferred_nodata,
+                file_nodata_input,
                 clip_range,
             )
         out_profile = {
@@ -965,7 +977,7 @@ def pansharpen_image(
                         ms_win, pan_win, valid, method_key, w, params
                     )
                     final_win, _ = _finalize_dtype(
-                        fused, valid, target_dtype, inferred_nodata, clip_range
+                        fused, valid, target_dtype, file_nodata_input, clip_range
                     )
                     dst.write(final_win, window=win)
                     if use_internal_mask:

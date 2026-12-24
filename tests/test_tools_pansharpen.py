@@ -172,9 +172,15 @@ def test_windowed_matches_full_scene_without_seams(tmp_path, method):
         assert a_full.shape == a_win.shape
         assert f_src.crs == w_src.crs
         assert f_src.transform == w_src.transform
-        # Exact NoData agreement
-        np.testing.assert_array_equal(a_full == f_src.nodata, a_win == w_src.nodata)
-        valid = a_full != f_src.nodata
+        # Exact NoData agreement (NaN-safe for float outputs defaulting to NaN)
+        if f_src.nodata is not None and math.isnan(float(f_src.nodata)):
+            f_bad = np.isnan(a_full)
+            w_bad = np.isnan(a_win)
+        else:
+            f_bad = a_full == f_src.nodata
+            w_bad = a_win == w_src.nodata
+        np.testing.assert_array_equal(f_bad, w_bad)
+        valid = ~f_bad
         np.testing.assert_allclose(a_win[valid], a_full[valid], rtol=1e-5, atol=1e-5)
 
 
@@ -620,3 +626,33 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     for bad_ws in (0, -4, False):
         with pytest.raises(ValueError, match="window_size must be a positive integer"):
             pansharpen_image(ms_s_path, pan_s_path, method="pca", window_size=bad_ws)
+
+    # [R4-1] Cubic array zoom fills holes with nearest valid value (zero ringing)
+    ms_unif = np.full((3, 16, 16), 10000.0, dtype=np.float32)
+    ms_unif[:, 8, 8] = np.nan
+    pan_unif = np.full((32, 32), 10000.0, dtype=np.float32)
+    out_unif = pansharpen_image(
+        ms_unif, pan_unif, method="ihs", resampling="cubic", match_histogram=False
+    )
+    valid_unif = np.isfinite(out_unif)
+    np.testing.assert_allclose(out_unif[valid_unif], 10000.0, atol=1e-3)
+
+    # [R4-2] Float raster with inherited nodata=0 preserves valid 0.0 outputs using NaN
+    ms_f0 = np.stack(
+        [np.full((4, 4), v, dtype=np.float32) for v in (1.0, 2.0, 3.0)], axis=0
+    )
+    pan_f1 = np.full((4, 4), 1.0, dtype=np.float32)
+    ms_f0_path = _write_tif(tmp_path / "ms_f0.tif", ms_f0, nodata=0.0)
+    pan_f1_path = _write_tif(tmp_path / "pan_f1.tif", pan_f1, nodata=None)
+    out_f0_path = tmp_path / "out_f0.tif"
+    pansharpen_image(
+        ms_f0_path, pan_f1_path, out_f0_path, method="ihs", match_histogram=False
+    )
+    with rasterio.open(out_f0_path) as src:
+        assert math.isnan(float(src.nodata))
+        masked_out = src.read(masked=True)
+        assert not np.any(masked_out.mask)
+        np.testing.assert_allclose(masked_out.data[:, 0, 0], [0.0, 1.0, 2.0])
+    # Must also remain evaluable with evaluate_pansharpening (not "No jointly valid pixels")
+    m_f0 = evaluate_pansharpening(out_f0_path, out_f0_path, compute_ssim=False)
+    assert m_f0["valid_pixels"] == 16
