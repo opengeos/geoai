@@ -21,6 +21,8 @@ import glob as glob_module
 import hashlib
 import json
 import logging
+import math
+import numbers
 import os
 import tempfile
 import threading
@@ -28,6 +30,7 @@ import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -1192,6 +1195,1037 @@ class TemporalCompositeStep(PipelineStep):
         return item
 
 
+_SAR_FLOOD_METRIC_KEYS = (
+    "output_path",
+    "vector_output_path",
+    "method",
+    "threshold_used",
+    "flood_pixels",
+    "open_water_pixels",
+    "double_bounce_pixels",
+    "valid_pixels",
+    "flood_fraction",
+    "flood_area_m2",
+    "permanent_water_excluded_pixels",
+    "bimodal_tiles_used",
+    "dual_pol_mode",
+    "vh_threshold_used",
+)
+
+
+def _validate_non_empty_suffix(errors: List[str], step_name: str, suffix: Any) -> None:
+    """Append a validation error if ``suffix`` is empty or whitespace-only."""
+    if not isinstance(suffix, str) or not suffix.strip():
+        errors.append(
+            f"Step '{step_name}': suffix must be non-empty "
+            "to avoid overwriting input files."
+        )
+
+
+def _coerce_int(value: Any) -> Any:
+    """Convert non-bool Integral scalars (e.g. NumPy integers) to builtin ``int``."""
+    if isinstance(value, numbers.Integral) and not isinstance(value, bool):
+        return int(value)
+    return value
+
+
+def _validate_int_param(
+    errors: List[str],
+    step_name: str,
+    param_name: str,
+    value: Any,
+    min_value: Optional[int] = None,
+    *,
+    allow_none: bool = False,
+    odd: bool = False,
+) -> None:
+    """Append a validation error if ``value`` is not a valid integer parameter."""
+    if value is None and allow_none:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Integral)
+        or (min_value is not None and value < min_value)
+        or (odd and value % 2 == 0)
+    ):
+        kind = "an odd integer" if odd else "an integer"
+        prefix = "None or " if allow_none else ""
+        bound = f" >= {min_value}" if min_value is not None else ""
+        errors.append(
+            f"Step '{step_name}': {param_name} must be {prefix}{kind}{bound}, "
+            f"got {value!r}"
+        )
+
+
+def _validate_real_param(
+    errors: List[str],
+    step_name: str,
+    param_name: str,
+    value: Any,
+    *,
+    min_value: Optional[float] = None,
+    max_value: Optional[float] = None,
+    strict_min: bool = False,
+    allow_none: bool = False,
+    allow_nan: bool = False,
+) -> None:
+    """Append a validation error if ``value`` is not a finite real in bounds."""
+    if value is None and allow_none:
+        return
+    if allow_nan and isinstance(value, numbers.Real) and math.isnan(float(value)):
+        return
+    valid = (
+        not isinstance(value, bool)
+        and isinstance(value, numbers.Real)
+        and math.isfinite(float(value))
+    )
+    if valid and min_value is not None:
+        valid = float(value) > min_value if strict_min else float(value) >= min_value
+    if valid and max_value is not None:
+        valid = float(value) <= max_value
+    if not valid:
+        parts = ["finite"]
+        if min_value is not None:
+            op = ">" if strict_min else ">="
+            parts.append(f"{op} {min_value}")
+        if max_value is not None:
+            parts.append(f"<= {max_value}")
+        prefix = "None or " if allow_none else ""
+        errors.append(
+            f"Step '{step_name}': {param_name} must be {prefix}{' and '.join(parts)}, "
+            f"got {value!r}"
+        )
+
+
+def _normalize_dates(dates: Any) -> Any:
+    """Convert ``date``/``datetime`` entries to ISO strings.
+
+    YAML parses unquoted dates as ``datetime.date``, and neither type can be
+    written to a JSON config.
+
+    Args:
+        dates: ``None`` or a sequence of dates, ISO strings, or numbers.
+
+    Returns:
+        A list with date objects converted, or ``dates`` unchanged when it is
+        not a list or tuple.
+    """
+    if not isinstance(dates, (list, tuple)):
+        return dates
+    return [d.isoformat() if isinstance(d, date) else d for d in dates]
+
+
+def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
+    """Append a validation error if ``dates`` is not a valid date/offset sequence."""
+    if dates is None:
+        return
+    if not isinstance(dates, (list, tuple)) or len(dates) == 0:
+        errors.append(
+            f"Step '{step_name}': dates must be None or a non-empty sequence "
+            f"of datetime, ISO strings, or finite numbers, got {dates!r}"
+        )
+        return
+    all_num = all(
+        not isinstance(d, bool)
+        and isinstance(d, numbers.Real)
+        and math.isfinite(float(d))
+        for d in dates
+    )
+    if all_num:
+        return
+    parsed_dts: List[datetime] = []
+    for d in dates:
+        if isinstance(d, str) and d.strip():
+            try:
+                parsed_dts.append(datetime.fromisoformat(d.strip()))
+                continue
+            except ValueError:
+                pass
+        errors.append(
+            f"Step '{step_name}': dates must all be finite numbers "
+            f"or all be datetime/ISO strings, got {dates!r}"
+        )
+        return
+    tz_flags = {dt.tzinfo is not None for dt in parsed_dts}
+    if len(tz_flags) > 1:
+        errors.append(
+            f"Step '{step_name}': dates must not mix naive and timezone-aware "
+            f"datetimes, got {dates!r}"
+        )
+
+
+def _encode_date_key(val: Any) -> Any:
+    """Encode dates/offsets while preserving numeric vs. calendar semantics."""
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        encoded = []
+        for d in _normalize_dates(val):
+            if isinstance(d, numbers.Real) and not isinstance(d, bool):
+                encoded.append(["num", float(d)])
+            elif isinstance(d, str):
+                try:
+                    encoded.append(
+                        ["dt", datetime.fromisoformat(d.strip()).isoformat()]
+                    )
+                except ValueError:
+                    encoded.append(["str", d])
+            else:
+                encoded.append(["str", str(d)])
+        return encoded
+    return [type(val).__name__, str(val)]
+
+
+def _norm_path_list(val: Any) -> Any:
+    """Normalize a path or sequence of paths to strings for checkpoint keys."""
+    if val is None:
+        return None
+    if isinstance(val, (str, os.PathLike)):
+        return os.fspath(val)
+    return [os.fspath(p) for p in val]
+
+
+def _default_item_key(item: Dict[str, Any]) -> Any:
+    """Return the default checkpoint key for a work item.
+
+    Args:
+        item: Work item dict.
+
+    Returns:
+        ``input_path`` when present, otherwise a JSON string built from the
+        ``input_paths`` stack or, without either key, from the whole item.
+    """
+    if "input_path" in item:
+        return item["input_path"]
+    if "input_paths" not in item:
+        # e.g. AccuracyAssessmentStep items, keyed by prediction/ground truth
+        return json.dumps(item, sort_keys=True, default=str, separators=(",", ":"))
+    payload = {
+        "input_paths": _norm_path_list(item["input_paths"]),
+        "cloud_mask_paths": _norm_path_list(item.get("cloud_mask_paths")),
+        "dates": _encode_date_key(item.get("dates")),
+        "output_dir": _norm_path_list(item.get("output_dir")),
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _paths_refer_to_same_file(dest: str, source: str) -> bool:
+    """Return True if ``dest`` and ``source`` resolve to the same path or inode."""
+    if os.path.normcase(os.path.realpath(dest)) == os.path.normcase(
+        os.path.realpath(source)
+    ):
+        return True
+    try:
+        return (
+            os.path.exists(dest)
+            and os.path.exists(source)
+            and os.path.samefile(dest, source)
+        )
+    except OSError:
+        return False
+
+
+def _make_temporal_item_key_fn(
+    temporal_steps: Sequence["TemporalGapFillStep"],
+) -> Callable[[Dict[str, Any]], Any]:
+    """Build a checkpoint key function aware of configured temporal step keys."""
+    key_pairs = tuple(
+        dict.fromkeys((step.input_key, step.cloud_masks_key) for step in temporal_steps)
+    )
+
+    def _item_key(item: Dict[str, Any]) -> Any:
+        stacks: Dict[str, Any] = {}
+        masks: Dict[str, Any] = {}
+        found_stack = False
+        for in_key, mask_key in key_pairs:
+            if in_key in item:
+                found_stack = True
+                stacks[in_key] = _norm_path_list(item[in_key])
+            if mask_key in item:
+                masks[mask_key] = _norm_path_list(item[mask_key])
+        if not found_stack:
+            return _default_item_key(item)
+        payload = {
+            "input_path": _norm_path_list(item.get("input_path")),
+            "stacks": stacks,
+            "masks": masks,
+            "dates": _encode_date_key(item.get("dates")),
+            "output_dir": _norm_path_list(item.get("output_dir")),
+        }
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+    return _item_key
+
+
+def _to_json_safe(obj: Any) -> Any:
+    """Recursively convert values into RFC 8259 JSON-safe Python types."""
+    if obj is None or isinstance(obj, (bool, str, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key = str(k)
+            if key in out:
+                raise ValueError(
+                    f"Dictionary keys collide after converting to string: {key!r}."
+                )
+            out[key] = _to_json_safe(v)
+        return out
+    if isinstance(obj, (list, tuple)):
+        return [_to_json_safe(v) for v in obj]
+    if hasattr(obj, "tolist") and callable(obj.tolist):
+        return _to_json_safe(obj.tolist())
+    if hasattr(obj, "item") and callable(obj.item):
+        return _to_json_safe(obj.item())
+    return str(obj)
+
+
+class TemporalGapFillStep(PipelineStep):
+    """Interpolate cloudy or NoData gaps along a multi-temporal GeoTIFF stack.
+
+    Wraps :func:`geoai.tools.timeseries.interpolate_temporal_stack` lazily.
+    Items sharing an ``output_dir`` should have unique input basenames.
+
+    Args:
+        name: Step name.
+        method: Interpolation method (``"linear"`` or ``"nearest"``).
+        mask_type: Mask interpretation: ``"cloud"`` (values > 0 are gaps) or
+            ``"clear"`` (values == 0 are gaps).
+        bands: Optional list of 1-based band indices to process.
+        dates: Optional scene dates (ISO strings, dates, or numeric day
+            offsets). Can be overridden per item via ``item["dates"]``. Parsed
+            from filenames when ``None``.
+        nodata: Optional stack-wide nodata value.
+        extrapolate: Fill leading/trailing gaps with the nearest observation.
+        max_gap_days: Longest gap in days to interpolate across.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key containing the list of input raster paths.
+        cloud_masks_key: Optional item key containing matching mask paths.
+        output_key: Item key storing the list of filled raster paths.
+    """
+
+    def __init__(
+        self,
+        name: str = "temporal_gap_fill",
+        method: str = "linear",
+        mask_type: str = "cloud",
+        bands: Optional[List[int]] = None,
+        dates: Optional[Sequence[Any]] = None,
+        nodata: Optional[float] = None,
+        extrapolate: bool = False,
+        max_gap_days: Optional[float] = None,
+        suffix: str = "_filled",
+        input_key: str = "input_paths",
+        cloud_masks_key: str = "cloud_mask_paths",
+        output_key: str = "filled_paths",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.mask_type = mask_type
+        self.bands = bands
+        self.dates = _normalize_dates(dates)
+        self.nodata = nodata
+        self.extrapolate = extrapolate
+        self.max_gap_days = max_gap_days
+        self.suffix = suffix
+        self.input_key = input_key
+        self.cloud_masks_key = cloud_masks_key
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate interpolation and mask interpretation options."""
+        errors: List[str] = []
+        valid_methods = {"linear", "nearest"}
+        if self.method not in valid_methods:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{sorted(valid_methods)}, got {self.method!r}"
+            )
+        valid_masks = {"cloud", "clear"}
+        if self.mask_type not in valid_masks:
+            errors.append(
+                f"Step '{self.name}': mask_type must be one of "
+                f"{sorted(valid_masks)}, got {self.mask_type!r}"
+            )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
+        if self.bands is not None:
+            if (
+                not isinstance(self.bands, (list, tuple))
+                or len(self.bands) == 0
+                or any(
+                    isinstance(b, bool) or not isinstance(b, numbers.Integral) or b < 1
+                    for b in self.bands
+                )
+            ):
+                errors.append(
+                    f"Step '{self.name}': bands must be None or a non-empty sequence "
+                    f"of integers >= 1, got {self.bands!r}"
+                )
+        _validate_dates(errors, self.name, self.dates)
+        _validate_real_param(
+            errors,
+            self.name,
+            "max_gap_days",
+            self.max_gap_days,
+            min_value=0.0,
+            strict_min=True,
+            allow_none=True,
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
+        return errors
+
+    def setup(self) -> None:
+        """Verify the temporal interpolation helper is importable."""
+        from geoai.tools.timeseries import interpolate_temporal_stack  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Gap-fill an item's aligned temporal raster stack."""
+        from geoai.tools.timeseries import interpolate_temporal_stack
+
+        raw_inputs = item[self.input_key]
+        if isinstance(raw_inputs, (str, bytes, os.PathLike)):
+            raise TypeError(
+                f"Step '{self.name}': '{self.input_key}' must be a sequence of "
+                f"file paths, not {type(raw_inputs).__name__}."
+            )
+        input_paths = list(raw_inputs)
+        default_dir = os.path.dirname(input_paths[0]) if input_paths else "."
+        output_dir = item.get("output_dir") or default_dir or "."
+        os.makedirs(output_dir, exist_ok=True)
+        cloud_masks = item.get(self.cloud_masks_key)
+        if cloud_masks is not None:
+            if isinstance(cloud_masks, (str, bytes, os.PathLike)):
+                raise TypeError(
+                    f"Step '{self.name}': '{self.cloud_masks_key}' must be a sequence "
+                    f"of file paths, not {type(cloud_masks).__name__}."
+                )
+            cloud_masks = list(cloud_masks)
+        dates = item.get("dates")
+        if dates is None:
+            dates = self.dates
+
+        # The helper rejects overwriting inputs and disambiguates duplicate stems
+        filled_paths = interpolate_temporal_stack(
+            input_paths=input_paths,
+            output_dir=output_dir,
+            dates=_normalize_dates(dates),
+            cloud_mask_paths=cloud_masks,
+            mask_type=self.mask_type,
+            method=self.method,
+            bands=self.bands,
+            nodata=self.nodata,
+            extrapolate=self.extrapolate,
+            max_gap_days=self.max_gap_days,
+            suffix=self.suffix,
+            verbose=False,
+        )
+        item[self.output_key] = list(filled_paths)
+        return item
+
+
+class SpeckleFilterStep(PipelineStep):
+    """Apply radar speckle filtering to a SAR GeoTIFF.
+
+    Wraps :func:`geoai.tools.sar.speckle_filter` lazily. Items sharing an
+    ``output_dir`` should have unique input basenames.
+
+    Args:
+        name: Step name.
+        method: Filter (``"lee"``, ``"refined_lee"``, ``"median"``,
+            ``"boxcar"``).
+        window_size: Odd filter window size in pixels, at least 3.
+        enl: Equivalent number of looks for the Lee filters.
+        nodata: Optional extra nodata value.
+        is_db: Whether the input is already in decibels.
+        band: Optional 1-based band to filter. All bands when ``None``.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key for the input raster path.
+        output_key: Item key for the filtered raster path.
+    """
+
+    def __init__(
+        self,
+        name: str = "speckle_filter",
+        method: str = "lee",
+        window_size: int = 5,
+        enl: float = 4.0,
+        nodata: Optional[float] = None,
+        is_db: bool = False,
+        band: Optional[int] = None,
+        suffix: str = "_filtered",
+        input_key: str = "input_path",
+        output_key: str = "filtered_path",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.window_size = _coerce_int(window_size)
+        self.enl = enl
+        self.nodata = nodata
+        self.is_db = is_db
+        self.band = _coerce_int(band)
+        self.suffix = suffix
+        self.input_key = input_key
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate speckle filter method, window size, and ENL."""
+        errors: List[str] = []
+        valid_methods = {"lee", "refined_lee", "median", "boxcar"}
+        if self.method not in valid_methods:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{sorted(valid_methods)}, got {self.method!r}"
+            )
+        _validate_int_param(
+            errors, self.name, "window_size", self.window_size, 3, odd=True
+        )
+        _validate_real_param(
+            errors, self.name, "enl", self.enl, min_value=0.0, strict_min=True
+        )
+        _validate_int_param(errors, self.name, "band", self.band, 1, allow_none=True)
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
+        return errors
+
+    def setup(self) -> None:
+        """Verify the SAR speckle filter helper is importable."""
+        from geoai.tools.sar import speckle_filter  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Write a speckle-filtered SAR GeoTIFF for a single item."""
+        from geoai.tools.sar import speckle_filter
+
+        input_path = item[self.input_key]
+        output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(input_path))[0]
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        if _paths_refer_to_same_file(output_path, input_path):
+            raise ValueError(
+                f"Speckle output '{output_path}' would overwrite the input raster."
+            )
+
+        result_path = speckle_filter(
+            image=input_path,
+            method=self.method,
+            window_size=self.window_size,
+            enl=self.enl,
+            nodata=self.nodata,
+            is_db=self.is_db,
+            band=self.band,
+            output_path=output_path,
+        )
+        item[self.output_key] = str(result_path)
+        return item
+
+
+class SARFloodStep(PipelineStep):
+    """Detect open-water and optional double-bounce flood extent from SAR GeoTIFFs.
+
+    Wraps :func:`geoai.tools.sar.detect_sar_flood` lazily. Items sharing an
+    ``output_dir`` should have unique input basenames. When checkpointing items
+    that share ``input_path`` with different auxiliary inputs or
+    ``output_dir``, pass a custom ``item_key_fn`` to :class:`Pipeline`.
+
+    Args:
+        name: Step name.
+        band: 1-based co-pol (typically VV) band.
+        method: Detection method (``"auto"``, ``"otsu"``, ``"tiled_otsu"``,
+            ``"log_ratio"``, ``"zscore"``, ``"threshold"``).
+        threshold: Optional threshold in dB, or standard deviations for
+            ``"zscore"``.
+        max_flood_db: Optional upper dB cap on during-flood VV backscatter.
+        is_db: Whether the inputs are already in decibels.
+        speckle_method: Speckle filter applied first, or ``None`` to skip it
+            (e.g. after :class:`SpeckleFilterStep`).
+        speckle_window: Odd speckle window size in pixels, at least 3.
+        enl: Equivalent number of looks for the Lee filters.
+        max_slope_deg: Maximum slope in degrees when a DEM is provided.
+        exclude_dem_nodata: Exclude pixels where the DEM slope is undefined.
+        min_area_pixels: Minimum flood patch size in pixels.
+        nodata: Optional extra nodata value for the SAR inputs.
+        tile_size: Tile size in pixels for ``"tiled_otsu"``, at least 16.
+        min_bimodality: Minimum Ashman's D for a tile in ``"tiled_otsu"``.
+        grow_threshold: Optional relaxed threshold for region growing.
+        max_hole_pixels: Largest interior hole to fill, in pixels.
+        vh_band: Optional 1-based VH band.
+        dual_pol_mode: How to combine VV and VH (``"fused"``, ``"union"``,
+            ``"intersection"``).
+        vh_threshold: VH threshold for ``"union"`` and ``"intersection"``.
+        vh_grow_threshold: VH region-growing threshold for the same modes.
+        vh_max_flood_db: Optional upper dB cap on during-flood VH backscatter.
+        double_bounce_db: Optional VV increase in dB marking double-bounce
+            flooding. Requires a pre-flood scene.
+        export_vector: Also write the flood polygons as a GeoPackage.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key for the during-flood raster path.
+        pre_flood_key: Optional item key for the pre-flood path or paths.
+        during_vh_key: Optional item key for the during-flood VH path.
+        pre_vh_key: Optional item key for the pre-flood VH path or paths.
+        dem_key: Optional item key for the DEM path.
+        permanent_water_key: Optional item key for the permanent water mask.
+        output_key: Item key for the flood mask path.
+        vector_output_key: Item key for the flood polygon path.
+        metrics_key: Item key for the flood metrics dict.
+    """
+
+    def __init__(
+        self,
+        name: str = "sar_flood",
+        band: int = 1,
+        method: str = "auto",
+        threshold: Optional[float] = None,
+        max_flood_db: Optional[float] = None,
+        is_db: bool = False,
+        speckle_method: Optional[str] = "lee",
+        speckle_window: int = 5,
+        enl: float = 4.0,
+        max_slope_deg: float = 10.0,
+        exclude_dem_nodata: bool = True,
+        min_area_pixels: int = 0,
+        nodata: Optional[float] = None,
+        tile_size: int = 256,
+        min_bimodality: float = 2.0,
+        grow_threshold: Optional[float] = None,
+        max_hole_pixels: int = 0,
+        vh_band: Optional[int] = None,
+        dual_pol_mode: str = "fused",
+        vh_threshold: Optional[float] = None,
+        vh_grow_threshold: Optional[float] = None,
+        vh_max_flood_db: Optional[float] = None,
+        double_bounce_db: Optional[float] = None,
+        export_vector: bool = False,
+        suffix: str = "_flood",
+        input_key: str = "input_path",
+        pre_flood_key: str = "pre_flood_path",
+        during_vh_key: str = "during_vh_path",
+        pre_vh_key: str = "pre_vh_path",
+        dem_key: str = "dem_path",
+        permanent_water_key: str = "permanent_water_path",
+        output_key: str = "flood_mask_path",
+        vector_output_key: str = "flood_vector_path",
+        metrics_key: str = "flood_metrics",
+    ) -> None:
+        super().__init__(name)
+        self.band = _coerce_int(band)
+        self.method = method
+        self.threshold = threshold
+        self.max_flood_db = max_flood_db
+        self.is_db = is_db
+        self.speckle_method = speckle_method
+        self.speckle_window = _coerce_int(speckle_window)
+        self.enl = enl
+        self.max_slope_deg = max_slope_deg
+        self.exclude_dem_nodata = exclude_dem_nodata
+        self.min_area_pixels = _coerce_int(min_area_pixels)
+        self.nodata = nodata
+        self.tile_size = _coerce_int(tile_size)
+        self.min_bimodality = min_bimodality
+        self.grow_threshold = grow_threshold
+        self.max_hole_pixels = _coerce_int(max_hole_pixels)
+        self.vh_band = _coerce_int(vh_band)
+        self.dual_pol_mode = dual_pol_mode
+        self.vh_threshold = vh_threshold
+        self.vh_grow_threshold = vh_grow_threshold
+        self.vh_max_flood_db = vh_max_flood_db
+        self.double_bounce_db = double_bounce_db
+        self.export_vector = export_vector
+        self.suffix = suffix
+        self.input_key = input_key
+        self.pre_flood_key = pre_flood_key
+        self.during_vh_key = during_vh_key
+        self.pre_vh_key = pre_vh_key
+        self.dem_key = dem_key
+        self.permanent_water_key = permanent_water_key
+        self.output_key = output_key
+        self.vector_output_key = vector_output_key
+        self.metrics_key = metrics_key
+
+    def validate(self) -> List[str]:
+        """Validate SAR flood detection method and dual-pol mode."""
+        errors: List[str] = []
+        valid_methods = {
+            "auto",
+            "otsu",
+            "tiled_otsu",
+            "log_ratio",
+            "zscore",
+            "threshold",
+        }
+        if self.method not in valid_methods:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{sorted(valid_methods)}, got {self.method!r}"
+            )
+        valid_dp = {"fused", "union", "intersection"}
+        if self.dual_pol_mode not in valid_dp:
+            errors.append(
+                f"Step '{self.name}': dual_pol_mode must be one of "
+                f"{sorted(valid_dp)}, got {self.dual_pol_mode!r}"
+            )
+        valid_speckle = {"lee", "refined_lee", "median", "boxcar"}
+        if self.speckle_method is not None and self.speckle_method not in valid_speckle:
+            errors.append(
+                f"Step '{self.name}': speckle_method must be None or one of "
+                f"{sorted(valid_speckle)}, got {self.speckle_method!r}"
+            )
+        if self.speckle_method is not None:
+            _validate_int_param(
+                errors, self.name, "speckle_window", self.speckle_window, 3, odd=True
+            )
+            _validate_real_param(
+                errors, self.name, "enl", self.enl, min_value=0.0, strict_min=True
+            )
+        _validate_int_param(errors, self.name, "tile_size", self.tile_size, 16)
+        _validate_int_param(
+            errors, self.name, "min_area_pixels", self.min_area_pixels, 0
+        )
+        _validate_int_param(
+            errors, self.name, "max_hole_pixels", self.max_hole_pixels, 0
+        )
+        _validate_int_param(errors, self.name, "band", self.band, 1)
+        _validate_int_param(
+            errors, self.name, "vh_band", self.vh_band, 1, allow_none=True
+        )
+        for param_name in (
+            "threshold",
+            "max_flood_db",
+            "grow_threshold",
+            "vh_threshold",
+            "vh_grow_threshold",
+            "vh_max_flood_db",
+        ):
+            _validate_real_param(
+                errors,
+                self.name,
+                param_name,
+                getattr(self, param_name),
+                allow_none=True,
+            )
+        _validate_real_param(
+            errors,
+            self.name,
+            "double_bounce_db",
+            self.double_bounce_db,
+            min_value=0.0,
+            strict_min=True,
+            allow_none=True,
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
+        _validate_real_param(
+            errors, self.name, "max_slope_deg", self.max_slope_deg, min_value=0.0
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "min_bimodality",
+            self.min_bimodality,
+            min_value=0.0,
+            strict_min=True,
+        )
+        if self.method == "threshold" and self.threshold is None:
+            errors.append(
+                f"Step '{self.name}': method='threshold' requires threshold to be set."
+            )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
+        return errors
+
+    def setup(self) -> None:
+        """Verify the SAR flood detection helper is importable."""
+        from geoai.tools.sar import detect_sar_flood  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Run SAR flood detection for a single item."""
+        from geoai.tools.sar import detect_sar_flood
+
+        during_path = item[self.input_key]
+        output_dir = item.get("output_dir") or os.path.dirname(during_path) or "."
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(during_path))[0]
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        vector_path = (
+            os.path.join(output_dir, f"{base_name}{self.suffix}.gpkg")
+            if self.export_vector
+            else None
+        )
+
+        result = detect_sar_flood(
+            during_flood_path=during_path,
+            output_path=output_path,
+            pre_flood_path=item.get(self.pre_flood_key),
+            band=self.band,
+            method=self.method,
+            threshold=self.threshold,
+            max_flood_db=self.max_flood_db,
+            is_db=self.is_db,
+            speckle_method=self.speckle_method,
+            speckle_window=self.speckle_window,
+            enl=self.enl,
+            dem_path=item.get(self.dem_key),
+            max_slope_deg=self.max_slope_deg,
+            exclude_dem_nodata=self.exclude_dem_nodata,
+            permanent_water_path=item.get(self.permanent_water_key),
+            min_area_pixels=self.min_area_pixels,
+            vector_output_path=vector_path,
+            nodata=self.nodata,
+            verbose=False,
+            tile_size=self.tile_size,
+            min_bimodality=self.min_bimodality,
+            grow_threshold=self.grow_threshold,
+            max_hole_pixels=self.max_hole_pixels,
+            during_vh_path=item.get(self.during_vh_key),
+            pre_vh_path=item.get(self.pre_vh_key),
+            vh_band=self.vh_band,
+            dual_pol_mode=self.dual_pol_mode,
+            vh_threshold=self.vh_threshold,
+            vh_grow_threshold=self.vh_grow_threshold,
+            vh_max_flood_db=self.vh_max_flood_db,
+            double_bounce_db=self.double_bounce_db,
+        )
+        item[self.output_key] = result["output_path"]
+        vec_written = result.get("vector_output_path")
+        if vector_path and vec_written:
+            item[self.vector_output_key] = vec_written
+        item[self.metrics_key] = {
+            k: _to_json_safe(result[k]) for k in _SAR_FLOOD_METRIC_KEYS if k in result
+        }
+        return item
+
+
+class AccuracyAssessmentStep(PipelineStep):
+    """Evaluate predicted raster masks or vector polygons against ground truth.
+
+    Wraps :func:`geoai.utils.metrics.compute_confusion_matrix_report` (raster)
+    or :func:`geoai.utils.metrics.evaluate_vector_predictions` (vector) lazily
+    and optionally writes a JSON report. Items sharing an ``output_dir``
+    should have unique prediction basenames.
+
+    Args:
+        name: Step name.
+        mode: ``"raster"`` or ``"vector"``.
+        band: 1-based band to read in raster mode.
+        num_classes: Optional class count (at least 2) in raster mode.
+        class_names: Optional class names in raster mode.
+        ignore_index: Optional class value to exclude in raster mode.
+        boundary_tolerance: Boundary metric tolerance in pixels, or ``None``
+            to skip boundary metrics.
+        iou_threshold: Minimum IoU for a match in vector mode.
+        class_col: Optional class column shared by both vector datasets.
+        compute_hausdorff: Whether to compute Hausdorff distances in vector
+            mode.
+        save_json: Whether to write the report to ``output_dir``.
+        suffix: Suffix appended to the report filename.
+        prediction_key: Item key for the prediction path.
+        ground_truth_key: Item key for the ground truth path.
+        output_key: Item key for the report dict.
+        report_path_key: Item key for the written report path.
+    """
+
+    def __init__(
+        self,
+        name: str = "accuracy_assessment",
+        mode: str = "raster",
+        band: int = 1,
+        num_classes: Optional[int] = None,
+        class_names: Optional[List[str]] = None,
+        ignore_index: Optional[int] = None,
+        boundary_tolerance: Optional[int] = 2,
+        iou_threshold: float = 0.5,
+        class_col: Optional[str] = None,
+        compute_hausdorff: bool = True,
+        save_json: bool = True,
+        suffix: str = "_accuracy",
+        prediction_key: str = "prediction_path",
+        ground_truth_key: str = "ground_truth_path",
+        output_key: str = "accuracy_report",
+        report_path_key: str = "accuracy_report_path",
+    ) -> None:
+        super().__init__(name)
+        self.mode = mode
+        self.band = _coerce_int(band)
+        self.num_classes = _coerce_int(num_classes)
+        self.class_names = class_names
+        self.ignore_index = _coerce_int(ignore_index)
+        self.boundary_tolerance = _coerce_int(boundary_tolerance)
+        self.iou_threshold = iou_threshold
+        self.class_col = class_col
+        self.compute_hausdorff = compute_hausdorff
+        self.save_json = save_json
+        self.suffix = suffix
+        self.prediction_key = prediction_key
+        self.ground_truth_key = ground_truth_key
+        self.output_key = output_key
+        self.report_path_key = report_path_key
+
+    def validate(self) -> List[str]:
+        """Validate evaluation mode, IoU threshold, and report suffix."""
+        errors: List[str] = []
+        if self.mode not in {"raster", "vector"}:
+            errors.append(
+                f"Step '{self.name}': mode must be 'raster' or 'vector', "
+                f"got {self.mode!r}"
+            )
+        _validate_int_param(errors, self.name, "band", self.band, 1)
+        _validate_int_param(
+            errors, self.name, "num_classes", self.num_classes, 2, allow_none=True
+        )
+        _validate_int_param(
+            errors, self.name, "ignore_index", self.ignore_index, allow_none=True
+        )
+        _validate_int_param(
+            errors,
+            self.name,
+            "boundary_tolerance",
+            self.boundary_tolerance,
+            0,
+            allow_none=True,
+        )
+        if self.class_names is not None:
+            if (
+                not isinstance(self.class_names, (list, tuple))
+                or len(self.class_names) == 0
+                or not all(isinstance(c, str) for c in self.class_names)
+            ):
+                errors.append(
+                    f"Step '{self.name}': class_names must be None or a non-empty "
+                    f"sequence of strings, got {self.class_names!r}"
+                )
+            elif (
+                self.num_classes is not None
+                and isinstance(self.num_classes, numbers.Integral)
+                and not isinstance(self.num_classes, bool)
+                and len(self.class_names) != self.num_classes
+            ):
+                errors.append(
+                    f"Step '{self.name}': class_names length ({len(self.class_names)}) "
+                    f"must match num_classes ({self.num_classes})."
+                )
+        if self.mode == "vector":
+            _validate_real_param(
+                errors,
+                self.name,
+                "iou_threshold",
+                self.iou_threshold,
+                min_value=0.0,
+                max_value=1.0,
+                strict_min=True,
+            )
+        if self.save_json:
+            _validate_non_empty_suffix(errors, self.name, self.suffix)
+        return errors
+
+    def setup(self) -> None:
+        """Verify the metrics module is importable."""
+        from geoai.utils import metrics  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute raster or vector accuracy metrics for an item."""
+        pred_path = item[self.prediction_key]
+        gt_path = item[self.ground_truth_key]
+        if self.save_json and not isinstance(pred_path, (str, os.PathLike)):
+            raise TypeError(
+                f"Step '{self.name}': save_json=True requires "
+                f"{self.prediction_key!r} to be a file path, "
+                f"got {type(pred_path).__name__}."
+            )
+
+        if self.mode == "raster":
+            from geoai.utils.metrics import compute_confusion_matrix_report
+
+            raw_report = compute_confusion_matrix_report(
+                ground_truth=gt_path,
+                prediction=pred_path,
+                num_classes=self.num_classes,
+                class_names=self.class_names,
+                ignore_index=self.ignore_index,
+                boundary_tolerance=self.boundary_tolerance,
+                band=self.band,
+            )
+        else:
+            from geoai.utils.metrics import evaluate_vector_predictions
+
+            raw_report = evaluate_vector_predictions(
+                pred_gdf=pred_path,
+                gt_gdf=gt_path,
+                iou_threshold=self.iou_threshold,
+                class_col=self.class_col,
+                compute_hausdorff=self.compute_hausdorff,
+            )
+
+        report = _to_json_safe(raw_report)
+        if self.save_json:
+            from geoai.tools._io import (
+                create_temp_path,
+                pin_destination_path,
+                preserve_existing_mode,
+                validate_destination_path,
+            )
+
+            output_dir = item.get("output_dir") or os.path.dirname(pred_path) or "."
+            os.makedirs(output_dir, exist_ok=True)
+            base_name = os.path.splitext(os.path.basename(pred_path))[0]
+            report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
+
+            for src in (pred_path, gt_path):
+                if (
+                    isinstance(src, (str, os.PathLike))
+                    and os.fspath(src)
+                    and _paths_refer_to_same_file(report_path, os.fspath(src))
+                ):
+                    raise ValueError(
+                        f"Accuracy report path '{report_path}' would overwrite an input file."
+                    )
+
+            parent, pinned_out = pin_destination_path(report_path)
+            validate_destination_path(pinned_out, check_sidecars=False)
+            payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+            tmp_path = create_temp_path(parent or ".", ".geoai_acc_", ".tmp")
+            try:
+                fd = os.open(
+                    tmp_path,
+                    os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                )
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(payload)
+                preserve_existing_mode(tmp_path, pinned_out)
+                validate_destination_path(pinned_out, check_sidecars=False)
+                os.replace(tmp_path, pinned_out)
+            except BaseException:
+                if os.path.lexists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            item[self.report_path_key] = report_path
+
+        item[self.output_key] = report
+        return item
+
+
 class RegularizeVectorStep(PipelineStep):
     """Regularize building or polygon footprints in a vector file.
 
@@ -1807,6 +2841,10 @@ register_step(CleanMaskStep)
 register_step(STACDownloadStep)
 register_step(CloudMaskStep)
 register_step(TemporalCompositeStep)
+register_step(TemporalGapFillStep)
+register_step(SpeckleFilterStep)
+register_step(SARFloodStep)
+register_step(AccuracyAssessmentStep)
 register_step(RegularizeVectorStep)
 register_step(SmoothVectorStep)
 register_step(MosaicStep)
@@ -1835,7 +2873,8 @@ class Pipeline:
         checkpoint_dir: Directory to store checkpoint files. ``None``
             disables checkpointing.
         item_key_fn: Function that extracts a unique key from an item dict.
-            Defaults to using the ``"input_path"`` value.
+            Defaults to the ``"input_path"`` value, or a key built from
+            the raster stack or the whole item when it is absent.
         name: Optional name for this pipeline (used in checkpoint filename).
         quiet: If ``True``, suppress progress bars.
 
@@ -1883,7 +2922,17 @@ class Pipeline:
         self.executor_type = executor_type
         self.on_error = ErrorPolicy(on_error)
         self.checkpoint_dir = checkpoint_dir
-        self.item_key_fn = item_key_fn or (lambda item: item["input_path"])
+        if item_key_fn is not None:
+            self.item_key_fn = item_key_fn
+        else:
+            temporal_steps = [
+                s for s in self.steps if isinstance(s, TemporalGapFillStep)
+            ]
+            self.item_key_fn = (
+                _make_temporal_item_key_fn(temporal_steps)
+                if temporal_steps
+                else _default_item_key
+            )
         self.name = name or "pipeline"
         self.quiet = quiet
         self._checkpoint: Optional[CheckpointManager] = None
@@ -2558,6 +3607,10 @@ __all__ = [
     "STACDownloadStep",
     "CloudMaskStep",
     "TemporalCompositeStep",
+    "TemporalGapFillStep",
+    "SpeckleFilterStep",
+    "SARFloodStep",
+    "AccuracyAssessmentStep",
     "RegularizeVectorStep",
     "SmoothVectorStep",
     "MosaicStep",
