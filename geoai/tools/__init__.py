@@ -59,9 +59,15 @@ _LAZY_IMPORTS = {
     "SAR_INDICES": "sar",
     "FLOOD_METHODS": "sar",
     "DUAL_POL_MODES": "sar",
+    # Pansharpening and spectral-fidelity evaluation utilities
+    "pansharpen_image": "pansharpen",
+    "evaluate_pansharpening": "pansharpen",
+    "PANSHARPEN_METHODS": "pansharpen",
+    "RESAMPLING_METHODS": "pansharpen",
+    "SENSOR_WEIGHTS": "pansharpen",
 }
 
-_LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries", "sar"}
+_LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries", "sar", "pansharpen"}
 
 # Top-level non-optional dependencies required just to import each submodule.
 # Checked via importlib.util.find_spec without importing the dependency so
@@ -74,6 +80,7 @@ _SUBMODULE_REQUIRED_DEPS = {
     "timeseries": ("numpy",),
     # Core conversions/indices require numpy only; scipy & rasterio are lazy-imported where used.
     "sar": ("numpy",),
+    "pansharpen": ("numpy",),
 }
 
 

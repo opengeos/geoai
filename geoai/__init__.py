@@ -437,6 +437,12 @@ _LAZY_SYMBOL_MAP = {
     "SAR_INDICES": ("tools", None),
     "FLOOD_METHODS": ("tools", None),
     "DUAL_POL_MODES": ("tools", None),
+    # --- geoai.tools.pansharpen ---
+    "pansharpen_image": ("tools", None),
+    "evaluate_pansharpening": ("tools", None),
+    "PANSHARPEN_METHODS": ("tools", None),
+    "RESAMPLING_METHODS": ("tools", None),
+    "SENSOR_WEIGHTS": ("tools", None),
     # --- geoai.onnx ---
     "ONNXGeoModel": ("onnx", None),
     "export_to_onnx": ("onnx", None),
