@@ -194,7 +194,7 @@ def create_ollama_model(
 
 
 def create_openai_model(
-    model_id: str = "gpt-4o-mini",
+    model_id: str = "gpt-6-luna",
     api_key: str = None,
     client_args: dict = None,
     **kwargs: Any,
@@ -202,7 +202,10 @@ def create_openai_model(
     """Create an OpenAI model.
 
     Args:
-        model_id: OpenAI model ID.
+        model_id: OpenAI model ID. Defaults to "gpt-6-luna". Because GeoAI
+            agents send tools over the Chat Completions API, reasoning is turned
+            off by default for it and its dated snapshots. Pass
+            ``params={"reasoning_effort": ...}`` to override it.
         api_key: OpenAI API key.
         client_args: Client arguments for the OpenAI model.
         **kwargs: Additional keyword arguments for the OpenAI model.
@@ -223,6 +226,11 @@ def create_openai_model(
 
     if not has_client_api_key:
         client_args["api_key"] = api_key
+
+    if model_id == "gpt-6-luna" or str(model_id).startswith("gpt-6-luna-"):
+        params = dict(kwargs.get("params") or {})
+        params.setdefault("reasoning_effort", "none")
+        kwargs["params"] = params
 
     return OpenAIModel(client_args=client_args, model_id=model_id, **kwargs)
 
