@@ -881,12 +881,8 @@ def pansharpen_image(
 
         # For integer outputs without an explicit NoData value, store validity
         # in an internal GDAL mask band so valid zeros/boundary ints are never lost.
-        use_internal_mask = (
-            np.issubdtype(np.dtype(target_dtype), np.integer)
-            and (
-                inferred_nodata is None
-                or not math.isfinite(float(inferred_nodata))
-            )
+        use_internal_mask = np.issubdtype(np.dtype(target_dtype), np.integer) and (
+            inferred_nodata is None or not math.isfinite(float(inferred_nodata))
         )
         if use_internal_mask:
             final_nodata: Optional[float] = None

@@ -511,4 +511,3 @@ def test_coderabbit_edge_cases(tmp_path):
     r_err = np.zeros((1, 4, 4), dtype=np.float64)
     m_err = evaluate_pansharpening(f_err, r_err, data_range=1e-7, compute_ssim=False)
     assert m_err["psnr"] == pytest.approx(0.0, abs=1e-6)
-
