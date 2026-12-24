@@ -95,6 +95,61 @@ class TestModelApiKeys(unittest.TestCase):
         """Environment fallback."""
         self.check_keys({"client_args": {}}, "env-key", environment="env-key")
 
+    def test_openai_default_model_disables_reasoning(self):
+        """Use gpt-6-luna without reasoning when no model is specified."""
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "env-key"}, clear=True):
+            self.namespace["create_openai_model"]()
+
+        self.constructors["OpenAIModel"].assert_called_once_with(
+            client_args={"api_key": "env-key"},
+            model_id="gpt-6-luna",
+            params={"reasoning_effort": "none"},
+        )
+
+    def test_openai_default_model_copies_and_keeps_params(self):
+        """Keep caller params without mutating them when adding reasoning."""
+        params = {"temperature": 0}
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "env-key"}, clear=True):
+            self.namespace["create_openai_model"](params=params)
+
+        self.assertEqual(params, {"temperature": 0})
+        passed_params = self.constructors["OpenAIModel"].call_args.kwargs["params"]
+        self.assertIsNot(passed_params, params)
+        self.assertEqual(
+            passed_params,
+            {"temperature": 0, "reasoning_effort": "none"},
+        )
+
+    def test_openai_default_model_keeps_explicit_reasoning_effort(self):
+        """Keep an explicit reasoning effort for gpt-6-luna."""
+        params = {"reasoning_effort": "low"}
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "env-key"}, clear=True):
+            self.namespace["create_openai_model"](params=params)
+
+        self.assertEqual(params, {"reasoning_effort": "low"})
+        passed_params = self.constructors["OpenAIModel"].call_args.kwargs["params"]
+        self.assertIsNot(passed_params, params)
+        self.assertEqual(passed_params, params)
+
+    def test_openai_dated_snapshot_disables_reasoning(self):
+        """Turn reasoning off for a dated gpt-6-luna snapshot too."""
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "env-key"}, clear=True):
+            self.namespace["create_openai_model"](model_id="gpt-6-luna-2026-10-14")
+
+        self.assertEqual(
+            self.constructors["OpenAIModel"].call_args.kwargs["params"],
+            {"reasoning_effort": "none"},
+        )
+
+    def test_openai_other_model_does_not_add_params(self):
+        """Leave params unset for OpenAI models other than gpt-6-luna."""
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "env-key"}, clear=True):
+            self.namespace["create_openai_model"](model_id="gpt-6.2-sol")
+
+        self.assertNotIn("params", self.constructors["OpenAIModel"].call_args.kwargs)
+
     def test_missing_key(self):
         """Missing key."""
         self.check_keys({"client_args": {}})
