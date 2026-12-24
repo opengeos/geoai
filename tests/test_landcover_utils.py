@@ -565,6 +565,67 @@ class TestNormalizeRadiometricFileIO(unittest.TestCase):
         self.assertEqual(norm_img.shape, (50, 50, 3))
 
 
+@unittest.skipUnless(HAS_RASTERIO, "rasterio not available")
+class TestNormalizeRadiometricNodata(unittest.TestCase):
+    """Nodata pixels are left out of the regression and stay nodata."""
+
+    def setUp(self):
+        rows, cols = np.mgrid[0:100, 0:100]
+        noise = np.random.default_rng(0).normal(0, 30, (100, 100))
+        self.truth = 1000 + 16 * cols + 12 * rows + noise
+        self.subject = 0.7 * self.truth + 400
+        # Gaps spread over the scene, so both images keep the same distribution
+        self.hole = (rows // 10 + cols // 10) % 5 == 0
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+
+    def _write(self, name, band, nodata, hole=None):
+        data = band.astype(np.float32)
+        if hole is not None:
+            data[hole] = nodata
+        path = os.path.join(self.tmpdir.name, name)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=100,
+            width=100,
+            count=1,
+            dtype="float32",
+            crs="EPSG:32633",
+            transform=rasterio.transform.from_origin(500000, 5000000, 30, 30),
+            nodata=nodata,
+        ) as dst:
+            dst.write(data, 1)
+        return path
+
+    def _normalize(self, nodata, reference_hole):
+        out_path = os.path.join(self.tmpdir.name, "normalized.tif")
+        norm_img, _ = normalize_radiometric(
+            self._write("subject.tif", self.subject, nodata, self.hole),
+            self._write("reference.tif", self.truth, nodata, reference_hole),
+            output_path=out_path,
+            random_state=0,
+        )
+        with rasterio.open(out_path) as src:
+            np.testing.assert_array_equal(src.read_masks(1) > 0, ~self.hole)
+        return norm_img[~self.hole, 0]
+
+    def test_nodata_in_both_images(self):
+        truth = self.truth[~self.hole]
+        for nodata in (-9999, 0, float("nan")):
+            with self.subTest(nodata=nodata):
+                result = self._normalize(nodata, reference_hole=self.hole)
+                np.testing.assert_allclose(result, truth, atol=truth.std() * 0.05)
+
+    def test_nodata_in_subject_only_matches_zero(self):
+        expected = self._normalize(0, reference_hole=None)
+        for nodata in (-9999, float("nan")):
+            with self.subTest(nodata=nodata):
+                result = self._normalize(nodata, reference_hole=None)
+                np.testing.assert_allclose(result, expected)
+
+
 # ===================================================================
 # Private helper functions
 # ===================================================================

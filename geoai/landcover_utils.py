@@ -439,6 +439,22 @@ def _load_raster(filepath: str) -> Tuple[np.ndarray, dict]:
     return img, profile
 
 
+def _read_nodata_mask(filepath: str) -> Optional[np.ndarray]:
+    """Read which pixels of a raster are nodata.
+
+    Args:
+        filepath: Path to the raster file.
+
+    Returns:
+        Boolean array with shape (H, W, B) that is True at nodata pixels, or
+        None if the raster does not declare a nodata value.
+    """
+    with rasterio.open(filepath) as src:
+        if src.nodata is None:
+            return None
+        return np.moveaxis(src.read_masks() == 0, 0, -1)
+
+
 def _save_raster(filepath: str, img: np.ndarray, profile: dict) -> None:
     """Save a (H, W, B) array as a multi-band GeoTIFF.
 
@@ -823,6 +839,10 @@ def normalize_radiometric(
     Note:
         The subject and reference images must have the same number of bands
         but may have different spatial dimensions (height and width).
+
+        Zero-valued pixels are treated as missing and are not sampled. The
+        same goes for nodata pixels of GeoTIFF inputs, and those of the
+        subject keep the nodata value in the normalized image.
     """
     # --- Validate parameters ---
     if method != "lirrn":
@@ -839,8 +859,12 @@ def normalize_radiometric(
 
     # --- Resolve inputs ---
     profile = None
+    sub_nodata = None
     if isinstance(subject_image, str):
         sub_arr, profile = _load_raster(subject_image)
+        sub_nodata = _read_nodata_mask(subject_image)
+        if sub_nodata is not None:
+            sub_arr[sub_nodata] = 0.0
     else:
         sub_arr = np.asarray(subject_image, dtype=np.float64)
         if sub_arr.ndim != 3:
@@ -850,6 +874,9 @@ def normalize_radiometric(
 
     if isinstance(reference_image, str):
         ref_arr, _ = _load_raster(reference_image)
+        ref_nodata = _read_nodata_mask(reference_image)
+        if ref_nodata is not None:
+            ref_arr[ref_nodata] = 0.0
     else:
         ref_arr = np.asarray(reference_image, dtype=np.float64)
         if ref_arr.ndim != 3:
@@ -903,6 +930,9 @@ def normalize_radiometric(
     )
 
     metrics = {"rmse": rmse, "r_adj": r_adj}
+
+    if sub_nodata is not None:
+        norm_img[sub_nodata] = profile["nodata"]
 
     if output_path is not None:
         _save_raster(output_path, norm_img, profile)
