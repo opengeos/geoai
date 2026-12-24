@@ -364,7 +364,9 @@ def _apply_method_window(
     if params["n"] < 2 or c == 1:
         if match_histogram and pan_std > _EPS:
             ms_std = float(params["int_std"])
-            pan_adj = (pan - pan_mean) * (ms_std / pan_std) + float(params["ms_mean"][0])
+            pan_adj = (pan - pan_mean) * (ms_std / pan_std) + float(
+                params["ms_mean"][0]
+            )
         else:
             pan_adj = pan
         out[0] = np.where(valid, pan_adj, np.nan)
@@ -410,7 +412,11 @@ def _read_ms_aligned_to_window(
     lanczos kernels do not introduce artificial border seams across windows.
     """
     from rasterio.enums import Resampling
-    from rasterio.windows import Window, from_bounds as win_from_bounds, transform as win_transform
+    from rasterio.windows import (
+        Window,
+        from_bounds as win_from_bounds,
+        transform as win_transform,
+    )
 
     dst_h = int(win.height)
     dst_w = int(win.width)
@@ -427,8 +433,12 @@ def _read_ms_aligned_to_window(
     halo = 4
     col_off = max(0, int(math.floor(src_win_raw.col_off)) - halo)
     row_off = max(0, int(math.floor(src_win_raw.row_off)) - halo)
-    col_end = min(ms_src.width, int(math.ceil(src_win_raw.col_off + src_win_raw.width)) + halo)
-    row_end = min(ms_src.height, int(math.ceil(src_win_raw.row_off + src_win_raw.height)) + halo)
+    col_end = min(
+        ms_src.width, int(math.ceil(src_win_raw.col_off + src_win_raw.width)) + halo
+    )
+    row_end = min(
+        ms_src.height, int(math.ceil(src_win_raw.row_off + src_win_raw.height)) + halo
+    )
 
     num_bands = len(band_ids)
     ms_out = np.full((num_bands, dst_h, dst_w), np.nan, dtype=np.float64)
@@ -515,9 +525,7 @@ def _finalize_dtype(
     return filled.astype(np_dtype), float(nodata_value)
 
 
-def _resolve_target_dtype(
-    inferred_dtype: str, output_dtype: Optional[str]
-) -> str:
+def _resolve_target_dtype(inferred_dtype: str, output_dtype: Optional[str]) -> str:
     """Resolve output dtype preserving integer MS dtype by default."""
     if output_dtype is not None:
         return str(np.dtype(output_dtype))
@@ -820,9 +828,9 @@ def pansharpen_image(
             result = np.empty((num_bands, pan_h, pan_w), dtype=target_dtype)
             for win in windows:
                 pan_win = pan_src.read(pan_band, window=win).astype(np.float64)
-                pan_valid = (pan_src.read_masks(pan_band, window=win) > 0) & np.isfinite(
-                    pan_win
-                )
+                pan_valid = (
+                    pan_src.read_masks(pan_band, window=win) > 0
+                ) & np.isfinite(pan_win)
                 if pan_nodata is not None:
                     pan_valid &= ~_nodata_mask(pan_win, pan_nodata)
 
@@ -836,7 +844,9 @@ def pansharpen_image(
                     resample_enum,
                 )
                 valid = pan_valid & np.all(ms_valid, axis=0)
-                fused = _apply_method_window(ms_win, pan_win, valid, method_key, w, params)
+                fused = _apply_method_window(
+                    ms_win, pan_win, valid, method_key, w, params
+                )
                 final_win, _ = _finalize_dtype(
                     fused, valid, target_dtype, inferred_nodata, clip_range
                 )
@@ -1028,9 +1038,7 @@ def evaluate_pansharpening(
         ``valid_pixels``, and ``per_band`` metrics.
     """
     if resolution_ratio <= 0.0:
-        raise ValueError(
-            f"resolution_ratio must be positive, got {resolution_ratio}."
-        )
+        raise ValueError(f"resolution_ratio must be positive, got {resolution_ratio}.")
 
     fused_is_path = _is_path_like(fused)
     ref_is_path = _is_path_like(reference)

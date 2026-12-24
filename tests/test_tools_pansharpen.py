@@ -72,7 +72,10 @@ def _make_synthetic_scene(h_pan: int = 64, w_pan: int = 64, ratio: int = 2):
     pan = (0.45 * hr_ms[0] + 0.45 * hr_ms[1] + 0.10 * hr_ms[2]).astype(np.float32)
 
     lr_ms = np.stack(
-        [gaussian_filter(hr_ms[b], sigma=0.8 * ratio)[::ratio, ::ratio] for b in range(4)],
+        [
+            gaussian_filter(hr_ms[b], sigma=0.8 * ratio)[::ratio, ::ratio]
+            for b in range(4)
+        ],
         axis=0,
     ).astype(np.float32)
     return hr_ms, lr_ms, pan
@@ -182,13 +185,17 @@ def test_geotransform_alignment_with_landsat_half_pixel_offset(tmp_path):
     # Create a sharp vertical step edge in world coordinates at x = 500000 + 32 * 15
     edge_world_x = 500000.0 + 480.0
     ms_xs = 500000.0 + (np.arange(32) + 0.5) * 30.0
-    ms_band = np.where(ms_xs[np.newaxis, :] >= edge_world_x, 0.8, 0.2).astype(np.float32)
+    ms_band = np.where(ms_xs[np.newaxis, :] >= edge_world_x, 0.8, 0.2).astype(
+        np.float32
+    )
     ms_arr = np.broadcast_to(ms_band, (3, 32, 32)).copy()
 
     # Landsat-style PAN grid shifted by half a PAN pixel (-7.5 m, +7.5 m)
     pan_origin = (499992.5, 1800007.5)
     pan_xs = pan_origin[0] + (np.arange(64) + 0.5) * 15.0
-    pan_band = np.where(pan_xs[np.newaxis, :] >= edge_world_x, 0.8, 0.2).astype(np.float32)
+    pan_band = np.where(pan_xs[np.newaxis, :] >= edge_world_x, 0.8, 0.2).astype(
+        np.float32
+    )
     pan_arr = np.broadcast_to(pan_band, (64, 64)).copy()
 
     ms_path = _write_tif(
@@ -227,7 +234,10 @@ def test_wald_protocol_degrades_both_pan_and_ms(method):
     ratio = 2
     # Degrade BOTH original MS (32x32 -> 16x16) and original PAN (64x64 -> 32x32)
     deg_ms = np.stack(
-        [gaussian_filter(orig_ms[b], sigma=0.8 * ratio)[::ratio, ::ratio] for b in range(4)],
+        [
+            gaussian_filter(orig_ms[b], sigma=0.8 * ratio)[::ratio, ::ratio]
+            for b in range(4)
+        ],
         axis=0,
     ).astype(np.float32)
     deg_pan = gaussian_filter(orig_pan, sigma=0.8 * ratio)[::ratio, ::ratio].astype(
@@ -236,7 +246,11 @@ def test_wald_protocol_degrades_both_pan_and_ms(method):
 
     if method == "ihs":
         fused = pansharpen_image(
-            deg_ms[:3], deg_pan, method="ihs", weights="landsat8_rgb", clip_range=(0.0, 1.0)
+            deg_ms[:3],
+            deg_pan,
+            method="ihs",
+            weights="landsat8_rgb",
+            clip_range=(0.0, 1.0),
         )
         metrics = evaluate_pansharpening(
             fused, orig_ms[:3], resolution_ratio=float(ratio), data_range=1.0
@@ -334,8 +348,12 @@ def test_validation_errors(tmp_path):
     with pytest.raises(ValueError, match="output_path is only supported"):
         pansharpen_image(lr_ms, pan, output_path=tmp_path / "out.tif")
 
-    ms_crs = _write_tif(tmp_path / "ms_32648.tif", lr_ms, crs="EPSG:32648", res=(30.0, 30.0))
-    pan_crs = _write_tif(tmp_path / "pan_4326.tif", pan, crs="EPSG:4326", res=(15.0, 15.0))
+    ms_crs = _write_tif(
+        tmp_path / "ms_32648.tif", lr_ms, crs="EPSG:32648", res=(30.0, 30.0)
+    )
+    pan_crs = _write_tif(
+        tmp_path / "pan_4326.tif", pan, crs="EPSG:4326", res=(15.0, 15.0)
+    )
     with pytest.raises(ValueError, match="CRS mismatch"):
         pansharpen_image(ms_crs, pan_crs, tmp_path / "bad_crs.tif")
 
