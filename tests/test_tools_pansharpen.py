@@ -551,7 +551,11 @@ def test_coderabbit_round2_edge_cases(tmp_path):
 
     # [R2-3] Array interpolation excludes NaN holes without distant pixel contamination
     ms_hole = np.array(
-        [[[1.0, 1.0, np.nan, 1.0, 101.0]], [[2.0, 2.0, np.nan, 2.0, 2.0]], [[3.0, 3.0, np.nan, 3.0, 3.0]]],
+        [
+            [[1.0, 1.0, np.nan, 1.0, 101.0]],
+            [[2.0, 2.0, np.nan, 2.0, 2.0]],
+            [[3.0, 3.0, np.nan, 3.0, 3.0]],
+        ],
         dtype=np.float32,
     )
     pan_const = np.full((1, 17), 2.0, dtype=np.float32)
