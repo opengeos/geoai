@@ -1218,16 +1218,18 @@ def evaluate_vector_predictions(
     """
     import geopandas as gpd
 
+    from .vector import _read_vector_file
+
     if not np.isfinite(iou_threshold) or not (0.0 < iou_threshold <= 1.0):
         raise ValueError(f"iou_threshold must be in (0, 1], got {iou_threshold!r}.")
 
     if isinstance(pred_gdf, (str, os.PathLike)):
-        pred = gpd.read_file(pred_gdf)
+        pred = _read_vector_file(pred_gdf)
     else:
         pred = pred_gdf.copy()
 
     if isinstance(gt_gdf, (str, os.PathLike)):
-        gt = gpd.read_file(gt_gdf)
+        gt = _read_vector_file(gt_gdf)
     else:
         gt = gt_gdf.copy()
 

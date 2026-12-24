@@ -963,7 +963,9 @@ def vector_to_raster(
     if isinstance(vector_path, gpd.GeoDataFrame):
         gdf = vector_path
     else:
-        gdf = gpd.read_file(vector_path)
+        from .vector import _read_vector_file
+
+        gdf = _read_vector_file(vector_path)
 
     # Check if vector data is empty
     if gdf.empty:
@@ -1184,7 +1186,9 @@ def batch_vector_to_raster(
 
     # Load vector data if it's a path
     if isinstance(vector_path, str):
-        gdf = gpd.read_file(vector_path)
+        from .vector import _read_vector_file
+
+        gdf = _read_vector_file(vector_path)
         vector_name = os.path.splitext(os.path.basename(vector_path))[0]
     else:
         gdf = vector_path
