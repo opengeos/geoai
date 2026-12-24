@@ -43,6 +43,26 @@ class _FakeFeedback:
         self.progress_values.append(float(value))
 
 
+class _FakeRasterLayer:
+    """Raster layer whose CRS may differ from the one stored in its file."""
+
+    def __init__(self, source: str, crs: str = "EPSG:32648"):
+        self._source = source
+        self._crs = crs
+
+    def name(self) -> str:
+        return "scene"
+
+    def source(self) -> str:
+        return self._source
+
+    def crs(self) -> str:
+        return self._crs
+
+    def dataProvider(self) -> SimpleNamespace:
+        return SimpleNamespace(name=lambda: "gdal", crs=lambda: "EPSG:32648")
+
+
 def test_sar_speckle_filter_algorithm_validation_and_dispatch(
     monkeypatch, isolated_monitor, tmp_path
 ):
@@ -129,7 +149,7 @@ def test_sar_flood_detection_algorithm_dispatch(monkeypatch, tmp_path):
     alg = GeoAISARFloodDetectionAlgorithm()
     alg.initAlgorithm()
     dur = str(tmp_path / "dur.tif")
-    pre1 = SimpleNamespace(source=lambda: str(tmp_path / "pre1.tif"))
+    pre1 = _FakeRasterLayer(str(tmp_path / "pre1.tif"))
     pre2 = str(tmp_path / "pre2.tif")
     out_r = str(tmp_path / "flood.tif")
     out_v = str(tmp_path / "flood.gpkg")
@@ -158,6 +178,10 @@ def test_sar_flood_detection_algorithm_dispatch(monkeypatch, tmp_path):
             "DUAL_POL_MODE": 1,  # union
             "THRESHOLD": "-16.5",
             "GROW_THRESHOLD": "-13.0",
+            "VH_THRESHOLD": "-22.5",
+            "VH_GROW_THRESHOLD": "-19.0",
+            "EXCLUDE_DEM_NODATA": False,
+            "NODATA": "-9999",
             "DOUBLE_BOUNCE_DB": "3.0",
             "MAX_HOLE_PIXELS": 12,
             "SPECKLE_METHOD": 4,  # none
@@ -174,6 +198,10 @@ def test_sar_flood_detection_algorithm_dispatch(monkeypatch, tmp_path):
     assert captured["params"]["pre_flood_path"] == [str(tmp_path / "pre1.tif"), pre2]
     assert captured["params"]["speckle_method"] is None
     assert captured["params"]["double_bounce_db"] == 3.0
+    assert captured["params"]["vh_threshold"] == -22.5
+    assert captured["params"]["vh_grow_threshold"] == -19.0
+    assert captured["params"]["exclude_dem_nodata"] is False
+    assert captured["params"]["nodata"] == -9999.0
 
 
 def test_temporal_gap_fill_algorithm_validation_and_dispatch(monkeypatch, tmp_path):
@@ -185,6 +213,8 @@ def test_temporal_gap_fill_algorithm_validation_and_dispatch(monkeypatch, tmp_pa
     m1 = str(tmp_path / "m1.tif")
     out_dir = str(tmp_path / "filled")
 
+    # The worker function supports only these methods
+    assert alg.METHODS == ["linear", "nearest"]
     with pytest.raises(alg_mod.QgsProcessingException, match="at least 2"):
         alg._build_task({"INPUTS": [t1], "OUTPUT_DIR": out_dir}, None)
     with pytest.raises(alg_mod.QgsProcessingException, match="CLOUD_MASKS count"):
@@ -223,3 +253,38 @@ def test_temporal_gap_fill_algorithm_validation_and_dispatch(monkeypatch, tmp_pa
     assert captured["params"]["bands"] == [1, 2, 3]
     assert captured["params"]["dates"] == ["2024-03-01", "2024-03-11"]
     assert captured["params"]["max_gap_days"] == 30.0
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "name", "as_list"),
+    [
+        (GeoAISARSpeckleFilterAlgorithm, "INPUT", False),
+        (GeoAISARIndicesAlgorithm, "INPUT_VV", False),
+        (GeoAISARIndicesAlgorithm, "INPUT_VH", False),
+        (GeoAISARFloodDetectionAlgorithm, "DURING_FLOOD", False),
+        (GeoAISARFloodDetectionAlgorithm, "PRE_FLOOD", True),
+        (GeoAISARFloodDetectionAlgorithm, "DEM", False),
+        (GeoAITemporalGapFillAlgorithm, "INPUTS", True),
+        (GeoAITemporalGapFillAlgorithm, "CLOUD_MASKS", True),
+    ],
+)
+def test_raster_inputs_with_qgis_only_crs_are_rejected(
+    tmp_path, algorithm, name, as_list
+):
+    """The worker reads the file, so a CRS set only in QGIS would be lost."""
+    alg = algorithm()
+    alg.initAlgorithm()
+    first, second = str(tmp_path / "a.tif"), str(tmp_path / "b.tif")
+    parameters = {
+        "INPUT": first,
+        "INPUT_VV": first,
+        "DURING_FLOOD": first,
+        "INPUTS": [first, second],
+        "OUTPUT": str(tmp_path / "out.tif"),
+        "OUTPUT_DIR": str(tmp_path / "out"),
+    }
+    alg._build_task(parameters, None)
+    layer = _FakeRasterLayer(second, crs="EPSG:4326")
+    parameters[name] = [layer] if as_list else layer
+    with pytest.raises(alg_mod.QgsProcessingException, match="set only in QGIS"):
+        alg._build_task(parameters, None)

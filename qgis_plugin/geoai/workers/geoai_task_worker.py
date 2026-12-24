@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -113,6 +114,36 @@ def _run_with_progress(fn: Callable[[], Any]) -> Any:
         sys.stdout = old_stdout
         root_logger.removeHandler(log_handler)
         root_logger.setLevel(original_level)
+
+
+def _run_cancellable(fn: Callable[[], Any]) -> Any:
+    """Run ``fn`` so that SIGTERM unwinds the stack instead of killing outright.
+
+    Cancelling a task terminates this process. Turning the first SIGTERM into
+    ``SystemExit`` lets the geoai functions roll back a partly published output
+    set and remove their staging files. Further SIGTERMs are ignored while that
+    runs; the parent still kills the process if it takes too long. Windows
+    terminates processes without a signal, so there this has no effect.
+
+    Args:
+        fn: Callable to run with progress forwarding.
+
+    Returns:
+        The return value of ``fn``.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return _run_with_progress(fn)
+
+    def _on_sigterm(signum: int, _frame: Any) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        return _run_with_progress(fn)
+    finally:
+        if signal.getsignal(signal.SIGTERM) is _on_sigterm:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def _geoai():
@@ -1034,7 +1065,7 @@ def _task_sar_speckle_filter(params: Dict[str, Any]) -> Dict[str, Any]:
         f"Running SAR speckle filter ({params.get('method', 'lee')}, "
         f"window={params.get('window_size', 5)})..."
     )
-    out = _run_with_progress(
+    out = _run_cancellable(
         lambda: speckle_filter(
             image=input_path,
             method=params.get("method", "lee"),
@@ -1063,7 +1094,7 @@ def _task_sar_indices(params: Dict[str, Any]) -> Dict[str, Any]:
 
     index_name = params.get("index", "vv_vh_ratio")
     _progress(f"Computing SAR index '{index_name}'...")
-    out = _run_with_progress(
+    out = _run_cancellable(
         lambda: calculate_sar_indices(
             vv=vv_path,
             vh=vh_path,
@@ -1078,43 +1109,44 @@ def _task_sar_indices(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"output_path": str(out)}
 
 
+def _as_path_list(value: Any) -> list:
+    """Normalize a path, a list of paths or None to a list of paths.
+
+    Args:
+        value: Path parameter received from the plugin.
+
+    Returns:
+        List of paths, empty when no path was given.
+    """
+    if not value:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
 def _task_sar_flood_detection(params: Dict[str, Any]) -> Dict[str, Any]:
     """Run SAR flood extent detection and return JSON-safe summary metrics."""
     from geoai.tools.sar import detect_sar_flood
 
     during_path = params["during_flood_path"]
     output_path = params["output_path"]
-    pre_paths = params.get("pre_flood_path")
-    if isinstance(pre_paths, list):
-        pre_inputs = pre_paths or None
-    elif pre_paths:
-        pre_inputs = pre_paths
-    else:
-        pre_inputs = None
-
+    pre_paths = _as_path_list(params.get("pre_flood_path"))
     during_vh_path = params.get("during_vh_path") or None
-    pre_vh_paths = params.get("pre_vh_path")
-    if isinstance(pre_vh_paths, list):
-        pre_vh_inputs = pre_vh_paths or None
-    elif pre_vh_paths:
-        pre_vh_inputs = pre_vh_paths
-    else:
-        pre_vh_inputs = None
-
+    pre_vh_paths = _as_path_list(params.get("pre_vh_path"))
     dem_path = params.get("dem_path") or None
     perm_water_path = params.get("permanent_water_path") or None
     vector_output_path = params.get("vector_output_path") or None
 
-    input_list = [during_path, during_vh_path, dem_path, perm_water_path]
-    if isinstance(pre_inputs, list):
-        input_list.extend(pre_inputs)
-    elif pre_inputs:
-        input_list.append(pre_inputs)
-    if isinstance(pre_vh_inputs, list):
-        input_list.extend(pre_vh_inputs)
-    elif pre_vh_inputs:
-        input_list.append(pre_vh_inputs)
-    _accuracy_utils.validate_output_paths(input_list, [output_path, vector_output_path])
+    _accuracy_utils.validate_output_paths(
+        [
+            during_path,
+            during_vh_path,
+            dem_path,
+            perm_water_path,
+            *pre_paths,
+            *pre_vh_paths,
+        ],
+        [output_path, vector_output_path],
+    )
 
     for path in (output_path, vector_output_path):
         if path:
@@ -1123,11 +1155,11 @@ def _task_sar_flood_detection(params: Dict[str, Any]) -> Dict[str, Any]:
                 os.makedirs(parent, exist_ok=True)
 
     _progress(f"Running SAR flood detection (method={params.get('method', 'auto')})...")
-    result = _run_with_progress(
+    result = _run_cancellable(
         lambda: detect_sar_flood(
             during_flood_path=during_path,
             output_path=output_path,
-            pre_flood_path=pre_inputs,
+            pre_flood_path=pre_paths or None,
             band=int(params.get("band", 1)),
             method=params.get("method", "auto"),
             threshold=params.get("threshold"),
@@ -1149,9 +1181,11 @@ def _task_sar_flood_detection(params: Dict[str, Any]) -> Dict[str, Any]:
             grow_threshold=params.get("grow_threshold"),
             max_hole_pixels=int(params.get("max_hole_pixels", 0)),
             during_vh_path=during_vh_path,
-            pre_vh_path=pre_vh_inputs,
+            pre_vh_path=pre_vh_paths or None,
             vh_band=params.get("vh_band"),
             dual_pol_mode=params.get("dual_pol_mode", "fused"),
+            vh_threshold=params.get("vh_threshold"),
+            vh_grow_threshold=params.get("vh_grow_threshold"),
             vh_max_flood_db=params.get("vh_max_flood_db"),
             double_bounce_db=params.get("double_bounce_db"),
         )
@@ -1185,7 +1219,7 @@ def _task_interpolate_temporal_stack(params: Dict[str, Any]) -> Dict[str, Any]:
         f"Interpolating {len(input_paths)} temporal scenes "
         f"(method={params.get('method', 'linear')})..."
     )
-    out_paths = _run_with_progress(
+    out_paths = _run_cancellable(
         lambda: interpolate_temporal_stack(
             input_paths=input_paths,
             output_dir=output_dir,

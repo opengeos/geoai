@@ -727,7 +727,7 @@ When the GeoAI plugin is enabled, `GeoAIProcessingProvider` (`hasProcessingProvi
 | `geoai:sar_speckle_filter` | SAR Speckle Filter | SAR | Apply Lee, simplified 8-direction Refined Lee, median, or boxcar speckle filtering to calibrated SAR GeoTIFFs. |
 | `geoai:sar_indices` | SAR Dual-Pol Indices | SAR | Compute `vv_vh_ratio`, `vh_vv_ratio`, `ndi`, or `rvi` dual-polarization SAR indices in linear power scale. |
 | `geoai:sar_flood_detection` | SAR Flood Detection | SAR | Map open-water and double-bounce flood extent with Otsu, `tiled_otsu`, log-ratio, Z-score, hysteresis/hole fill, dual-pol VV+VH, DEM slope masking, and permanent water exclusion. |
-| `geoai:temporal_gap_fill` | Temporal Cloud Gap-Fill | Time Series | Interpolate cloudy or NoData gaps along an aligned multi-temporal GeoTIFF stack (`linear`, `nearest`, `cubic`). |
+| `geoai:temporal_gap_fill` | Temporal Cloud Gap-Fill | Time Series | Interpolate cloudy or NoData gaps along an aligned multi-temporal GeoTIFF stack (`linear`, `nearest`). |
 
 #### Graphical Modeler, Batch Processing, and Python Console
 

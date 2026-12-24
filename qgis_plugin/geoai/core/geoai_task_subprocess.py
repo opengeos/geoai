@@ -20,6 +20,10 @@ from .venv_manager import (
 ProgressCallback = Optional[Callable[[str], None]]
 MetricsCallback = Optional[Callable[[Dict[str, Any]], None]]
 
+# Seconds a terminated worker gets to roll back outputs and remove staging files
+# before it is killed. Workers without a SIGTERM handler exit at once.
+_TERMINATE_GRACE_SECONDS = 10.0
+
 
 class TaskCancelledError(RuntimeError):
     """Raised when a geoai task subprocess is cooperatively cancelled."""
@@ -161,7 +165,7 @@ def run_geoai_task(
                                 if proc.poll() is None:
                                     proc.terminate()
                                     try:
-                                        proc.wait(timeout=1.0)
+                                        proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
                                     except Exception:
                                         proc.kill()
                                         proc.wait(timeout=1.0)
@@ -267,7 +271,7 @@ def run_geoai_task(
             if proc.poll() is None:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=2)
+                    proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
                 except Exception:
                     try:
                         proc.kill()

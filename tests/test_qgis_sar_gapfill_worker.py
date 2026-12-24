@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import signal
 import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import rasterio
 from rasterio.transform import from_origin
+
+from geoai.tools.sar import speckle_filter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKERS_DIR = REPO_ROOT / "qgis_plugin" / "geoai" / "workers"
@@ -47,6 +52,21 @@ def _write_tif(path: Path, arr: np.ndarray, nodata=np.nan) -> str:
     return str(path)
 
 
+def _read_checked(path: str) -> np.ndarray:
+    """Read an output raster after checking it kept the input georeferencing.
+
+    Args:
+        path: Output GeoTIFF path.
+
+    Returns:
+        The raster as a ``(bands, rows, columns)`` array.
+    """
+    with rasterio.open(path) as src:
+        assert src.crs.to_epsg() == 32648
+        assert src.transform == from_origin(500000.0, 2300000.0, 10.0, 10.0)
+        return src.read()
+
+
 def test_sar_and_gapfill_tasks_registered():
     for name in (
         "sar_speckle_filter",
@@ -78,7 +98,10 @@ def test_sar_worker_tasks_end_to_end(tmp_path, monkeypatch):
             "is_db": True,
         }
     )
-    assert Path(res_f["output_path"]).exists()
+    expected = speckle_filter(vv, method="lee", window_size=5, is_db=True)
+    filtered = _read_checked(res_f["output_path"])[0]
+    np.testing.assert_allclose(filtered, expected, rtol=1e-5)
+    assert not np.allclose(filtered, vv)
 
     # 2. SAR index (RVI)
     idx_out = str(tmp_path / "rvi.tif")
@@ -91,7 +114,8 @@ def test_sar_worker_tasks_end_to_end(tmp_path, monkeypatch):
             "is_db": True,
         }
     )
-    assert Path(res_i["output_path"]).exists()
+    rvi = _read_checked(res_i["output_path"])[0]
+    np.testing.assert_allclose(rvi, 4.0 / (1.0 + 10**0.6), rtol=1e-4)
 
     # 3. SAR flood detection
     flood_out = str(tmp_path / "flood.tif")
@@ -105,8 +129,59 @@ def test_sar_worker_tasks_end_to_end(tmp_path, monkeypatch):
             "speckle_method": None,
         }
     )
-    assert Path(res_fl["output_path"]).exists()
     assert res_fl["flood_pixels"] == 100
+    mask = _read_checked(res_fl["output_path"])[0]
+    expected_mask = np.zeros((32, 32), dtype=np.uint8)
+    expected_mask[6:16, 6:16] = 1
+    np.testing.assert_array_equal(mask, expected_mask)
+    with rasterio.open(res_fl["output_path"]) as src:
+        assert src.nodata == 255
+
+    # 4. Union mode without a baseline needs separate VH thresholds
+    params = {
+        "during_flood_path": vv_p,
+        "during_vh_path": vh_p,
+        "output_path": str(tmp_path / "flood_union.tif"),
+        "method": "threshold",
+        "dual_pol_mode": "union",
+        "threshold": -16.0,
+        "grow_threshold": -15.0,
+        "is_db": True,
+        "speckle_method": None,
+    }
+    with pytest.raises(ValueError, match="vh_threshold is required"):
+        WORKER._task_sar_flood_detection(params)
+    res_u = WORKER._task_sar_flood_detection(
+        {**params, "vh_threshold": -22.0, "vh_grow_threshold": -21.0}
+    )
+    assert res_u["vh_threshold_used"] == -22.0
+    assert res_u["flood_pixels"] == 100
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows terminates without a signal")
+def test_cancelled_task_unwinds_and_cleans_up(monkeypatch):
+    """SIGTERM runs cleanup handlers and a second SIGTERM does not break them."""
+    monkeypatch.setattr(WORKER, "_emit", lambda _m: None)
+    original = signal.getsignal(signal.SIGTERM)
+    events = []
+
+    def _work():
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            events.append("not interrupted")
+        finally:
+            os.kill(os.getpid(), signal.SIGTERM)
+            events.append("cleaned up")
+
+    try:
+        with pytest.raises(SystemExit):
+            WORKER._run_cancellable(_work)
+    finally:
+        signal.signal(signal.SIGTERM, original)
+    assert events == ["cleaned up"]
+
+    assert WORKER._run_cancellable(lambda: 7) == 7
+    assert signal.getsignal(signal.SIGTERM) == original
 
 
 def test_temporal_gapfill_worker_end_to_end(tmp_path, monkeypatch):
@@ -130,6 +205,22 @@ def test_temporal_gapfill_worker_end_to_end(tmp_path, monkeypatch):
         }
     )
     assert len(res["output_paths"]) == 3
-    with rasterio.open(res["output_paths"][1]) as src:
-        filled = src.read(1)
-    assert np.allclose(filled[3:5, 3:5], 0.2, atol=1e-4)
+    outputs = [_read_checked(path) for path in res["output_paths"]]
+    np.testing.assert_allclose(outputs[0], s1)
+    np.testing.assert_allclose(outputs[1], np.full((1, 8, 8), 0.2), atol=1e-4)
+    np.testing.assert_allclose(outputs[2], s3)
+
+
+def test_temporal_gapfill_worker_rejects_overwriting_inputs(tmp_path, monkeypatch):
+    """An empty suffix in the input folder must not replace the source scenes."""
+    monkeypatch.setattr(WORKER, "_emit", lambda _m: None)
+    paths = [
+        _write_tif(tmp_path / f"s2_2024010{day}.tif", np.full((4, 4), day, "float32"))
+        for day in (1, 2)
+    ]
+    before = [Path(path).read_bytes() for path in paths]
+    with pytest.raises(ValueError, match="would overwrite an input"):
+        WORKER._task_interpolate_temporal_stack(
+            {"input_paths": paths, "output_dir": str(tmp_path), "suffix": ""}
+        )
+    assert [Path(path).read_bytes() for path in paths] == before

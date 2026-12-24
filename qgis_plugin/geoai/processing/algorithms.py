@@ -252,6 +252,18 @@ def _raster_layer_type() -> Any:
 
 
 def _parse_optional_float(raw: str, name: str) -> Optional[float]:
+    """Parse an optional numeric text parameter.
+
+    Args:
+        raw: Text entered by the user.
+        name: Parameter name used in the error message.
+
+    Returns:
+        The parsed number, or None when the text is blank.
+
+    Raises:
+        QgsProcessingException: If the text is not a number.
+    """
     text = raw.strip()
     if not text:
         return None
@@ -262,6 +274,18 @@ def _parse_optional_float(raw: str, name: str) -> Optional[float]:
 
 
 def _parse_optional_int_list(raw: str, name: str) -> Optional[List[int]]:
+    """Parse an optional comma-separated list of integers.
+
+    Args:
+        raw: Text entered by the user.
+        name: Parameter name used in the error message.
+
+    Returns:
+        The parsed integers, or None when the text is blank.
+
+    Raises:
+        QgsProcessingException: If an entry is not an integer.
+    """
     text = raw.strip()
     if not text:
         return None
@@ -485,18 +509,58 @@ class _BaseGeoAIAlgorithm(_QgsProcessingAlgorithmBase):
     ) -> str:
         return self._resolve_map_layer_source(parameters, param_name, context)[0]
 
+    def _resolve_saved_raster_path(
+        self, parameters: Dict[str, Any], param_name: str, context: Any
+    ) -> str:
+        """Return a raster parameter's file path if QGIS and the file agree.
+
+        Args:
+            parameters: Processing parameter values.
+            param_name: Name of the raster layer parameter.
+            context: Processing context.
+
+        Returns:
+            The file path, or an empty string when the parameter is unset.
+
+        Raises:
+            QgsProcessingException: If the layer's QGIS state (such as a CRS
+                override) is not stored in the file the worker reads.
+        """
+        try:
+            _require_saved_layer(
+                self.parameterAsRasterLayer(parameters, param_name, context)
+            )
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+        return self._resolve_raster_path(parameters, param_name, context)
+
     def _resolve_layer_list_paths(
         self, parameters: Dict[str, Any], param_name: str, context: Any
     ) -> List[str]:
-        layers = self.parameterAsLayerList(parameters, param_name, context)
+        """Return the file paths of a multiple-layer raster parameter.
+
+        Args:
+            parameters: Processing parameter values.
+            param_name: Name of the multiple-layer parameter.
+            context: Processing context.
+
+        Returns:
+            File paths in the order the layers were given.
+
+        Raises:
+            QgsProcessingException: If a layer's QGIS state is not stored in
+                the file the worker reads.
+        """
         paths: List[str] = []
-        for layer in layers:
+        for layer in self.parameterAsLayerList(parameters, param_name, context):
             if layer is None:
                 continue
-            if hasattr(layer, "source"):
-                path = _strip_layer_uri(str(layer.source()))
-            else:
-                path = _strip_layer_uri(str(layer))
+            try:
+                _require_saved_layer(layer)
+            except ValueError as exc:
+                raise QgsProcessingException(str(exc)) from exc
+            source = layer.source() if hasattr(layer, "source") else layer
+            path = _strip_layer_uri(str(source))
             if path:
                 paths.append(path)
         return paths
@@ -2029,7 +2093,7 @@ class GeoAISARSpeckleFilterAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
-        input_path = self._resolve_raster_path(parameters, self.INPUT, context)
+        input_path = self._resolve_saved_raster_path(parameters, self.INPUT, context)
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         if not input_path or not output_path:
             raise QgsProcessingException("INPUT and OUTPUT paths are required.")
@@ -2163,8 +2227,10 @@ class GeoAISARIndicesAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
-        vv_path = self._resolve_raster_path(parameters, self.INPUT_VV, context)
-        vh_path = self._resolve_raster_path(parameters, self.INPUT_VH, context) or None
+        vv_path = self._resolve_saved_raster_path(parameters, self.INPUT_VV, context)
+        vh_path = (
+            self._resolve_saved_raster_path(parameters, self.INPUT_VH, context) or None
+        )
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         if not vv_path or not output_path:
             raise QgsProcessingException("INPUT_VV and OUTPUT paths are required.")
@@ -2233,6 +2299,8 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
     DUAL_POL_MODE = "DUAL_POL_MODE"
     THRESHOLD = "THRESHOLD"
     GROW_THRESHOLD = "GROW_THRESHOLD"
+    VH_THRESHOLD = "VH_THRESHOLD"
+    VH_GROW_THRESHOLD = "VH_GROW_THRESHOLD"
     MAX_FLOOD_DB = "MAX_FLOOD_DB"
     VH_MAX_FLOOD_DB = "VH_MAX_FLOOD_DB"
     DOUBLE_BOUNCE_DB = "DOUBLE_BOUNCE_DB"
@@ -2245,8 +2313,10 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
     ENL = "ENL"
     DEM = "DEM"
     MAX_SLOPE_DEG = "MAX_SLOPE_DEG"
+    EXCLUDE_DEM_NODATA = "EXCLUDE_DEM_NODATA"
     PERMANENT_WATER = "PERMANENT_WATER"
     MIN_AREA_PIXELS = "MIN_AREA_PIXELS"
+    NODATA = "NODATA"
     OUTPUT = "OUTPUT"
     OUTPUT_VECTOR = "OUTPUT_VECTOR"
 
@@ -2325,6 +2395,24 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
             QgsProcessingParameterString(
                 self.GROW_THRESHOLD,
                 self.tr("Hysteresis grow threshold (blank = disabled)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.VH_THRESHOLD,
+                self.tr("Manual VH threshold for union/intersection (blank = auto)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.VH_GROW_THRESHOLD,
+                self.tr(
+                    "VH hysteresis grow threshold for union/intersection (blank = auto)"
+                ),
                 defaultValue="",
                 optional=True,
             )
@@ -2430,6 +2518,13 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
             )
         )
         self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.EXCLUDE_DEM_NODATA,
+                self.tr("Exclude pixels where the DEM slope is undefined"),
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
             QgsProcessingParameterRasterLayer(
                 self.PERMANENT_WATER,
                 self.tr("Aligned permanent water mask raster (optional)"),
@@ -2443,6 +2538,14 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
                 type=_number_type("Integer"),
                 defaultValue=0,
                 minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.NODATA,
+                self.tr("Extra SAR NoData value (blank = raster metadata)"),
+                defaultValue="",
+                optional=True,
             )
         )
         self.addParameter(
@@ -2461,19 +2564,24 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
     def _build_task(
         self, parameters: Dict[str, Any], context: Any
     ) -> Tuple[str, Dict[str, Any]]:
-        during_path = self._resolve_raster_path(parameters, self.DURING_FLOOD, context)
+        during_path = self._resolve_saved_raster_path(
+            parameters, self.DURING_FLOOD, context
+        )
         output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
         if not during_path or not output_path:
             raise QgsProcessingException("DURING_FLOOD and OUTPUT paths are required.")
 
         pre_paths = self._resolve_layer_list_paths(parameters, self.PRE_FLOOD, context)
         during_vh = (
-            self._resolve_raster_path(parameters, self.DURING_VH, context) or None
+            self._resolve_saved_raster_path(parameters, self.DURING_VH, context) or None
         )
         pre_vh_paths = self._resolve_layer_list_paths(parameters, self.PRE_VH, context)
-        dem_path = self._resolve_raster_path(parameters, self.DEM, context) or None
+        dem_path = (
+            self._resolve_saved_raster_path(parameters, self.DEM, context) or None
+        )
         perm_water = (
-            self._resolve_raster_path(parameters, self.PERMANENT_WATER, context) or None
+            self._resolve_saved_raster_path(parameters, self.PERMANENT_WATER, context)
+            or None
         )
         output_vec = (
             self.parameterAsOutputLayer(parameters, self.OUTPUT_VECTOR, context) or None
@@ -2538,11 +2646,17 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
             "max_slope_deg": self.parameterAsDouble(
                 parameters, self.MAX_SLOPE_DEG, context
             ),
+            "exclude_dem_nodata": self.parameterAsBool(
+                parameters, self.EXCLUDE_DEM_NODATA, context
+            ),
             "permanent_water_path": perm_water,
             "min_area_pixels": self.parameterAsInt(
                 parameters, self.MIN_AREA_PIXELS, context
             ),
             "vector_output_path": output_vec,
+            "nodata": _parse_optional_float(
+                self.parameterAsString(parameters, self.NODATA, context), "NODATA"
+            ),
             "tile_size": self.parameterAsInt(parameters, self.TILE_SIZE, context),
             "min_bimodality": self.parameterAsDouble(
                 parameters, self.MIN_BIMODALITY, context
@@ -2550,6 +2664,14 @@ class GeoAISARFloodDetectionAlgorithm(_BaseGeoAIAlgorithm):
             "grow_threshold": _parse_optional_float(
                 self.parameterAsString(parameters, self.GROW_THRESHOLD, context),
                 "GROW_THRESHOLD",
+            ),
+            "vh_threshold": _parse_optional_float(
+                self.parameterAsString(parameters, self.VH_THRESHOLD, context),
+                "VH_THRESHOLD",
+            ),
+            "vh_grow_threshold": _parse_optional_float(
+                self.parameterAsString(parameters, self.VH_GROW_THRESHOLD, context),
+                "VH_GROW_THRESHOLD",
             ),
             "max_hole_pixels": self.parameterAsInt(
                 parameters, self.MAX_HOLE_PIXELS, context
@@ -2594,10 +2716,10 @@ class GeoAITemporalGapFillAlgorithm(_BaseGeoAIAlgorithm):
     _TASK_ACTION = "interpolate_temporal_stack"
     _SHORT_HELP = (
         "Fill cloudy or NoData pixels along an aligned multi-temporal GeoTIFF "
-        "stack using linear, nearest, or cubic temporal interpolation."
+        "stack using linear or nearest temporal interpolation."
     )
 
-    METHODS = ["linear", "nearest", "cubic"]
+    METHODS = ["linear", "nearest"]
     MASK_TYPES = ["cloud", "clear"]
 
     INPUTS = "INPUTS"
