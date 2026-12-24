@@ -597,7 +597,11 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     ms_zero_i = np.array([[[0.0]], [[0.0]], [[0.0]], [[0.6]]], dtype=np.float32)
     pan_nz = np.array([[0.5]], dtype=np.float32)
     out_bz = pansharpen_image(
-        ms_zero_i, pan_nz, method="brovey", weights="landsat8_rgbn", match_histogram=False
+        ms_zero_i,
+        pan_nz,
+        method="brovey",
+        weights="landsat8_rgbn",
+        match_histogram=False,
     )
     assert out_bz[3, 0, 0] == pytest.approx(0.6, abs=1e-6)
 
@@ -605,10 +609,10 @@ def test_coderabbit_round2_edge_cases(tmp_path):
     rng = np.random.default_rng(7)
     ms_pca = (0.5 + 0.05 * rng.normal(size=(3, 16, 16))).astype(np.float32)
     pan_pca = (100.0 + 0.05 * rng.normal(size=(16, 16))).astype(np.float32)
-    out_pca_nc = pansharpen_image(
-        ms_pca, pan_pca, method="pca", match_histogram=False
+    out_pca_nc = pansharpen_image(ms_pca, pan_pca, method="pca", match_histogram=False)
+    np.testing.assert_allclose(
+        np.mean(out_pca_nc, axis=(1, 2)), np.mean(ms_pca, axis=(1, 2)), atol=1e-4
     )
-    np.testing.assert_allclose(np.mean(out_pca_nc, axis=(1, 2)), np.mean(ms_pca, axis=(1, 2)), atol=1e-4)
 
     # [C-3] window_size < 1 or bool raises even on small rasters
     ms_s_path = _write_tif(tmp_path / "ms_tiny.tif", ms_pca, res=(30.0, 30.0))
