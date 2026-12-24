@@ -408,3 +408,15 @@ def test_rowcol_to_xy_boxes_accepts_two_element_zs(raster):
     actual = rowcol_to_xy(raster, boxes=[[0, 0, 2, 2]], zs=[0, 0], dst_crs="EPSG:32633")
 
     assert actual == expected
+
+
+def test_samgeo_predict_reports_boxes_outside_raster(raster):
+    """SamGeo.predict raises a clear error when no box lies in the raster."""
+    from geoai.sam import SamGeo
+
+    sam = object.__new__(SamGeo)
+    sam.source = raster
+    sam.predictor = None
+
+    with pytest.raises(ValueError, match="No input boxes lie within the raster"):
+        sam.predict(boxes=[[0, 0, 10, 10]], point_crs="EPSG:32633")
