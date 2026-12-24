@@ -165,7 +165,7 @@ Before starting a long batch job, validate configuration integrity and inspect t
 
 ## Built-in Step Types
 
-All 12 built-in steps below are pre-registered in the config step registry and can be referenced in YAML/JSON configs by their class name:
+All 16 built-in steps below are pre-registered in the config step registry and can be referenced in YAML/JSON configs by their class name:
 
 | Step Class | Config `type` | Purpose |
 | ---------- | ------------- | ------- |
@@ -173,6 +173,9 @@ All 12 built-in steps below are pre-registered in the config step registry and c
 | `STACDownloadStep` | `STACDownloadStep` | Search and download AOI-clipped STAC assets for each item via `geoai.download.stac_search` and `stac_download_aoi` (supports `endpoint`, `collection`, `assets`, `aoi`, `time_range`, `dst_crs`, `resolution`, `cog`). |
 | `CloudMaskStep` | `CloudMaskStep` | Run OmniCloudMask cloud and shadow detection on a raster via `geoai.tools.cloudmask` (configurable `red_band`, `green_band`, `nir_band`, `patch_size`, `inference_dtype`). |
 | `TemporalCompositeStep` | `TemporalCompositeStep` | Create a pixel-wise temporal composite (`median`, `mean`, `min`, `max`, etc.) from multiple aligned rasters with optional cloud masking. |
+| `TemporalGapFillStep` | `TemporalGapFillStep` | Interpolate cloud and NoData gaps across an `input_paths` stack via `geoai.tools.timeseries.interpolate_temporal_stack` (`linear` or `nearest`, optional `cloud_mask_paths` and `dates`). |
+| `SpeckleFilterStep` | `SpeckleFilterStep` | Apply a Lee, refined Lee, median, or boxcar speckle filter to a SAR raster via `geoai.tools.sar.speckle_filter`. |
+| `SARFloodStep` | `SARFloodStep` | Map flood extent from SAR rasters via `geoai.tools.sar.detect_sar_flood`, with optional pre-flood, VH, DEM, and permanent water inputs and GeoPackage export. |
 | `SemanticSegmentationStep` | `SemanticSegmentationStep` | Load an SMP model once in `setup()` and run sliding-window semantic segmentation via `geoai.train.semantic_segmentation`. |
 | `ONNXInferenceStep` | `ONNXInferenceStep` | Load an ONNX model once in `setup()` and run tiled inference via `geoai.onnx.ONNXGeoModel`. |
 | `CanopyHeightStep` | `CanopyHeightStep` | Load a canopy height model once in `setup()` and predict vegetation height via `geoai.canopy.CanopyHeightEstimation`. |
@@ -181,6 +184,7 @@ All 12 built-in steps below are pre-registered in the config step registry and c
 | `RegularizeVectorStep` | `RegularizeVectorStep` | Regularize building or polygon footprints (parallel/perpendicular/45-degree edge alignment and circle preservation) via `geoai.utils.regularize`. |
 | `SmoothVectorStep` | `SmoothVectorStep` | Smooth jagged polygon edges with Chaikin smoothing via `geoai.utils.smooth_vector`. |
 | `MosaicStep` | `MosaicStep` | Mosaic multiple GeoTIFF rasters into a single GeoTIFF or Cloud Optimized GeoTIFF (`cog=True`). |
+| `AccuracyAssessmentStep` | `AccuracyAssessmentStep` | Compare `prediction_path` with `ground_truth_path` (raster or vector) via `geoai.utils.metrics` and write a JSON report. |
 
 In Python code, you can also use `FunctionStep` for plain callables or subclass `PipelineStep` and decorate it with `@register_step` to make custom steps loadable from YAML/JSON configs.
 
@@ -189,7 +193,7 @@ In Python code, you can also use `FunctionStep` for plain callables or subclass 
 Pass `checkpoint_dir` to `Pipeline` (or `-c` / `--checkpoint-dir` on the CLI) to enable fine-grained resume support for long-running batch jobs:
 
 - Progress is persisted atomically to `<checkpoint_dir>/<name>_checkpoint.json` as items and individual steps finish, as well as when the run completes or aborts.
-- Each item is keyed by `item["input_path"]` by default (customizable via `item_key_fn`).
+- Each item is keyed by `item["input_path"]` by default (customizable via `item_key_fn`). Pipelines with a `TemporalGapFillStep` are keyed by the whole raster stack, and items without an input path by their full contents. Pass `item_key_fn` when items share an `input_path` but differ in other inputs, such as `pre_flood_path`.
 - **Step-level resume**: `CheckpointManager` records each completed step (`completed_steps`) and persists sanitized intermediate item state (`item_state`) after each step via `mark_step_completed()`. If a multi-step item fails or is interrupted partway through, re-running the pipeline restores the saved intermediate item state and skips already-completed steps for that item instead of restarting from step 1.
 - Items already marked `completed` are skipped automatically and recorded in `result.skipped`.
 - A hash of the pipeline name, step types, and public step attributes is stored in the checkpoint. If a registered step's public configuration changes, existing checkpoint progress is reset automatically so stale outputs are not reused. Note that private attributes (such as a `FunctionStep`'s underlying `_fn` callable) and the runtime `output_dir` are not included in `_config_hash()` or the default item key, so clear the checkpoint file or choose a new checkpoint directory/pipeline name whenever you modify callable behavior or change `output_dir`.

@@ -47,7 +47,8 @@ def test_step_validation():
     assert TemporalGapFillStep(method="cubic").validate()
     assert TemporalGapFillStep(suffix="").validate()
     assert TemporalGapFillStep(max_gap_days=0).validate()
-    assert TemporalGapFillStep(nodata=float("nan")).validate()
+    assert TemporalGapFillStep(nodata=float("nan")).validate() == []
+    assert TemporalGapFillStep(nodata=float("inf")).validate()
     assert TemporalGapFillStep(bands=[]).validate()
     assert TemporalGapFillStep(bands=[0]).validate()
     assert TemporalGapFillStep(dates=[]).validate()
@@ -89,7 +90,8 @@ def test_step_validation():
     assert SARFloodStep(vh_threshold=float("inf")).validate()
     assert SARFloodStep(max_flood_db="bad").validate()  # type: ignore[arg-type]
     assert SARFloodStep(double_bounce_db=True).validate()  # type: ignore[arg-type]
-    assert SARFloodStep(nodata=float("nan")).validate()
+    assert SARFloodStep(nodata=float("nan")).validate() == []
+    assert SARFloodStep(double_bounce_db=0.0).validate()
     assert SARFloodStep(speckle_method="bad").validate()
     assert SARFloodStep(speckle_window=4).validate()
     assert SARFloodStep(speckle_method=None, speckle_window=4, enl=0.0).validate() == []
@@ -109,7 +111,7 @@ def test_step_validation():
     assert SARFloodStep(method="threshold", threshold=-16.0).validate() == []
     assert AccuracyAssessmentStep(mode="bad").validate()
     assert AccuracyAssessmentStep(band=0).validate()
-    assert AccuracyAssessmentStep(num_classes=0).validate()
+    assert AccuracyAssessmentStep(num_classes=1).validate()
     assert AccuracyAssessmentStep(ignore_index=True).validate()  # type: ignore[arg-type]
     assert AccuracyAssessmentStep(ignore_index=-1).validate() == []
     assert AccuracyAssessmentStep(boundary_tolerance=-1).validate()
@@ -161,12 +163,15 @@ def test_json_safe_and_overwrite_guards(tmp_path):
         sp_step.process({"input_path": sar_in})
 
     flood_step = SARFloodStep(suffix="", speckle_method=None)
-    with pytest.raises(ValueError, match="overwrite an input file"):
+    with pytest.raises(ValueError, match="overwrite"):
         flood_step.process({"input_path": sar_in})
 
     gap_step = TemporalGapFillStep(suffix="")
-    with pytest.raises(ValueError, match="overwrite input"):
-        gap_step.process({"input_paths": [sar_in]})
+    sar_in2 = _write_tif(tmp_path / "src2.tif", np.full((8, 8), -9.0, dtype=np.float32))
+    before = Path(sar_in).read_bytes()
+    with pytest.raises(ValueError, match="overwrite an input"):
+        gap_step.process({"input_paths": [sar_in, sar_in2]})
+    assert Path(sar_in).read_bytes() == before
     with pytest.raises(TypeError, match="sequence of file paths"):
         TemporalGapFillStep().process({"input_paths": sar_in})
     with pytest.raises(TypeError, match="sequence of file paths"):
@@ -431,8 +436,10 @@ def test_temporal_checkpoint_keys_and_shared_first_scene(tmp_path):
         _default_item_key({"input_path": p1, "input_paths": [p1, p2], "dates": 2024})
         == p1
     )
-    with pytest.raises(KeyError, match="input_path.*input_paths"):
-        _default_item_key({})
+    # Items without an input path are keyed by their contents
+    assert _default_item_key({"prediction_path": "a"}) != _default_item_key(
+        {"prediction_path": "b"}
+    )
 
     # Changing step-level config (method, suffix, dates) resets checkpoint via _config_hash
     cfg_ckpt_dir = str(tmp_path / "cfg_ckpts")
@@ -492,3 +499,68 @@ def test_temporal_stack_fs_alias_probe_disambiguates_before_write(
     names = [Path(p).name for p in out["filled_paths"]]
     assert names == ["0000_scene_a_filled.tif", "0001_scene_b_filled.tif"]
     assert all(Path(p).exists() for p in out["filled_paths"])
+
+
+def test_accuracy_only_pipeline_runs_and_resumes(tmp_path):
+    """Items with only prediction/ground-truth keys need no item_key_fn."""
+    mask = np.zeros((8, 8), dtype=np.uint8)
+    mask[2:5, 2:5] = 1
+    gt = _write_tif(tmp_path / "gt.tif", mask, nodata=255)
+    items = [
+        {
+            "prediction_path": _write_tif(tmp_path / f"p{i}.tif", mask, nodata=255),
+            "ground_truth_path": gt,
+            "output_dir": str(tmp_path / "out"),
+        }
+        for i in range(2)
+    ]
+    pipe = Pipeline(
+        steps=[AccuracyAssessmentStep()],
+        checkpoint_dir=str(tmp_path / "ckpt"),
+        quiet=True,
+    )
+    result = pipe.run(items=items)
+    assert [i["accuracy_report"]["overall_accuracy"] for i in result.completed] == [
+        1.0,
+        1.0,
+    ]
+    assert len(pipe.run(items=items).skipped) == 2
+
+
+def test_gap_fill_dates_from_yaml_and_datetime_round_trip(tmp_path):
+    """Unquoted YAML dates and datetime objects both work and serialize."""
+    pytest.importorskip("yaml")
+    from datetime import datetime
+
+    paths = [
+        _write_tif(tmp_path / f"{name}.tif", np.full((4, 4), value, dtype=np.float32))
+        for name, value in (("a", 0.0), ("b", np.nan), ("c", 4.0))
+    ]
+    cfg = tmp_path / "gap.yaml"
+    cfg.write_text(
+        "name: gap\nquiet: true\nsteps:\n- type: TemporalGapFillStep\n"
+        "  dates: [2024-01-01, 2024-01-04, 2024-01-05]\n",
+        encoding="utf-8",
+    )
+    pipe = load_pipeline(str(cfg))
+    assert pipe.validate()["errors"] == []
+    result = pipe.run(
+        items=[{"input_paths": paths, "output_dir": str(tmp_path / "out")}]
+    )
+    assert result.failed == []
+    with rasterio.open(result.completed[0]["filled_paths"][1]) as src:
+        assert np.allclose(src.read(1), 3.0)
+
+    json_cfg = str(tmp_path / "gap.json")
+    Pipeline([TemporalGapFillStep(dates=[datetime(2024, 1, 1)])]).to_json(json_cfg)
+    assert load_pipeline(json_cfg).steps[0].dates == ["2024-01-01T00:00:00"]
+
+
+def test_steps_exported_from_package():
+    """The new steps are available from the top-level package."""
+    import geoai
+
+    assert geoai.TemporalGapFillStep is TemporalGapFillStep
+    assert geoai.SpeckleFilterStep is SpeckleFilterStep
+    assert geoai.SARFloodStep is SARFloodStep
+    assert geoai.AccuracyAssessmentStep is AccuracyAssessmentStep

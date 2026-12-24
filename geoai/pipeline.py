@@ -30,7 +30,7 @@ import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -1267,9 +1267,12 @@ def _validate_real_param(
     max_value: Optional[float] = None,
     strict_min: bool = False,
     allow_none: bool = False,
+    allow_nan: bool = False,
 ) -> None:
     """Append a validation error if ``value`` is not a finite real in bounds."""
     if value is None and allow_none:
+        return
+    if allow_nan and isinstance(value, numbers.Real) and math.isnan(float(value)):
         return
     valid = (
         not isinstance(value, bool)
@@ -1294,14 +1297,22 @@ def _validate_real_param(
         )
 
 
-def _parse_iso_datetime(text: str) -> datetime:
-    """Parse an ISO-8601 date/datetime string consistently on Python 3.9+."""
-    cleaned = text.strip()
-    if cleaned.endswith(("Z", "z")):
-        cleaned = cleaned[:-1] + "+00:00"
-    if len(cleaned) == 8 and cleaned.isdigit():
-        return datetime.strptime(cleaned, "%Y%m%d")
-    return datetime.fromisoformat(cleaned)
+def _normalize_dates(dates: Any) -> Any:
+    """Convert ``date``/``datetime`` entries to ISO strings.
+
+    YAML parses unquoted dates as ``datetime.date``, and neither type can be
+    written to a JSON config.
+
+    Args:
+        dates: ``None`` or a sequence of dates, ISO strings, or numbers.
+
+    Returns:
+        A list with date objects converted, or ``dates`` unchanged when it is
+        not a list or tuple.
+    """
+    if not isinstance(dates, (list, tuple)):
+        return dates
+    return [d.isoformat() if isinstance(d, date) else d for d in dates]
 
 
 def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
@@ -1324,12 +1335,9 @@ def _validate_dates(errors: List[str], step_name: str, dates: Any) -> None:
         return
     parsed_dts: List[datetime] = []
     for d in dates:
-        if isinstance(d, datetime):
-            parsed_dts.append(d)
-            continue
         if isinstance(d, str) and d.strip():
             try:
-                parsed_dts.append(_parse_iso_datetime(d))
+                parsed_dts.append(datetime.fromisoformat(d.strip()))
                 continue
             except ValueError:
                 pass
@@ -1352,14 +1360,14 @@ def _encode_date_key(val: Any) -> Any:
         return None
     if isinstance(val, (list, tuple)):
         encoded = []
-        for d in val:
+        for d in _normalize_dates(val):
             if isinstance(d, numbers.Real) and not isinstance(d, bool):
                 encoded.append(["num", float(d)])
-            elif isinstance(d, datetime):
-                encoded.append(["dt", d.isoformat()])
             elif isinstance(d, str):
                 try:
-                    encoded.append(["dt", _parse_iso_datetime(d).isoformat()])
+                    encoded.append(
+                        ["dt", datetime.fromisoformat(d.strip()).isoformat()]
+                    )
                 except ValueError:
                     encoded.append(["str", d])
             else:
@@ -1378,14 +1386,20 @@ def _norm_path_list(val: Any) -> Any:
 
 
 def _default_item_key(item: Dict[str, Any]) -> Any:
-    """Return checkpoint key from ``input_path`` or the ``input_paths`` stack."""
+    """Return the default checkpoint key for a work item.
+
+    Args:
+        item: Work item dict.
+
+    Returns:
+        ``input_path`` when present, otherwise a JSON string built from the
+        ``input_paths`` stack or, without either key, from the whole item.
+    """
     if "input_path" in item:
         return item["input_path"]
     if "input_paths" not in item:
-        raise KeyError(
-            "Item must contain 'input_path' or 'input_paths'; "
-            "pass a custom item_key_fn for other item schemas."
-        )
+        # e.g. AccuracyAssessmentStep items, keyed by prediction/ground truth
+        return json.dumps(item, sort_keys=True, default=str, separators=(",", ":"))
     payload = {
         "input_paths": _norm_path_list(item["input_paths"]),
         "cloud_mask_paths": _norm_path_list(item.get("cloud_mask_paths")),
@@ -1473,6 +1487,23 @@ class TemporalGapFillStep(PipelineStep):
 
     Wraps :func:`geoai.tools.timeseries.interpolate_temporal_stack` lazily.
     Items sharing an ``output_dir`` should have unique input basenames.
+
+    Args:
+        name: Step name.
+        method: Interpolation method (``"linear"`` or ``"nearest"``).
+        mask_type: Mask interpretation: ``"cloud"`` (values > 0 are gaps) or
+            ``"clear"`` (values == 0 are gaps).
+        bands: Optional list of 1-based band indices to process.
+        dates: Optional scene dates (ISO strings, dates, or numeric day
+            offsets). Can be overridden per item via ``item["dates"]``. Parsed
+            from filenames when ``None``.
+        nodata: Optional stack-wide nodata value.
+        extrapolate: Fill leading/trailing gaps with the nearest observation.
+        max_gap_days: Longest gap in days to interpolate across.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key containing the list of input raster paths.
+        cloud_masks_key: Optional item key containing matching mask paths.
+        output_key: Item key storing the list of filled raster paths.
     """
 
     def __init__(
@@ -1481,7 +1512,7 @@ class TemporalGapFillStep(PipelineStep):
         method: str = "linear",
         mask_type: str = "cloud",
         bands: Optional[List[int]] = None,
-        dates: Optional[List[str]] = None,
+        dates: Optional[Sequence[Any]] = None,
         nodata: Optional[float] = None,
         extrapolate: bool = False,
         max_gap_days: Optional[float] = None,
@@ -1494,7 +1525,7 @@ class TemporalGapFillStep(PipelineStep):
         self.method = method
         self.mask_type = mask_type
         self.bands = bands
-        self.dates = dates
+        self.dates = _normalize_dates(dates)
         self.nodata = nodata
         self.extrapolate = extrapolate
         self.max_gap_days = max_gap_days
@@ -1542,7 +1573,14 @@ class TemporalGapFillStep(PipelineStep):
             strict_min=True,
             allow_none=True,
         )
-        _validate_real_param(errors, self.name, "nodata", self.nodata, allow_none=True)
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
         return errors
 
     def setup(self) -> None:
@@ -1574,38 +1612,12 @@ class TemporalGapFillStep(PipelineStep):
         dates = item.get("dates")
         if dates is None:
             dates = self.dates
-        if dates is not None:
-            date_errors: List[str] = []
-            _validate_dates(date_errors, self.name, dates)
-            if date_errors:
-                raise ValueError(date_errors[0])
-            if len(dates) != len(input_paths):
-                raise ValueError(
-                    f"Step '{self.name}': length of dates ({len(dates)}) must match "
-                    f"input_paths ({len(input_paths)})."
-                )
 
-        filled_paths_planned = [
-            os.path.join(
-                output_dir,
-                f"{os.path.splitext(os.path.basename(p))[0]}{self.suffix}.tif",
-            )
-            for p in input_paths
-        ]
-        protected_sources = list(input_paths)
-        if cloud_masks:
-            protected_sources.extend(p for p in cloud_masks if p)
-        for dest in filled_paths_planned:
-            for src in protected_sources:
-                if _paths_refer_to_same_file(dest, src):
-                    raise ValueError(
-                        f"Temporal gap-fill output '{dest}' would overwrite input '{src}'."
-                    )
-
+        # The helper rejects overwriting inputs and disambiguates duplicate stems
         filled_paths = interpolate_temporal_stack(
             input_paths=input_paths,
             output_dir=output_dir,
-            dates=dates,
+            dates=_normalize_dates(dates),
             cloud_mask_paths=cloud_masks,
             mask_type=self.mask_type,
             method=self.method,
@@ -1616,30 +1628,7 @@ class TemporalGapFillStep(PipelineStep):
             suffix=self.suffix,
             verbose=False,
         )
-        # Verify distinct outputs after the helper disambiguates duplicate stems.
-        filled_list = list(filled_paths)
-        if len(filled_list) != len(input_paths):
-            raise ValueError(
-                f"Temporal gap-fill returned {len(filled_list)} outputs for "
-                f"{len(input_paths)} inputs."
-            )
-        seen_names = set()
-        seen_inodes = set()
-        for out_path in filled_list:
-            norm_out = os.path.normcase(os.path.realpath(out_path))
-            if norm_out in seen_names:
-                raise ValueError(f"Temporal gap-fill outputs collide at '{out_path}'.")
-            seen_names.add(norm_out)
-            if os.path.exists(out_path):
-                st = os.stat(out_path)
-                if st.st_ino != 0:
-                    inode_key = (st.st_dev, st.st_ino)
-                    if inode_key in seen_inodes:
-                        raise ValueError(
-                            f"Temporal gap-fill outputs share the same file at '{out_path}'."
-                        )
-                    seen_inodes.add(inode_key)
-        item[self.output_key] = filled_list
+        item[self.output_key] = list(filled_paths)
         return item
 
 
@@ -1648,6 +1637,19 @@ class SpeckleFilterStep(PipelineStep):
 
     Wraps :func:`geoai.tools.sar.speckle_filter` lazily. Items sharing an
     ``output_dir`` should have unique input basenames.
+
+    Args:
+        name: Step name.
+        method: Filter (``"lee"``, ``"refined_lee"``, ``"median"``,
+            ``"boxcar"``).
+        window_size: Odd filter window size in pixels, at least 3.
+        enl: Equivalent number of looks for the Lee filters.
+        nodata: Optional extra nodata value.
+        is_db: Whether the input is already in decibels.
+        band: Optional 1-based band to filter. All bands when ``None``.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key for the input raster path.
+        output_key: Item key for the filtered raster path.
     """
 
     def __init__(
@@ -1690,7 +1692,14 @@ class SpeckleFilterStep(PipelineStep):
             errors, self.name, "enl", self.enl, min_value=0.0, strict_min=True
         )
         _validate_int_param(errors, self.name, "band", self.band, 1, allow_none=True)
-        _validate_real_param(errors, self.name, "nodata", self.nodata, allow_none=True)
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
         _validate_non_empty_suffix(errors, self.name, self.suffix)
         return errors
 
@@ -1733,6 +1742,47 @@ class SARFloodStep(PipelineStep):
     ``output_dir`` should have unique input basenames. When checkpointing items
     that share ``input_path`` with different auxiliary inputs or
     ``output_dir``, pass a custom ``item_key_fn`` to :class:`Pipeline`.
+
+    Args:
+        name: Step name.
+        band: 1-based co-pol (typically VV) band.
+        method: Detection method (``"auto"``, ``"otsu"``, ``"tiled_otsu"``,
+            ``"log_ratio"``, ``"zscore"``, ``"threshold"``).
+        threshold: Optional threshold in dB, or standard deviations for
+            ``"zscore"``.
+        max_flood_db: Optional upper dB cap on during-flood VV backscatter.
+        is_db: Whether the inputs are already in decibels.
+        speckle_method: Speckle filter applied first, or ``None`` to skip it
+            (e.g. after :class:`SpeckleFilterStep`).
+        speckle_window: Odd speckle window size in pixels, at least 3.
+        enl: Equivalent number of looks for the Lee filters.
+        max_slope_deg: Maximum slope in degrees when a DEM is provided.
+        exclude_dem_nodata: Exclude pixels where the DEM slope is undefined.
+        min_area_pixels: Minimum flood patch size in pixels.
+        nodata: Optional extra nodata value for the SAR inputs.
+        tile_size: Tile size in pixels for ``"tiled_otsu"``, at least 16.
+        min_bimodality: Minimum Ashman's D for a tile in ``"tiled_otsu"``.
+        grow_threshold: Optional relaxed threshold for region growing.
+        max_hole_pixels: Largest interior hole to fill, in pixels.
+        vh_band: Optional 1-based VH band.
+        dual_pol_mode: How to combine VV and VH (``"fused"``, ``"union"``,
+            ``"intersection"``).
+        vh_threshold: VH threshold for ``"union"`` and ``"intersection"``.
+        vh_grow_threshold: VH region-growing threshold for the same modes.
+        vh_max_flood_db: Optional upper dB cap on during-flood VH backscatter.
+        double_bounce_db: Optional VV increase in dB marking double-bounce
+            flooding. Requires a pre-flood scene.
+        export_vector: Also write the flood polygons as a GeoPackage.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key for the during-flood raster path.
+        pre_flood_key: Optional item key for the pre-flood path or paths.
+        during_vh_key: Optional item key for the during-flood VH path.
+        pre_vh_key: Optional item key for the pre-flood VH path or paths.
+        dem_key: Optional item key for the DEM path.
+        permanent_water_key: Optional item key for the permanent water mask.
+        output_key: Item key for the flood mask path.
+        vector_output_key: Item key for the flood polygon path.
+        metrics_key: Item key for the flood metrics dict.
     """
 
     def __init__(
@@ -1860,8 +1910,6 @@ class SARFloodStep(PipelineStep):
             "vh_threshold",
             "vh_grow_threshold",
             "vh_max_flood_db",
-            "double_bounce_db",
-            "nodata",
         ):
             _validate_real_param(
                 errors,
@@ -1870,6 +1918,23 @@ class SARFloodStep(PipelineStep):
                 getattr(self, param_name),
                 allow_none=True,
             )
+        _validate_real_param(
+            errors,
+            self.name,
+            "double_bounce_db",
+            self.double_bounce_db,
+            min_value=0.0,
+            strict_min=True,
+            allow_none=True,
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
         _validate_real_param(
             errors, self.name, "max_slope_deg", self.max_slope_deg, min_value=0.0
         )
@@ -1906,28 +1971,6 @@ class SARFloodStep(PipelineStep):
             if self.export_vector
             else None
         )
-        protected_sources: List[str] = []
-        for val in (
-            during_path,
-            item.get(self.pre_flood_key),
-            item.get(self.during_vh_key),
-            item.get(self.pre_vh_key),
-            item.get(self.dem_key),
-            item.get(self.permanent_water_key),
-        ):
-            if val is None:
-                continue
-            paths = [val] if isinstance(val, (str, os.PathLike)) else val
-            for p in paths:
-                if isinstance(p, (str, os.PathLike)) and os.fspath(p):
-                    protected_sources.append(os.fspath(p))
-        for dest in (output_path, vector_path):
-            if dest:
-                for src in protected_sources:
-                    if _paths_refer_to_same_file(dest, src):
-                        raise ValueError(
-                            f"SAR flood output '{dest}' would overwrite an input file."
-                        )
 
         result = detect_sar_flood(
             during_flood_path=during_path,
@@ -1979,6 +2022,26 @@ class AccuracyAssessmentStep(PipelineStep):
     or :func:`geoai.utils.metrics.evaluate_vector_predictions` (vector) lazily
     and optionally writes a JSON report. Items sharing an ``output_dir``
     should have unique prediction basenames.
+
+    Args:
+        name: Step name.
+        mode: ``"raster"`` or ``"vector"``.
+        band: 1-based band to read in raster mode.
+        num_classes: Optional class count (at least 2) in raster mode.
+        class_names: Optional class names in raster mode.
+        ignore_index: Optional class value to exclude in raster mode.
+        boundary_tolerance: Boundary metric tolerance in pixels, or ``None``
+            to skip boundary metrics.
+        iou_threshold: Minimum IoU for a match in vector mode.
+        class_col: Optional class column shared by both vector datasets.
+        compute_hausdorff: Whether to compute Hausdorff distances in vector
+            mode.
+        save_json: Whether to write the report to ``output_dir``.
+        suffix: Suffix appended to the report filename.
+        prediction_key: Item key for the prediction path.
+        ground_truth_key: Item key for the ground truth path.
+        output_key: Item key for the report dict.
+        report_path_key: Item key for the written report path.
     """
 
     def __init__(
@@ -2027,7 +2090,7 @@ class AccuracyAssessmentStep(PipelineStep):
             )
         _validate_int_param(errors, self.name, "band", self.band, 1)
         _validate_int_param(
-            errors, self.name, "num_classes", self.num_classes, 1, allow_none=True
+            errors, self.name, "num_classes", self.num_classes, 2, allow_none=True
         )
         _validate_int_param(
             errors, self.name, "ignore_index", self.ignore_index, allow_none=True
@@ -2810,7 +2873,8 @@ class Pipeline:
         checkpoint_dir: Directory to store checkpoint files. ``None``
             disables checkpointing.
         item_key_fn: Function that extracts a unique key from an item dict.
-            Defaults to using the ``"input_path"`` value.
+            Defaults to the ``"input_path"`` value, or a key built from
+            the raster stack or the whole item when it is absent.
         name: Optional name for this pipeline (used in checkpoint filename).
         quiet: If ``True``, suppress progress bars.
 
