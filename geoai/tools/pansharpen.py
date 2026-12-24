@@ -422,39 +422,31 @@ def _read_ms_aligned_to_window(
     lanczos kernels do not introduce artificial border seams across windows.
     """
     from rasterio.enums import Resampling
-    from rasterio.windows import (
-        Window,
-        from_bounds as win_from_bounds,
-        transform as win_transform,
-    )
+    from rasterio.windows import Window, transform as win_transform
 
     dst_h = int(win.height)
     dst_w = int(win.width)
     dst_transform = win_transform(win, pan_src_transform)
 
-    # Compute exact bounding box from all four corners (handles rotated/skewed grids)
+    # Map all four target window corners through inverse MS transform so rotated
+    # or transposed MS grids (including a=0, e=0) never divide by diagonals.
     corners = [
         dst_transform * (0, 0),
         dst_transform * (dst_w, 0),
         dst_transform * (0, dst_h),
         dst_transform * (dst_w, dst_h),
     ]
-    xs = [pt[0] for pt in corners]
-    ys = [pt[1] for pt in corners]
-    left, right = min(xs), max(xs)
-    bottom, top = min(ys), max(ys)
+    inv_ms = ~ms_src.transform
+    src_pts = [inv_ms * pt for pt in corners]
+    src_cols = [pt[0] for pt in src_pts]
+    src_rows = [pt[1] for pt in src_pts]
 
     # Read a halo of 4 MS pixels so interpolation kernels match full-scene output
-    src_win_raw = win_from_bounds(left, bottom, right, top, transform=ms_src.transform)
     halo = 4
-    col_off = max(0, int(math.floor(src_win_raw.col_off)) - halo)
-    row_off = max(0, int(math.floor(src_win_raw.row_off)) - halo)
-    col_end = min(
-        ms_src.width, int(math.ceil(src_win_raw.col_off + src_win_raw.width)) + halo
-    )
-    row_end = min(
-        ms_src.height, int(math.ceil(src_win_raw.row_off + src_win_raw.height)) + halo
-    )
+    col_off = max(0, int(math.floor(min(src_cols))) - halo)
+    row_off = max(0, int(math.floor(min(src_rows))) - halo)
+    col_end = min(ms_src.width, int(math.ceil(max(src_cols))) + halo)
+    row_end = min(ms_src.height, int(math.ceil(max(src_rows))) + halo)
 
     num_bands = len(band_ids)
     ms_out = np.full((num_bands, dst_h, dst_w), np.nan, dtype=np.float64)
@@ -526,12 +518,27 @@ def _finalize_dtype(
         fill = int(nodata_value) if nodata_is_finite_num else int(info.min)
         if not (info.min <= fill <= info.max):
             fill = int(info.min)
-        clipped = np.where(
-            valid & np.isfinite(out),
-            np.rint(np.clip(out, info.min, info.max)),
-            fill,
-        )
-        return clipped.astype(np_dtype), float(fill)
+        result = np.full(out.shape, fill, dtype=np_dtype)
+        good = valid & np.isfinite(out)
+        if np.any(good):
+            vals = np.rint(out[good])
+            if np_dtype in (np.dtype(np.int64), np.dtype(np.uint64)):
+                # float64(iinfo.max) rounds up to 2**63 / 2**64; saturate explicitly.
+                upper_excl = (
+                    float(2**63) if np_dtype == np.dtype(np.int64) else float(2**64)
+                )
+                lo_mask = vals <= float(info.min)
+                hi_mask = vals >= upper_excl
+                mid_mask = ~(lo_mask | hi_mask)
+                out_good = np.empty(vals.shape, dtype=np_dtype)
+                out_good[lo_mask] = info.min
+                out_good[hi_mask] = info.max
+                if np.any(mid_mask):
+                    out_good[mid_mask] = vals[mid_mask].astype(np_dtype)
+            else:
+                out_good = np.clip(vals, info.min, info.max).astype(np_dtype)
+            result[good] = out_good
+        return result, float(fill)
 
     if nodata_value is None or (
         isinstance(nodata_value, (float, np.floating))
@@ -596,10 +603,39 @@ def _resample_array_ms_to_pan(
         if not np.any(v):
             out_valid[i] = False
             continue
-        fill_val = float(np.mean(band[v]))
-        safe = np.where(v, band, fill_val)
-        resized = zoom(safe, (zoom_y, zoom_x), order=order)[:h_pan, :w_pan]
-        out[i, : resized.shape[0], : resized.shape[1]] = resized
+        if order == 0 or bool(np.all(v)):
+            safe = np.where(v, band, 0.0)
+            resized = zoom(safe, (zoom_y, zoom_x), order=order)[:h_pan, :w_pan]
+            out[i, : resized.shape[0], : resized.shape[1]] = resized
+        else:
+            # Exclude invalid/NoData samples via normalized weights so distant
+            # valid pixels cannot contaminate neighbours across missing holes.
+            vf = v.astype(np.float64)
+            safe = np.where(v, band, 0.0)
+            num1 = zoom(safe, (zoom_y, zoom_x), order=1)[:h_pan, :w_pan]
+            den1 = zoom(vf, (zoom_y, zoom_x), order=1)[:h_pan, :w_pan]
+            norm_lin = np.full(num1.shape, np.nan, dtype=np.float64)
+            pos = den1 > 0.0
+            norm_lin[pos] = num1[pos] / den1[pos]
+            if order == 1:
+                out[i, : norm_lin.shape[0], : norm_lin.shape[1]] = norm_lin
+            else:
+                # Use exact cubic in clean interiors; fall back to normalized
+                # bilinear wherever the cubic support overlaps missing pixels.
+                cub = zoom(safe, (zoom_y, zoom_x), order=order)[:h_pan, :w_pan]
+                # Check if cubic support window has any missing pixel using dilated hole mask
+                from scipy.ndimage import binary_dilation
+
+                near_hole = (
+                    zoom(
+                        binary_dilation(~v, iterations=2).astype(np.float64),
+                        (zoom_y, zoom_x),
+                        order=0,
+                    )[:h_pan, :w_pan]
+                    > 0.5
+                )
+                merged = np.where(near_hole, norm_lin, cub)
+                out[i, : merged.shape[0], : merged.shape[1]] = merged
         out_valid[i] &= np.isfinite(out[i])
 
     return out, out_valid
@@ -879,10 +915,11 @@ def pansharpen_image(
                 result[:, r0:r1, c0:c1] = final_win
             return result
 
-        # For integer outputs without an explicit NoData value, store validity
-        # in an internal GDAL mask band so valid zeros/boundary ints are never lost.
+        # For integer outputs without an explicit finite output_nodata, store
+        # validity in an internal GDAL mask band so valid pixels reaching the
+        # inherited sentinel value are never masked out.
         use_internal_mask = np.issubdtype(np.dtype(target_dtype), np.integer) and (
-            inferred_nodata is None or not math.isfinite(float(inferred_nodata))
+            output_nodata is None or not math.isfinite(float(output_nodata))
         )
         if use_internal_mask:
             final_nodata: Optional[float] = None
@@ -1204,7 +1241,7 @@ def evaluate_pansharpening(
             )
 
         mean_r = float(np.mean(rb))
-        if abs(mean_r) > _EPS:
+        if mean_r != 0.0:
             ergas_terms.append((rmse_b / mean_r) ** 2)
 
     global_rmse = math.sqrt(float(np.mean((fv - rv) ** 2)))

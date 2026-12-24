@@ -511,3 +511,74 @@ def test_coderabbit_edge_cases(tmp_path):
     r_err = np.zeros((1, 4, 4), dtype=np.float64)
     m_err = evaluate_pansharpening(f_err, r_err, data_range=1e-7, compute_ssim=False)
     assert m_err["psnr"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_coderabbit_round2_edge_cases(tmp_path):
+    """Regression tests for CodeRabbit PR #1168 round-2 review findings."""
+    from affine import Affine
+
+    # [R2-1] Transposed MS transform (a=0, e=0) reads source window without ZeroDivisionError
+    ms_t_path = tmp_path / "ms_transposed.tif"
+    with rasterio.open(
+        ms_t_path,
+        "w",
+        driver="GTiff",
+        height=32,
+        width=32,
+        count=3,
+        dtype="float32",
+        crs="EPSG:32648",
+        transform=Affine(0, 1, 0, 1, 0, 0),
+    ) as dst:
+        dst.write(np.full((3, 32, 32), 0.5, dtype=np.float32))
+    pan_nu_path = _write_tif(
+        tmp_path / "pan_nu.tif",
+        np.full((32, 32), 0.5, dtype=np.float32),
+        origin=(0.0, 32.0),
+        res=(1.0, 1.0),
+    )
+    out_t = pansharpen_image(ms_t_path, pan_nu_path, method="ihs", window_size=16)
+    assert np.all(np.isfinite(out_t))
+
+    # [R2-2] 64-bit integer upper endpoints saturate cleanly instead of wrapping
+    for dt in (np.int64, np.uint64):
+        hi = np.iinfo(dt).max
+        ms_hi = np.full((1, 2, 2), hi, dtype=dt)
+        pan_hi = np.full((2, 2), hi, dtype=dt)
+        out_hi = pansharpen_image(ms_hi, pan_hi, method="pca", match_histogram=False)
+        assert out_hi.dtype == dt
+        assert np.all(out_hi == hi)
+
+    # [R2-3] Array interpolation excludes NaN holes without distant pixel contamination
+    ms_hole = np.array(
+        [[[1.0, 1.0, np.nan, 1.0, 101.0]], [[2.0, 2.0, np.nan, 2.0, 2.0]], [[3.0, 3.0, np.nan, 3.0, 3.0]]],
+        dtype=np.float32,
+    )
+    pan_const = np.full((1, 17), 2.0, dtype=np.float32)
+    out_hole = pansharpen_image(
+        ms_hole, pan_const, method="ihs", resampling="bilinear", match_histogram=False
+    )
+    # Column 11 sits at source coordinate 2.75 between NaN and 1.0; distant 101 must not leak
+    np.testing.assert_allclose(out_hole[:, 0, 11], [1.0, 2.0, 3.0], atol=1e-5)
+
+    # [R2-4] Inherited finite nodata=0 without explicit output_nodata still uses internal mask
+    ms_u16_0 = np.full((3, 8, 8), 100, dtype=np.uint16)
+    pan_u16_0 = np.zeros((8, 8), dtype=np.uint16)
+    ms_0_path = _write_tif(tmp_path / "ms_0.tif", ms_u16_0, nodata=0)
+    pan_0_path = _write_tif(tmp_path / "pan_0.tif", pan_u16_0, nodata=None)
+    out_0_path = tmp_path / "out_0_masked.tif"
+    pansharpen_image(
+        ms_0_path, pan_0_path, out_0_path, method="ihs", match_histogram=False
+    )
+    with rasterio.open(out_0_path) as src:
+        assert src.nodata is None
+        data = src.read(masked=True)
+        assert np.all(data.data == 0)
+        assert not np.any(data.mask)
+
+    # [R2-5] ERGAS stays scale-invariant for tiny nonzero reference means
+    ref_e = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64) * 1e-13
+    fused_e = 2.0 * ref_e
+    m_e = evaluate_pansharpening(fused_e, ref_e, compute_ssim=False)
+    assert math.isfinite(m_e["ergas"])
+    assert m_e["ergas"] == pytest.approx(27.386127875258307, rel=1e-5)
