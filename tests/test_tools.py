@@ -290,6 +290,102 @@ class TestTimeseriesModule(unittest.TestCase):
         self.assertIn("output_path", sig.parameters)
         self.assertIn("index_type", sig.parameters)
         self.assertIn("scale_factor", sig.parameters)
+        self.assertEqual(sig.parameters["offset"].default, 0.0)
+
+    def _write_sentinel2_pair(self, folder):
+        """Write the same ground before and after the 2022 offset change.
+
+        Band 1 is red (reflectance 0.04) and band 2 is NIR (0.35). The second
+        scene stores every value with 1000 added, as Sentinel-2 L2A products do
+        since processing baseline 04.00. Pixel (0, 0) is nodata, and in pixel
+        (0, 1) red is darker than the offset.
+        """
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+
+        paths = []
+        for date, added in (("20210615", 0), ("20230615", 1000)):
+            data = np.empty((2, 4, 4), dtype=np.uint16)
+            data[0], data[1] = 400 + added, 3500 + added
+            data[:, 0, 0] = 0
+            data[0, 0, 1] = 1 if added == 0 else 990
+            path = os.path.join(folder, f"S2_{date}.tif")
+            with rasterio.open(
+                path,
+                "w",
+                driver="GTiff",
+                height=4,
+                width=4,
+                count=2,
+                dtype="uint16",
+                crs="EPSG:32630",
+                transform=from_origin(250000, 3700000, 10, 10),
+                nodata=0,
+            ) as dst:
+                dst.write(data)
+            paths.append(path)
+        return paths
+
+    def _ndvi(self, paths, folder, **kwargs):
+        """Return the NDVI time series of the pair as an array."""
+        import rasterio
+
+        from geoai.tools.timeseries import calculate_spectral_index_timeseries
+
+        output = os.path.join(folder, "ndvi.tif")
+        calculate_spectral_index_timeseries(
+            paths,
+            output,
+            index_type="NDVI",
+            red_band=1,
+            nir_band=2,
+            scale_factor=10000.0,
+            verbose=False,
+            **kwargs,
+        )
+        with rasterio.open(output) as src:
+            return src.read()
+
+    def test_spectral_index_offset_per_scene(self):
+        """Test that unchanged ground keeps its NDVI across the offset change."""
+        import tempfile
+
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_sentinel2_pair(tmp)
+            ndvi = self._ndvi(paths, tmp, offset=[0, -1000])
+
+        expected = (0.35 - 0.04) / (0.35 + 0.04)
+        self.assertAlmostEqual(float(ndvi[0, 2, 2]), expected, places=5)
+        self.assertAlmostEqual(float(ndvi[1, 2, 2]), expected, places=5)
+        # nodata stays nodata, and a pixel below the offset stays within [-1, 1]
+        self.assertTrue(np.isnan(ndvi[:, 0, 0]).all())
+        self.assertAlmostEqual(float(ndvi[1, 0, 1]), 1.0, places=5)
+
+    def test_spectral_index_offset_single_value_and_default(self):
+        """Test one offset for all scenes, and that the default changes nothing."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_sentinel2_pair(tmp)
+            recent = [paths[1], paths[1]]
+            single = self._ndvi(recent, tmp, offset=-1000)
+            default = self._ndvi(recent, tmp)
+
+        for band in range(2):
+            self.assertAlmostEqual(float(single[band, 2, 2]), 0.31 / 0.39, places=5)
+            self.assertAlmostEqual(float(default[band, 2, 2]), 0.31 / 0.59, places=5)
+
+    def test_spectral_index_offset_wrong_length(self):
+        """Test that the number of offsets must match the number of scenes."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._write_sentinel2_pair(tmp)
+            with self.assertRaises(ValueError):
+                self._ndvi(paths, tmp, offset=[-1000])
 
     def test_detect_change_exists(self):
         """Test that detect_change function exists."""
