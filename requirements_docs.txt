@@ -1,6 +1,6 @@
 mkdocstrings
 mkdocstrings-python
 nbformat
-pygments>=2.21.0
+pygments>=2.21.1
 pymdown-extensions
 zensical
