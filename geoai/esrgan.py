@@ -485,7 +485,11 @@ class ESRGANDataPreprocess:
                     (xmin + xoff * xres, xres, xskew, ymax + yoff * yres, yskew, yres)
                 )
                 out_ds.SetProjection(proj)
-                out_ds.GetRasterBand(1).WriteArray(arr)
+                out_band = out_ds.GetRasterBand(1)
+                if nodata is not None:
+                    # Set before warping so NoData pixels are not resampled as valid
+                    out_band.SetNoDataValue(nodata)
+                out_band.WriteArray(arr)
                 # Proceed to downsampled (input tile) version at same location
                 this_xmin = xmin + xoff * xres
                 this_ymax = ymax + yoff * yres
