@@ -290,6 +290,7 @@ class TestTimeseriesModule(unittest.TestCase):
         self.assertIn("output_path", sig.parameters)
         self.assertIn("index_type", sig.parameters)
         self.assertIn("scale_factor", sig.parameters)
+        self.assertIn("offset", sig.parameters)
 
     def test_detect_change_exists(self):
         """Test that detect_change function exists."""
