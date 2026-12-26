@@ -32,7 +32,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .progress import tqdm
 
@@ -2446,6 +2446,469 @@ class AccuracyAssessmentStep(PipelineStep):
         return item
 
 
+_PANSHARPEN_METHODS = ("brovey", "ihs", "pca", "gram_schmidt")
+_PANSHARPEN_RESAMPLING = ("nearest", "bilinear", "cubic", "lanczos", "average")
+_PANSHARPEN_WEIGHT_PRESET_LENGTHS: Dict[str, Optional[int]] = {
+    "uniform": None,
+    "landsat8_rgb": 3,
+    "landsat9_rgb": 3,
+    "landsat8_bgr": 3,
+    "landsat9_bgr": 3,
+    "landsat8_rgbn": 4,
+    "landsat9_rgbn": 4,
+    "landsat8_bgrn": 4,
+    "landsat9_bgrn": 4,
+}
+
+
+def _validate_non_empty_key(
+    errors: List[str], step_name: str, param_name: str, value: Any
+) -> None:
+    """Append a validation error if an item key name is empty."""
+    if not isinstance(value, str) or not value.strip():
+        errors.append(
+            f"Step '{step_name}': {param_name} must be a non-empty string, "
+            f"got {value!r}"
+        )
+
+
+def _validate_positive_int_seq(
+    errors: List[str], step_name: str, param_name: str, value: Any
+) -> bool:
+    """Validate an optional sequence of 1-based integer band indices."""
+    if value is None:
+        return True
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) == 0
+        or any(
+            isinstance(v, bool) or not isinstance(v, numbers.Integral) or v < 1
+            for v in value
+        )
+    ):
+        errors.append(
+            f"Step '{step_name}': {param_name} must be None or a non-empty "
+            f"sequence of positive integers, got {value!r}"
+        )
+        return False
+    return True
+
+
+class PansharpenStep(PipelineStep):
+    """Fuse a multispectral GeoTIFF with a higher-resolution panchromatic band.
+
+    Wraps :func:`geoai.tools.pansharpen.pansharpen_image` lazily. Items sharing
+    an ``output_dir`` should have unique MS input basenames. When checkpointing
+    items that share ``input_path`` with different ``pan_path`` or
+    ``output_dir``, pass a custom ``item_key_fn`` to :class:`Pipeline`.
+
+    Args:
+        name: Step name.
+        method: Fusion method (``"brovey"``, ``"ihs"``, ``"pca"``, or
+            ``"gram_schmidt"``).
+        bands: Optional 1-based MS band indices to fuse.
+        pan_band: 1-based band index of the panchromatic raster.
+        weights: Optional ``"uniform"``, preset key (e.g.
+            ``"landsat8_rgbn"``), or non-negative sequence matching ``bands``.
+        resampling: Resampling mode (``"nearest"``, ``"bilinear"``,
+            ``"cubic"``, ``"lanczos"``, or ``"average"``).
+        match_histogram: Gain/offset-match PAN statistics to MS intensity.
+        window_size: Tile size in PAN pixels for two-pass processing, or
+            ``None`` to process in one pass.
+        nodata: Optional fallback NoData value when input metadata is unset.
+        output_nodata: Optional NoData value written to the output raster.
+        output_dtype: Optional output dtype (e.g. ``"float32"``, ``"uint16"``).
+        clip_range: Optional ``[min, max]`` range to clip valid output values.
+        suffix: Suffix appended to output filenames.
+        input_key: Item key for the multispectral raster path.
+        pan_key: Item key for the panchromatic raster path.
+        output_key: Item key for the fused output raster path.
+    """
+
+    def __init__(
+        self,
+        name: str = "pansharpen",
+        method: str = "gram_schmidt",
+        bands: Optional[Sequence[int]] = None,
+        pan_band: int = 1,
+        weights: Optional[Union[str, Sequence[float]]] = None,
+        resampling: str = "cubic",
+        match_histogram: bool = True,
+        window_size: Optional[int] = 1024,
+        nodata: Optional[float] = None,
+        output_nodata: Optional[float] = None,
+        output_dtype: Optional[str] = None,
+        clip_range: Optional[Sequence[float]] = None,
+        suffix: str = "_pansharpened",
+        input_key: str = "input_path",
+        pan_key: str = "pan_path",
+        output_key: str = "pansharpened_path",
+    ) -> None:
+        super().__init__(name)
+        self.method = method
+        self.bands = list(bands) if isinstance(bands, (list, tuple)) else bands
+        self.pan_band = _coerce_int(pan_band)
+        self.weights = list(weights) if isinstance(weights, (list, tuple)) else weights
+        self.resampling = resampling
+        self.match_histogram = match_histogram
+        self.window_size = _coerce_int(window_size)
+        self.nodata = nodata
+        self.output_nodata = output_nodata
+        self.output_dtype = output_dtype
+        self.clip_range = (
+            list(clip_range) if isinstance(clip_range, (list, tuple)) else clip_range
+        )
+        self.suffix = suffix
+        self.input_key = input_key
+        self.pan_key = pan_key
+        self.output_key = output_key
+
+    def validate(self) -> List[str]:
+        """Validate pansharpening method, resampling, bands, weights, and keys."""
+        errors: List[str] = []
+        method_key = self.method.lower() if isinstance(self.method, str) else None
+        if method_key not in _PANSHARPEN_METHODS:
+            errors.append(
+                f"Step '{self.name}': method must be one of "
+                f"{list(_PANSHARPEN_METHODS)}, got {self.method!r}"
+            )
+        resamp_key = (
+            self.resampling.lower() if isinstance(self.resampling, str) else None
+        )
+        if resamp_key not in _PANSHARPEN_RESAMPLING:
+            errors.append(
+                f"Step '{self.name}': resampling must be one of "
+                f"{list(_PANSHARPEN_RESAMPLING)}, got {self.resampling!r}"
+            )
+        bands_ok = _validate_positive_int_seq(errors, self.name, "bands", self.bands)
+        if bands_ok and method_key == "ihs" and self.bands is not None:
+            if len(self.bands) != 3:
+                errors.append(
+                    f"Step '{self.name}': IHS pansharpening requires exactly 3 bands, "
+                    f"got {len(self.bands)}."
+                )
+        _validate_int_param(errors, self.name, "pan_band", self.pan_band, 1)
+        _validate_int_param(
+            errors, self.name, "window_size", self.window_size, 1, allow_none=True
+        )
+        if self.weights is not None:
+            if isinstance(self.weights, str):
+                w_key = self.weights.lower()
+                if w_key not in _PANSHARPEN_WEIGHT_PRESET_LENGTHS:
+                    errors.append(
+                        f"Step '{self.name}': weights preset must be one of "
+                        f"{sorted(_PANSHARPEN_WEIGHT_PRESET_LENGTHS)}, "
+                        f"got {self.weights!r}"
+                    )
+                else:
+                    expected_len = _PANSHARPEN_WEIGHT_PRESET_LENGTHS[w_key]
+                    if (
+                        expected_len is not None
+                        and bands_ok
+                        and self.bands is not None
+                        and len(self.bands) != expected_len
+                    ):
+                        errors.append(
+                            f"Step '{self.name}': weights preset {self.weights!r} "
+                            f"expects {expected_len} bands, got {len(self.bands)}."
+                        )
+            elif isinstance(self.weights, (list, tuple)) and len(self.weights) > 0:
+                bad_weight = any(
+                    isinstance(w, bool)
+                    or not isinstance(w, numbers.Real)
+                    or not math.isfinite(float(w))
+                    or float(w) < 0.0
+                    for w in self.weights
+                )
+                if bad_weight:
+                    errors.append(
+                        f"Step '{self.name}': weights entries must be finite "
+                        f"non-negative numbers, got {self.weights!r}"
+                    )
+                elif sum(float(w) for w in self.weights) <= 0.0:
+                    errors.append(
+                        f"Step '{self.name}': weights must have a positive sum, "
+                        f"got {self.weights!r}"
+                    )
+                elif (
+                    bands_ok
+                    and self.bands is not None
+                    and len(self.weights) != len(self.bands)
+                ):
+                    errors.append(
+                        f"Step '{self.name}': weights length ({len(self.weights)}) "
+                        f"must match bands length ({len(self.bands)})."
+                    )
+            else:
+                errors.append(
+                    f"Step '{self.name}': weights must be None, a preset name, or "
+                    f"a non-empty sequence of non-negative numbers, got {self.weights!r}"
+                )
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "output_nodata",
+            self.output_nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
+        if self.output_dtype is not None and (
+            not isinstance(self.output_dtype, str) or not self.output_dtype.strip()
+        ):
+            errors.append(
+                f"Step '{self.name}': output_dtype must be None or a non-empty "
+                f"string, got {self.output_dtype!r}"
+            )
+        if self.clip_range is not None:
+            if (
+                not isinstance(self.clip_range, (list, tuple))
+                or len(self.clip_range) != 2
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, numbers.Real)
+                    or not math.isfinite(float(v))
+                    for v in self.clip_range
+                )
+                or float(self.clip_range[0]) > float(self.clip_range[1])
+            ):
+                errors.append(
+                    f"Step '{self.name}': clip_range must be None or a [min, max] "
+                    f"pair of finite numbers with min <= max, got {self.clip_range!r}"
+                )
+        _validate_non_empty_suffix(errors, self.name, self.suffix)
+        for param_name, val in (
+            ("input_key", self.input_key),
+            ("pan_key", self.pan_key),
+            ("output_key", self.output_key),
+        ):
+            _validate_non_empty_key(errors, self.name, param_name, val)
+        return errors
+
+    def setup(self) -> None:
+        """Verify the pansharpening helper is importable."""
+        from geoai.tools.pansharpen import pansharpen_image  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Write a pansharpened GeoTIFF for a single item."""
+        from geoai.tools.pansharpen import pansharpen_image
+
+        ms_path = item[self.input_key]
+        pan_path = item[self.pan_key]
+        output_dir = item.get("output_dir") or os.path.dirname(ms_path) or "."
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(ms_path))[0]
+        output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+
+        for src in (ms_path, pan_path):
+            if _paths_refer_to_same_file(output_path, os.fspath(src)):
+                raise ValueError(
+                    f"Pansharpen output '{output_path}' would overwrite an input raster."
+                )
+
+        clip_tuple = (
+            (float(self.clip_range[0]), float(self.clip_range[1]))
+            if self.clip_range is not None
+            else None
+        )
+        result_path = pansharpen_image(
+            ms=ms_path,
+            pan=pan_path,
+            output_path=output_path,
+            method=self.method,
+            bands=self.bands,
+            pan_band=self.pan_band,
+            weights=self.weights,
+            resampling=self.resampling,
+            match_histogram=self.match_histogram,
+            window_size=self.window_size,
+            nodata=self.nodata,
+            output_nodata=self.output_nodata,
+            output_dtype=self.output_dtype,
+            clip_range=clip_tuple,
+        )
+        item[self.output_key] = str(result_path)
+        return item
+
+
+class PansharpenEvaluateStep(PipelineStep):
+    """Evaluate spectral and spatial fidelity of a pansharpened image.
+
+    Wraps :func:`geoai.tools.pansharpen.evaluate_pansharpening` lazily and
+    optionally writes a JSON report. Items sharing an ``output_dir`` should
+    have unique fused basenames. When checkpointing items that share
+    ``input_path`` with different ``fused`` or ``reference`` paths, pass a
+    custom ``item_key_fn`` to :class:`Pipeline`.
+
+    Args:
+        name: Step name.
+        resolution_ratio: Ratio of MS pixel size to PAN pixel size (for ERGAS).
+        nodata: Optional NoData value for NumPy array inputs.
+        data_range: Optional dynamic range for PSNR and SSIM.
+        bands: Optional 1-based band indices to compare (file inputs only).
+        compute_ssim: Whether to compute per-band and mean SSIM.
+        save_json: Whether to write the metrics report as JSON.
+        suffix: Suffix appended to the JSON report filename.
+        fused_key: Item key for the pansharpened image path or array.
+        reference_key: Item key for the reference image path or array.
+        output_key: Item key for the JSON-safe metrics dict.
+        report_path_key: Item key for the written JSON report path.
+    """
+
+    def __init__(
+        self,
+        name: str = "pansharpen_evaluate",
+        resolution_ratio: float = 4.0,
+        nodata: Optional[float] = None,
+        data_range: Optional[float] = None,
+        bands: Optional[Sequence[int]] = None,
+        compute_ssim: bool = True,
+        save_json: bool = True,
+        suffix: str = "_pansharpen_eval",
+        fused_key: str = "pansharpened_path",
+        reference_key: str = "reference_path",
+        output_key: str = "pansharpen_metrics",
+        report_path_key: str = "pansharpen_report_path",
+    ) -> None:
+        super().__init__(name)
+        self.resolution_ratio = resolution_ratio
+        self.nodata = nodata
+        self.data_range = data_range
+        self.bands = list(bands) if isinstance(bands, (list, tuple)) else bands
+        self.compute_ssim = compute_ssim
+        self.save_json = save_json
+        self.suffix = suffix
+        self.fused_key = fused_key
+        self.reference_key = reference_key
+        self.output_key = output_key
+        self.report_path_key = report_path_key
+
+    def validate(self) -> List[str]:
+        """Validate resolution ratio, data range, bands, suffix, and keys."""
+        errors: List[str] = []
+        _validate_real_param(
+            errors,
+            self.name,
+            "resolution_ratio",
+            self.resolution_ratio,
+            min_value=0.0,
+            strict_min=True,
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "nodata",
+            self.nodata,
+            allow_none=True,
+            allow_nan=True,
+        )
+        _validate_real_param(
+            errors,
+            self.name,
+            "data_range",
+            self.data_range,
+            min_value=0.0,
+            strict_min=True,
+            allow_none=True,
+        )
+        _validate_positive_int_seq(errors, self.name, "bands", self.bands)
+        if self.save_json:
+            _validate_non_empty_suffix(errors, self.name, self.suffix)
+        for param_name, val in (
+            ("fused_key", self.fused_key),
+            ("reference_key", self.reference_key),
+            ("output_key", self.output_key),
+            ("report_path_key", self.report_path_key),
+        ):
+            _validate_non_empty_key(errors, self.name, param_name, val)
+        return errors
+
+    def setup(self) -> None:
+        """Verify the pansharpening evaluation helper is importable."""
+        from geoai.tools.pansharpen import evaluate_pansharpening  # noqa: F401
+
+    def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
+        """Compute spectral/spatial fidelity metrics for a single item."""
+        from geoai.tools.pansharpen import evaluate_pansharpening
+
+        fused = item[self.fused_key]
+        reference = item[self.reference_key]
+        if self.save_json and not isinstance(fused, (str, os.PathLike)):
+            raise TypeError(
+                f"Step '{self.name}': save_json=True requires "
+                f"{self.fused_key!r} to be a file path, "
+                f"got {type(fused).__name__}."
+            )
+
+        raw_report = evaluate_pansharpening(
+            fused=fused,
+            reference=reference,
+            resolution_ratio=self.resolution_ratio,
+            nodata=self.nodata,
+            data_range=self.data_range,
+            bands=self.bands,
+            compute_ssim=self.compute_ssim,
+        )
+        report = _to_json_safe(raw_report)
+        if self.save_json:
+            from geoai.tools._io import (
+                create_temp_path,
+                pin_destination_path,
+                preserve_existing_mode,
+                validate_destination_path,
+            )
+
+            fused_str = os.fspath(fused)
+            output_dir = item.get("output_dir") or os.path.dirname(fused_str) or "."
+            os.makedirs(output_dir, exist_ok=True)
+            base_name = os.path.splitext(os.path.basename(fused_str))[0]
+            report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
+
+            for src in (fused, reference):
+                if (
+                    isinstance(src, (str, os.PathLike))
+                    and os.fspath(src)
+                    and _paths_refer_to_same_file(report_path, os.fspath(src))
+                ):
+                    raise ValueError(
+                        f"Pansharpen evaluation report '{report_path}' would "
+                        "overwrite an input file."
+                    )
+
+            parent, pinned_out = pin_destination_path(report_path)
+            validate_destination_path(pinned_out, check_sidecars=False)
+            payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
+            tmp_path = create_temp_path(parent or ".", ".geoai_ps_eval_", ".tmp")
+            try:
+                fd = os.open(
+                    tmp_path,
+                    os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                )
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                    handle.write(payload)
+                preserve_existing_mode(tmp_path, pinned_out)
+                validate_destination_path(pinned_out, check_sidecars=False)
+                os.replace(tmp_path, pinned_out)
+            except BaseException:
+                if os.path.lexists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            item[self.report_path_key] = report_path
+
+        item[self.output_key] = report
+        return item
+
+
 class RegularizeVectorStep(PipelineStep):
     """Regularize building or polygon footprints in a vector file.
 
@@ -3073,6 +3536,8 @@ register_step(TemporalGapFillStep)
 register_step(SpeckleFilterStep)
 register_step(SARFloodStep)
 register_step(AccuracyAssessmentStep)
+register_step(PansharpenStep)
+register_step(PansharpenEvaluateStep)
 register_step(RegularizeVectorStep)
 register_step(SmoothVectorStep)
 register_step(MosaicStep)
@@ -3839,6 +4304,8 @@ __all__ = [
     "SpeckleFilterStep",
     "SARFloodStep",
     "AccuracyAssessmentStep",
+    "PansharpenStep",
+    "PansharpenEvaluateStep",
     "RegularizeVectorStep",
     "SmoothVectorStep",
     "MosaicStep",

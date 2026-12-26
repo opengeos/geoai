@@ -165,7 +165,7 @@ Before starting a long batch job, validate configuration integrity and inspect t
 
 ## Built-in Step Types
 
-All 16 built-in steps below are pre-registered in the config step registry and can be referenced in YAML/JSON configs by their class name:
+All 18 built-in steps below are pre-registered in the config step registry and can be referenced in YAML/JSON configs by their class name:
 
 | Step Class | Config `type` | Purpose |
 | ---------- | ------------- | ------- |
@@ -185,6 +185,8 @@ All 16 built-in steps below are pre-registered in the config step registry and c
 | `SmoothVectorStep` | `SmoothVectorStep` | Smooth jagged polygon edges with Chaikin smoothing via `geoai.utils.smooth_vector`. |
 | `MosaicStep` | `MosaicStep` | Mosaic multiple GeoTIFF rasters into a single GeoTIFF or Cloud Optimized GeoTIFF (`cog=True`). |
 | `AccuracyAssessmentStep` | `AccuracyAssessmentStep` | Compare `prediction_path` with `ground_truth_path` (raster or vector) via `geoai.utils.metrics` and write a JSON report. |
+| `PansharpenStep` | `PansharpenStep` | Fuse a multispectral raster (`input_path`) with a higher-resolution panchromatic band (`pan_path`) via `geoai.tools.pansharpen.pansharpen_image` (`brovey`, `ihs`, `pca`, `gram_schmidt`). |
+| `PansharpenEvaluateStep` | `PansharpenEvaluateStep` | Evaluate spectral and spatial fidelity (`SAM`, `ERGAS`, `RMSE`, `PSNR`, `CC`, `Q`, `SSIM`) via `geoai.tools.pansharpen.evaluate_pansharpening` and write a JSON report. |
 
 In Python code, you can also use `FunctionStep` for plain callables or subclass `PipelineStep` and decorate it with `@register_step` to make custom steps loadable from YAML/JSON configs.
 
