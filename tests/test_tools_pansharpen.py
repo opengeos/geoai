@@ -279,6 +279,35 @@ def test_wald_protocol_degrades_both_pan_and_ms(method):
     assert metrics["cc"] > 0.80
 
 
+@pytest.mark.parametrize("flip_ms, flip_pan", [(True, False), (False, True)])
+def test_south_up_rasters_match_north_up(tmp_path, flip_ms, flip_pan):
+    """South-up inputs (positive e) fuse to the same pixels as north-up ones."""
+    from affine import Affine
+
+    _, lr_ms, pan = _make_synthetic_scene(32, 32, ratio=2)
+    ms_path = _write_tif(tmp_path / "ms.tif", lr_ms, res=(30.0, 30.0))
+    pan_path = _write_tif(tmp_path / "pan.tif", pan, res=(15.0, 15.0))
+    expected = pansharpen_image(ms_path, pan_path, method="brovey")
+
+    def _south_up(src_path: str, name: str) -> str:
+        """Rewrite a north-up raster with its rows stored bottom to top."""
+        with rasterio.open(src_path) as src:
+            data, t, profile = src.read(), src.transform, src.profile
+        profile["transform"] = Affine(t.a, 0, t.c, 0, -t.e, t.f + t.e * data.shape[1])
+        with rasterio.open(tmp_path / name, "w", **profile) as dst:
+            dst.write(data[:, ::-1])
+        return str(tmp_path / name)
+
+    fused = pansharpen_image(
+        _south_up(ms_path, "ms_su.tif") if flip_ms else ms_path,
+        _south_up(pan_path, "pan_su.tif") if flip_pan else pan_path,
+        method="brovey",
+    )
+    if flip_pan:
+        fused = fused[:, ::-1]
+    np.testing.assert_allclose(fused, expected, rtol=1e-5, atol=1e-5)
+
+
 def test_ihs_requires_exactly_three_bands_and_mentions_bands_arg(tmp_path):
     """IHS raises ValueError mentioning 'bands' unless exactly 3 bands are selected."""
     _, lr_ms, pan = _make_synthetic_scene(32, 32, ratio=2)

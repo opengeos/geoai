@@ -886,11 +886,13 @@ def pansharpen_image(
             )
 
         mb, pb = ms_src.bounds, pan_src.bounds
+        # South-up rasters report bottom > top (and mirrored ones left > right),
+        # so compare sorted intervals rather than the named edges.
         if (
-            mb.right <= pb.left
-            or mb.left >= pb.right
-            or mb.top <= pb.bottom
-            or mb.bottom >= pb.top
+            max(mb.left, mb.right) <= min(pb.left, pb.right)
+            or min(mb.left, mb.right) >= max(pb.left, pb.right)
+            or max(mb.bottom, mb.top) <= min(pb.bottom, pb.top)
+            or min(mb.bottom, mb.top) >= max(pb.bottom, pb.top)
         ):
             raise ValueError(f"MS extent {mb} does not overlap PAN extent {pb}.")
 
@@ -992,6 +994,8 @@ def pansharpen_image(
             "crs": pan_src.crs,
             "transform": pan_src.transform,
             "compress": "lzw",
+            # Large float outputs can pass the 4 GB classic TIFF limit.
+            "BIGTIFF": "IF_SAFER",
             "nodata": final_nodata,
         }
         with _staged_geotiff_path(output_path) as (out_str, pinned_out, tmp_path):
@@ -1157,7 +1161,11 @@ def evaluate_pansharpening(
     Returns:
         Dictionary with ``sam`` (degrees), ``ergas``, ``rmse``, ``psnr`` (dB),
         ``cc`` (Pearson correlation), ``q_index`` (UIQI), ``ssim`` (or None),
-        ``valid_pixels``, and ``per_band`` metrics.
+        ``valid_pixels``, and ``per_band`` metrics. ``q_index`` is computed once
+        over all valid pixels of each band, not as the sliding-window mean of
+        Wang & Bovik, so it is not comparable with published windowed Q values.
+        ``psnr`` is the mean over bands and is ``inf`` when any band matches the
+        reference exactly; check ``per_band["psnr"]`` for the other bands.
     """
     if resolution_ratio <= 0.0:
         raise ValueError(f"resolution_ratio must be positive, got {resolution_ratio}.")
