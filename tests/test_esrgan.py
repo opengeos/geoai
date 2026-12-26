@@ -158,6 +158,75 @@ class TestEsrganDataPreprocessHelpers(unittest.TestCase):
         self.assertTrue(np.any(out1 == 0))
 
 
+class TestPreprocessSingleInputsNoData(unittest.TestCase):
+    """Regression tests for NoData handling in the downsampling tiler (#1174)."""
+
+    def _downsample(self, arr, nodata, resample_method="average"):
+        """Tile a small raster and read back the target and input tiles.
+
+        Args:
+            arr: 4x4 source array.
+            nodata: NoData value to declare on the source, or None.
+            resample_method: Resampling method passed to the tiler.
+
+        Returns:
+            Tuple of (target array, target nodata, input array, input nodata).
+        """
+        try:
+            from osgeo import gdal, gdal_array  # noqa: F401
+        except ImportError:
+            self.skipTest("GDAL Python bindings are not available")
+        import rasterio
+        from geoai.esrgan import ESRGANDataPreprocess
+
+        ds = gdal.GetDriverByName("MEM").Create("", 4, 4, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((0, 1, 0, 4, 0, -1))
+        ds.GetRasterBand(1).WriteArray(arr)
+        if nodata is not None:
+            ds.GetRasterBand(1).SetNoDataValue(nodata)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prep = ESRGANDataPreprocess.__new__(ESRGANDataPreprocess)
+            prep.output_dir = tmp
+            prep.tile_size = 4
+            prep.overlap = 0
+            prep.scale_factor = 2
+            prep.preprocess_single_inputs(ds, 1, resample_method=resample_method)
+            result = []
+            for kind in ("target", "input"):
+                path = os.path.join(tmp, kind, "1", "tile_band1_0_0.tif")
+                with rasterio.open(path) as src:
+                    result.extend([src.read(1), src.nodata])
+        return tuple(result)
+
+    def test_nodata_excluded_from_downsampled_tile(self):
+        """A NoData pixel must not leak into the resampled input tile."""
+        arr = np.full((4, 4), 10, dtype=np.float32)
+        arr[0, 0] = -9999
+        for method in ("average", "bilinear", "min"):
+            with self.subTest(method=method):
+                target, target_nd, low, low_nd = self._downsample(arr, -9999, method)
+                np.testing.assert_array_equal(target, arr)
+                np.testing.assert_allclose(low, np.full((2, 2), 10), rtol=1e-5)
+                self.assertEqual(target_nd, -9999)
+                self.assertEqual(low_nd, -9999)
+
+    def test_all_nodata_block_stays_nodata(self):
+        """An output pixel with no valid sources must remain NoData."""
+        arr = np.full((4, 4), 10, dtype=np.float32)
+        arr[:2, :2] = -9999
+        _, _, low, _ = self._downsample(arr, -9999)
+        np.testing.assert_allclose(low, [[-9999, 10], [10, 10]], rtol=1e-5)
+
+    def test_source_without_nodata(self):
+        """Sources with no declared NoData must still tile normally."""
+        arr = np.full((4, 4), 10, dtype=np.float32)
+        _, target_nd, low, low_nd = self._downsample(arr, None)
+        np.testing.assert_allclose(low, np.full((2, 2), 10), rtol=1e-5)
+        self.assertIsNone(target_nd)
+        self.assertIsNone(low_nd)
+
+
 class TestEsrganManualSeedZero(unittest.TestCase):
     """``manual_seed=0`` is a valid seed and must not be treated as unset."""
 
