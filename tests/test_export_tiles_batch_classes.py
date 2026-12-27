@@ -1037,6 +1037,248 @@ class TestPreserveAndExplicitClassMapping(unittest.TestCase):
                 quiet=True,
             )
 
+    def test_float_raster_fractional_rejected_and_integer_accepted_when_remap_false(
+        self,
+    ):
+        img = _write_image(self.root, "flt_img", 0, 1000)
+
+        frac_path = os.path.join(self.root, "frac_msk.tif")
+        frac_arr = np.zeros((TILE, TILE), dtype=np.float32)
+        frac_arr[4:20, 4:20] = 1.5
+        with rasterio.open(
+            frac_path,
+            "w",
+            driver="GTiff",
+            height=TILE,
+            width=TILE,
+            count=1,
+            dtype="float32",
+            crs=CRS,
+            transform=from_origin(0, 1000, 1, 1),
+        ) as dst:
+            dst.write(frac_arr, 1)
+
+        with self.assertRaises(ValueError):
+            export_geotiff_tiles(
+                in_raster=img,
+                out_folder=os.path.join(self.root, "frac_out"),
+                in_class_data=frac_path,
+                tile_size=TILE,
+                stride=TILE,
+                remap_classes=False,
+                quiet=True,
+            )
+        with self.assertRaises(ValueError):
+            _collect_batch_class_mapping([frac_path], quiet=True, remap_classes=False)
+
+        int_flt_path = os.path.join(self.root, "int_flt_msk.tif")
+        int_flt_arr = np.zeros((TILE, TILE), dtype=np.float32)
+        int_flt_arr[4:20, 4:14] = 1.0
+        int_flt_arr[4:20, 20:30] = 4.0
+        with rasterio.open(
+            int_flt_path,
+            "w",
+            driver="GTiff",
+            height=TILE,
+            width=TILE,
+            count=1,
+            dtype="float32",
+            crs=CRS,
+            transform=from_origin(0, 1000, 1, 1),
+        ) as dst:
+            dst.write(int_flt_arr, 1)
+
+        out_ok = os.path.join(self.root, "int_flt_out")
+        stats = export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_ok,
+            in_class_data=int_flt_path,
+            tile_size=TILE,
+            stride=TILE,
+            remap_classes=False,
+            quiet=True,
+        )
+        self.assertEqual(stats["class_to_id"], {1: 1, 4: 4})
+        self.assertEqual(
+            self._read_single_mask(os.path.join(out_ok, "labels", "tile_000000.tif")),
+            [1, 4],
+        )
+
+    def test_pascal_voc_uses_canonical_name_for_merged_classes(self):
+        import xml.etree.ElementTree as ET
+
+        img = _write_image(self.root, "voc_img", 0, 1000)
+        vec = _write_vector(
+            self.root, "voc_vec", 0, 1000, ["car", "truck", "bus"], field="cls"
+        )
+        merged_map = {"car": 1, "truck": 1, "bus": 2}
+
+        out_tiles = os.path.join(self.root, "voc_tiles")
+        export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_tiles,
+            in_class_data=vec,
+            tile_size=TILE,
+            stride=TILE,
+            class_value_field="cls",
+            metadata_format="PASCAL_VOC",
+            class_to_id=merged_map,
+            quiet=True,
+        )
+        tree_tiles = ET.parse(os.path.join(out_tiles, "annotations", "tile_000000.xml"))
+        names_tiles = sorted(el.text for el in tree_tiles.findall("./object/name"))
+        self.assertEqual(names_tiles, ["bus", "car", "car"])
+
+        out_td = os.path.join(self.root, "voc_td")
+        export_training_data(
+            in_raster=img,
+            out_folder=out_td,
+            in_class_data=vec,
+            tile_size_x=TILE,
+            tile_size_y=TILE,
+            stride_x=TILE,
+            stride_y=TILE,
+            class_value_field="cls",
+            metadata_format="PASCAL_VOC",
+            class_to_id=merged_map,
+            quiet=True,
+        )
+        tree_td = ET.parse(os.path.join(out_td, "annotations", "tile_000000.xml"))
+        names_td = sorted(el.text for el in tree_td.findall("./object/name"))
+        self.assertEqual(names_td, ["bus", "car", "car"])
+
+    def test_batch_reuses_unclassified_id_from_previous_stats(self):
+        img_a = os.path.join(self.root, "uncl_a_imgs")
+        vec_a = os.path.join(self.root, "uncl_a_vecs")
+        out_a = os.path.join(self.root, "uncl_a_out")
+        _write_image(img_a, "y2020", 0, 1000)
+        os.makedirs(vec_a, exist_ok=True)
+        gdf_a = gpd.GeoDataFrame(
+            {"class": [1, None, 4], "geometry": _class_boxes(0, 1000, 3)},
+            crs=CRS,
+        )
+        gdf_a.to_file(os.path.join(vec_a, "y2020.geojson"), driver="GeoJSON")
+
+        stats_a = export_geotiff_tiles_batch(
+            images_folder=img_a,
+            masks_folder=vec_a,
+            output_folder=out_a,
+            match_by_name=True,
+            class_value_field="class",
+            tile_size=TILE,
+            stride=TILE,
+            remap_classes=False,
+            quiet=True,
+        )
+        self.assertEqual(stats_a["unclassified_id"], 5)
+        self.assertEqual(list(_mask_values(out_a).values())[0], [1, 4, 5])
+
+        # Reusing both class_to_id and unclassified_id preserves null features.
+        out_b = os.path.join(self.root, "uncl_b_out")
+        stats_b = export_geotiff_tiles_batch(
+            images_folder=img_a,
+            masks_folder=vec_a,
+            output_folder=out_b,
+            match_by_name=True,
+            class_value_field="class",
+            tile_size=TILE,
+            stride=TILE,
+            class_to_id=stats_a["class_to_id"],
+            unclassified_id=stats_a["unclassified_id"],
+            quiet=True,
+        )
+        self.assertEqual(stats_b["unclassified_id"], 5)
+        self.assertEqual(list(_mask_values(out_b).values())[0], [1, 4, 5])
+
+        # Invalid unclassified_id is rejected.
+        with self.assertRaises(ValueError):
+            export_geotiff_tiles_batch(
+                images_folder=img_a,
+                masks_folder=vec_a,
+                output_folder=os.path.join(self.root, "uncl_bad"),
+                class_to_id=stats_a["class_to_id"],
+                unclassified_id=256,
+                quiet=True,
+            )
+
+    def test_export_training_data_coco_registers_negative_chip_and_centers_positive(
+        self,
+    ):
+        # 128x64 raster so CENTERED_ON_FEATURE can distinguish left vs right half.
+        img_path = os.path.join(self.root, "wide_img.tif")
+        with rasterio.open(
+            img_path,
+            "w",
+            driver="GTiff",
+            height=TILE,
+            width=TILE * 2,
+            count=3,
+            dtype="uint8",
+            crs=CRS,
+            transform=from_origin(0, 1000, 1, 1),
+        ) as dst:
+            dst.write(np.full((3, TILE, TILE * 2), 128, dtype=np.uint8))
+
+        # Left half has only omitted class 99; right half has mapped class 1.
+        gdf = gpd.GeoDataFrame(
+            {
+                "class": [99, 1],
+                "geometry": [
+                    box(10, 960, 20, 970),
+                    box(TILE + 20, 960, TILE + 30, 970),
+                ],
+            },
+            crs=CRS,
+        )
+        vec_path = os.path.join(self.root, "wide_vec.geojson")
+        gdf.to_file(vec_path, driver="GeoJSON")
+
+        # Grid mode with output_nofeature_tiles=True: left chip is background-only
+        # after filtering class 99, yet must still be registered in COCO images.
+        out_grid = os.path.join(self.root, "wide_grid")
+        export_training_data(
+            in_raster=img_path,
+            out_folder=out_grid,
+            in_class_data=vec_path,
+            tile_size_x=TILE,
+            tile_size_y=TILE,
+            stride_x=TILE,
+            stride_y=TILE,
+            output_nofeature_tiles=True,
+            metadata_format="COCO",
+            class_value_field="class",
+            class_to_id={1: 1},
+            quiet=True,
+        )
+        with open(os.path.join(out_grid, "annotations", "instances.json")) as fh:
+            coco_grid = json.load(fh)
+        self.assertEqual(len(coco_grid["images"]), 2)
+        self.assertEqual(len(coco_grid["annotations"]), 1)
+
+        # CENTERED_ON_FEATURE must center on positive class 1, not omitted class 99.
+        out_centered = os.path.join(self.root, "wide_centered")
+        export_training_data(
+            in_raster=img_path,
+            out_folder=out_centered,
+            in_class_data=vec_path,
+            tile_size_x=TILE,
+            tile_size_y=TILE,
+            stride_x=TILE,
+            stride_y=TILE,
+            crop_mode="CENTERED_ON_FEATURE",
+            metadata_format="COCO",
+            class_value_field="class",
+            class_to_id={1: 1},
+            quiet=True,
+        )
+        # First chip (grid x=0) must have been shifted onto class 1 and contain class 1.
+        self.assertEqual(
+            self._read_single_mask(
+                os.path.join(out_centered, "labels", "tile_000000.tif")
+            ),
+            [1],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

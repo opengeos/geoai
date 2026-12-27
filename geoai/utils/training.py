@@ -869,6 +869,49 @@ def _build_class_to_id(unique_classes, remap_classes=True):
     return class_to_id
 
 
+def _validate_unclassified_id(unclassified_id):
+    """Validate an optional ``unclassified_id`` fallback class ID in ``[0, 255]``."""
+    if isinstance(unclassified_id, (bool, np.bool_)) or not isinstance(
+        unclassified_id, (int, np.integer)
+    ):
+        raise ValueError(
+            "unclassified_id must be an integer in [0, 255], "
+            f"got {unclassified_id!r}."
+        )
+    val = int(unclassified_id)
+    if not (0 <= val <= 255):
+        raise ValueError(f"unclassified_id must be in [0, 255], got {val}.")
+    return val
+
+
+def _extract_positive_raster_values(block, remap_classes=True):
+    """Extract positive unique values from a raster block.
+
+    When ``remap_classes`` is False, floating-point blocks keep their raw float
+    values so fractional values such as ``1.5`` are rejected by
+    ``_build_class_to_id`` rather than silently truncated to integers, while
+    integer-valued floats such as ``1.0`` remain valid.
+    """
+    vals = np.unique(block)
+    if np.issubdtype(vals.dtype, np.floating):
+        pos = vals[np.isfinite(vals) & (vals > 0)]
+        if remap_classes:
+            return [int(v) for v in pos]
+        return [float(v) for v in pos]
+    pos = vals[vals > 0]
+    return [int(v) for v in pos]
+
+
+def _canonical_id_to_name(class_to_id):
+    """Return a canonical ``{target_id: str(first_source_name)}`` mapping."""
+    id_to_name = {}
+    for class_val, class_id in class_to_id.items():
+        cid = int(class_id)
+        if cid > 0 and cid not in id_to_name:
+            id_to_name[cid] = str(class_val)
+    return id_to_name
+
+
 def _build_coco_categories(class_to_id):
     """Build COCO category dicts from a ``class_to_id`` mapping.
 
@@ -963,9 +1006,10 @@ def _load_class_data_raster(
             unique_set = set()
             for _, window in class_src.block_windows(1):
                 block = class_src.read(1, window=window)
-                vals = np.unique(block)
-                unique_set.update(int(v) for v in vals[vals > 0])
-            unique_classes = sorted(unique_set)
+                unique_set.update(
+                    _extract_positive_raster_values(block, remap_classes=remap_classes)
+                )
+            unique_classes = _sort_class_values(unique_set)
 
             if not quiet:
                 logger.info(
@@ -1155,9 +1199,10 @@ def _collect_batch_class_mapping(
                 with rasterio.open(mask_file) as class_src:
                     for _, window in class_src.block_windows(1):
                         block = class_src.read(1, window=window)
-                        unique_classes = np.unique(block)
                         class_values.update(
-                            int(cls) for cls in unique_classes[unique_classes > 0]
+                            _extract_positive_raster_values(
+                                block, remap_classes=remap_classes
+                            )
                         )
             else:
                 gdf = preloaded.get(mask_file)
@@ -1665,18 +1710,25 @@ def _create_pascal_voc_annotation(
     ET.SubElement(geo, "transform").text = str(window_transform).replace("\n", "")
     ET.SubElement(geo, "bounds").text = f"{minx}, {miny}, {maxx}, {maxy}"
 
+    id_to_name = _canonical_id_to_name(class_to_id) if class_to_id is not None else None
+
     for _, feature in window_features.iterrows():
         if class_value_field in feature:
             class_val = feature[class_value_field]
-            if (
-                class_to_id is not None
-                and class_to_id.get(class_val, unclassified_id) == 0
-            ):
-                continue
+            if class_to_id is not None:
+                resolved_id = class_to_id.get(class_val, unclassified_id)
+                if resolved_id == 0:
+                    continue
+                class_name = id_to_name.get(int(resolved_id), str(class_val))
+            else:
+                class_name = str(class_val)
         else:
-            if class_to_id is not None and unclassified_id == 0:
-                continue
-            class_val = "object"
+            if class_to_id is not None:
+                if unclassified_id == 0:
+                    continue
+                class_name = id_to_name.get(int(unclassified_id), "object")
+            else:
+                class_name = "object"
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
@@ -1692,7 +1744,7 @@ def _create_pascal_voc_annotation(
 
             if xmax > xmin and ymax > ymin:
                 obj = ET.SubElement(root, "object")
-                ET.SubElement(obj, "name").text = str(class_val)
+                ET.SubElement(obj, "name").text = class_name
                 ET.SubElement(obj, "difficult").text = "0"
 
                 bbox_el = ET.SubElement(obj, "bndbox")
@@ -2707,6 +2759,7 @@ def export_geotiff_tiles_batch(
     metadata_format="PASCAL_VOC",
     class_to_id=None,
     remap_classes=True,
+    unclassified_id=None,
 ) -> Dict[str, Any]:
     """
     Export georeferenced GeoTIFF tiles from images and optionally masks.
@@ -2772,6 +2825,11 @@ def export_geotiff_tiles_batch(
             If False, preserve original integer class values (must be in
             ``[0, 255]``) so missing classes do not renumber remaining classes.
             Ignored when ``class_to_id`` is provided. Defaults to True.
+        unclassified_id (int, optional): Fallback class ID in ``[0, 255]`` for
+            vector features whose class is missing or not present in an explicit
+            ``class_to_id`` mapping (for example, reusing ``stats["unclassified_id"]``
+            alongside ``stats["class_to_id"]`` from a previous batch). Defaults
+            to ``0`` (background) when ``class_to_id`` is explicitly provided.
 
     Returns:
         Dict[str, Any]: Dictionary containing batch processing statistics
@@ -2821,6 +2879,11 @@ def export_geotiff_tiles_batch(
 
     validated_class_to_id = (
         _validate_class_to_id(class_to_id) if class_to_id is not None else None
+    )
+    validated_unclassified_id = (
+        _validate_unclassified_id(unclassified_id)
+        if unclassified_id is not None
+        else None
     )
 
     # Default output folder if not specified
@@ -2999,7 +3062,11 @@ def export_geotiff_tiles_batch(
     if has_masks:
         if validated_class_to_id is not None:
             batch_class_to_id = validated_class_to_id
-            batch_unclassified_id = 0
+            batch_unclassified_id = (
+                validated_unclassified_id
+                if validated_unclassified_id is not None
+                else 0
+            )
             if not quiet:
                 logger.info(f"Using provided class_to_id mapping: {batch_class_to_id}")
         else:
@@ -3039,6 +3106,7 @@ def export_geotiff_tiles_batch(
         "processed_files": [],
         "failed_files": [],
         "class_to_id": dict(batch_class_to_id) if batch_class_to_id else {},
+        "unclassified_id": int(batch_unclassified_id) if has_masks else None,
     }
 
     if not quiet:
@@ -3976,6 +4044,18 @@ def export_training_data(
             interp_bilinear = InterpolationMode.BILINEAR
             interp_nearest = InterpolationMode.NEAREST
 
+        # Build positive-mapped feature set for feature-centered cropping and
+        # canonical target-ID names for merged PASCAL VOC annotations.
+        if len(gdf) > 0:
+            positive_mask = [
+                resolved_class_to_id.get(val, unclassified_id) > 0
+                for val in gdf[class_value_field]
+            ]
+            positive_gdf = gdf if all(positive_mask) else gdf.loc[positive_mask]
+        else:
+            positive_gdf = gdf
+        voc_id_to_name = _canonical_id_to_name(resolved_class_to_id)
+
         # Initialize annotation ID for COCO format
         ann_id = 0
 
@@ -4002,7 +4082,7 @@ def export_training_data(
                     window_y = max(0, src.height - tile_size_y)
 
                 # Adjust window based on crop_mode
-                if crop_mode == "CENTERED_ON_FEATURE" and len(gdf) > 0:
+                if crop_mode == "CENTERED_ON_FEATURE" and len(positive_gdf) > 0:
                     # Find the nearest feature to the center of this window
                     window_center_x = window_x + tile_size_x // 2
                     window_center_y = window_y + tile_size_y // 2
@@ -4012,9 +4092,9 @@ def export_training_data(
                     center_point = gpd.points_from_xy([center_x], [center_y])[0]
 
                     # Find nearest feature
-                    distances = gdf.geometry.distance(center_point)
+                    distances = positive_gdf.geometry.distance(center_point)
                     nearest_idx = distances.idxmin()
-                    nearest_feature = gdf.loc[nearest_idx]
+                    nearest_feature = positive_gdf.loc[nearest_idx]
 
                     # Get centroid of nearest feature
                     feature_centroid = nearest_feature.geometry.centroid
@@ -4563,8 +4643,12 @@ def export_training_data(
                         xmin, ymin, xmax, ymax = pixel_bbox
 
                         obj = ET.SubElement(root, "object")
-                        ET.SubElement(obj, "name").text = str(
-                            feature[class_value_field]
+                        raw_class_val = feature[class_value_field]
+                        resolved_voc_id = resolved_class_to_id.get(
+                            raw_class_val, unclassified_id
+                        )
+                        ET.SubElement(obj, "name").text = voc_id_to_name.get(
+                            int(resolved_voc_id), str(raw_class_val)
                         )
                         ET.SubElement(obj, "difficult").text = "0"
 
@@ -4586,8 +4670,8 @@ def export_training_data(
                             )
                         stats["errors"] += 1
 
-                elif metadata_format == "COCO" and len(window_features) > 0:
-                    # Add image info
+                elif metadata_format == "COCO":
+                    # Add image info for every saved chip (including negative chips)
                     image_id = chip_index
                     coco_annotations["images"].append(
                         {
