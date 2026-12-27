@@ -10,6 +10,7 @@ import os
 import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -761,8 +762,215 @@ def _detect_class_data_type(in_class_data, quiet=False):
     return False
 
 
+def _validate_class_to_id(class_to_id):
+    """Validate and normalize a user-supplied ``class_to_id`` mapping.
+
+    Args:
+        class_to_id: Mapping from original class values to target integer IDs
+            in ``[0, 255]`` (``0`` represents background).
+
+    Returns:
+        dict: Normalized ``class_to_id`` mapping with Python ``int`` values.
+
+    Raises:
+        ValueError: If *class_to_id* is not a non-empty mapping or contains
+            non-integer or out-of-range target IDs.
+    """
+    if not isinstance(class_to_id, Mapping) or len(class_to_id) == 0:
+        raise ValueError(
+            "class_to_id must be a non-empty mapping from class values to "
+            "integer IDs in [0, 255]."
+        )
+
+    normalized = {}
+    for raw_key, raw_val in class_to_id.items():
+        if isinstance(raw_val, (bool, np.bool_)) or not isinstance(
+            raw_val, (int, np.integer)
+        ):
+            raise ValueError(
+                f"class_to_id target ID for {raw_key!r} must be an integer "
+                f"in [0, 255], got {raw_val!r}."
+            )
+        target_id = int(raw_val)
+        if not (0 <= target_id <= 255):
+            raise ValueError(
+                f"class_to_id target ID for {raw_key!r} must be in [0, 255], "
+                f"got {target_id}."
+            )
+
+        key = (
+            int(raw_key)
+            if isinstance(raw_key, np.integer)
+            and not isinstance(raw_key, (bool, np.bool_))
+            else raw_key
+        )
+        normalized[key] = target_id
+
+    return normalized
+
+
+def _ensure_unclassified_entry(class_to_id, unclassified_id):
+    """Ensure a positive *unclassified_id* has an entry in *class_to_id*.
+
+    Returns a copy with a disambiguated ``'unclassified'`` key added only when
+    *unclassified_id* is positive and not already present among the mapping
+    values. Idempotent when reused on subsequent runs.
+    """
+    result = dict(class_to_id)
+    if unclassified_id > 0 and unclassified_id not in {int(v) for v in result.values()}:
+        unclassified_name = "unclassified"
+        while unclassified_name in result:
+            unclassified_name += "_"
+        result[unclassified_name] = int(unclassified_id)
+    return result
+
+
+def _build_class_to_id(unique_classes, remap_classes=True):
+    """Build a ``class_to_id`` mapping from sorted unique class values.
+
+    Args:
+        unique_classes: Ordered iterable of unique class values.
+        remap_classes: If True, assign consecutive 1-based IDs ``1..N``.
+            If False, preserve original integer class values in ``[0, 255]``.
+
+    Returns:
+        dict: Mapping from class value to integer class ID.
+
+    Raises:
+        ValueError: If *remap_classes* is False and any class value is not an
+            integer in ``[0, 255]``.
+    """
+    if remap_classes:
+        return {cls: i + 1 for i, cls in enumerate(unique_classes)}
+
+    class_to_id = {}
+    for cls in unique_classes:
+        if isinstance(cls, (bool, np.bool_)):
+            raise ValueError(
+                f"remap_classes=False requires integer class values in [0, 255], "
+                f"but found {cls!r}. Use remap_classes=True or pass an explicit "
+                "class_to_id mapping."
+            )
+        if isinstance(cls, (int, np.integer)):
+            val = int(cls)
+        elif (
+            isinstance(cls, (float, np.floating))
+            and np.isfinite(cls)
+            and cls == int(cls)
+        ):
+            val = int(cls)
+        else:
+            raise ValueError(
+                f"remap_classes=False requires integer class values in [0, 255], "
+                f"but found {cls!r}. Use remap_classes=True or pass an explicit "
+                "class_to_id mapping."
+            )
+        if not (0 <= val <= 255):
+            raise ValueError(
+                f"remap_classes=False requires integer class values in [0, 255], "
+                f"but found {val}. Use remap_classes=True or pass an explicit "
+                "class_to_id mapping."
+            )
+        class_to_id[val] = val
+    return class_to_id
+
+
+def _validate_unclassified_id(unclassified_id):
+    """Validate an optional ``unclassified_id`` fallback class ID in ``[0, 255]``."""
+    if isinstance(unclassified_id, (bool, np.bool_)) or not isinstance(
+        unclassified_id, (int, np.integer)
+    ):
+        raise ValueError(
+            "unclassified_id must be an integer in [0, 255], "
+            f"got {unclassified_id!r}."
+        )
+    val = int(unclassified_id)
+    if not (0 <= val <= 255):
+        raise ValueError(f"unclassified_id must be in [0, 255], got {val}.")
+    return val
+
+
+def _extract_positive_raster_values(block, remap_classes=True):
+    """Extract positive unique values from a raster block.
+
+    When ``remap_classes`` is False, floating-point blocks keep their raw float
+    values so fractional values such as ``1.5`` are rejected by
+    ``_build_class_to_id`` rather than silently truncated to integers, while
+    integer-valued floats such as ``1.0`` remain valid.
+    """
+    vals = np.unique(block)
+    if np.issubdtype(vals.dtype, np.floating):
+        pos = vals[np.isfinite(vals) & (vals > 0)]
+        if remap_classes:
+            return [iv for v in pos if (iv := int(v)) > 0]
+        return [float(v) for v in pos]
+    pos = vals[vals > 0]
+    return [int(v) for v in pos]
+
+
+def _canonical_id_to_name(class_to_id):
+    """Return a canonical ``{target_id: str(first_source_name)}`` mapping."""
+    id_to_name = {}
+    for class_val, class_id in class_to_id.items():
+        cid = int(class_id)
+        if cid > 0 and cid not in id_to_name:
+            id_to_name[cid] = str(class_val)
+    return id_to_name
+
+
+def _build_coco_categories(class_to_id):
+    """Build COCO category dicts from a ``class_to_id`` mapping.
+
+    Skips background entries (target ID 0) and deduplicates by target ID when
+    multiple raw class values map to the same output class ID.
+    """
+    categories = []
+    seen_ids = set()
+    for class_val, class_id in sorted(
+        class_to_id.items(), key=lambda item: int(item[1])
+    ):
+        cid = int(class_id)
+        if cid <= 0 or cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        categories.append(
+            {
+                "id": cid,
+                "name": str(class_val),
+                "supercategory": "object",
+            }
+        )
+    return categories
+
+
+def _build_yolo_class_names(class_to_id):
+    """Build 0-based YOLO ``classes.txt`` names aligned with ``class_id - 1``.
+
+    When class IDs are non-contiguous (e.g. ``{1: 1, 2: 2, 4: 4}``), missing
+    intermediate slots are filled with ``class_<id>`` placeholders so that
+    0-based YOLO class indices in label files always match the line numbers in
+    ``classes.txt``.
+    """
+    id_to_name = {}
+    for class_val, class_id in sorted(
+        class_to_id.items(), key=lambda item: int(item[1])
+    ):
+        cid = int(class_id)
+        if cid > 0 and cid not in id_to_name:
+            id_to_name[cid] = str(class_val)
+    if not id_to_name:
+        return []
+    max_id = max(id_to_name)
+    return [id_to_name.get(cid, f"class_{cid}") for cid in range(1, max_id + 1)]
+
+
 def _load_class_data_raster(
-    class_raster_path, src_crs, quiet=False, metadata_format=None
+    class_raster_path,
+    src_crs,
+    quiet=False,
+    metadata_format=None,
+    remap_classes=True,
+    class_to_id=None,
 ):
     """Load raster classification data and build a class mapping.
 
@@ -771,12 +979,20 @@ def _load_class_data_raster(
         src_crs: CRS of the source raster for comparison.
         quiet: If True, suppress log messages.
         metadata_format: Annotation format string (e.g. ``"COCO"``).
+        remap_classes: If True, remap unique positive pixel values to
+            consecutive 1-based IDs. If False, preserve original integer pixel
+            values in ``[1, 255]``. Ignored when *class_to_id* is provided.
+        class_to_id: Optional explicit mapping from raster pixel values to
+            output class IDs in ``[0, 255]``.
 
     Returns:
         Tuple[dict, list]: A tuple of ``(class_to_id, coco_categories)`` where
         *coco_categories* is a list of category dicts (empty when *metadata_format*
         is not ``"COCO"``).
     """
+    validated_mapping = (
+        _validate_class_to_id(class_to_id) if class_to_id is not None else None
+    )
     coco_categories = []
     with rasterio.open(class_raster_path) as class_src:
         if class_src.crs != src_crs:
@@ -785,32 +1001,35 @@ def _load_class_data_raster(
                 f"input raster ({src_crs}). Results may be misaligned."
             )
 
-        # Scan at full resolution block by block so rare classes are not dropped
-        unique_set = set()
-        for _, window in class_src.block_windows(1):
-            block = class_src.read(1, window=window)
-            vals = np.unique(block)
-            unique_set.update(int(v) for v in vals[vals > 0])
-        unique_classes = sorted(unique_set)
+        if validated_mapping is not None:
+            resolved_class_to_id = validated_mapping
+            if not quiet:
+                logger.info(
+                    f"Using provided class_to_id mapping: {resolved_class_to_id}"
+                )
+        else:
+            # Scan at full resolution block by block so rare classes are not dropped
+            unique_set = set()
+            for _, window in class_src.block_windows(1):
+                block = class_src.read(1, window=window)
+                unique_set.update(
+                    _extract_positive_raster_values(block, remap_classes=remap_classes)
+                )
+            unique_classes = _sort_class_values(unique_set)
 
-        if not quiet:
-            logger.info(
-                f"Found {len(unique_classes)} unique classes in raster: {unique_classes}"
-            )
-
-        class_to_id = {int(cls): i + 1 for i, cls in enumerate(unique_classes)}
-
-        if metadata_format == "COCO":
-            for cls_val in unique_classes:
-                coco_categories.append(
-                    {
-                        "id": class_to_id[int(cls_val)],
-                        "name": str(int(cls_val)),
-                        "supercategory": "object",
-                    }
+            if not quiet:
+                logger.info(
+                    f"Found {len(unique_classes)} unique classes in raster: {unique_classes}"
                 )
 
-    return class_to_id, coco_categories
+            resolved_class_to_id = _build_class_to_id(
+                unique_classes, remap_classes=remap_classes
+            )
+
+        if metadata_format == "COCO":
+            coco_categories = _build_coco_categories(resolved_class_to_id)
+
+    return resolved_class_to_id, coco_categories
 
 
 def _sort_class_values(values):
@@ -834,6 +1053,8 @@ def _load_class_data_vector(
     buffer_radius=0,
     quiet=False,
     metadata_format=None,
+    remap_classes=True,
+    class_to_id=None,
 ):
     """Load vector classification data and build a class mapping.
 
@@ -844,14 +1065,23 @@ def _load_class_data_vector(
         buffer_radius: Buffer to apply around features (CRS units).
         quiet: If True, suppress log messages.
         metadata_format: Annotation format string (e.g. ``"COCO"``).
+        remap_classes: If True, remap unique class values to consecutive
+            1-based IDs. If False, preserve original integer class values in
+            ``[0, 255]``. Ignored when *class_to_id* is provided.
+        class_to_id: Optional explicit mapping from vector class values to
+            output class IDs in ``[0, 255]``.
 
     Returns:
         Tuple[gpd.GeoDataFrame, dict, list]: A tuple of
         ``(gdf, class_to_id, coco_categories)``.
 
     Raises:
-        ValueError: If the vector data cannot be read.
+        ValueError: If the vector data cannot be read or class values are
+            invalid for the requested mapping mode.
     """
+    validated_mapping = (
+        _validate_class_to_id(class_to_id) if class_to_id is not None else None
+    )
     coco_categories = []
     try:
         gdf = _read_vector_data(vector_path)
@@ -869,30 +1099,47 @@ def _load_class_data_vector(
             if not quiet:
                 logger.info(f"Applied buffer of {buffer_radius} units")
 
-        if class_value_field in gdf.columns:
+        if validated_mapping is not None:
+            resolved_class_to_id = validated_mapping
+            if class_value_field not in gdf.columns:
+                if not quiet:
+                    logger.warning(
+                        f"'{class_value_field}' not found in vector data while "
+                        "class_to_id was provided. Unmapped features will be "
+                        "treated as background (0)."
+                    )
+            else:
+                unmapped = [
+                    v
+                    for v in gdf[class_value_field].dropna().unique()
+                    if v not in resolved_class_to_id
+                ]
+                if unmapped and not quiet:
+                    logger.warning(
+                        f"Class values {unmapped} in '{class_value_field}' are "
+                        "not in class_to_id and will be treated as background (0)."
+                    )
+            if metadata_format == "COCO":
+                coco_categories = _build_coco_categories(resolved_class_to_id)
+        elif class_value_field in gdf.columns:
             unique_classes = _sort_class_values(gdf[class_value_field].unique())
             if not quiet:
                 logger.info(
                     f"Found {len(unique_classes)} unique classes: {unique_classes}"
                 )
-            class_to_id = {cls: i + 1 for i, cls in enumerate(unique_classes)}
+            resolved_class_to_id = _build_class_to_id(
+                unique_classes, remap_classes=remap_classes
+            )
 
             if metadata_format == "COCO":
-                for cls_val in unique_classes:
-                    coco_categories.append(
-                        {
-                            "id": class_to_id[cls_val],
-                            "name": str(cls_val),
-                            "supercategory": "object",
-                        }
-                    )
+                coco_categories = _build_coco_categories(resolved_class_to_id)
         else:
             if not quiet:
                 logger.warning(
                     f"'{class_value_field}' not found in vector data. "
                     "Using default class ID 1."
                 )
-            class_to_id = {1: 1}
+            resolved_class_to_id = {1: 1}
 
             if metadata_format == "COCO":
                 coco_categories.append(
@@ -903,13 +1150,20 @@ def _load_class_data_vector(
                     }
                 )
 
-        return gdf, class_to_id, coco_categories
+        return gdf, resolved_class_to_id, coco_categories
+    except ValueError:
+        raise
     except Exception as e:
         raise ValueError(f"Error processing vector data: {e}")
 
 
 def _collect_batch_class_mapping(
-    mask_files, class_value_field="class", quiet=False, preloaded=None
+    mask_files,
+    class_value_field="class",
+    quiet=False,
+    preloaded=None,
+    remap_classes=True,
+    unclassified_id=None,
 ):
     """Build a single class-to-ID mapping shared by every mask in a batch.
 
@@ -924,10 +1178,13 @@ def _collect_batch_class_mapping(
         quiet: If True, suppress log messages.
         preloaded: Optional mapping of mask path to an already loaded
             GeoDataFrame, used instead of re-reading that file from disk.
+        remap_classes: If True, remap discovered class values to consecutive
+            1-based integer IDs. If False, preserve original integer class
+            values in ``[0, 255]``.
 
     Returns:
         Tuple[dict, int]: ``(class_to_id, unclassified_id)`` where *class_to_id*
-        maps each class value to a 1-based integer class ID, and
+        maps each class value to an integer class ID, and
         *unclassified_id* is the ID to assign to features that carry no usable
         class value, whether because the mask has no *class_value_field* column
         or because the value is null. *class_to_id* falls back to ``{1: 1}``
@@ -949,9 +1206,10 @@ def _collect_batch_class_mapping(
                 with rasterio.open(mask_file) as class_src:
                     for _, window in class_src.block_windows(1):
                         block = class_src.read(1, window=window)
-                        unique_classes = np.unique(block)
                         class_values.update(
-                            int(cls) for cls in unique_classes[unique_classes > 0]
+                            _extract_positive_raster_values(
+                                block, remap_classes=remap_classes
+                            )
                         )
             else:
                 gdf = preloaded.get(mask_file)
@@ -971,26 +1229,53 @@ def _collect_batch_class_mapping(
                 logger.warning(f"Could not scan classes in {mask_file}: {e}")
 
     if not class_values:
+        resolved_unclassified = (
+            int(unclassified_id) if unclassified_id is not None else 1
+        )
         if not quiet and missing_field:
             logger.warning(
                 f"'{class_value_field}' not found in {len(missing_field)} mask "
-                "file(s). Using default class ID 1."
+                f"file(s). Using default class ID {resolved_unclassified}."
             )
-        return {1: 1}, 1
+        if resolved_unclassified == 0:
+            return {0: 0}, 0
+        return {resolved_unclassified: resolved_unclassified}, resolved_unclassified
 
     sorted_values = _sort_class_values(class_values)
 
-    class_to_id = {cls: i + 1 for i, cls in enumerate(sorted_values)}
-    unclassified_id = 1
+    class_to_id = _build_class_to_id(sorted_values, remap_classes=remap_classes)
+    resolved_unclassified_id = (
+        int(unclassified_id) if unclassified_id is not None else 1
+    )
 
-    if missing_field or has_null_values:
-        # ID 1 now belongs to a real class, so features with no class value need
-        # an ID of their own instead of silently joining the first class.
-        unclassified_id = len(class_to_id) + 1
+    if unclassified_id is not None:
+        if resolved_unclassified_id > 0:
+            class_to_id = _ensure_unclassified_entry(
+                class_to_id, resolved_unclassified_id
+            )
+    elif missing_field or has_null_values:
+        # Prefer max(id) + 1 so the unclassified ID never collides with a real
+        # class; when class 255 is already taken (e.g. remap_classes=False),
+        # fall back to the lowest free uint8 ID in 1..255 instead of wrapping
+        # 256 to 0 (background).
+        used_ids = {int(v) for v in class_to_id.values()}
+        max_id = max(used_ids, default=0)
+        if max_id < 255:
+            resolved_unclassified_id = max_id + 1
+        else:
+            free_id = next((cid for cid in range(1, 256) if cid not in used_ids), None)
+            if free_id is None:
+                raise ValueError(
+                    "Cannot allocate a distinct uint8 class ID in [1, 255] for "
+                    "unclassified/null features because all 255 IDs are already "
+                    "occupied. Fill missing class labels or pass an explicit "
+                    "class_to_id and unclassified_id."
+                )
+            resolved_unclassified_id = free_id
         unclassified_name = "unclassified"
         while unclassified_name in class_to_id:
             unclassified_name += "_"
-        class_to_id[unclassified_name] = unclassified_id
+        class_to_id[unclassified_name] = resolved_unclassified_id
         if not quiet:
             if missing_field:
                 logger.warning(
@@ -1000,15 +1285,16 @@ def _collect_batch_class_mapping(
             if has_null_values:
                 logger.warning(f"Some features have no '{class_value_field}' value.")
             logger.warning(
-                f"Those features are assigned class ID {unclassified_id} "
+                f"Those features are assigned class ID {resolved_unclassified_id} "
                 f"('{unclassified_name}')."
             )
 
-    if len(class_to_id) > 255:
+    if class_to_id and max(class_to_id.values()) > 255:
         # Mask tiles are written as uint8, so IDs above 255 would wrap around
         # and collide with other classes or with the 0 background.
         warnings.warn(
-            f"Found {len(class_to_id)} classes across all masks, but mask tiles "
+            f"Found {len(class_to_id)} classes across all masks (max ID "
+            f"{max(class_to_id.values())}), but mask tiles "
             "are written as uint8, so class IDs above 255 cannot be represented. "
             f"Check that '{class_value_field}' holds class labels rather than "
             "per-feature identifiers."
@@ -1020,7 +1306,7 @@ def _collect_batch_class_mapping(
             f"{list(class_to_id.keys())}"
         )
 
-    return class_to_id, unclassified_id
+    return class_to_id, resolved_unclassified_id
 
 
 def _compute_tile_window(x, y, stride_x, stride_y, tile_w, tile_h, src):
@@ -1250,9 +1536,20 @@ def _rasterize_label_from_raster(
         if class_src.nodata is not None and (crs_differs or not north_up):
             nodata_mask = label_data == class_src.nodata
 
-        if class_to_id:
-            remapped = np.zeros_like(label_data)
+        if class_to_id is not None:
+            out_dtype = (
+                np.uint8
+                if all(
+                    isinstance(v, (int, np.integer)) and 0 <= int(v) <= 255
+                    for v in class_to_id.values()
+                )
+                else label_data.dtype
+            )
+            remapped = np.zeros(label_data.shape, dtype=out_dtype)
+            is_numeric_raster = np.issubdtype(label_data.dtype, np.number)
             for orig_val, new_val in class_to_id.items():
+                if is_numeric_raster and isinstance(orig_val, str):
+                    continue
                 remapped[label_data == orig_val] = new_val
             label_mask = remapped
         else:
@@ -1305,6 +1602,9 @@ def _rasterize_label_from_vector(
             class_id = class_to_id.get(class_val, unclassified_id)
         else:
             class_id = unclassified_id
+
+        if class_id == 0:
+            continue
 
         try:
             geom = feature.geometry.intersection(window_bounds)
@@ -1398,6 +1698,8 @@ def _create_pascal_voc_annotation(
     miny,
     maxx,
     maxy,
+    class_to_id=None,
+    unclassified_id=1,
 ):
     """Create and save a PASCAL VOC XML annotation for a tile.
 
@@ -1415,6 +1717,10 @@ def _create_pascal_voc_annotation(
         miny: Tile minimum y coordinate.
         maxx: Tile maximum x coordinate.
         maxy: Tile maximum y coordinate.
+        class_to_id: Optional mapping from class values to integer IDs. When
+            provided, features resolving to class ID 0 (background/unmapped)
+            are omitted from the annotation.
+        unclassified_id: Fallback class ID for unmapped features.
     """
     root = ET.Element("annotation")
     ET.SubElement(root, "folder").text = "images"
@@ -1430,11 +1736,22 @@ def _create_pascal_voc_annotation(
     ET.SubElement(geo, "transform").text = str(window_transform).replace("\n", "")
     ET.SubElement(geo, "bounds").text = f"{minx}, {miny}, {maxx}, {maxy}"
 
+    id_to_name = _canonical_id_to_name(class_to_id) if class_to_id is not None else None
+
     for _, feature in window_features.iterrows():
         if class_value_field in feature:
             class_val = feature[class_value_field]
+            if class_to_id is not None:
+                resolved_id = class_to_id.get(class_val, unclassified_id)
+                if resolved_id == 0:
+                    continue
+                class_name = id_to_name.get(int(resolved_id), str(class_val))
+            else:
+                class_name = str(class_val)
         else:
-            class_val = "object"
+            if class_to_id is not None and unclassified_id == 0:
+                continue
+            class_name = "object"
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
@@ -1450,7 +1767,7 @@ def _create_pascal_voc_annotation(
 
             if xmax > xmin and ymax > ymin:
                 obj = ET.SubElement(root, "object")
-                ET.SubElement(obj, "name").text = str(class_val)
+                ET.SubElement(obj, "name").text = class_name
                 ET.SubElement(obj, "difficult").text = "0"
 
                 bbox_el = ET.SubElement(obj, "bndbox")
@@ -1475,6 +1792,7 @@ def _create_coco_annotation(
     class_to_id,
     coco_annotations,
     ann_id,
+    unclassified_id=1,
 ):
     """Append COCO image and annotation entries for a tile.
 
@@ -1489,6 +1807,7 @@ def _create_coco_annotation(
         class_to_id: Mapping from class values to integer IDs.
         coco_annotations: Mutable COCO annotations dict to update in-place.
         ann_id: Current annotation ID counter.
+        unclassified_id: Fallback class ID for unmapped features.
 
     Returns:
         int: Updated annotation ID counter.
@@ -1508,9 +1827,12 @@ def _create_coco_annotation(
     for _, feature in window_features.iterrows():
         if class_value_field in feature:
             class_val = feature[class_value_field]
-            category_id = class_to_id.get(class_val, 1)
+            category_id = class_to_id.get(class_val, unclassified_id)
         else:
-            category_id = 1
+            category_id = unclassified_id
+
+        if category_id == 0:
+            continue
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
@@ -1554,6 +1876,7 @@ def _create_yolo_annotation(
     class_value_field,
     class_to_id,
     label_dir,
+    unclassified_id=1,
 ):
     """Create and save a YOLO-format annotation for a tile.
 
@@ -1566,15 +1889,20 @@ def _create_yolo_annotation(
         class_value_field: Field containing class values.
         class_to_id: Mapping from class values to integer IDs.
         label_dir: Directory to write YOLO annotation text files.
+        unclassified_id: Fallback class ID for unmapped features.
     """
     yolo_annotations = []
 
     for _, feature in window_features.iterrows():
         if class_value_field in feature:
             class_val = feature[class_value_field]
-            class_id = class_to_id.get(class_val, 1) - 1
+            resolved_id = class_to_id.get(class_val, unclassified_id)
         else:
-            class_id = 0
+            resolved_id = unclassified_id
+
+        if resolved_id == 0:
+            continue
+        class_id = resolved_id - 1
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
@@ -1775,6 +2103,9 @@ def export_geotiff_tiles(
     augmentation_count=3,
     augmentation_transforms=None,
     tiling_strategy="grid",
+    class_to_id=None,
+    remap_classes=True,
+    unclassified_id=None,
 ):
     """
     Export georeferenced GeoTIFF tiles and labels from raster and classification data.
@@ -1807,6 +2138,16 @@ def export_geotiff_tiles(
             - "grid": Regular grid tiling with specified stride (default behavior)
             - "flipnslide": Flip-n-Slide augmentation strategy with overlapping tiles
             Defaults to "grid".
+        class_to_id (dict, optional): Explicit mapping from original class values
+            to output integer class IDs in ``[0, 255]`` (``0`` represents
+            background). Use this to enforce a fixed project-wide class schema
+            across separate exports even when some classes are absent from a
+            given scene. Takes precedence over ``remap_classes``. Defaults to None.
+        remap_classes (bool, optional): If True (default), remap discovered
+            unique class values to consecutive 1-based integers (``1..N``).
+            If False, preserve original integer class values (must be in
+            ``[0, 255]``) so missing classes do not shift remaining class IDs.
+            Ignored when ``class_to_id`` is provided. Defaults to True.
 
     Returns:
         None: Tiles and labels are saved to out_folder.
@@ -1842,6 +2183,15 @@ def export_geotiff_tiles(
             f"augmentation_count must be >= 0 when apply_augmentation is True, got {augmentation_count}"
         )
 
+    validated_class_to_id = (
+        _validate_class_to_id(class_to_id) if class_to_id is not None else None
+    )
+    validated_unclassified_id = (
+        _validate_unclassified_id(unclassified_id)
+        if unclassified_id is not None
+        else None
+    )
+
     # Handle FlipnSlide tiling strategy
     if tiling_strategy == "flipnslide":
         if apply_augmentation:
@@ -1853,6 +2203,16 @@ def export_geotiff_tiles(
             warnings.warn(
                 "stride parameter is ignored when using tiling_strategy='flipnslide'. "
                 "FlipnSlide uses its own stride pattern (tile_size/2)."
+            )
+        if (
+            validated_class_to_id is not None
+            or not remap_classes
+            or validated_unclassified_id is not None
+        ):
+            raise ValueError(
+                "class_to_id, remap_classes=False, and unclassified_id are not "
+                "supported with tiling_strategy='flipnslide'. Use "
+                "tiling_strategy='grid' for explicit or preserved class ID mappings."
             )
 
         # Use the dedicated FlipnSlide export function
@@ -1943,28 +2303,42 @@ def export_geotiff_tiles(
             max_tiles = total_tiles
 
         # Process classification data (only if class data provided)
-        class_to_id = {}
+        resolved_class_to_id = {}
+        if validated_unclassified_id is not None:
+            resolved_unclassified_id = validated_unclassified_id
+        else:
+            resolved_unclassified_id = 0 if validated_class_to_id is not None else 1
         gdf = None
 
         if in_class_data is not None and is_class_data_raster:
-            class_to_id, coco_categories = _load_class_data_raster(
+            resolved_class_to_id, coco_categories = _load_class_data_raster(
                 in_class_data,
                 src.crs,
                 quiet=quiet,
                 metadata_format=metadata_format,
+                remap_classes=remap_classes,
+                class_to_id=validated_class_to_id,
             )
             if metadata_format == "COCO":
                 coco_annotations["categories"].extend(coco_categories)
 
         elif in_class_data is not None:
-            gdf, class_to_id, coco_categories = _load_class_data_vector(
+            gdf, resolved_class_to_id, coco_categories = _load_class_data_vector(
                 in_class_data,
                 src.crs,
                 class_value_field=class_value_field,
                 buffer_radius=buffer_radius,
                 quiet=quiet,
                 metadata_format=metadata_format,
+                remap_classes=remap_classes,
+                class_to_id=validated_class_to_id,
             )
+            if validated_unclassified_id is not None and resolved_unclassified_id > 0:
+                resolved_class_to_id = _ensure_unclassified_entry(
+                    resolved_class_to_id, resolved_unclassified_id
+                )
+                if metadata_format == "COCO":
+                    coco_categories = _build_coco_categories(resolved_class_to_id)
             if metadata_format == "COCO":
                 coco_annotations["categories"].extend(coco_categories)
 
@@ -1983,6 +2357,10 @@ def export_geotiff_tiles(
             "feature_pixels": 0,
             "errors": 0,
             "tile_coordinates": [],  # For overview image
+            "class_to_id": dict(resolved_class_to_id),
+            "unclassified_id": (
+                int(resolved_unclassified_id) if in_class_data is not None else None
+            ),
         }
 
         # Process tiles
@@ -2032,7 +2410,7 @@ def export_geotiff_tiles(
                             maxx,
                             maxy,
                             tile_size,
-                            class_to_id,
+                            resolved_class_to_id,
                             window=window,
                             image_transform=src.transform,
                             window_transform=window_transform,
@@ -2056,8 +2434,9 @@ def export_geotiff_tiles(
                             window_transform,
                             tile_size,
                             class_value_field,
-                            class_to_id,
+                            resolved_class_to_id,
                             all_touched=all_touched,
+                            unclassified_id=resolved_unclassified_id,
                         )
                     )
                     stats["errors"] += errs
@@ -2289,6 +2668,8 @@ def export_geotiff_tiles(
                             miny,
                             maxx,
                             maxy,
+                            class_to_id=resolved_class_to_id,
+                            unclassified_id=resolved_unclassified_id,
                         )
 
                     elif metadata_format == "COCO":
@@ -2300,9 +2681,10 @@ def export_geotiff_tiles(
                             window_transform,
                             window_bounds,
                             class_value_field,
-                            class_to_id,
+                            resolved_class_to_id,
                             coco_annotations,
                             ann_id,
+                            unclassified_id=resolved_unclassified_id,
                         )
 
                     elif metadata_format == "YOLO":
@@ -2313,8 +2695,9 @@ def export_geotiff_tiles(
                             window_transform,
                             window_bounds,
                             class_value_field,
-                            class_to_id,
+                            resolved_class_to_id,
                             label_dir,
+                            unclassified_id=resolved_unclassified_id,
                         )
 
                 # Update progress bar. refresh=False lets tqdm throttle the
@@ -2355,16 +2738,15 @@ def export_geotiff_tiles(
         # Save YOLO classes file if applicable (only if class data provided)
         if in_class_data is not None and metadata_format == "YOLO":
             try:
-                # Create classes.txt with class names
+                # Create classes.txt with class names aligned to 0-based IDs
                 classes_path = os.path.join(out_folder, "classes.txt")
-                # Sort by class ID to ensure correct order
-                sorted_classes = sorted(class_to_id.items(), key=lambda x: x[1])
+                yolo_class_names = _build_yolo_class_names(resolved_class_to_id)
                 with open(classes_path, "w") as f:
-                    for class_val, _ in sorted_classes:
-                        f.write(f"{class_val}\n")
+                    for class_name in yolo_class_names:
+                        f.write(f"{class_name}\n")
                 if not quiet:
                     logger.info(
-                        f"Saved YOLO classes file with {len(class_to_id)} classes"
+                        f"Saved YOLO classes file with {len(yolo_class_names)} classes"
                     )
             except Exception as e:
                 if not quiet:
@@ -2420,6 +2802,9 @@ def export_geotiff_tiles_batch(
     mask_extensions=None,
     match_by_name=False,
     metadata_format="PASCAL_VOC",
+    class_to_id=None,
+    remap_classes=True,
+    unclassified_id=None,
 ) -> Dict[str, Any]:
     """
     Export georeferenced GeoTIFF tiles from images and optionally masks.
@@ -2445,7 +2830,10 @@ def export_geotiff_tiles_batch(
     Class values are collected from every mask up front and sorted, so a single
     class-to-ID mapping is shared by all mask tiles and annotations. A class that
     is absent from one mask still keeps the same pixel value and category ID in
-    the masks where it does appear.
+    the masks where it does appear. To keep class IDs identical across separate
+    batch calls (e.g., different years or train/val splits where a class may be
+    completely absent from one batch), pass an explicit ``class_to_id`` mapping
+    or set ``remap_classes=False`` to preserve original integer class values.
 
     Args:
         images_folder (str): Path to folder containing raster images
@@ -2472,6 +2860,21 @@ def export_geotiff_tiles_batch(
             If False, match by sorted order (alphabetically). Only applies when masks_folder is used.
         metadata_format (str): Annotation format - "PASCAL_VOC" (XML), "COCO" (JSON), or "YOLO" (TXT).
             Default is "PASCAL_VOC".
+        class_to_id (dict, optional): Explicit mapping from original class values
+            to output integer class IDs in ``[0, 255]`` (``0`` represents
+            background). When provided, skips class scanning and applies this
+            exact mapping across all masks and annotations. Takes precedence
+            over ``remap_classes``. Defaults to None.
+        remap_classes (bool, optional): If True (default), remap discovered
+            unique class values to consecutive 1-based integers (``1..N``).
+            If False, preserve original integer class values (must be in
+            ``[0, 255]``) so missing classes do not renumber remaining classes.
+            Ignored when ``class_to_id`` is provided. Defaults to True.
+        unclassified_id (int, optional): Fallback class ID in ``[0, 255]`` for
+            vector features whose class is missing or not present in an explicit
+            ``class_to_id`` mapping (for example, reusing ``stats["unclassified_id"]``
+            alongside ``stats["class_to_id"]`` from a previous batch). Defaults
+            to ``0`` (background) when ``class_to_id`` is explicitly provided.
 
     Returns:
         Dict[str, Any]: Dictionary containing batch processing statistics
@@ -2518,6 +2921,15 @@ def export_geotiff_tiles_batch(
         raise ValueError(
             "Cannot specify both masks_folder and masks_file. Please use only one."
         )
+
+    validated_class_to_id = (
+        _validate_class_to_id(class_to_id) if class_to_id is not None else None
+    )
+    validated_unclassified_id = (
+        _validate_unclassified_id(unclassified_id)
+        if unclassified_id is not None
+        else None
+    )
 
     # Default output folder if not specified
     if output_folder is None:
@@ -2693,33 +3105,44 @@ def export_geotiff_tiles_batch(
     batch_class_to_id = None
     batch_unclassified_id = 1
     if has_masks:
-        scan_files = (
-            [masks_file]
-            if use_single_mask_file
-            else sorted({pair[1] for pair in image_mask_pairs if pair[1] is not None})
-        )
-        batch_class_to_id, batch_unclassified_id = _collect_batch_class_mapping(
-            scan_files,
-            class_value_field=class_value_field,
-            quiet=quiet,
-            preloaded=({masks_file: single_mask_gdf} if use_single_mask_file else None),
-        )
+        if validated_class_to_id is not None:
+            batch_unclassified_id = (
+                validated_unclassified_id
+                if validated_unclassified_id is not None
+                else 0
+            )
+            batch_class_to_id = _ensure_unclassified_entry(
+                validated_class_to_id, batch_unclassified_id
+            )
+            if not quiet:
+                logger.info(f"Using provided class_to_id mapping: {batch_class_to_id}")
+        else:
+            scan_files = (
+                [masks_file]
+                if use_single_mask_file
+                else sorted(
+                    {pair[1] for pair in image_mask_pairs if pair[1] is not None}
+                )
+            )
+            batch_class_to_id, batch_unclassified_id = _collect_batch_class_mapping(
+                scan_files,
+                class_value_field=class_value_field,
+                quiet=quiet,
+                preloaded=(
+                    {masks_file: single_mask_gdf} if use_single_mask_file else None
+                ),
+                remap_classes=remap_classes,
+                unclassified_id=validated_unclassified_id,
+            )
 
         # Seed the aggregated annotation classes from the batch mapping so that
         # every class is present even if it never appears in an exported tile.
         if metadata_format == "COCO":
-            coco_annotations["categories"] = [
-                {
-                    "id": int(class_id),
-                    "name": str(class_val),
-                    "supercategory": "object",
-                }
-                for class_val, class_id in sorted(
-                    batch_class_to_id.items(), key=lambda item: item[1]
-                )
-            ]
+            coco_annotations["categories"] = _build_coco_categories(batch_class_to_id)
         elif metadata_format == "YOLO":
-            yolo_classes.update(batch_class_to_id.keys())
+            yolo_classes.update(
+                cls for cls, cid in batch_class_to_id.items() if int(cid) > 0
+            )
 
     # Initialize batch statistics
     batch_stats = {
@@ -2730,6 +3153,8 @@ def export_geotiff_tiles_batch(
         "errors": 0,
         "processed_files": [],
         "failed_files": [],
+        "class_to_id": dict(batch_class_to_id) if batch_class_to_id else {},
+        "unclassified_id": int(batch_unclassified_id) if has_masks else None,
     }
 
     if not quiet:
@@ -2799,6 +3224,7 @@ def export_geotiff_tiles_batch(
                 use_single_mask_file=use_single_mask_file,
                 class_to_id=batch_class_to_id,
                 unclassified_id=batch_unclassified_id,
+                remap_classes=remap_classes,
                 metadata_format=metadata_format,
                 ann_dir=(
                     ann_dir
@@ -2875,14 +3301,9 @@ def export_geotiff_tiles_batch(
         classes_path = os.path.join(output_folder, "labels", "classes.txt")
         os.makedirs(os.path.dirname(classes_path), exist_ok=True)
         if batch_class_to_id:
-            # Order by class ID so that line numbers match the 0-based class
-            # indices written into the YOLO label files.
-            sorted_classes = [
-                cls
-                for cls, _ in sorted(
-                    batch_class_to_id.items(), key=lambda item: item[1]
-                )
-            ]
+            # Order by class ID (with placeholders for any ID gaps) so that
+            # line numbers match the 0-based class indices in YOLO label files.
+            sorted_classes = _build_yolo_class_names(batch_class_to_id)
         else:
             sorted_classes = sorted(yolo_classes)
         with open(classes_path, "w") as f:
@@ -2954,6 +3375,7 @@ def _process_image_mask_pair(
     class_to_id=None,
     unclassified_id=1,
     coco_ann_id_start=1,
+    remap_classes=True,
 ):
     """
     Process a single image-mask pair and save tiles directly to output directories.
@@ -3036,6 +3458,7 @@ def _process_image_mask_pair(
                     mask_file,
                     src.crs,
                     quiet=True,
+                    remap_classes=remap_classes,
                 )
         elif mask_file is not None:
             # Load vector class data
@@ -3080,11 +3503,30 @@ def _process_image_mask_pair(
                             gdf[class_value_field].unique()
                         )
                         # Create class mapping
-                        class_to_id = {
-                            cls: i + 1 for i, cls in enumerate(unique_classes)
-                        }
+                        class_to_id = _build_class_to_id(
+                            unique_classes, remap_classes=remap_classes
+                        )
                     else:
                         class_to_id = {1: 1}  # Default mapping
+                elif unclassified_id == 0 and not quiet:
+                    if class_value_field not in gdf.columns:
+                        logger.warning(
+                            f"'{class_value_field}' not found in {mask_file} "
+                            "while class_to_id was provided. Unmapped features "
+                            "will be treated as background (0)."
+                        )
+                    else:
+                        unmapped = [
+                            v
+                            for v in gdf[class_value_field].dropna().unique()
+                            if v not in class_to_id
+                        ]
+                        if unmapped:
+                            logger.warning(
+                                f"Class values {unmapped} in '{class_value_field}' "
+                                f"({os.path.basename(mask_file)}) are not in "
+                                "class_to_id and will be treated as background (0)."
+                            )
             except Exception as e:
                 raise ValueError(f"Error processing vector data: {e}")
 
@@ -3282,18 +3724,12 @@ def _process_image_mask_pair(
                     )
 
                     # Add COCO categories (only once per unique class)
-                    for class_val, class_id in class_to_id.items():
+                    for cat in _build_coco_categories(class_to_id):
                         if not any(
-                            c["id"] == class_id
+                            c["id"] == cat["id"]
                             for c in stats["coco_data"]["categories"]
                         ):
-                            stats["coco_data"]["categories"].append(
-                                {
-                                    "id": int(class_id),
-                                    "name": str(class_val),
-                                    "supercategory": "object",
-                                }
-                            )
+                            stats["coco_data"]["categories"].append(cat)
 
                     # Add COCO annotations (instance segmentation)
                     from scipy import ndimage
@@ -3436,6 +3872,8 @@ def export_training_data(
     all_touched=True,
     save_geotiff=True,
     quiet=False,
+    class_to_id=None,
+    remap_classes=True,
 ):
     """
     Export training data for deep learning using TorchGeo with progress bar.
@@ -3468,7 +3906,18 @@ def export_training_data(
         all_touched (bool): Whether to use all_touched=True in rasterization.
         save_geotiff (bool): Whether to save as GeoTIFF with georeferencing.
         quiet (bool): If True, suppress most output messages.
+        class_to_id (dict, optional): Explicit mapping from original class values
+            to output integer class IDs in ``[0, 255]`` (``0`` represents
+            background). Takes precedence over ``remap_classes``. Defaults to None.
+        remap_classes (bool, optional): If True (default), remap discovered
+            unique class values to consecutive 1-based integers (``1..N``).
+            If False, preserve original integer class values in ``[0, 255]``.
+            Ignored when ``class_to_id`` is provided. Defaults to True.
     """
+    validated_class_to_id = (
+        _validate_class_to_id(class_to_id) if class_to_id is not None else None
+    )
+
     # Create output directories
     image_dir = os.path.join(out_folder, "images")
     os.makedirs(image_dir, exist_ok=True)
@@ -3584,19 +4033,29 @@ def export_training_data(
         if buffer_radius > 0:
             gdf["geometry"] = gdf.buffer(buffer_radius)
 
-        # Initialize class mapping (ensure all classes are mapped to non-zero values)
-        class_to_id = {cls: i + 1 for i, cls in enumerate(unique_classes)}
+        # Initialize class mapping
+        if validated_class_to_id is not None:
+            resolved_class_to_id = validated_class_to_id
+            unclassified_id = 0
+            unmapped = [v for v in unique_classes if v not in resolved_class_to_id]
+            if unmapped and not quiet:
+                logger.warning(
+                    f"Class values {unmapped} in '{class_value_field}' are "
+                    "not in class_to_id and will be treated as background (0)."
+                )
+        else:
+            resolved_class_to_id = _build_class_to_id(
+                unique_classes, remap_classes=remap_classes
+            )
+            unclassified_id = 1
+
+        stats["class_to_id"] = dict(resolved_class_to_id)
 
         # Store category info for COCO format
         if metadata_format == "COCO":
-            for cls_val in unique_classes:
-                coco_annotations["categories"].append(
-                    {
-                        "id": class_to_id[cls_val],
-                        "name": str(cls_val),
-                        "supercategory": "object",
-                    }
-                )
+            coco_annotations["categories"].extend(
+                _build_coco_categories(resolved_class_to_id)
+            )
 
         # Load mask polygons if provided
         mask_gdf = None
@@ -3633,6 +4092,18 @@ def export_training_data(
             interp_bilinear = InterpolationMode.BILINEAR
             interp_nearest = InterpolationMode.NEAREST
 
+        # Build positive-mapped feature set for feature-centered cropping and
+        # canonical target-ID names for merged PASCAL VOC annotations.
+        if len(gdf) > 0:
+            positive_mask = [
+                resolved_class_to_id.get(val, unclassified_id) > 0
+                for val in gdf[class_value_field]
+            ]
+            positive_gdf = gdf if all(positive_mask) else gdf.loc[positive_mask]
+        else:
+            positive_gdf = gdf
+        voc_id_to_name = _canonical_id_to_name(resolved_class_to_id)
+
         # Initialize annotation ID for COCO format
         ann_id = 0
 
@@ -3659,7 +4130,7 @@ def export_training_data(
                     window_y = max(0, src.height - tile_size_y)
 
                 # Adjust window based on crop_mode
-                if crop_mode == "CENTERED_ON_FEATURE" and len(gdf) > 0:
+                if crop_mode == "CENTERED_ON_FEATURE" and len(positive_gdf) > 0:
                     # Find the nearest feature to the center of this window
                     window_center_x = window_x + tile_size_x // 2
                     window_center_y = window_y + tile_size_y // 2
@@ -3669,9 +4140,9 @@ def export_training_data(
                     center_point = gpd.points_from_xy([center_x], [center_y])[0]
 
                     # Find nearest feature
-                    distances = gdf.geometry.distance(center_point)
+                    distances = positive_gdf.geometry.distance(center_point)
                     nearest_idx = distances.idxmin()
-                    nearest_feature = gdf.loc[nearest_idx]
+                    nearest_feature = positive_gdf.loc[nearest_idx]
 
                     # Get centroid of nearest feature
                     feature_centroid = nearest_feature.geometry.centroid
@@ -3743,6 +4214,14 @@ def export_training_data(
 
                 # Find features that intersect with window
                 window_features = _query_intersecting(gdf, window_bounds)
+                had_intersecting_features = len(window_features) > 0
+                if len(window_features) > 0:
+                    keep_mask = [
+                        resolved_class_to_id.get(val, unclassified_id) > 0
+                        for val in window_features[class_value_field]
+                    ]
+                    if not all(keep_mask):
+                        window_features = window_features.loc[keep_mask]
 
                 # Process instance data if provided
                 window_instances = None
@@ -3861,7 +4340,9 @@ def export_training_data(
                             else 1
                         )
                         # Map class value through class_to_id for consistent IDs
-                        class_id = class_to_id[class_val]
+                        class_id = resolved_class_to_id.get(class_val, unclassified_id)
+                        if class_id == 0:
+                            continue
 
                         # Get the geometry in pixel coordinates (clip to the
                         # unrotated read window so boundary pixels rotate cleanly)
@@ -4036,6 +4517,7 @@ def export_training_data(
 
                 # Create a processed version for regular image formats
                 processed_image = np.clip(image_data * 255.0, 0, 255).astype(np.uint8)
+                image_written = False
 
                 # Save as GeoTIFF if requested
                 if save_geotiff or image_chip_format.upper() in [
@@ -4072,6 +4554,7 @@ def export_training_data(
                                     (export_valid_mask.astype(np.uint8) * 255)
                                 )
                         stats["total_tiles"] += 1
+                        image_written = True
                     except Exception as e:
                         if not quiet:
                             pbar.write(
@@ -4101,6 +4584,7 @@ def export_training_data(
                     try:
                         img.save(image_path)
                         stats["total_tiles"] += 1
+                        image_written = True
                     except Exception as e:
                         if not quiet:
                             pbar.write(f"ERROR saving image for tile {chip_index}: {e}")
@@ -4211,8 +4695,12 @@ def export_training_data(
                         xmin, ymin, xmax, ymax = pixel_bbox
 
                         obj = ET.SubElement(root, "object")
-                        ET.SubElement(obj, "name").text = str(
-                            feature[class_value_field]
+                        raw_class_val = feature[class_value_field]
+                        resolved_voc_id = resolved_class_to_id.get(
+                            raw_class_val, unclassified_id
+                        )
+                        ET.SubElement(obj, "name").text = voc_id_to_name.get(
+                            int(resolved_voc_id), str(raw_class_val)
                         )
                         ET.SubElement(obj, "difficult").text = "0"
 
@@ -4234,8 +4722,13 @@ def export_training_data(
                             )
                         stats["errors"] += 1
 
-                elif metadata_format == "COCO" and len(window_features) > 0:
-                    # Add image info
+                elif (
+                    metadata_format == "COCO"
+                    and image_written
+                    and had_intersecting_features
+                ):
+                    # Register saved chip in COCO (including negative chips
+                    # whose intersecting features were filtered to background)
                     image_id = chip_index
                     coco_annotations["images"].append(
                         {
@@ -4267,8 +4760,12 @@ def export_training_data(
                         height = ymax - ymin
 
                         # Add annotation
+                        category_id = resolved_class_to_id.get(
+                            feature[class_value_field], unclassified_id
+                        )
+                        if category_id == 0:
+                            continue
                         ann_id += 1
-                        category_id = class_to_id[feature[class_value_field]]
 
                         coco_annotations["annotations"].append(
                             {
