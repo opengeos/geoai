@@ -291,6 +291,31 @@ def test_rowcol_kwargs_work_when_coord_crs_differs(raster):
     assert out.tolist() == [[2, 3]]
 
 
+def test_coords_to_xy_no_crs_raster_keeps_raster_coords(tmp_path):
+    path = tmp_path / "nocrs.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=10,
+        width=10,
+        count=1,
+        dtype="uint8",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(np.zeros((1, 10, 10), dtype="uint8"))
+
+    out = coords_to_xy(str(path), [[500005, 3999995], [500025, 3999975]])
+    assert out.tolist() == [[0, 0], [2, 2]]
+    out_none = coords_to_xy(str(path), [[500005, 3999995]], coord_crs=None)
+    assert out_none.tolist() == [[0, 0]]
+
+
+def test_coords_to_xy_none_coord_crs_skips_reprojection(raster):
+    out = coords_to_xy(raster, [[500005, 3999995], [500025, 3999975]], coord_crs=None)
+    assert out.tolist() == [[0, 0], [2, 2]]
+
+
 def test_rowcol_to_xy_transforms_points_to_destination_crs(raster):
     result = rowcol_to_xy(raster, rows=[0], cols=[0], dst_crs="EPSG:4326")
     xs, ys = transform("EPSG:32633", "EPSG:4326", [500005], [3999995])

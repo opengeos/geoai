@@ -178,7 +178,7 @@ def dict_to_image(
 def coords_to_xy(
     src_fp: str,
     coords: np.ndarray,
-    coord_crs: str = "epsg:4326",
+    coord_crs: Optional[str] = "epsg:4326",
     return_out_of_bounds: bool = False,
     **kwargs: Any,
 ) -> Union[np.ndarray, Tuple[np.ndarray, List[int]]]:
@@ -188,7 +188,9 @@ def coords_to_xy(
         src_fp: The source raster file path.
         coords: A 2D or 3D array of coordinates. Can be of shape [[x1, y1], [x2, y2], ...]
                 or [[[x1, y1]], [[x2, y2]], ...].
-        coord_crs: The coordinate CRS of the input coordinates. Defaults to "epsg:4326".
+        coord_crs: The coordinate CRS of the input coordinates. Reprojection is
+            skipped when ``None``, matching the raster CRS, or when the raster
+            has no CRS. Defaults to "epsg:4326".
         return_out_of_bounds: Whether to return out-of-bounds coordinates. Defaults to False.
         **kwargs: Additional keyword arguments to pass to rasterio.transform.rowcol.
 
@@ -229,7 +231,7 @@ def coords_to_xy(
     with rasterio.open(src_fp) as src:
         width = src.width
         height = src.height
-        if coord_crs != src.crs:
+        if coord_crs is not None and src.crs is not None and coord_crs != src.crs:
             xs, ys = transform_coords(coord_crs, src.crs, xs, ys)
         rows, cols = rasterio.transform.rowcol(src.transform, xs, ys, **kwargs)
 
