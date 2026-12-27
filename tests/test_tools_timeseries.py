@@ -115,6 +115,7 @@ def test_nodata_pixels_stay_nan_with_offset(tmp_path):
         index_type="NDVI",
         red_band=1,
         nir_band=2,
+        nodata=0,
         scale_factor=10000.0,
         offset=1000.0,
         verbose=False,

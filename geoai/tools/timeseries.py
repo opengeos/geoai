@@ -807,8 +807,8 @@ def calculate_spectral_index_timeseries(
     swir1_band: Optional[int] = None,
     nodata: Optional[float] = None,
     scale_factor: float = 1.0,
-    offset: float = 0.0,
     verbose: bool = True,
+    offset: float = 0.0,
 ) -> str:
     """Calculate a spectral index across a temporal stack of rasters.
 
@@ -836,12 +836,12 @@ def calculate_spectral_index_timeseries(
         scale_factor (float): Factor to divide raw pixel values by to
             convert to reflectance (e.g., 10000.0 for Sentinel-2 L2A).
             Defaults to 1.0 (no scaling).
+        verbose (bool): Print progress. Defaults to True.
         offset (float): Value to subtract from raw pixel values before
             applying ``scale_factor``. Sentinel-2 L2A products with
             processing baseline 04.00 or later store reflectance as
             ``reflectance * 10000 + 1000``, so pass 1000.0 for those.
             Defaults to 0.0 (no offset).
-        verbose (bool): Print progress. Defaults to True.
 
     Returns:
         str: Path to the output spectral index time-series GeoTIFF.
