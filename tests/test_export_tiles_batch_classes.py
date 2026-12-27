@@ -994,6 +994,32 @@ class TestPreserveAndExplicitClassMapping(unittest.TestCase):
             [1, 2],
         )
 
+    def test_export_geotiff_tiles_flipnslide_rejects_class_mapping_options(self):
+        img = _write_image(self.root, "fns_img", 0, 1000)
+        msk = _write_raster_mask(self.root, "fns_msk", 0, 1000, [1, 2, 4])
+
+        with self.assertRaises(ValueError):
+            export_geotiff_tiles(
+                in_raster=img,
+                out_folder=os.path.join(self.root, "fns_out_1"),
+                in_class_data=msk,
+                tile_size=TILE,
+                tiling_strategy="flipnslide",
+                remap_classes=False,
+                quiet=True,
+            )
+
+        with self.assertRaises(ValueError):
+            export_geotiff_tiles(
+                in_raster=img,
+                out_folder=os.path.join(self.root, "fns_out_2"),
+                in_class_data=msk,
+                tile_size=TILE,
+                tiling_strategy="flipnslide",
+                class_to_id={1: 1, 2: 2, 4: 4},
+                quiet=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2115,9 +2115,11 @@ def export_geotiff_tiles(
                 "stride parameter is ignored when using tiling_strategy='flipnslide'. "
                 "FlipnSlide uses its own stride pattern (tile_size/2)."
             )
-        if validated_class_to_id is not None:
-            warnings.warn(
-                "class_to_id is ignored when using tiling_strategy='flipnslide'."
+        if validated_class_to_id is not None or not remap_classes:
+            raise ValueError(
+                "class_to_id and remap_classes=False are not supported with "
+                "tiling_strategy='flipnslide'. Use tiling_strategy='grid' "
+                "for explicit or preserved class ID mappings."
             )
 
         # Use the dedicated FlipnSlide export function
@@ -3382,6 +3384,25 @@ def _process_image_mask_pair(
                         )
                     else:
                         class_to_id = {1: 1}  # Default mapping
+                elif unclassified_id == 0 and not quiet:
+                    if class_value_field not in gdf.columns:
+                        logger.warning(
+                            f"'{class_value_field}' not found in {mask_file} "
+                            "while class_to_id was provided. Unmapped features "
+                            "will be treated as background (0)."
+                        )
+                    else:
+                        unmapped = [
+                            v
+                            for v in gdf[class_value_field].dropna().unique()
+                            if v not in class_to_id
+                        ]
+                        if unmapped:
+                            logger.warning(
+                                f"Class values {unmapped} in '{class_value_field}' "
+                                f"({os.path.basename(mask_file)}) are not in "
+                                "class_to_id and will be treated as background (0)."
+                            )
             except Exception as e:
                 raise ValueError(f"Error processing vector data: {e}")
 
