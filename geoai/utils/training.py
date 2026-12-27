@@ -896,7 +896,7 @@ def _extract_positive_raster_values(block, remap_classes=True):
     if np.issubdtype(vals.dtype, np.floating):
         pos = vals[np.isfinite(vals) & (vals > 0)]
         if remap_classes:
-            return [int(v) for v in pos]
+            return [iv for v in pos if (iv := int(v)) > 0]
         return [float(v) for v in pos]
     pos = vals[vals > 0]
     return [int(v) for v in pos]
@@ -1245,7 +1245,14 @@ def _collect_batch_class_mapping(
             unclassified_id = max_id + 1
         else:
             free_id = next((cid for cid in range(1, 256) if cid not in used_ids), None)
-            unclassified_id = free_id if free_id is not None else max_id + 1
+            if free_id is None:
+                raise ValueError(
+                    "Cannot allocate a distinct uint8 class ID in [1, 255] for "
+                    "unclassified/null features because all 255 IDs are already "
+                    "occupied. Fill missing class labels or pass an explicit "
+                    "class_to_id and unclassified_id."
+                )
+            unclassified_id = free_id
         unclassified_name = "unclassified"
         while unclassified_name in class_to_id:
             unclassified_name += "_"
@@ -1723,12 +1730,9 @@ def _create_pascal_voc_annotation(
             else:
                 class_name = str(class_val)
         else:
-            if class_to_id is not None:
-                if unclassified_id == 0:
-                    continue
-                class_name = id_to_name.get(int(unclassified_id), "object")
-            else:
-                class_name = "object"
+            if class_to_id is not None and unclassified_id == 0:
+                continue
+            class_name = "object"
 
         geom = feature.geometry.intersection(window_bounds)
         if not geom.is_empty:
@@ -3061,12 +3065,19 @@ def export_geotiff_tiles_batch(
     batch_unclassified_id = 1
     if has_masks:
         if validated_class_to_id is not None:
-            batch_class_to_id = validated_class_to_id
+            batch_class_to_id = dict(validated_class_to_id)
             batch_unclassified_id = (
                 validated_unclassified_id
                 if validated_unclassified_id is not None
                 else 0
             )
+            if batch_unclassified_id > 0 and batch_unclassified_id not in {
+                int(v) for v in batch_class_to_id.values()
+            }:
+                unclassified_name = "unclassified"
+                while unclassified_name in batch_class_to_id:
+                    unclassified_name += "_"
+                batch_class_to_id[unclassified_name] = batch_unclassified_id
             if not quiet:
                 logger.info(f"Using provided class_to_id mapping: {batch_class_to_id}")
         else:
@@ -4468,6 +4479,7 @@ def export_training_data(
 
                 # Create a processed version for regular image formats
                 processed_image = np.clip(image_data * 255.0, 0, 255).astype(np.uint8)
+                image_written = False
 
                 # Save as GeoTIFF if requested
                 if save_geotiff or image_chip_format.upper() in [
@@ -4504,6 +4516,7 @@ def export_training_data(
                                     (export_valid_mask.astype(np.uint8) * 255)
                                 )
                         stats["total_tiles"] += 1
+                        image_written = True
                     except Exception as e:
                         if not quiet:
                             pbar.write(
@@ -4533,6 +4546,7 @@ def export_training_data(
                     try:
                         img.save(image_path)
                         stats["total_tiles"] += 1
+                        image_written = True
                     except Exception as e:
                         if not quiet:
                             pbar.write(f"ERROR saving image for tile {chip_index}: {e}")
@@ -4670,7 +4684,7 @@ def export_training_data(
                             )
                         stats["errors"] += 1
 
-                elif metadata_format == "COCO":
+                elif metadata_format == "COCO" and image_written:
                     # Add image info for every saved chip (including negative chips)
                     image_id = chip_index
                     coco_annotations["images"].append(

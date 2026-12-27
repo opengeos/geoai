@@ -1279,6 +1279,89 @@ class TestPreserveAndExplicitClassMapping(unittest.TestCase):
             [1],
         )
 
+    def test_explicit_positive_unclassified_id_added_to_coco_and_yolo(self):
+        imgs = os.path.join(self.root, "pos_uncl_imgs")
+        vecs = os.path.join(self.root, "pos_uncl_vecs")
+        out_coco = os.path.join(self.root, "pos_uncl_coco")
+        out_yolo = os.path.join(self.root, "pos_uncl_yolo")
+        _write_image(imgs, "a", 0, 1000)
+        _write_vector(vecs, "a", 0, 1000, ["car", "unknown"], field="cls")
+
+        export_geotiff_tiles_batch(
+            images_folder=imgs,
+            masks_folder=vecs,
+            output_folder=out_coco,
+            match_by_name=True,
+            class_value_field="cls",
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            class_to_id={"car": 1},
+            unclassified_id=5,
+            quiet=True,
+        )
+        with open(os.path.join(out_coco, "annotations", "instances.json")) as fh:
+            coco = json.load(fh)
+        self.assertEqual(
+            {c["id"]: c["name"] for c in coco["categories"]},
+            {1: "car", 5: "unclassified"},
+        )
+        self.assertEqual(sorted(a["category_id"] for a in coco["annotations"]), [1, 5])
+
+        export_geotiff_tiles_batch(
+            images_folder=imgs,
+            masks_folder=vecs,
+            output_folder=out_yolo,
+            match_by_name=True,
+            class_value_field="cls",
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="YOLO",
+            class_to_id={"car": 1},
+            unclassified_id=5,
+            quiet=True,
+        )
+        with open(os.path.join(out_yolo, "labels", "classes.txt")) as fh:
+            classes = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(classes), 5)
+        self.assertEqual(classes[0], "car")
+        self.assertEqual(classes[4], "unclassified")
+
+    def test_missing_class_field_keeps_object_name_in_voc_and_255_exhausted_raises(
+        self,
+    ):
+        import xml.etree.ElementTree as ET
+
+        img = _write_image(self.root, "nofield_img", 0, 1000)
+        vec = _write_vector(self.root, "nofield_vec", 0, 1000, ["x"], field="other")
+        out_voc = os.path.join(self.root, "nofield_voc")
+
+        export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_voc,
+            in_class_data=vec,
+            tile_size=TILE,
+            stride=TILE,
+            class_value_field="missing",
+            metadata_format="PASCAL_VOC",
+            quiet=True,
+        )
+        tree = ET.parse(os.path.join(out_voc, "annotations", "tile_000000.xml"))
+        self.assertEqual([el.text for el in tree.findall("./object/name")], ["object"])
+
+        # All 255 uint8 IDs occupied + null feature raises instead of wrapping to 256.
+        all_255 = list(range(1, 256)) + [None]
+        gdf_full = gpd.GeoDataFrame(
+            {"class": all_255, "geometry": _class_boxes(0, 100, len(all_255))},
+            crs=CRS,
+        )
+        path_full = os.path.join(self.root, "full_255_null.geojson")
+        gdf_full.to_file(path_full, driver="GeoJSON")
+        with self.assertRaises(ValueError):
+            _collect_batch_class_mapping(
+                [path_full], "class", quiet=True, remap_classes=False
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
