@@ -371,20 +371,20 @@ def json_serializable(obj: Any) -> Any:
 
 def get_overture_latest_release(patch=True) -> str:
     """
-    Retrieves the value of the 'latest' key from the Overture Maps release JSON file.
+    Retrieves the latest Overture Maps release from the Overture STAC catalog.
 
     Args:
         patch (bool): If True, returns the full version string (e.g., "2025-02-19.0").
 
     Returns:
-        str: The value of the 'latest' key from the releases.json file.
+        str: The value of the 'latest' key from the STAC catalog.
 
     Raises:
         requests.RequestException: If there's an issue with the HTTP request.
         KeyError: If the 'latest' key is not found in the JSON data.
         json.JSONDecodeError: If the response cannot be parsed as JSON.
     """
-    url = "https://labs.overturemaps.org/data/releases.json"
+    url = "https://stac.overturemaps.org/catalog.json"
 
     try:
         response = requests.get(url, timeout=60)
@@ -399,7 +399,7 @@ def get_overture_latest_release(patch=True) -> str:
             ]  # Extract the version number
 
         if latest_release is None:
-            raise KeyError("The 'latest' key was not found in the releases.json file")
+            raise KeyError("The 'latest' key was not found in the STAC catalog")
 
         return latest_release
 

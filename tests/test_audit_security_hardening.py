@@ -171,6 +171,9 @@ class TestDownloadHardening(unittest.TestCase):
             release = get_overture_latest_release()
 
         self.assertEqual(release, "2025-02-19.0")
+        self.assertEqual(
+            mock_get.call_args.args[0], "https://stac.overturemaps.org/catalog.json"
+        )
         self.assertEqual(mock_get.call_args.kwargs.get("timeout"), 60)
 
     def _make_stac_item(
