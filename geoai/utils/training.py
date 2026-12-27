@@ -773,9 +773,8 @@ def _validate_class_to_id(class_to_id):
         dict: Normalized ``class_to_id`` mapping with Python ``int`` values.
 
     Raises:
-        ValueError: If *class_to_id* is not a non-empty mapping, contains
-            non-integer or out-of-range target IDs, or has no positive target
-            class IDs.
+        ValueError: If *class_to_id* is not a non-empty mapping or contains
+            non-integer or out-of-range target IDs.
     """
     if not isinstance(class_to_id, Mapping) or len(class_to_id) == 0:
         raise ValueError(
@@ -784,7 +783,6 @@ def _validate_class_to_id(class_to_id):
         )
 
     normalized = {}
-    has_positive = False
     for raw_key, raw_val in class_to_id.items():
         if isinstance(raw_val, (bool, np.bool_)) or not isinstance(
             raw_val, (int, np.integer)
@@ -799,8 +797,6 @@ def _validate_class_to_id(class_to_id):
                 f"class_to_id target ID for {raw_key!r} must be in [0, 255], "
                 f"got {target_id}."
             )
-        if target_id > 0:
-            has_positive = True
 
         key = (
             int(raw_key)
@@ -810,13 +806,23 @@ def _validate_class_to_id(class_to_id):
         )
         normalized[key] = target_id
 
-    if not has_positive:
-        raise ValueError(
-            "class_to_id must contain at least one positive target class ID "
-            "(1..255)."
-        )
-
     return normalized
+
+
+def _ensure_unclassified_entry(class_to_id, unclassified_id):
+    """Ensure a positive *unclassified_id* has an entry in *class_to_id*.
+
+    Returns a copy with a disambiguated ``'unclassified'`` key added only when
+    *unclassified_id* is positive and not already present among the mapping
+    values. Idempotent when reused on subsequent runs.
+    """
+    result = dict(class_to_id)
+    if unclassified_id > 0 and unclassified_id not in {int(v) for v in result.values()}:
+        unclassified_name = "unclassified"
+        while unclassified_name in result:
+            unclassified_name += "_"
+        result[unclassified_name] = int(unclassified_id)
+    return result
 
 
 def _build_class_to_id(unique_classes, remap_classes=True):
@@ -1157,6 +1163,7 @@ def _collect_batch_class_mapping(
     quiet=False,
     preloaded=None,
     remap_classes=True,
+    unclassified_id=None,
 ):
     """Build a single class-to-ID mapping shared by every mask in a batch.
 
@@ -1222,19 +1229,31 @@ def _collect_batch_class_mapping(
                 logger.warning(f"Could not scan classes in {mask_file}: {e}")
 
     if not class_values:
+        resolved_unclassified = (
+            int(unclassified_id) if unclassified_id is not None else 1
+        )
         if not quiet and missing_field:
             logger.warning(
                 f"'{class_value_field}' not found in {len(missing_field)} mask "
-                "file(s). Using default class ID 1."
+                f"file(s). Using default class ID {resolved_unclassified}."
             )
-        return {1: 1}, 1
+        if resolved_unclassified == 0:
+            return {0: 0}, 0
+        return {resolved_unclassified: resolved_unclassified}, resolved_unclassified
 
     sorted_values = _sort_class_values(class_values)
 
     class_to_id = _build_class_to_id(sorted_values, remap_classes=remap_classes)
-    unclassified_id = 1
+    resolved_unclassified_id = (
+        int(unclassified_id) if unclassified_id is not None else 1
+    )
 
-    if missing_field or has_null_values:
+    if unclassified_id is not None:
+        if resolved_unclassified_id > 0:
+            class_to_id = _ensure_unclassified_entry(
+                class_to_id, resolved_unclassified_id
+            )
+    elif missing_field or has_null_values:
         # Prefer max(id) + 1 so the unclassified ID never collides with a real
         # class; when class 255 is already taken (e.g. remap_classes=False),
         # fall back to the lowest free uint8 ID in 1..255 instead of wrapping
@@ -1242,7 +1261,7 @@ def _collect_batch_class_mapping(
         used_ids = {int(v) for v in class_to_id.values()}
         max_id = max(used_ids, default=0)
         if max_id < 255:
-            unclassified_id = max_id + 1
+            resolved_unclassified_id = max_id + 1
         else:
             free_id = next((cid for cid in range(1, 256) if cid not in used_ids), None)
             if free_id is None:
@@ -1252,11 +1271,11 @@ def _collect_batch_class_mapping(
                     "occupied. Fill missing class labels or pass an explicit "
                     "class_to_id and unclassified_id."
                 )
-            unclassified_id = free_id
+            resolved_unclassified_id = free_id
         unclassified_name = "unclassified"
         while unclassified_name in class_to_id:
             unclassified_name += "_"
-        class_to_id[unclassified_name] = unclassified_id
+        class_to_id[unclassified_name] = resolved_unclassified_id
         if not quiet:
             if missing_field:
                 logger.warning(
@@ -1266,7 +1285,7 @@ def _collect_batch_class_mapping(
             if has_null_values:
                 logger.warning(f"Some features have no '{class_value_field}' value.")
             logger.warning(
-                f"Those features are assigned class ID {unclassified_id} "
+                f"Those features are assigned class ID {resolved_unclassified_id} "
                 f"('{unclassified_name}')."
             )
 
@@ -1287,7 +1306,7 @@ def _collect_batch_class_mapping(
             f"{list(class_to_id.keys())}"
         )
 
-    return class_to_id, unclassified_id
+    return class_to_id, resolved_unclassified_id
 
 
 def _compute_tile_window(x, y, stride_x, stride_y, tile_w, tile_h, src):
@@ -1517,7 +1536,7 @@ def _rasterize_label_from_raster(
         if class_src.nodata is not None and (crs_differs or not north_up):
             nodata_mask = label_data == class_src.nodata
 
-        if class_to_id:
+        if class_to_id is not None:
             out_dtype = (
                 np.uint8
                 if all(
@@ -2086,6 +2105,7 @@ def export_geotiff_tiles(
     tiling_strategy="grid",
     class_to_id=None,
     remap_classes=True,
+    unclassified_id=None,
 ):
     """
     Export georeferenced GeoTIFF tiles and labels from raster and classification data.
@@ -2166,6 +2186,11 @@ def export_geotiff_tiles(
     validated_class_to_id = (
         _validate_class_to_id(class_to_id) if class_to_id is not None else None
     )
+    validated_unclassified_id = (
+        _validate_unclassified_id(unclassified_id)
+        if unclassified_id is not None
+        else None
+    )
 
     # Handle FlipnSlide tiling strategy
     if tiling_strategy == "flipnslide":
@@ -2179,11 +2204,15 @@ def export_geotiff_tiles(
                 "stride parameter is ignored when using tiling_strategy='flipnslide'. "
                 "FlipnSlide uses its own stride pattern (tile_size/2)."
             )
-        if validated_class_to_id is not None or not remap_classes:
+        if (
+            validated_class_to_id is not None
+            or not remap_classes
+            or validated_unclassified_id is not None
+        ):
             raise ValueError(
-                "class_to_id and remap_classes=False are not supported with "
-                "tiling_strategy='flipnslide'. Use tiling_strategy='grid' "
-                "for explicit or preserved class ID mappings."
+                "class_to_id, remap_classes=False, and unclassified_id are not "
+                "supported with tiling_strategy='flipnslide'. Use "
+                "tiling_strategy='grid' for explicit or preserved class ID mappings."
             )
 
         # Use the dedicated FlipnSlide export function
@@ -2275,7 +2304,10 @@ def export_geotiff_tiles(
 
         # Process classification data (only if class data provided)
         resolved_class_to_id = {}
-        unclassified_id = 0 if validated_class_to_id is not None else 1
+        if validated_unclassified_id is not None:
+            resolved_unclassified_id = validated_unclassified_id
+        else:
+            resolved_unclassified_id = 0 if validated_class_to_id is not None else 1
         gdf = None
 
         if in_class_data is not None and is_class_data_raster:
@@ -2301,6 +2333,12 @@ def export_geotiff_tiles(
                 remap_classes=remap_classes,
                 class_to_id=validated_class_to_id,
             )
+            if validated_unclassified_id is not None and resolved_unclassified_id > 0:
+                resolved_class_to_id = _ensure_unclassified_entry(
+                    resolved_class_to_id, resolved_unclassified_id
+                )
+                if metadata_format == "COCO":
+                    coco_categories = _build_coco_categories(resolved_class_to_id)
             if metadata_format == "COCO":
                 coco_annotations["categories"].extend(coco_categories)
 
@@ -2320,6 +2358,9 @@ def export_geotiff_tiles(
             "errors": 0,
             "tile_coordinates": [],  # For overview image
             "class_to_id": dict(resolved_class_to_id),
+            "unclassified_id": (
+                int(resolved_unclassified_id) if in_class_data is not None else None
+            ),
         }
 
         # Process tiles
@@ -2395,7 +2436,7 @@ def export_geotiff_tiles(
                             class_value_field,
                             resolved_class_to_id,
                             all_touched=all_touched,
-                            unclassified_id=unclassified_id,
+                            unclassified_id=resolved_unclassified_id,
                         )
                     )
                     stats["errors"] += errs
@@ -2628,7 +2669,7 @@ def export_geotiff_tiles(
                             maxx,
                             maxy,
                             class_to_id=resolved_class_to_id,
-                            unclassified_id=unclassified_id,
+                            unclassified_id=resolved_unclassified_id,
                         )
 
                     elif metadata_format == "COCO":
@@ -2643,7 +2684,7 @@ def export_geotiff_tiles(
                             resolved_class_to_id,
                             coco_annotations,
                             ann_id,
-                            unclassified_id=unclassified_id,
+                            unclassified_id=resolved_unclassified_id,
                         )
 
                     elif metadata_format == "YOLO":
@@ -2656,7 +2697,7 @@ def export_geotiff_tiles(
                             class_value_field,
                             resolved_class_to_id,
                             label_dir,
-                            unclassified_id=unclassified_id,
+                            unclassified_id=resolved_unclassified_id,
                         )
 
                 # Update progress bar. refresh=False lets tqdm throttle the
@@ -3065,19 +3106,14 @@ def export_geotiff_tiles_batch(
     batch_unclassified_id = 1
     if has_masks:
         if validated_class_to_id is not None:
-            batch_class_to_id = dict(validated_class_to_id)
             batch_unclassified_id = (
                 validated_unclassified_id
                 if validated_unclassified_id is not None
                 else 0
             )
-            if batch_unclassified_id > 0 and batch_unclassified_id not in {
-                int(v) for v in batch_class_to_id.values()
-            }:
-                unclassified_name = "unclassified"
-                while unclassified_name in batch_class_to_id:
-                    unclassified_name += "_"
-                batch_class_to_id[unclassified_name] = batch_unclassified_id
+            batch_class_to_id = _ensure_unclassified_entry(
+                validated_class_to_id, batch_unclassified_id
+            )
             if not quiet:
                 logger.info(f"Using provided class_to_id mapping: {batch_class_to_id}")
         else:
@@ -3096,6 +3132,7 @@ def export_geotiff_tiles_batch(
                     {masks_file: single_mask_gdf} if use_single_mask_file else None
                 ),
                 remap_classes=remap_classes,
+                unclassified_id=validated_unclassified_id,
             )
 
         # Seed the aggregated annotation classes from the batch mapping so that
@@ -4177,6 +4214,7 @@ def export_training_data(
 
                 # Find features that intersect with window
                 window_features = _query_intersecting(gdf, window_bounds)
+                had_intersecting_features = len(window_features) > 0
                 if len(window_features) > 0:
                     keep_mask = [
                         resolved_class_to_id.get(val, unclassified_id) > 0
@@ -4684,8 +4722,13 @@ def export_training_data(
                             )
                         stats["errors"] += 1
 
-                elif metadata_format == "COCO" and image_written:
-                    # Add image info for every saved chip (including negative chips)
+                elif (
+                    metadata_format == "COCO"
+                    and image_written
+                    and had_intersecting_features
+                ):
+                    # Register saved chip in COCO (including negative chips
+                    # whose intersecting features were filtered to background)
                     image_id = chip_index
                     coco_annotations["images"].append(
                         {

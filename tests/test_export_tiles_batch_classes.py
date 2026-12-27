@@ -626,10 +626,13 @@ class TestPreserveAndExplicitClassMapping(unittest.TestCase):
             {1: 256},
             {1: True},
             {1: "a"},
-            {0: 0},
         ):
             with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
                 _validate_class_to_id(bad)
+
+        # Background-only mappings (e.g. returned when remap_classes=False sees
+        # only class 0) are accepted so exported stats can always be reused.
+        self.assertEqual(_validate_class_to_id({0: 0}), {0: 0})
 
         normalized = _validate_class_to_id(
             {
@@ -1361,6 +1364,85 @@ class TestPreserveAndExplicitClassMapping(unittest.TestCase):
             _collect_batch_class_mapping(
                 [path_full], "class", quiet=True, remap_classes=False
             )
+
+        # Explicit unclassified_id=0 works even when all 255 IDs are occupied.
+        mapping_bg, uncl_bg = _collect_batch_class_mapping(
+            [path_full],
+            "class",
+            quiet=True,
+            remap_classes=False,
+            unclassified_id=0,
+        )
+        self.assertEqual(uncl_bg, 0)
+        self.assertEqual(len(mapping_bg), 255)
+
+    def test_single_export_reuses_unclassified_id_and_sub1_float_raster_is_empty(
+        self,
+    ):
+        img = _write_image(self.root, "sub1_img", 0, 1000)
+
+        # Single-export missing class field: reusing class_to_id + unclassified_id
+        # preserves the default class 1 instead of dropping all features.
+        vec = _write_vector(self.root, "sub1_vec", 0, 1000, ["x"], field="other")
+        out_first = os.path.join(self.root, "sub1_first")
+        stats_first = export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_first,
+            in_class_data=vec,
+            tile_size=TILE,
+            stride=TILE,
+            class_value_field="missing",
+            quiet=True,
+        )
+        self.assertEqual(stats_first["unclassified_id"], 1)
+        out_second = os.path.join(self.root, "sub1_second")
+        export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_second,
+            in_class_data=vec,
+            tile_size=TILE,
+            stride=TILE,
+            class_value_field="missing",
+            class_to_id=stats_first["class_to_id"],
+            unclassified_id=stats_first["unclassified_id"],
+            quiet=True,
+        )
+        self.assertEqual(
+            self._read_single_mask(
+                os.path.join(out_second, "labels", "tile_000000.tif")
+            ),
+            [1],
+        )
+
+        # Float32 raster with only 0.5 produces an empty mapping under remap_classes=True
+        # and must be treated as background (skipped when skip_empty_tiles=True).
+        sub1_path = os.path.join(self.root, "sub1_msk.tif")
+        arr = np.full((TILE, TILE), 0.5, dtype=np.float32)
+        with rasterio.open(
+            sub1_path,
+            "w",
+            driver="GTiff",
+            height=TILE,
+            width=TILE,
+            count=1,
+            dtype="float32",
+            crs=CRS,
+            transform=from_origin(0, 1000, 1, 1),
+        ) as dst:
+            dst.write(arr, 1)
+
+        out_sub1 = os.path.join(self.root, "sub1_out")
+        stats_sub1 = export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_sub1,
+            in_class_data=sub1_path,
+            tile_size=TILE,
+            stride=TILE,
+            skip_empty_tiles=True,
+            quiet=True,
+        )
+        self.assertEqual(stats_sub1["total_tiles"], 0)
+        self.assertEqual(stats_sub1["tiles_with_features"], 0)
 
 
 if __name__ == "__main__":
