@@ -808,6 +808,7 @@ def calculate_spectral_index_timeseries(
     nodata: Optional[float] = None,
     scale_factor: float = 1.0,
     verbose: bool = True,
+    offset: Union[float, Sequence[float]] = 0.0,
 ) -> str:
     """Calculate a spectral index across a temporal stack of rasters.
 
@@ -836,6 +837,12 @@ def calculate_spectral_index_timeseries(
             convert to reflectance (e.g., 10000.0 for Sentinel-2 L2A).
             Defaults to 1.0 (no scaling).
         verbose (bool): Print progress. Defaults to True.
+        offset (float or sequence of float): Value added to raw pixel values
+            before dividing by ``scale_factor``, either one for all scenes or
+            one per scene. Sentinel-2 L2A products with processing baseline
+            04.00 or later (processed since 25 January 2022) need -1000, unless
+            the data provider has already applied it. Negative values that
+            result from the offset are set to 0. Defaults to 0.0 (no offset).
 
     Returns:
         str: Path to the output spectral index time-series GeoTIFF.
@@ -844,6 +851,8 @@ def calculate_spectral_index_timeseries(
         ImportError: If rasterio is not installed.
         ValueError: If index_type is not supported.
         ValueError: If required bands for the index are not provided.
+        ValueError: If ``offset`` is a sequence whose length differs from
+            ``input_paths``.
         ValueError: If input rasters are not spatially aligned.
 
     Example:
@@ -856,6 +865,7 @@ def calculate_spectral_index_timeseries(
         ...     red_band=4,
         ...     nir_band=8,
         ...     scale_factor=10000.0,
+        ...     offset=-1000.0,
         ... )
         'ndvi_timeseries.tif'
     """
@@ -873,6 +883,16 @@ def calculate_spectral_index_timeseries(
         raise ValueError(
             f"swir1_band is required for {index_upper} but was not provided."
         )
+
+    if np.ndim(offset) == 0:
+        offsets = [float(offset)] * len(input_paths)
+    else:
+        offsets = [float(value) for value in offset]
+        if len(offsets) != len(input_paths):
+            raise ValueError(
+                f"offset has {len(offsets)} values but there are "
+                f"{len(input_paths)} input rasters."
+            )
 
     # Validate spatial alignment
     ref_info = validate_temporal_stack(input_paths)
@@ -917,6 +937,9 @@ def calculate_spectral_index_timeseries(
                 raw_data = src.read(bidx)
                 is_nodata = _nodata_mask(raw_data, nodata)
                 data = raw_data.astype(np.float32)
+                # Apply offset; dark pixels can fall below zero
+                if offsets[i] != 0.0:
+                    data = np.maximum(data + offsets[i], 0.0)
                 # Apply scale factor
                 if scale_factor != 1.0:
                     data = data / scale_factor
