@@ -162,7 +162,7 @@ class PipelineTools:
 
     def _validate_config_dict(
         self, config: Dict[str, Any]
-    ) -> Tuple[bool, List[str], List[Dict[str, Any]], List[str]]:
+    ) -> Tuple[bool, List[str], List[Dict[str, Any]], List[str], Optional[Any]]:
         """Validate a parsed pipeline config dictionary without running setup/models."""
         from .. import pipeline as pipeline_mod
 
@@ -171,6 +171,7 @@ class PipelineTools:
         warnings: List[str] = []
         normalized_steps: List[Dict[str, Any]] = []
         resolved_step_dicts: List[Dict[str, Any]] = []
+        pipe: Optional[Any] = None
 
         name = config.get("name", "pipeline")
         if (
@@ -216,7 +217,7 @@ class PipelineTools:
         raw_steps = config.get("steps")
         if not isinstance(raw_steps, list) or len(raw_steps) == 0:
             errors.append("Pipeline config must define a non-empty 'steps' list.")
-            return False, errors, normalized_steps, warnings
+            return False, errors, normalized_steps, warnings, None
 
         for idx, step in enumerate(raw_steps):
             if not isinstance(step, dict):
@@ -265,19 +266,21 @@ class PipelineTools:
                 pipe_kwargs = {k: v for k, v in config.items() if k != "steps"}
                 if resolved_ckpt is not None:
                     pipe_kwargs["checkpoint_dir"] = resolved_ckpt
+                pipe_kwargs["quiet"] = True
                 pipe_steps = [
                     pipeline_mod._step_from_dict(d) for d in resolved_step_dicts
                 ]
-                validation = pipeline_mod.Pipeline(
-                    steps=pipe_steps, **pipe_kwargs
-                ).validate()
+                candidate_pipe = pipeline_mod.Pipeline(steps=pipe_steps, **pipe_kwargs)
+                validation = candidate_pipe.validate()
             except Exception as exc:
-                errors.append(str(exc))
+                errors.append(f"Pipeline validation failed: {exc}")
             else:
                 errors.extend(validation["errors"])
                 warnings.extend(validation["warnings"])
+                if not errors:
+                    pipe = candidate_pipe
 
-        return len(errors) == 0, errors, normalized_steps, warnings
+        return len(errors) == 0, errors, normalized_steps, warnings, pipe
 
     @_tool(
         description="List all available GeoAI pipeline step types and their parameters"
@@ -332,10 +335,10 @@ class PipelineTools:
                 config file inside ``workspace_dir``.
 
         Returns:
-            JSON string with ``valid``, ``name``, ``steps``, and ``errors``.
+            JSON string with ``valid``, ``name``, ``steps``, ``errors``, and ``warnings``.
         """
         config, resolved_path = self._parse_config_input(config_json_or_path)
-        valid, errors, steps, warnings = self._validate_config_dict(config)
+        valid, errors, steps, warnings, _ = self._validate_config_dict(config)
         payload = {
             "valid": valid,
             "config_path": resolved_path,
@@ -376,7 +379,7 @@ class PipelineTools:
             "on_error": "skip",
             "steps": list(steps),
         }
-        valid, errors, _, warnings = self._validate_config_dict(config)
+        valid, errors, _, warnings, _ = self._validate_config_dict(config)
         if not valid:
             return json.dumps(
                 {
@@ -447,11 +450,11 @@ class PipelineTools:
         Returns:
             JSON string with execution summary or dry-run plan.
         """
-        from ..pipeline import GlobStep, Pipeline, _step_from_dict
+        from ..pipeline import GlobStep
 
         config, resolved_config_path = self._parse_config_input(config_json_or_path)
-        valid, errors, _, warnings = self._validate_config_dict(config)
-        if not valid:
+        valid, errors, _, warnings, pipe = self._validate_config_dict(config)
+        if not valid or pipe is None:
             for err in errors:
                 if "Access denied" in err:
                     raise ValueError(err)
@@ -481,25 +484,6 @@ class PipelineTools:
         resolved_output_dir: Optional[str] = None
         if output_dir is not None:
             resolved_output_dir = self._resolve_and_validate_path(output_dir)
-
-        cfg_copy = dict(config)
-        if cfg_copy.get("checkpoint_dir") is not None:
-            cfg_copy["checkpoint_dir"] = self._resolve_and_validate_path(
-                str(cfg_copy["checkpoint_dir"])
-            )
-
-        step_dicts = cfg_copy.pop("steps", [])
-        resolved_step_dicts: List[Dict[str, Any]] = []
-        for sdict in step_dicts:
-            sc = dict(sdict)
-            for key in list(sc.keys()):
-                if key in _PATH_LIKE_STEP_KEYS and sc[key] is not None:
-                    sc[key] = self._resolve_and_validate_path(str(sc[key]))
-            resolved_step_dicts.append(sc)
-
-        steps = [_step_from_dict(d) for d in resolved_step_dicts]
-        cfg_copy["quiet"] = True
-        pipe = Pipeline(steps=steps, **cfg_copy)
 
         validated_items: Optional[List[Dict[str, Any]]] = None
         if resolved_input_dir is not None:
@@ -561,6 +545,7 @@ class PipelineTools:
                     {"input_path": item.get("input_path"), "error": err}
                     for item, err in result.failed
                 ],
+                "warnings": warnings,
             },
             indent=2,
             default=str,

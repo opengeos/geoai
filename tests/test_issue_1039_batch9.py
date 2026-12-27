@@ -753,13 +753,22 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             ):
                 m_val = json.loads(tools.validate_pipeline(json.dumps(cfg)))
                 self.assertFalse(m_val["valid"])
-                self.assertTrue(m_val["errors"])
+                self.assertTrue(
+                    any("Pipeline validation failed:" in e for e in m_val["errors"])
+                )
+            inputs_dir = Path(td) / "inputs"
+            inputs_dir.mkdir()
+            (inputs_dir / "sample.tif").write_bytes(b"tif")
             g = [{"type": "GlobStep"}]
             g_cfg = json.dumps({"name": "w", "steps": g})
             for raw, key in (
                 (tools.validate_pipeline(g_cfg), "valid"),
                 (tools.build_pipeline_config(steps=g), "valid"),
                 (tools.run_pipeline(g_cfg, dry_run=True), "success"),
+                (
+                    tools.run_pipeline(g_cfg, input_dir="inputs", dry_run=False),
+                    "success",
+                ),
             ):
                 res = json.loads(raw)
                 self.assertTrue(res[key])
