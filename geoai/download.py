@@ -391,15 +391,13 @@ def get_overture_latest_release(patch=True) -> str:
         response.raise_for_status()  # Raise an exception for HTTP errors
 
         data = response.json()
-        if patch:
-            latest_release = data.get("latest")
-        else:
-            latest_release = data.get("latest").split(".")[
-                0
-            ]  # Extract the version number
+        latest_release = data.get("latest")
 
         if latest_release is None:
             raise KeyError("The 'latest' key was not found in the STAC catalog")
+
+        if not patch:
+            latest_release = latest_release.split(".")[0]  # Extract the version number
 
         return latest_release
 

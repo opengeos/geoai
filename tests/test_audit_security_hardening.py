@@ -176,6 +176,23 @@ class TestDownloadHardening(unittest.TestCase):
         )
         self.assertEqual(mock_get.call_args.kwargs.get("timeout"), 60)
 
+    def test_get_overture_latest_release_without_patch_and_missing_key(self):
+        """get_overture_latest_release strips patch and raises KeyError when missing."""
+        response = MagicMock()
+        response.json.return_value = {"latest": "2025-02-19.0"}
+
+        with patch("geoai.download.requests.get", return_value=response):
+            self.assertEqual(get_overture_latest_release(patch=False), "2025-02-19")
+
+        missing_response = MagicMock()
+        missing_response.json.return_value = {}
+
+        with patch("geoai.download.requests.get", return_value=missing_response):
+            with self.assertRaises(KeyError):
+                get_overture_latest_release(patch=True)
+            with self.assertRaises(KeyError):
+                get_overture_latest_release(patch=False)
+
     def _make_stac_item(
         self, item_id, asset_key="image", href="https://example.com/a.tif"
     ):
