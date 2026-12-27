@@ -836,6 +836,60 @@ class TestCLIPipelineCommand(unittest.TestCase):
             self.assertIn("show_test", result.output)
             self.assertIn("4", result.output)
 
+    def test_pipeline_validate_runs_pipeline_validation(self):
+        """``geoai pipeline validate`` catches Pipeline.validate() errors."""
+        from geoai.cli import main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad = os.path.join(tmpdir, "invalid.json")
+            cfg = {
+                "name": "invalid_pipe",
+                "max_workers": 0,
+                "steps": [
+                    {"type": "CleanMaskStep", "name": "dup", "connectivity": 6},
+                    {"type": "TemporalCompositeStep", "name": "dup", "method": "avg"},
+                ],
+            }
+            with open(bad, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            res = self.runner.invoke(main, ["pipeline", "validate", bad, "--json"])
+            self.assertEqual(res.exit_code, 1, msg=res.output)
+            payload = json.loads(res.output)
+            self.assertFalse(payload["valid"])
+            joined = "\n".join(payload["errors"])
+            for key in ("max_workers", "connectivity", "Duplicate step name", "method"):
+                self.assertIn(key, joined)
+
+            res_text = self.runner.invoke(main, ["pipeline", "validate", bad])
+            self.assertEqual(res_text.exit_code, 1, msg=res_text.output)
+            self.assertIn("Invalid pipeline config", res_text.output)
+
+    def test_pipeline_run_dry_run_runs_pipeline_validation(self):
+        """``geoai pipeline run --dry-run`` fails when Pipeline.validate() fails."""
+        from geoai.cli import main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad = os.path.join(tmpdir, "bad.json")
+            cfg = {
+                "name": "bad",
+                "steps": [{"type": "CleanMaskStep", "name": "c", "connectivity": 6}],
+            }
+            with open(bad, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            args = ["pipeline", "run", bad, "--dry-run"]
+            res = self.runner.invoke(main, [*args, "--json"])
+            self.assertEqual(res.exit_code, 1, msg=res.output)
+            payload = json.loads(res.output)
+            self.assertTrue(payload["dry_run"])
+            self.assertFalse(payload["valid"])
+            self.assertTrue(any("connectivity" in e for e in payload["errors"]))
+
+            res_text = self.runner.invoke(main, args)
+            self.assertEqual(res_text.exit_code, 1, msg=res_text.output)
+            self.assertIn("Invalid pipeline config", res_text.output)
+
 
 if __name__ == "__main__":
     unittest.main()

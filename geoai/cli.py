@@ -292,6 +292,7 @@ def _validate_pipeline_config_file(config_path):
         "on_error": None,
         "steps": [],
         "errors": errors,
+        "warnings": [],
     }
 
     try:
@@ -300,7 +301,10 @@ def _validate_pipeline_config_file(config_path):
         errors.append(str(exc))
         return report
 
-    report["valid"] = True
+    validation = pipe.validate()
+    errors.extend(validation["errors"])
+    report["valid"] = validation["valid"]
+    report["warnings"] = validation["warnings"]
     report["name"] = pipe.name
     report["max_workers"] = pipe.max_workers
     report["on_error"] = pipe.on_error.value
@@ -807,8 +811,9 @@ def run(
         sys.exit(1)
 
     if dry_run:
+        validation = pipe.validate()
         matched_count = None
-        if input_dir:
+        if validation["valid"] and input_dir:
             glob_steps = [s for s in pipe.steps if isinstance(s, GlobStep)]
             glob_step = glob_steps[0] if glob_steps else GlobStep()
             try:
@@ -820,7 +825,7 @@ def run(
 
         plan = {
             "dry_run": True,
-            "valid": True,
+            "valid": validation["valid"],
             "name": pipe.name,
             "max_workers": pipe.max_workers,
             "on_error": pipe.on_error.value,
@@ -830,10 +835,22 @@ def run(
             "steps": [
                 {"type": s.__class__.__name__, "name": s.name} for s in pipe.steps
             ],
+            "errors": validation["errors"],
+            "warnings": validation["warnings"],
         }
         if as_json:
             _emit_json(plan)
+            if not validation["valid"]:
+                sys.exit(1)
             return
+
+        if not validation["valid"]:
+            click.echo(
+                f"Invalid pipeline config '{config_path}': "
+                f"{'; '.join(validation['errors'])}",
+                err=True,
+            )
+            sys.exit(1)
 
         click.echo(f"Dry run: pipeline '{pipe.name}' ({len(pipe.steps)} step(s))")
         click.echo(f"  Workers:  {pipe.max_workers}")
