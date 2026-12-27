@@ -721,6 +721,59 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tools.run_pipeline(inline_ok, input_dir="inputs_sym", dry_run=True)
 
+    def test_validate_build_and_dry_run_enforce_pipeline_validate(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with tempfile.TemporaryDirectory() as td:
+            tools = PipelineTools(workspace_dir=td)
+            bad = [
+                {"type": "CleanMaskStep", "name": "dup", "connectivity": 6},
+                {"type": "TemporalCompositeStep", "name": "dup", "method": "avg"},
+            ]
+            bad_cfg = json.dumps({"name": "bad_pipe", "steps": bad})
+            val = json.loads(tools.validate_pipeline(bad_cfg))
+            self.assertFalse(val["valid"])
+            for msg in ("connectivity", "Duplicate step name", "method"):
+                self.assertIn(msg, " ".join(val["errors"]))
+            built = json.loads(
+                tools.build_pipeline_config(bad, "bad_pipe", output_path="c/bad.json")
+            )
+            self.assertFalse(built["valid"])
+            self.assertFalse((Path(td) / "c/bad.json").exists())
+            for dry_run in (True, False):
+                res = json.loads(tools.run_pipeline(bad_cfg, dry_run=dry_run))
+                self.assertFalse(res["success"])
+                self.assertTrue(res["errors"])
+            for cfg in (
+                {
+                    "name": "t",
+                    "steps": [{"type": "CleanMaskStep", "min_island_size": "x"}],
+                },
+                {"name": "u", "unknown_option": 1, "steps": [{"type": "GlobStep"}]},
+            ):
+                m_val = json.loads(tools.validate_pipeline(json.dumps(cfg)))
+                self.assertFalse(m_val["valid"])
+                self.assertTrue(
+                    any("Pipeline validation failed:" in e for e in m_val["errors"])
+                )
+            inputs_dir = Path(td) / "inputs"
+            inputs_dir.mkdir()
+            (inputs_dir / "sample.tif").write_bytes(b"tif")
+            g = [{"type": "GlobStep"}]
+            g_cfg = json.dumps({"name": "w", "steps": g})
+            for raw, key in (
+                (tools.validate_pipeline(g_cfg), "valid"),
+                (tools.build_pipeline_config(steps=g), "valid"),
+                (tools.run_pipeline(g_cfg, dry_run=True), "success"),
+                (
+                    tools.run_pipeline(g_cfg, input_dir="inputs", dry_run=False),
+                    "success",
+                ),
+            ):
+                res = json.loads(raw)
+                self.assertTrue(res[key])
+                self.assertTrue(any("GlobStep" in w for w in res["warnings"]))
+
 
 class TestGeoAIWorkflowAgent(unittest.TestCase):
     """Tests for GeoAIWorkflowAgent tool composition with stubbed strands/boto3."""
