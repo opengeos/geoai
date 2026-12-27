@@ -20,8 +20,12 @@ from rasterio.transform import from_origin
 from shapely.geometry import box
 
 from geoai.utils.training import (
+    _build_class_to_id,
     _collect_batch_class_mapping,
+    _validate_class_to_id,
+    export_geotiff_tiles,
     export_geotiff_tiles_batch,
+    export_training_data,
 )
 
 TILE = 64
@@ -596,6 +600,399 @@ class TestExportGeotiffTilesBatchClassIds(unittest.TestCase):
 
         self.assertEqual(stats["total_tiles"], 1)
         self.assertFalse(os.path.exists(os.path.join(self.output, "masks")))
+
+
+class TestPreserveAndExplicitClassMapping(unittest.TestCase):
+    """Regression coverage for issue #1181: keep class IDs stable when a class
+    is absent from a scene, year, or batch via ``remap_classes=False`` or an
+    explicit ``class_to_id`` mapping.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+
+    def _read_single_mask(self, path):
+        with rasterio.open(path) as src:
+            unique = np.unique(src.read(1))
+        return [int(v) for v in unique if v != 0]
+
+    def test_validate_class_to_id_rejects_invalid_inputs(self):
+        for bad in (
+            {},
+            [1, 2],
+            {1: -1},
+            {1: 256},
+            {1: True},
+            {1: "a"},
+            {0: 0},
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                _validate_class_to_id(bad)
+
+        normalized = _validate_class_to_id(
+            {
+                np.int64(0): np.int64(0),
+                np.int64(1): np.int64(1),
+                np.int64(4): np.int64(4),
+            }
+        )
+        self.assertEqual(normalized, {0: 0, 1: 1, 4: 4})
+        self.assertTrue(
+            all(type(k) is int and type(v) is int for k, v in normalized.items())
+        )
+
+    def test_build_class_to_id_preserve_validation(self):
+        self.assertEqual(
+            _build_class_to_id([1, 2, 4], remap_classes=False), {1: 1, 2: 2, 4: 4}
+        )
+        self.assertEqual(
+            _build_class_to_id([0.0, 1.0, 4.0], remap_classes=False), {0: 0, 1: 1, 4: 4}
+        )
+        for bad in (["car"], [1.5], [True], [-1], [256], [float("nan")]):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                _build_class_to_id(bad, remap_classes=False)
+
+    def test_batch_raster_remap_false_keeps_original_ids_across_years(self):
+        # Year A has classes 1, 2, 3, 4; Year B is missing class 3 (only 1, 2, 4).
+        # Exporting each year separately with remap_classes=False must keep 4 as 4.
+        img_a = os.path.join(self.root, "year_a_imgs")
+        msk_a = os.path.join(self.root, "year_a_msks")
+        out_a = os.path.join(self.root, "year_a_out")
+        _write_image(img_a, "y2020", 0, 1000)
+        _write_raster_mask(msk_a, "y2020", 0, 1000, [1, 2, 3])
+        # Put class 4 in a separate patch inside the 64x64 tile
+        with rasterio.open(os.path.join(msk_a, "y2020.tif"), "r+") as ds:
+            arr = ds.read(1)
+            arr[30:45, 4:14] = 4
+            ds.write(arr, 1)
+
+        img_b = os.path.join(self.root, "year_b_imgs")
+        msk_b = os.path.join(self.root, "year_b_msks")
+        out_b = os.path.join(self.root, "year_b_out")
+        _write_image(img_b, "y2021", 0, 1000)
+        _write_raster_mask(msk_b, "y2021", 0, 1000, [1, 2, 4])
+
+        stats_a = export_geotiff_tiles_batch(
+            images_folder=img_a,
+            masks_folder=msk_a,
+            output_folder=out_a,
+            match_by_name=True,
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            remap_classes=False,
+            quiet=True,
+        )
+        stats_b = export_geotiff_tiles_batch(
+            images_folder=img_b,
+            masks_folder=msk_b,
+            output_folder=out_b,
+            match_by_name=True,
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            remap_classes=False,
+            quiet=True,
+        )
+
+        self.assertEqual(stats_a["class_to_id"], {1: 1, 2: 2, 3: 3, 4: 4})
+        self.assertEqual(stats_b["class_to_id"], {1: 1, 2: 2, 4: 4})
+        self.assertEqual(list(_mask_values(out_a).values())[0], [1, 2, 3, 4])
+        self.assertEqual(list(_mask_values(out_b).values())[0], [1, 2, 4])
+
+        with open(os.path.join(out_b, "annotations", "instances.json")) as fh:
+            coco_b = json.load(fh)
+        self.assertEqual(
+            {c["id"]: c["name"] for c in coco_b["categories"]},
+            {1: "1", 2: "2", 4: "4"},
+        )
+        self.assertEqual(
+            sorted(a["category_id"] for a in coco_b["annotations"]),
+            [1, 2, 4],
+        )
+
+    def test_batch_vector_remap_false_and_yolo_alignment(self):
+        imgs = os.path.join(self.root, "vec_imgs")
+        vecs = os.path.join(self.root, "vec_msks")
+        out = os.path.join(self.root, "vec_out")
+        _write_image(imgs, "y2021", 0, 1000)
+        _write_vector(vecs, "y2021", 0, 1000, [1, 2, 4], field="class")
+
+        export_geotiff_tiles_batch(
+            images_folder=imgs,
+            masks_folder=vecs,
+            output_folder=out,
+            match_by_name=True,
+            class_value_field="class",
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="YOLO",
+            remap_classes=False,
+            quiet=True,
+        )
+
+        self.assertEqual(list(_mask_values(out).values())[0], [1, 2, 4])
+
+        labels_dir = os.path.join(out, "labels")
+        with open(os.path.join(labels_dir, "classes.txt")) as fh:
+            classes = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(classes, ["1", "2", "class_3", "4"])
+
+        lbl_files = [
+            f
+            for f in os.listdir(labels_dir)
+            if f.endswith(".txt") and f != "classes.txt"
+        ]
+        self.assertEqual(len(lbl_files), 1)
+        with open(os.path.join(labels_dir, lbl_files[0])) as fh:
+            indices = sorted(int(line.split()[0]) for line in fh if line.strip())
+        self.assertEqual(indices, [0, 1, 3])
+        self.assertEqual([classes[i] for i in indices], ["1", "2", "4"])
+
+    def test_batch_remap_false_null_values_do_not_collide_with_sparse_ids(self):
+        gdf = gpd.GeoDataFrame(
+            {"class": [1, None, 4], "geometry": _class_boxes(0, 100, 3)},
+            crs=CRS,
+        )
+        path = os.path.join(self.root, "sparse_nulls.geojson")
+        gdf.to_file(path, driver="GeoJSON")
+
+        mapping, unclassified = _collect_batch_class_mapping(
+            [path], "class", quiet=True, remap_classes=False
+        )
+
+        self.assertEqual(mapping[1], 1)
+        self.assertEqual(mapping[4], 4)
+        self.assertEqual(unclassified, 5)
+        self.assertEqual(mapping["unclassified"], 5)
+
+    def test_batch_explicit_class_to_id_across_separate_calls(self):
+        # Reuse stats_a["class_to_id"] for a separate batch missing a string class.
+        img_a = os.path.join(self.root, "str_a_imgs")
+        vec_a = os.path.join(self.root, "str_a_vecs")
+        out_a = os.path.join(self.root, "str_a_out")
+        _write_image(img_a, "y2020", 0, 1000)
+        _write_vector(vec_a, "y2020", 0, 1000, ["crop", "forest", "water"], field="lc")
+
+        img_b = os.path.join(self.root, "str_b_imgs")
+        vec_b = os.path.join(self.root, "str_b_vecs")
+        out_b = os.path.join(self.root, "str_b_out")
+        _write_image(img_b, "y2021", 0, 1000)
+        _write_vector(vec_b, "y2021", 0, 1000, ["crop", "water"], field="lc")
+
+        stats_a = export_geotiff_tiles_batch(
+            images_folder=img_a,
+            masks_folder=vec_a,
+            output_folder=out_a,
+            match_by_name=True,
+            class_value_field="lc",
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            quiet=True,
+        )
+        stats_b = export_geotiff_tiles_batch(
+            images_folder=img_b,
+            masks_folder=vec_b,
+            output_folder=out_b,
+            match_by_name=True,
+            class_value_field="lc",
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            class_to_id=stats_a["class_to_id"],
+            quiet=True,
+        )
+
+        self.assertEqual(stats_a["class_to_id"], {"crop": 1, "forest": 2, "water": 3})
+        self.assertEqual(stats_b["class_to_id"], stats_a["class_to_id"])
+        # "water" keeps ID 3 in Year B even though "forest" (ID 2) is absent.
+        self.assertEqual(list(_mask_values(out_b).values())[0], [1, 3])
+        with open(os.path.join(out_b, "annotations", "instances.json")) as fh:
+            coco_b = json.load(fh)
+        self.assertEqual(
+            {c["id"]: c["name"] for c in coco_b["categories"]},
+            {1: "crop", 2: "forest", 3: "water"},
+        )
+        self.assertEqual(
+            sorted(a["category_id"] for a in coco_b["annotations"]),
+            [1, 3],
+        )
+
+    def test_batch_explicit_class_to_id_merges_and_ignores_unmapped(self):
+        imgs = os.path.join(self.root, "merge_imgs")
+        msks = os.path.join(self.root, "merge_msks")
+        out = os.path.join(self.root, "merge_out")
+        _write_image(imgs, "a", 0, 1000)
+        _write_raster_mask(msks, "a", 0, 1000, [11, 12, 99])
+
+        export_geotiff_tiles_batch(
+            images_folder=imgs,
+            masks_folder=msks,
+            output_folder=out,
+            match_by_name=True,
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            class_to_id={0: 0, 11: 1, 12: 1, 41: 2},
+            quiet=True,
+        )
+
+        # 11 and 12 both map to 1; 99 is unmapped and becomes 0 (background).
+        self.assertEqual(list(_mask_values(out).values())[0], [1])
+        with open(os.path.join(out, "annotations", "instances.json")) as fh:
+            coco = json.load(fh)
+        cat_ids = [c["id"] for c in coco["categories"]]
+        self.assertEqual(cat_ids, [1, 2])
+
+    def test_batch_explicit_class_to_id_unmapped_vector_becomes_background(self):
+        imgs = os.path.join(self.root, "filt_imgs")
+        vecs = os.path.join(self.root, "filt_vecs")
+        out = os.path.join(self.root, "filt_out")
+        _write_image(imgs, "a", 0, 1000)
+        _write_vector(vecs, "a", 0, 1000, [1, 2, 99], field="class")
+
+        export_geotiff_tiles_batch(
+            images_folder=imgs,
+            masks_folder=vecs,
+            output_folder=out,
+            match_by_name=True,
+            class_value_field="class",
+            tile_size=TILE,
+            stride=TILE,
+            metadata_format="COCO",
+            class_to_id={1: 1, 2: 2},
+            quiet=True,
+        )
+
+        self.assertEqual(list(_mask_values(out).values())[0], [1, 2])
+        with open(os.path.join(out, "annotations", "instances.json")) as fh:
+            coco = json.load(fh)
+        self.assertEqual(
+            sorted(a["category_id"] for a in coco["annotations"]),
+            [1, 2],
+        )
+
+    def test_export_geotiff_tiles_single_raster_and_vector_preserve_and_explicit(self):
+        img = _write_image(self.root, "single_img", 0, 1000)
+        msk_raster = _write_raster_mask(self.root, "single_msk", 0, 1000, [1, 2, 4])
+        out_r = os.path.join(self.root, "single_out_r")
+
+        stats_r = export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_r,
+            in_class_data=msk_raster,
+            tile_size=TILE,
+            stride=TILE,
+            remap_classes=False,
+            quiet=True,
+        )
+        self.assertEqual(stats_r["class_to_id"], {1: 1, 2: 2, 4: 4})
+        self.assertEqual(
+            self._read_single_mask(os.path.join(out_r, "labels", "tile_000000.tif")),
+            [1, 2, 4],
+        )
+
+        # Vector with explicit class_to_id omitting an unmapped class + YOLO
+        msk_vec = _write_vector(
+            self.root, "single_vec", 0, 1000, ["crop", "water", "ignore"], field="lc"
+        )
+        out_v = os.path.join(self.root, "single_out_v")
+        stats_v = export_geotiff_tiles(
+            in_raster=img,
+            out_folder=out_v,
+            in_class_data=msk_vec,
+            tile_size=TILE,
+            stride=TILE,
+            class_value_field="lc",
+            metadata_format="YOLO",
+            class_to_id={"crop": 1, "forest": 2, "water": 3},
+            quiet=True,
+        )
+        self.assertEqual(stats_v["class_to_id"], {"crop": 1, "forest": 2, "water": 3})
+        self.assertEqual(
+            self._read_single_mask(os.path.join(out_v, "labels", "tile_000000.tif")),
+            [1, 3],
+        )
+        with open(os.path.join(out_v, "classes.txt")) as fh:
+            self.assertEqual(
+                [line.strip() for line in fh if line.strip()],
+                ["crop", "forest", "water"],
+            )
+        with open(os.path.join(out_v, "labels", "tile_000000.txt")) as fh:
+            yolo_ids = sorted(int(line.split()[0]) for line in fh if line.strip())
+        self.assertEqual(yolo_ids, [0, 2])
+
+    def test_export_training_data_preserve_and_explicit_class_to_id(self):
+        img = _write_image(self.root, "td_img", 0, 1000)
+        vec = _write_vector(self.root, "td_vec", 0, 1000, [1, 2, 4], field="class")
+
+        out_preserve = os.path.join(self.root, "td_preserve")
+        stats_p, _ = export_training_data(
+            in_raster=img,
+            out_folder=out_preserve,
+            in_class_data=vec,
+            tile_size_x=TILE,
+            tile_size_y=TILE,
+            stride_x=TILE,
+            stride_y=TILE,
+            metadata_format="COCO",
+            class_value_field="class",
+            remap_classes=False,
+            quiet=True,
+        )
+        self.assertEqual(stats_p["class_to_id"], {1: 1, 2: 2, 4: 4})
+        self.assertEqual(
+            self._read_single_mask(
+                os.path.join(out_preserve, "labels", "tile_000000.tif")
+            ),
+            [1, 2, 4],
+        )
+        with open(os.path.join(out_preserve, "annotations", "instances.json")) as fh:
+            coco_p = json.load(fh)
+        self.assertEqual(
+            {c["id"]: c["name"] for c in coco_p["categories"]},
+            {1: "1", 2: "2", 4: "4"},
+        )
+        self.assertEqual(
+            sorted(a["category_id"] for a in coco_p["annotations"]),
+            [1, 2, 4],
+        )
+
+        # Explicit class_to_id that includes absent class 3 and filters out class 4
+        out_explicit = os.path.join(self.root, "td_explicit")
+        stats_e, _ = export_training_data(
+            in_raster=img,
+            out_folder=out_explicit,
+            in_class_data=vec,
+            tile_size_x=TILE,
+            tile_size_y=TILE,
+            stride_x=TILE,
+            stride_y=TILE,
+            metadata_format="COCO",
+            class_value_field="class",
+            class_to_id={0: 0, 1: 1, 2: 2, 3: 3},
+            quiet=True,
+        )
+        self.assertEqual(stats_e["class_to_id"], {0: 0, 1: 1, 2: 2, 3: 3})
+        self.assertEqual(
+            self._read_single_mask(
+                os.path.join(out_explicit, "labels", "tile_000000.tif")
+            ),
+            [1, 2],
+        )
+        with open(os.path.join(out_explicit, "annotations", "instances.json")) as fh:
+            coco_e = json.load(fh)
+        self.assertEqual(
+            {c["id"]: c["name"] for c in coco_e["categories"]},
+            {1: "1", 2: "2", 3: "3"},
+        )
+        self.assertEqual(
+            sorted(a["category_id"] for a in coco_e["annotations"]),
+            [1, 2],
+        )
 
 
 if __name__ == "__main__":
