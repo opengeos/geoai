@@ -768,6 +768,23 @@ class TestPreserveAndExplicitClassMapping(unittest.TestCase):
         self.assertEqual(unclassified, 5)
         self.assertEqual(mapping["unclassified"], 5)
 
+        # When class 255 is already present, pick the lowest free ID in 1..255
+        # instead of 256 (which would wrap to 0 when written as uint8).
+        gdf_255 = gpd.GeoDataFrame(
+            {"class": [1, None, 255], "geometry": _class_boxes(0, 100, 3)},
+            crs=CRS,
+        )
+        path_255 = os.path.join(self.root, "sparse_nulls_255.geojson")
+        gdf_255.to_file(path_255, driver="GeoJSON")
+
+        mapping_255, unclassified_255 = _collect_batch_class_mapping(
+            [path_255], "class", quiet=True, remap_classes=False
+        )
+        self.assertEqual(mapping_255[1], 1)
+        self.assertEqual(mapping_255[255], 255)
+        self.assertEqual(unclassified_255, 2)
+        self.assertEqual(mapping_255["unclassified"], 2)
+
     def test_batch_explicit_class_to_id_across_separate_calls(self):
         # Reuse stats_a["class_to_id"] for a separate batch missing a string class.
         img_a = os.path.join(self.root, "str_a_imgs")

@@ -1190,9 +1190,17 @@ def _collect_batch_class_mapping(
     unclassified_id = 1
 
     if missing_field or has_null_values:
-        # Use max(id) + 1 so the unclassified ID never collides with a real
-        # class, even when remap_classes=False leaves gaps in the ID range.
-        unclassified_id = max(class_to_id.values(), default=0) + 1
+        # Prefer max(id) + 1 so the unclassified ID never collides with a real
+        # class; when class 255 is already taken (e.g. remap_classes=False),
+        # fall back to the lowest free uint8 ID in 1..255 instead of wrapping
+        # 256 to 0 (background).
+        used_ids = {int(v) for v in class_to_id.values()}
+        max_id = max(used_ids, default=0)
+        if max_id < 255:
+            unclassified_id = max_id + 1
+        else:
+            free_id = next((cid for cid in range(1, 256) if cid not in used_ids), None)
+            unclassified_id = free_id if free_id is not None else max_id + 1
         unclassified_name = "unclassified"
         while unclassified_name in class_to_id:
             unclassified_name += "_"
