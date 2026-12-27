@@ -745,9 +745,13 @@ class TestCLIPipelineCommand(unittest.TestCase):
     """Tests for CLI pipeline commands."""
 
     def setUp(self):
+        import inspect
         from click.testing import CliRunner
 
-        self.runner = CliRunner()
+        if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters:
+            self.runner = CliRunner(mix_stderr=False)
+        else:
+            self.runner = CliRunner()
 
     def test_pipeline_help(self):
         """``geoai pipeline --help`` shows pipeline help text."""
@@ -863,7 +867,8 @@ class TestCLIPipelineCommand(unittest.TestCase):
 
             res_text = self.runner.invoke(main, ["pipeline", "validate", bad])
             self.assertEqual(res_text.exit_code, 1, msg=res_text.output)
-            self.assertIn("Invalid pipeline config", res_text.output)
+            self.assertIn("Invalid pipeline config", res_text.stderr)
+            self.assertEqual(res_text.stdout, "")
 
     def test_pipeline_run_dry_run_runs_pipeline_validation(self):
         """``geoai pipeline run --dry-run`` fails when Pipeline.validate() fails."""
@@ -888,7 +893,74 @@ class TestCLIPipelineCommand(unittest.TestCase):
 
             res_text = self.runner.invoke(main, args)
             self.assertEqual(res_text.exit_code, 1, msg=res_text.output)
-            self.assertIn("Invalid pipeline config", res_text.output)
+            self.assertIn("Invalid pipeline config", res_text.stderr)
+            self.assertEqual(res_text.stdout, "")
+
+    def test_pipeline_validate_and_dry_run_handle_validation_exceptions(self):
+        """Validation exceptions are converted into invalid reports in both commands."""
+        from geoai.cli import main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad = os.path.join(tmpdir, "bad_type.json")
+            cfg = {
+                "name": "bad_type",
+                "steps": [{"type": "CleanMaskStep", "min_island_size": "10"}],
+            }
+            with open(bad, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            res_val = self.runner.invoke(main, ["pipeline", "validate", bad, "--json"])
+            self.assertEqual(res_val.exit_code, 1, msg=res_val.output)
+            val_payload = json.loads(res_val.stdout)
+            self.assertFalse(val_payload["valid"])
+            self.assertEqual(val_payload["name"], "bad_type")
+            self.assertTrue(val_payload["errors"])
+
+            res_val_text = self.runner.invoke(main, ["pipeline", "validate", bad])
+            self.assertEqual(res_val_text.exit_code, 1, msg=res_val_text.output)
+            self.assertIn("Invalid pipeline config", res_val_text.stderr)
+            self.assertEqual(res_val_text.stdout, "")
+
+            res_dry = self.runner.invoke(
+                main, ["pipeline", "run", bad, "--dry-run", "--json"]
+            )
+            self.assertEqual(res_dry.exit_code, 1, msg=res_dry.output)
+            dry_payload = json.loads(res_dry.stdout)
+            self.assertTrue(dry_payload["dry_run"])
+            self.assertFalse(dry_payload["valid"])
+            self.assertTrue(dry_payload["errors"])
+
+            res_dry_text = self.runner.invoke(
+                main, ["pipeline", "run", bad, "--dry-run"]
+            )
+            self.assertEqual(res_dry_text.exit_code, 1, msg=res_dry_text.output)
+            self.assertIn("Invalid pipeline config", res_dry_text.stderr)
+            self.assertEqual(res_dry_text.stdout, "")
+
+    def test_pipeline_validate_and_dry_run_emit_warnings_in_text_mode(self):
+        """Validation warnings are printed to stderr in text mode."""
+        from geoai.cli import main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            warn_cfg = os.path.join(tmpdir, "warn.json")
+            cfg = {
+                "name": "warn_only",
+                "steps": [{"type": "GlobStep", "name": "find_files"}],
+            }
+            with open(warn_cfg, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+
+            res_val = self.runner.invoke(main, ["pipeline", "validate", warn_cfg])
+            self.assertEqual(res_val.exit_code, 0, msg=res_val.output)
+            self.assertIn("Valid pipeline", res_val.stdout)
+            self.assertIn("Warning:", res_val.stderr)
+
+            res_dry = self.runner.invoke(
+                main, ["pipeline", "run", warn_cfg, "--dry-run"]
+            )
+            self.assertEqual(res_dry.exit_code, 0, msg=res_dry.output)
+            self.assertIn("Dry run: pipeline", res_dry.stdout)
+            self.assertIn("Warning:", res_dry.stderr)
 
 
 if __name__ == "__main__":

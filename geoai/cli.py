@@ -301,16 +301,22 @@ def _validate_pipeline_config_file(config_path):
         errors.append(str(exc))
         return report
 
-    validation = pipe.validate()
-    errors.extend(validation["errors"])
-    report["valid"] = validation["valid"]
-    report["warnings"] = validation["warnings"]
     report["name"] = pipe.name
     report["max_workers"] = pipe.max_workers
     report["on_error"] = pipe.on_error.value
     report["steps"] = [
         {"type": step.__class__.__name__, "name": step.name} for step in pipe.steps
     ]
+
+    try:
+        validation = pipe.validate()
+    except Exception as exc:
+        errors.append(str(exc))
+        return report
+
+    errors.extend(validation["errors"])
+    report["valid"] = validation["valid"]
+    report["warnings"] = validation["warnings"]
     return report
 
 
@@ -741,11 +747,15 @@ def pipeline_validate(config_path, as_json):
         click.echo(
             f"Valid pipeline '{report['name']}' with {len(report['steps'])} step(s)."
         )
+        for warning in report["warnings"]:
+            click.echo(f"Warning: {warning}", err=True)
     else:
         click.echo(
             f"Invalid pipeline config '{config_path}': {'; '.join(report['errors'])}",
             err=True,
         )
+        for warning in report["warnings"]:
+            click.echo(f"Warning: {warning}", err=True)
 
     if not report["valid"]:
         sys.exit(1)
@@ -811,7 +821,14 @@ def run(
         sys.exit(1)
 
     if dry_run:
-        validation = pipe.validate()
+        try:
+            validation = pipe.validate()
+        except Exception as exc:
+            validation = {
+                "valid": False,
+                "errors": [str(exc)],
+                "warnings": [],
+            }
         matched_count = None
         if validation["valid"] and input_dir:
             glob_steps = [s for s in pipe.steps if isinstance(s, GlobStep)]
@@ -850,6 +867,8 @@ def run(
                 f"{'; '.join(validation['errors'])}",
                 err=True,
             )
+            for warning in validation["warnings"]:
+                click.echo(f"Warning: {warning}", err=True)
             sys.exit(1)
 
         click.echo(f"Dry run: pipeline '{pipe.name}' ({len(pipe.steps)} step(s))")
@@ -859,6 +878,8 @@ def run(
             click.echo(f"  Matched items: {matched_count}")
         for idx, step in enumerate(pipe.steps, 1):
             click.echo(f"  {idx}. {step}")
+        for warning in validation["warnings"]:
+            click.echo(f"Warning: {warning}", err=True)
         return
 
     kwargs = {}
