@@ -751,7 +751,8 @@ def pansharpen_image(
             twice (once for whole-scene statistics, once to write output) so
             large scenes remain seamless.
         nodata: Optional fallback NoData value for NumPy array inputs or
-            untagged GeoTIFF rasters (where ``src.nodata`` is ``None``). Note
+            untagged GeoTIFF rasters (where ``src.nodata`` is ``None``). Masked
+            NumPy samples are excluded even when no sentinel is supplied. Note
             that for in-memory integer arrays, invalid pixels are filled with a
             sentinel without returning a separate mask (GeoTIFF outputs use an
             internal GDAL mask when ``output_nodata`` is unset).
@@ -788,8 +789,8 @@ def pansharpen_image(
             raise ValueError(
                 "output_path is only supported when 'ms' and 'pan' are raster paths."
             )
-        ms_raw = np.asarray(ms)
-        pan_raw = np.asarray(pan)
+        ms_raw = np.ma.asarray(ms)
+        pan_raw = np.ma.asarray(pan)
         if ms_raw.ndim == 2:
             ms_raw = ms_raw[np.newaxis, :, :]
         elif ms_raw.ndim != 3:
@@ -811,8 +812,8 @@ def pansharpen_image(
         _validate_ihs_band_count(method_key, num_bands)
         w = _normalize_weights(weights, num_bands)
 
-        ms_f = ms_raw.astype(np.float64, copy=False)
-        pan_arr = pan_raw.astype(np.float64, copy=False)
+        ms_f = ms_raw.astype(np.float64, copy=False).filled(np.nan)
+        pan_arr = pan_raw.astype(np.float64, copy=False).filled(np.nan)
         valid_ms = np.isfinite(ms_f)
         valid_pan = np.isfinite(pan_arr)
         if nodata is not None:
@@ -1152,7 +1153,8 @@ def evaluate_pansharpening(
         resolution_ratio: Ratio of MS pixel size to PAN pixel size (used in
             ERGAS). E.g. ``2.0`` for Landsat 8/9 (30 m / 15 m), ``4.0`` for
             WorldView/Pleiades (default ``4.0``).
-        nodata: Optional NoData value for NumPy array inputs.
+        nodata: Optional NoData value for NumPy array inputs. Pixels masked
+            in any band of either input are also excluded.
         data_range: Dynamic range used for PSNR and SSIM. When None, inferred
             from the reference valid pixel range.
         bands: Optional 1-based band indices to compare (file inputs only).
@@ -1206,8 +1208,8 @@ def evaluate_pansharpening(
                 f"reference has {r_arr.shape[0]}."
             )
     else:
-        f_raw = np.asarray(fused, dtype=np.float64)
-        r_raw = np.asarray(reference, dtype=np.float64)
+        f_raw = np.ma.asarray(fused, dtype=np.float64).filled(np.nan)
+        r_raw = np.ma.asarray(reference, dtype=np.float64).filled(np.nan)
         if f_raw.ndim == 2:
             f_raw = f_raw[np.newaxis, :, :]
         if r_raw.ndim == 2:
