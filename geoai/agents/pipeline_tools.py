@@ -162,13 +162,15 @@ class PipelineTools:
 
     def _validate_config_dict(
         self, config: Dict[str, Any]
-    ) -> Tuple[bool, List[str], List[Dict[str, Any]]]:
+    ) -> Tuple[bool, List[str], List[Dict[str, Any]], List[str]]:
         """Validate a parsed pipeline config dictionary without running setup/models."""
         from .. import pipeline as pipeline_mod
 
         registry = getattr(pipeline_mod, "_STEP_REGISTRY", {})
         errors: List[str] = []
+        warnings: List[str] = []
         normalized_steps: List[Dict[str, Any]] = []
+        resolved_step_dicts: List[Dict[str, Any]] = []
 
         name = config.get("name", "pipeline")
         if (
@@ -204,16 +206,17 @@ class PipelineTools:
             )
 
         checkpoint_dir = config.get("checkpoint_dir")
+        resolved_ckpt: Optional[str] = None
         if checkpoint_dir is not None:
             try:
-                self._resolve_and_validate_path(str(checkpoint_dir))
+                resolved_ckpt = self._resolve_and_validate_path(str(checkpoint_dir))
             except ValueError as exc:
                 errors.append(f"checkpoint_dir: {exc}")
 
         raw_steps = config.get("steps")
         if not isinstance(raw_steps, list) or len(raw_steps) == 0:
             errors.append("Pipeline config must define a non-empty 'steps' list.")
-            return False, errors, normalized_steps
+            return False, errors, normalized_steps, warnings
 
         for idx, step in enumerate(raw_steps):
             if not isinstance(step, dict):
@@ -238,15 +241,17 @@ class PipelineTools:
             except TypeError as exc:
                 errors.append(f"Step {idx} ({step_type}) invalid parameters: {exc}")
 
+            resolved_step: Dict[str, Any] = {"type": step_type, **step_copy}
             for key, val in step_copy.items():
                 if key in _PATH_LIKE_STEP_KEYS and val is not None:
                     try:
-                        self._resolve_and_validate_path(str(val))
+                        resolved_step[key] = self._resolve_and_validate_path(str(val))
                     except ValueError as exc:
                         errors.append(
                             f"Step {idx} ({step_type}) parameter '{key}': {exc}"
                         )
 
+            resolved_step_dicts.append(resolved_step)
             normalized_steps.append(
                 {
                     "type": step_type,
@@ -255,7 +260,24 @@ class PipelineTools:
                 }
             )
 
-        return len(errors) == 0, errors, normalized_steps
+        if not errors:
+            try:
+                pipe_kwargs = {k: v for k, v in config.items() if k != "steps"}
+                if resolved_ckpt is not None:
+                    pipe_kwargs["checkpoint_dir"] = resolved_ckpt
+                pipe_steps = [
+                    pipeline_mod._step_from_dict(d) for d in resolved_step_dicts
+                ]
+                validation = pipeline_mod.Pipeline(
+                    steps=pipe_steps, **pipe_kwargs
+                ).validate()
+            except Exception as exc:
+                errors.append(str(exc))
+            else:
+                errors.extend(validation["errors"])
+                warnings.extend(validation["warnings"])
+
+        return len(errors) == 0, errors, normalized_steps, warnings
 
     @_tool(
         description="List all available GeoAI pipeline step types and their parameters"
@@ -313,7 +335,7 @@ class PipelineTools:
             JSON string with ``valid``, ``name``, ``steps``, and ``errors``.
         """
         config, resolved_path = self._parse_config_input(config_json_or_path)
-        valid, errors, steps = self._validate_config_dict(config)
+        valid, errors, steps, warnings = self._validate_config_dict(config)
         payload = {
             "valid": valid,
             "config_path": resolved_path,
@@ -322,6 +344,7 @@ class PipelineTools:
             "on_error": config.get("on_error", "skip"),
             "steps": steps,
             "errors": errors,
+            "warnings": warnings,
         }
         return json.dumps(payload, indent=2, default=str)
 
@@ -353,10 +376,15 @@ class PipelineTools:
             "on_error": "skip",
             "steps": list(steps),
         }
-        valid, errors, _ = self._validate_config_dict(config)
+        valid, errors, _, warnings = self._validate_config_dict(config)
         if not valid:
             return json.dumps(
-                {"valid": False, "errors": errors, "config": config},
+                {
+                    "valid": False,
+                    "errors": errors,
+                    "warnings": warnings,
+                    "config": config,
+                },
                 indent=2,
                 default=str,
             )
@@ -386,7 +414,12 @@ class PipelineTools:
             saved_path = resolved_out
 
         return json.dumps(
-            {"valid": True, "saved_path": saved_path, "config": config},
+            {
+                "valid": True,
+                "saved_path": saved_path,
+                "warnings": warnings,
+                "config": config,
+            },
             indent=2,
             default=str,
         )
@@ -417,13 +450,18 @@ class PipelineTools:
         from ..pipeline import GlobStep, Pipeline, _step_from_dict
 
         config, resolved_config_path = self._parse_config_input(config_json_or_path)
-        valid, errors, _ = self._validate_config_dict(config)
+        valid, errors, _, warnings = self._validate_config_dict(config)
         if not valid:
             for err in errors:
                 if "Access denied" in err:
                     raise ValueError(err)
             return json.dumps(
-                {"success": False, "dry_run": dry_run, "errors": errors},
+                {
+                    "success": False,
+                    "dry_run": dry_run,
+                    "errors": errors,
+                    "warnings": warnings,
+                },
                 indent=2,
             )
 
@@ -493,6 +531,7 @@ class PipelineTools:
                     "matched_count": (
                         len(validated_items) if validated_items is not None else None
                     ),
+                    "warnings": warnings,
                 },
                 indent=2,
             )
