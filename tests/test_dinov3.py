@@ -163,14 +163,16 @@ class TestDinov3WindowQueryCoords(unittest.TestCase):
         self.proc.patch_size = 16
         self.scene_path = self._write_geotiff("scene.tif")
 
-    def _write_geotiff(self, name, width=256, height=256, res=1.0, crs="EPSG:32618"):
+    def _write_geotiff(
+        self, name, width=256, height=256, res=1.0, crs="EPSG:32618", x0=500000.0
+    ):
         import os
         import numpy as np
         import rasterio
         from rasterio.transform import Affine
 
         path = os.path.join(self._tmpdir.name, name)
-        transform = Affine(res, 0.0, 500000.0, 0.0, -res, 4500000.0)
+        transform = Affine(res, 0.0, x0, 0.0, -res, 4500000.0)
         with rasterio.open(
             path,
             "w",
@@ -296,6 +298,19 @@ class TestDinov3WindowQueryCoords(unittest.TestCase):
             (7, 2),
         )
         self.assertEqual(self._query(None, (500160.5, 4499744.00000001)), (5, 7))
+
+    def test_reprojected_left_edge_accepted(self):
+        """Reprojected query on the exact left raster edge is not rejected by PROJ drift."""
+        from rasterio.warp import transform as transform_coords
+
+        west = self._write_geotiff("west.tif", x0=100000.0)
+        lons, lats = transform_coords(
+            "EPSG:32618", "EPSG:4326", [100000.0], [4499899.5]
+        )
+        self.assertEqual(
+            self._query(None, (lons[0], lats[0]), source=west, coord_crs="EPSG:4326"),
+            (0, 3),
+        )
 
     def test_submeter_utm_fractional_bottom_edge_raises(self):
         """Excluded bottom edge on a submeter UTM fractional window raises ValueError."""

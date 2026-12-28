@@ -563,7 +563,8 @@ class DINOv3GeoProcessor:
         x_coord, y_coord = query_coords
         transform = metadata["transform"]
         src_crs = metadata.get("crs")
-        if src_crs is not None and coord_crs != src_crs:
+        reprojected = src_crs is not None and coord_crs != src_crs
+        if reprojected:
             from rasterio.warp import transform as transform_coords
 
             xs, ys = transform_coords(coord_crs, src_crs, [x_coord], [y_coord])
@@ -576,23 +577,35 @@ class DINOv3GeoProcessor:
                 "pixel coordinates."
             )
 
-        # Propagate float64 cancellation error per axis through ~transform so
-        # exact boundaries snap without rejecting genuinely interior queries.
+        # Propagate float64 cancellation error per axis through ~transform.
+        # Nonlinear CRS reprojection couples x and y, so scale both axes by
+        # their shared magnitude when transform_coords ran.
         inv = ~transform
         x_scale = max(1.0, abs(x_coord), abs(transform.c))
         y_scale = max(1.0, abs(y_coord), abs(transform.f))
-        col_tol = max(
-            1e-12,
-            4.0
-            * sys.float_info.epsilon
-            * (abs(inv.a) * x_scale + abs(inv.b) * y_scale),
-        )
-        row_tol = max(
-            1e-12,
-            4.0
-            * sys.float_info.epsilon
-            * (abs(inv.d) * x_scale + abs(inv.e) * y_scale),
-        )
+        if reprojected:
+            reproj_scale = max(x_scale, y_scale)
+            col_tol = max(
+                1e-9,
+                4.0 * sys.float_info.epsilon * math.hypot(inv.a, inv.b) * reproj_scale,
+            )
+            row_tol = max(
+                1e-9,
+                4.0 * sys.float_info.epsilon * math.hypot(inv.d, inv.e) * reproj_scale,
+            )
+        else:
+            col_tol = max(
+                1e-12,
+                4.0
+                * sys.float_info.epsilon
+                * (abs(inv.a) * x_scale + abs(inv.b) * y_scale),
+            )
+            row_tol = max(
+                1e-12,
+                4.0
+                * sys.float_info.epsilon
+                * (abs(inv.d) * x_scale + abs(inv.e) * y_scale),
+            )
 
         col_f = _snap_near_int(float(col_f), col_tol)
         row_f = _snap_near_int(float(row_f), row_tol)
