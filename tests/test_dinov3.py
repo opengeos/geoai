@@ -286,6 +286,17 @@ class TestDinov3WindowQueryCoords(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._query(Window(127.9, 128, 128.1, 128), (500256.0, 4499835.5))
 
+    def test_interior_query_near_excluded_edges_accepted(self):
+        """Interior queries very close to right/bottom edges are not snapped out."""
+        from rasterio.windows import Window
+
+        self.assertEqual(self._query(None, (500255.99999999, 4499839.5)), (7, 5))
+        self.assertEqual(
+            self._query(Window(128, 128, 128, 128), (500255.99999999, 4499839.5)),
+            (7, 2),
+        )
+        self.assertEqual(self._query(None, (500160.5, 4499744.00000001)), (5, 7))
+
     def test_submeter_utm_fractional_bottom_edge_raises(self):
         """Excluded bottom edge on a submeter UTM fractional window raises ValueError."""
         from rasterio.windows import Window

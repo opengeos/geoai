@@ -286,7 +286,8 @@ class DINOv3GeoProcessor:
                         or effective_window.height != actual_h
                     )
                 ):
-                    # Rescale transform when fractional window lengths differ from read array shape
+                    # Rescale transform when fractional window lengths differ
+                    # from the read array dimensions.
                     sx = effective_window.width / actual_w
                     sy = effective_window.height / actual_h
                     win_transform = rasterio.Affine(
@@ -575,14 +576,23 @@ class DINOv3GeoProcessor:
                 "pixel coordinates."
             )
 
-        coord_scale = max(
-            1.0, abs(x_coord), abs(y_coord), abs(transform.c), abs(transform.f)
+        # Propagate float64 cancellation error per axis through ~transform so
+        # exact boundaries snap without rejecting genuinely interior queries.
+        inv = ~transform
+        x_scale = max(1.0, abs(x_coord), abs(transform.c))
+        y_scale = max(1.0, abs(y_coord), abs(transform.f))
+        col_tol = max(
+            1e-12,
+            4.0
+            * sys.float_info.epsilon
+            * (abs(inv.a) * x_scale + abs(inv.b) * y_scale),
         )
-        eps_scale = 64.0 * sys.float_info.epsilon * coord_scale
-        col_scale = math.hypot(transform.a, transform.d)
-        row_scale = math.hypot(transform.b, transform.e)
-        col_tol = max(1e-9, eps_scale / col_scale) if col_scale > 0 else 1e-9
-        row_tol = max(1e-9, eps_scale / row_scale) if row_scale > 0 else 1e-9
+        row_tol = max(
+            1e-12,
+            4.0
+            * sys.float_info.epsilon
+            * (abs(inv.d) * x_scale + abs(inv.e) * y_scale),
+        )
 
         col_f = _snap_near_int(float(col_f), col_tol)
         row_f = _snap_near_int(float(row_f), row_tol)
