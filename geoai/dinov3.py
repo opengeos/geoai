@@ -28,6 +28,15 @@ from rasterio.windows import Window
 from .utils import coords_to_xy, dict_to_image, dict_to_rioxarray, get_device
 
 
+def _snap_near_int(value: float, tol: float) -> float:
+    """Snap *value* to the nearest integer when within *tol*."""
+    if tol > 0.0:
+        nearest = round(value)
+        if math.isclose(value, nearest, rel_tol=0.0, abs_tol=tol):
+            return float(nearest)
+    return value
+
+
 class DINOv3GeoProcessor:
     """DINOv3 processor with GeoTIFF input/output support.
     https://github.com/facebookresearch/dinov3
@@ -263,12 +272,34 @@ class DINOv3GeoProcessor:
 
             # Get metadata
             profile = src.profile.copy()
-            if window:
+            effective_window = None
+            if window is not None:
+                effective_window = window.crop(src.height, src.width)
+                actual_h, actual_w = data.shape[-2], data.shape[-1]
+                win_transform = src.window_transform(effective_window)
+                if (
+                    actual_w > 0
+                    and actual_h > 0
+                    and (
+                        effective_window.width != actual_w
+                        or effective_window.height != actual_h
+                    )
+                ):
+                    sx = effective_window.width / actual_w
+                    sy = effective_window.height / actual_h
+                    win_transform = rasterio.Affine(
+                        win_transform.a * sx,
+                        win_transform.b * sy,
+                        win_transform.c,
+                        win_transform.d * sx,
+                        win_transform.e * sy,
+                        win_transform.f,
+                    )
                 profile.update(
                     {
-                        "height": window.height,
-                        "width": window.width,
-                        "transform": src.window_transform(window),
+                        "height": actual_h,
+                        "width": actual_w,
+                        "transform": win_transform,
                     }
                 )
 
@@ -278,8 +309,8 @@ class DINOv3GeoProcessor:
                 "transform": profile["transform"],
                 "bounds": (
                     src.bounds
-                    if not window
-                    else rasterio.windows.bounds(window, src.transform)
+                    if effective_window is None
+                    else rasterio.windows.bounds(effective_window, src.transform)
                 ),
             }
         finally:
@@ -517,6 +548,49 @@ class DINOv3GeoProcessor:
 
         return similarities
 
+    @staticmethod
+    def _geo_to_window_xy(
+        query_coords: Tuple[float, float],
+        metadata: dict,
+        coord_crs: str,
+        width: int,
+        height: int,
+    ) -> Tuple[List[float], Tuple[float, float]]:
+        """Map geographic coordinates into window-local pixel coordinates."""
+        x_coord, y_coord = query_coords
+        transform = metadata["transform"]
+        src_crs = metadata.get("crs")
+        if src_crs is not None and coord_crs != src_crs:
+            from rasterio.warp import transform as transform_coords
+
+            xs, ys = transform_coords(coord_crs, src_crs, [x_coord], [y_coord])
+            x_coord, y_coord = xs[0], ys[0]
+
+        row_f, col_f = rasterio.transform.rowcol(transform, x_coord, y_coord, op=float)
+        if not (math.isfinite(col_f) and math.isfinite(row_f)):
+            raise ValueError(
+                f"Query coordinates {query_coords} produced non-finite "
+                "pixel coordinates."
+            )
+
+        coord_scale = max(
+            1.0, abs(x_coord), abs(y_coord), abs(transform.c), abs(transform.f)
+        )
+        eps_scale = 64.0 * sys.float_info.epsilon * coord_scale
+        col_scale = math.hypot(transform.a, transform.d)
+        row_scale = math.hypot(transform.b, transform.e)
+        col_tol = max(1e-9, eps_scale / col_scale) if col_scale > 0 else 1e-9
+        row_tol = max(1e-9, eps_scale / row_scale) if row_scale > 0 else 1e-9
+
+        col_f = _snap_near_int(float(col_f), col_tol)
+        row_f = _snap_near_int(float(row_f), row_tol)
+        if not (0.0 <= col_f < width and 0.0 <= row_f < height):
+            raise ValueError(
+                f"Query coordinates {query_coords} fall outside the "
+                f"loaded image bounds ({width}x{height})."
+            )
+        return [col_f, row_f], (col_tol, row_tol)
+
     def compute_similarity(
         self,
         source: str = None,
@@ -571,17 +645,32 @@ class DINOv3GeoProcessor:
         # Convert coordinates to patch space
         img_w, img_h = image.size
         if len(query_coords) == 2:
-            # Assume pixel coordinates for now
+            col_tol = row_tol = 0.0
             if coord_crs is not None:
-                [query_coords] = coords_to_xy(source, [query_coords], coord_crs)
+                if metadata.get("transform") is not None:
+                    query_coords, (col_tol, row_tol) = self._geo_to_window_xy(
+                        query_coords, metadata, coord_crs, raw_img_w, raw_img_h
+                    )
+                else:
+                    [query_coords] = coords_to_xy(source, [query_coords], coord_crs)
 
-            new_x = math.floor(query_coords[0] / raw_img_w * img_w)
-            new_y = math.floor(query_coords[1] / raw_img_h * img_h)
+            new_x = math.floor(
+                _snap_near_int(
+                    query_coords[0] / raw_img_w * img_w,
+                    col_tol * (img_w / raw_img_w),
+                )
+            )
+            new_y = math.floor(
+                _snap_near_int(
+                    query_coords[1] / raw_img_h * img_h,
+                    row_tol * (img_h / raw_img_h),
+                )
+            )
             query_coords = [new_x, new_y]
 
             x_pixel, y_pixel = query_coords
-            patch_x = math.floor((x_pixel / img_w) * w_patches)
-            patch_y = math.floor((y_pixel / img_h) * h_patches)
+            patch_x = (x_pixel * w_patches) // img_w
+            patch_y = (y_pixel * h_patches) // img_h
 
             # Clamp to valid range
             patch_x = max(0, min(w_patches - 1, patch_x))

@@ -148,5 +148,168 @@ class TestDinov3Init(unittest.TestCase):
         self.assertIsNotNone(processor.transform)
 
 
+class TestDinov3WindowQueryCoords(unittest.TestCase):
+    """Tests for geographic query coordinate mapping with raster windows."""
+
+    def setUp(self):
+        import os
+        import tempfile
+        from geoai.dinov3 import DINOv3GeoProcessor
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.out_dir = os.path.join(self._tmpdir.name, "out")
+        self.proc = DINOv3GeoProcessor.__new__(DINOv3GeoProcessor)
+        self.proc.patch_size = 16
+        self.scene_path = self._write_geotiff("scene.tif")
+
+    def _write_geotiff(self, name, width=256, height=256, res=1.0, crs="EPSG:32618"):
+        import os
+        import numpy as np
+        import rasterio
+        from rasterio.transform import Affine
+
+        path = os.path.join(self._tmpdir.name, name)
+        transform = Affine(res, 0.0, 500000.0, 0.0, -res, 4500000.0)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=height,
+            width=width,
+            count=3,
+            dtype="uint8",
+            crs=crs,
+            transform=transform,
+        ) as dst:
+            dst.write(np.full((3, height, width), 120, dtype=np.uint8))
+        return path
+
+    def _query(
+        self,
+        window,
+        query_coords,
+        *,
+        source=None,
+        coord_crs="EPSG:32618",
+        target_size=128,
+        grid=(8, 8),
+    ):
+        import torch
+
+        return self.proc.compute_similarity(
+            source=self.scene_path if source is None else source,
+            features=torch.randn(*grid, 16),
+            query_coords=query_coords,
+            coord_crs=coord_crs,
+            window=window,
+            target_size=target_size,
+            output_dir=self.out_dir,
+        )["patch_coords"]
+
+    def test_window_same_crs(self):
+        """Geographic query inside a non-origin window maps to window-local patch."""
+        from rasterio.windows import Window
+
+        win = Window(col_off=128, row_off=128, width=128, height=128)
+        self.assertEqual(self._query(win, (500160.5, 4499823.5)), (2, 3))
+
+    def test_window_reprojected_crs(self):
+        """WGS84 query inside a projected UTM window reprojects to the right patch."""
+        from rasterio.warp import transform as transform_coords
+        from rasterio.windows import Window
+
+        win = Window(col_off=128, row_off=128, width=128, height=128)
+        lons, lats = transform_coords(
+            "EPSG:32618", "EPSG:4326", [500192.5], [4499839.5]
+        )
+        self.assertEqual(
+            self._query(win, (lons[0], lats[0]), coord_crs="EPSG:4326"), (4, 2)
+        )
+
+    def test_window_dataset_reader(self):
+        """Passing an open rasterio DatasetReader works with window and coord_crs."""
+        import rasterio
+        from rasterio.windows import Window
+
+        win = Window(col_off=128, row_off=128, width=128, height=128)
+        with rasterio.open(self.scene_path) as src:
+            self.assertEqual(
+                self._query(win, (500160.5, 4499839.5), source=src), (2, 2)
+            )
+
+    def test_window_out_of_bounds_raises(self):
+        """Geographic query outside the loaded window raises ValueError."""
+        from rasterio.windows import Window
+
+        win = Window(col_off=128, row_off=128, width=128, height=128)
+        with self.assertRaises(ValueError):
+            self._query(win, (500016.5, 4499983.5))
+
+    def test_clipped_window(self):
+        """Window crossing top/left raster edge maps queries against clipped data."""
+        from rasterio.windows import Window
+
+        win = Window(col_off=-16, row_off=0, width=144, height=128)
+        self.assertEqual(self._query(win, (500120.5, 4499967.5)), (7, 2))
+
+    def test_fractional_window_and_boundaries(self):
+        """Fractional windows map interior points, internal seams, and reject far edges."""
+        from rasterio.windows import Window
+
+        # Interior point near fractional right edge (width=128.4 -> 128 cols)
+        self.assertEqual(
+            self._query(Window(0, 0, 128.4, 128), (500128.1, 4499967.5)), (7, 2)
+        )
+        # Exact center of fractional window snaps cleanly to patch (4, 4)
+        self.assertEqual(
+            self._query(Window(0, 0, 128.1, 128.1), (500064.05, 4499935.95)), (4, 4)
+        )
+        # Resized 100x100 window preserves fractional local coords until resize
+        self.assertEqual(
+            self._query(Window(0.75, 0, 100, 100), (500013.5, 4499975.0)), (1, 2)
+        )
+        # Exact excluded right edge raises ValueError
+        with self.assertRaises(ValueError):
+            self._query(Window(127.9, 128, 128.1, 128), (500256.0, 4499835.5))
+
+    def test_submeter_utm_fractional_bottom_edge_raises(self):
+        """Excluded bottom edge on a submeter UTM fractional window raises ValueError."""
+        from rasterio.windows import Window
+
+        submeter = self._write_geotiff("submeter.tif", res=0.25)
+        win = Window(col_off=128, row_off=127.6, width=128, height=128.4)
+        with self.assertRaises(ValueError):
+            self._query(win, (500040.0, 4499936.0), source=submeter)
+
+    def test_non_power_of_two_patch_grid_exact(self):
+        """Pixel-to-patch conversion avoids float roundoff on non-power-of-two grids."""
+        from rasterio.windows import Window
+
+        wide = self._write_geotiff("wide.tif", width=960, height=896)
+        win = Window(col_off=1, row_off=0, width=928, height=896)
+        self.assertEqual(
+            self._query(
+                win,
+                (500497.5, 4499983.5),
+                source=wide,
+                target_size=896,
+                grid=(56, 58),
+            ),
+            (31, 1),
+        )
+
+    def test_load_geotiff_non_overlapping_window_returns_empty(self):
+        """Non-overlapping window preserves empty array return without WindowError."""
+        from rasterio.windows import Window
+
+        data, metadata = self.proc.load_geotiff(
+            self.scene_path, window=Window(300, 300, 32, 32)
+        )
+        self.assertEqual(data.size, 0)
+        self.assertEqual(metadata["profile"]["width"], 0)
+        self.assertEqual(metadata["profile"]["height"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
