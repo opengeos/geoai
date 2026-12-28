@@ -171,16 +171,23 @@ def calc_stats(dataset, divide_by: float = 1.0) -> Tuple[np.ndarray, np.ndarray]
     # Resetting statistics
     accum_mean = 0
     accum_std = 0
+    files_with_data = 0
 
     for file in files:
         with rasterio.open(file) as src:
-            img = src.read() / divide_by  # type: ignore
-        accum_mean += img.reshape((img.shape[0], -1)).mean(axis=1)
-        accum_std += img.reshape((img.shape[0], -1)).std(axis=1)
+            img = src.read(masked=True) / divide_by  # type: ignore
+        pixels = img.reshape((img.shape[0], -1))
+        # A band that is all nodata adds 0 here and is not counted below
+        accum_mean += np.ma.filled(pixels.mean(axis=1), 0)
+        accum_std += np.ma.filled(pixels.std(axis=1), 0)
+        files_with_data += pixels.count(axis=1) > 0
+
+    if np.any(files_with_data == 0):
+        raise ValueError("At least one band has no valid (non-nodata) pixels.")
 
     # at the end, we shall have 2 vectors with length n=chnls
-    # we will average them considering the number of images
-    return accum_mean / len(files), accum_std / len(files)
+    # we will average them considering the number of images with valid pixels
+    return accum_mean / files_with_data, accum_std / files_with_data
 
 
 def get_raster_info(raster_path: str) -> Dict[str, Any]:
