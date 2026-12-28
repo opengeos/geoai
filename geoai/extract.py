@@ -3034,13 +3034,14 @@ class AgricultureFieldDelineator(ObjectDetector):
 
             # Calculate statistics for each 0-based band (rasterio uses 1-based band indices)
             for band in band_selection:
-                band_data = src.read(band + 1)
+                band_data = src.read(band + 1, masked=True)
 
                 # Sample values
                 sample_values = band_data[sample_rows, sample_cols]
 
-                # Remove invalid values (e.g., nodata)
-                valid_samples = sample_values[np.isfinite(sample_values)]
+                # Remove invalid values (nodata, NaN, inf)
+                valid_samples = sample_values.compressed()
+                valid_samples = valid_samples[np.isfinite(valid_samples)]
 
                 # Calculate statistics
                 mean = float(np.mean(valid_samples)) if valid_samples.size > 0 else 0.0
