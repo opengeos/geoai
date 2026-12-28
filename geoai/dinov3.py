@@ -23,6 +23,7 @@ import torchvision.transforms as transforms
 from huggingface_hub import hf_hub_download
 from PIL import Image
 from rasterio.io import DatasetReader
+from rasterio.transform import rowcol as rasterio_rowcol
 from rasterio.windows import Window
 
 from .utils import coords_to_xy, dict_to_image, dict_to_rioxarray, get_device
@@ -285,6 +286,7 @@ class DINOv3GeoProcessor:
                         or effective_window.height != actual_h
                     )
                 ):
+                    # Rescale transform when fractional window lengths differ from read array shape
                     sx = effective_window.width / actual_w
                     sy = effective_window.height / actual_h
                     win_transform = rasterio.Affine(
@@ -566,7 +568,7 @@ class DINOv3GeoProcessor:
             xs, ys = transform_coords(coord_crs, src_crs, [x_coord], [y_coord])
             x_coord, y_coord = xs[0], ys[0]
 
-        row_f, col_f = rasterio.transform.rowcol(transform, x_coord, y_coord, op=float)
+        row_f, col_f = rasterio_rowcol(transform, x_coord, y_coord, op=float)
         if not (math.isfinite(col_f) and math.isfinite(row_f)):
             raise ValueError(
                 f"Query coordinates {query_coords} produced non-finite "
@@ -623,6 +625,11 @@ class DINOv3GeoProcessor:
 
         Returns:
             Dictionary containing similarity results and metadata
+
+        Raises:
+            ValueError: If geographic ``query_coords`` (with ``coord_crs`` set)
+                map to non-finite coordinates or fall outside the loaded image
+                or window bounds.
         """
         os.makedirs(output_dir, exist_ok=True)
 
@@ -769,7 +776,9 @@ class DINOv3GeoProcessor:
 
         # Save metadata
         metadata_dict = {
-            "input_path": source,
+            "input_path": (
+                source.name if isinstance(source, DatasetReader) else source
+            ),
             "query_coords": query_coords,
             "patch_coords": (patch_x, patch_y),
             "patch_grid_size": (h_patches, w_patches),

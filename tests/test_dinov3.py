@@ -229,14 +229,27 @@ class TestDinov3WindowQueryCoords(unittest.TestCase):
 
     def test_window_dataset_reader(self):
         """Passing an open rasterio DatasetReader works with window and coord_crs."""
+        import json
         import rasterio
+        import torch
         from rasterio.windows import Window
 
         win = Window(col_off=128, row_off=128, width=128, height=128)
         with rasterio.open(self.scene_path) as src:
-            self.assertEqual(
-                self._query(win, (500160.5, 4499839.5), source=src), (2, 2)
+            result = self.proc.compute_similarity(
+                source=src,
+                features=torch.randn(8, 8, 16),
+                query_coords=(500160.5, 4499839.5),
+                coord_crs="EPSG:32618",
+                window=win,
+                target_size=128,
+                save_features=True,
+                output_dir=self.out_dir,
             )
+            self.assertEqual(result["patch_coords"], (2, 2))
+            with open(result["output_paths"]["metadata"], encoding="utf-8") as f:
+                saved_meta = json.load(f)
+            self.assertEqual(saved_meta["input_path"], self.scene_path)
 
     def test_window_out_of_bounds_raises(self):
         """Geographic query outside the loaded window raises ValueError."""
