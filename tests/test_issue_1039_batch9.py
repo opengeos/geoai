@@ -774,6 +774,198 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                 self.assertTrue(res[key])
                 self.assertTrue(any("GlobStep" in w for w in res["warnings"]))
 
+    def test_rejects_uncovered_step_path_parameters(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            tools = PipelineTools(workspace_dir=ws)
+            bad_cases = [
+                (
+                    "CanopyHeightStep",
+                    "checkpoint_path",
+                    str(Path(outside) / "escape.ckpt"),
+                ),
+                ("CanopyHeightStep", "checkpoint_path", "../escape.ckpt"),
+                ("MosaicStep", "mask_file", str(Path(outside) / "mask.tif")),
+                ("MosaicStep", "mask_file", "../mask.tif"),
+                (
+                    "STACDownloadStep",
+                    "aoi",
+                    str(Path(outside) / "outside.geojson"),
+                ),
+                ("STACDownloadStep", "aoi", "../aoi.geojson"),
+            ]
+            for idx, (step_type, param, bad_val) in enumerate(bad_cases):
+                with self.subTest(step_type=step_type, param=param, bad_val=bad_val):
+                    steps = [{"type": step_type, param: bad_val}]
+                    cfg = json.dumps({"name": f"bad_{idx}", "steps": steps})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertFalse(val["valid"])
+                    self.assertTrue(
+                        any("Access denied" in e for e in val["errors"]),
+                        val["errors"],
+                    )
+                    out_cfg = f"configs/bad_{idx}.json"
+                    built = json.loads(
+                        tools.build_pipeline_config(
+                            steps=steps, name=f"bad_{idx}", output_path=out_cfg
+                        )
+                    )
+                    self.assertFalse(built["valid"])
+                    self.assertFalse((Path(ws) / out_cfg).exists())
+                    with self.assertRaises(ValueError):
+                        tools.run_pipeline(cfg, dry_run=True)
+
+            valid_steps = [
+                {
+                    "type": "STACDownloadStep",
+                    "name": "stac_rel",
+                    "aoi": "aois/study.geojson",
+                },
+                {
+                    "type": "STACDownloadStep",
+                    "name": "stac_bbox",
+                    "aoi": [-122.5, 37.5, -122.0, 38.0],
+                },
+                {
+                    "type": "STACDownloadStep",
+                    "name": "stac_geojson",
+                    "aoi": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [
+                                [-122.5, 37.5],
+                                [-122.0, 37.5],
+                                [-122.0, 38.0],
+                                [-122.5, 38.0],
+                                [-122.5, 37.5],
+                            ]
+                        ],
+                    },
+                },
+                {
+                    "type": "CanopyHeightStep",
+                    "name": "canopy_none",
+                    "checkpoint_path": None,
+                },
+                {"type": "MosaicStep", "name": "mosaic_none", "mask_file": None},
+            ]
+            for step in valid_steps:
+                with self.subTest(valid_step=step["name"]):
+                    cfg = json.dumps({"name": step["name"], "steps": [step]})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertTrue(val["valid"], val["errors"])
+
+    def test_rejects_filename_and_fragment_traversal_in_steps(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            tools = PipelineTools(workspace_dir=ws)
+            bad_filenames = [
+                "../escape.tif",
+                "..\\escape.tif",
+                "sub/escape.tif",
+                str(Path(outside) / "escape.tif"),
+                "",
+                ".",
+                "..",
+                None,
+                "bad\x00.tif",
+            ]
+            for step_type in ("TemporalCompositeStep", "MosaicStep"):
+                for idx, bad_name in enumerate(bad_filenames):
+                    with self.subTest(step_type=step_type, output_filename=bad_name):
+                        steps = [{"type": step_type, "output_filename": bad_name}]
+                        cfg = json.dumps({"name": f"fn_{idx}", "steps": steps})
+                        val = json.loads(tools.validate_pipeline(cfg))
+                        self.assertFalse(val["valid"])
+                        self.assertTrue(
+                            any("Access denied" in e for e in val["errors"]),
+                            val["errors"],
+                        )
+                        out_cfg = f"configs/fn_{step_type}_{idx}.json"
+                        built = json.loads(
+                            tools.build_pipeline_config(
+                                steps=steps,
+                                name=f"fn_{idx}",
+                                output_path=out_cfg,
+                            )
+                        )
+                        self.assertFalse(built["valid"])
+                        self.assertFalse((Path(ws) / out_cfg).exists())
+                        with self.assertRaises(ValueError):
+                            tools.run_pipeline(cfg, dry_run=True)
+
+            bad_fragments = [
+                ("CleanMaskStep", "suffix", "/../../escape"),
+                ("CleanMaskStep", "suffix", "\\..\\escape"),
+                ("CleanMaskStep", "suffix", ".."),
+                ("CleanMaskStep", "suffix", "_ok\x00"),
+                ("SemanticSegmentationStep", "suffix", "/../../escape"),
+                ("SemanticSegmentationStep", "suffix", "\\..\\escape"),
+                ("SemanticSegmentationStep", "suffix", ".."),
+                ("SemanticSegmentationStep", "suffix", "_ok\x00"),
+                ("RasterToVectorStep", "output_format", "/../../escape.geojson"),
+                ("RasterToVectorStep", "output_format", "\\..\\escape.gpkg"),
+                ("RegularizeVectorStep", "output_format", "/../../escape.geojson"),
+                ("RegularizeVectorStep", "output_format", "\\..\\escape.gpkg"),
+            ]
+            for idx, (step_type, param, bad_val) in enumerate(bad_fragments):
+                with self.subTest(step_type=step_type, param=param, bad_val=bad_val):
+                    steps = [{"type": step_type, param: bad_val}]
+                    cfg = json.dumps({"name": f"frag_{idx}", "steps": steps})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertFalse(val["valid"])
+                    self.assertTrue(
+                        any("Access denied" in e for e in val["errors"]),
+                        val["errors"],
+                    )
+                    out_cfg = f"configs/frag_{idx}.json"
+                    built = json.loads(
+                        tools.build_pipeline_config(
+                            steps=steps, name=f"frag_{idx}", output_path=out_cfg
+                        )
+                    )
+                    self.assertFalse(built["valid"])
+                    self.assertFalse((Path(ws) / out_cfg).exists())
+                    with self.assertRaises(ValueError):
+                        tools.run_pipeline(cfg, dry_run=True)
+
+            valid_steps = [
+                {
+                    "type": "TemporalCompositeStep",
+                    "name": "comp_ok",
+                    "output_filename": "composite_2026.tif",
+                },
+                {
+                    "type": "MosaicStep",
+                    "name": "mos_ok",
+                    "output_filename": "mosaic_out.tif",
+                },
+                {"type": "CleanMaskStep", "name": "clean_ok", "suffix": "_mask"},
+                {
+                    "type": "RasterToVectorStep",
+                    "name": "r2v_ok",
+                    "output_format": ".geojson",
+                },
+                {
+                    "type": "RegularizeVectorStep",
+                    "name": "reg_none",
+                    "output_format": None,
+                },
+            ]
+            for step in valid_steps:
+                with self.subTest(valid_step=step["name"]):
+                    cfg = json.dumps({"name": step["name"], "steps": [step]})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertTrue(val["valid"], val["errors"])
+
 
 class TestGeoAIWorkflowAgent(unittest.TestCase):
     """Tests for GeoAIWorkflowAgent tool composition with stubbed strands/boto3."""

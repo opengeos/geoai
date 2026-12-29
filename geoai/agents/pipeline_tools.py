@@ -47,8 +47,13 @@ _PATH_LIKE_STEP_KEYS = frozenset(
         "input_dir",
         "output_dir",
         "checkpoint_dir",
+        "checkpoint_path",
+        "mask_file",
     }
 )
+
+_FILENAME_STEP_KEYS = frozenset({"output_filename"})
+_FILENAME_FRAGMENT_STEP_KEYS = frozenset({"suffix", "output_format"})
 
 
 class PipelineTools:
@@ -117,6 +122,43 @@ class PipelineTools:
                 f"Access denied: path '{path}' resolves outside workspace '{self.workspace_dir}'."
             )
         return resolved
+
+    def _validate_simple_filename(self, filename: Any) -> str:
+        """Ensure ``filename`` is a single safe filename without path components."""
+        if (
+            not isinstance(filename, str)
+            or not filename.strip()
+            or "\x00" in filename
+            or "/" in filename
+            or "\\" in filename
+            or filename in (".", "..")
+            or os.path.isabs(filename)
+            or bool(os.path.splitdrive(filename)[0])
+            or Path(filename).name != filename
+        ):
+            raise ValueError(
+                f"Access denied: filename {filename!r} must be a simple name "
+                "without directory separators or traversal."
+            )
+        return filename
+
+    def _validate_filename_fragment(self, fragment: Any) -> Any:
+        """Reject path separators, drive prefixes, NUL bytes, or ``..`` in filename fragments."""
+        if not isinstance(fragment, str):
+            return fragment
+        if (
+            "\x00" in fragment
+            or "/" in fragment
+            or "\\" in fragment
+            or ".." in fragment
+            or os.path.isabs(fragment)
+            or bool(os.path.splitdrive(fragment)[0])
+        ):
+            raise ValueError(
+                f"Access denied: filename fragment {fragment!r} must not contain "
+                "path separators, drive prefixes, NUL bytes, or traversal ('..')."
+            )
+        return fragment
 
     def _parse_config_input(
         self, config_json_or_path: str
@@ -244,9 +286,35 @@ class PipelineTools:
 
             resolved_step: Dict[str, Any] = {"type": step_type, **step_copy}
             for key, val in step_copy.items():
-                if key in _PATH_LIKE_STEP_KEYS and val is not None:
+                if key in _FILENAME_STEP_KEYS:
+                    try:
+                        resolved_step[key] = self._validate_simple_filename(val)
+                    except ValueError as exc:
+                        errors.append(
+                            f"Step {idx} ({step_type}) parameter '{key}': {exc}"
+                        )
+                    continue
+                if val is None:
+                    continue
+                if key in _PATH_LIKE_STEP_KEYS:
                     try:
                         resolved_step[key] = self._resolve_and_validate_path(str(val))
+                    except ValueError as exc:
+                        errors.append(
+                            f"Step {idx} ({step_type}) parameter '{key}': {exc}"
+                        )
+                elif key == "aoi" and isinstance(val, (str, os.PathLike)):
+                    try:
+                        resolved_step[key] = self._resolve_and_validate_path(
+                            os.fspath(val)
+                        )
+                    except ValueError as exc:
+                        errors.append(
+                            f"Step {idx} ({step_type}) parameter '{key}': {exc}"
+                        )
+                elif key in _FILENAME_FRAGMENT_STEP_KEYS:
+                    try:
+                        resolved_step[key] = self._validate_filename_fragment(val)
                     except ValueError as exc:
                         errors.append(
                             f"Step {idx} ({step_type}) parameter '{key}': {exc}"
