@@ -1435,6 +1435,57 @@ class TestCalcRegressionMetrics(unittest.TestCase):
         self.assertEqual(res_ma["count"], 2)
         self.assertEqual(res_ma["rmse"], 0.0)
 
+    def test_cancellation_per_side_scaling_subnormal_ccc_and_ratios(self):
+        import math
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            # 1. Cancellation-aware mean retains tiny residual after large terms cancel.
+            a = np.array([1e200, -1e200, 1e-200], dtype=np.float64)
+            res_cancel = utils.calc_regression_metrics(np.zeros(3), a)
+            self.assertAlmostEqual(res_cancel["bias"], 1e-200 / 3.0, delta=1e-212)
+            res_cancel_self = utils.calc_regression_metrics(a, a, nrmse_norm="mean")
+            self.assertEqual(res_cancel_self["nrmse"], 0.0)
+
+            # 2. Independent per-side scaling preserves subnormal reference alongside huge pred.
+            s = np.nextafter(0.0, 1.0)
+            gt_tiny = np.array([0.0, s, 2.0 * s], dtype=np.float64)
+            pred_huge = np.array([0.0, 5e307, 1e308], dtype=np.float64)
+            res_mixed = utils.calc_regression_metrics(gt_tiny, pred_huge)
+            self.assertAlmostEqual(res_mixed["pearson_r"], 1.0)
+            self.assertTrue(math.isinf(res_mixed["r2"]) and res_mixed["r2"] < 0)
+            self.assertTrue(math.isinf(res_mixed["nrmse"]) and res_mixed["nrmse"] > 0)
+
+            # 3. Separate deviation exponents prevent CCC covariance underflow.
+            res_ccc1 = utils.calc_regression_metrics(
+                np.array([0.0, 1e-323, 2e-323], dtype=np.float64),
+                np.array([-1.0, 0.0, 1.0], dtype=np.float64),
+            )
+            self.assertGreater(res_ccc1["ccc"], 0.0)
+            self.assertTrue(math.isclose(res_ccc1["ccc"], 2e-323, rel_tol=0.25))
+
+            res_ccc2 = utils.calc_regression_metrics(
+                np.array([1.0, 1.5, 2.0], dtype=np.float64),
+                np.array([0.0, 1e-322, 2e-322], dtype=np.float64),
+            )
+            self.assertGreater(res_ccc2["ccc"], 0.0)
+            self.assertTrue(math.isclose(res_ccc2["ccc"], 3e-323, rel_tol=0.25))
+
+            # 4. Normalized ratio division prevents premature RPIQ/NRMSE/RPD overflow.
+            gt_r = np.r_[np.tile([-1e307, 1e307], 50), 0.0]
+            pred_r = gt_r.copy()
+            pred_r[-1] = float(2**332)
+            res_r = utils.calc_regression_metrics(gt_r, pred_r)
+            self.assertTrue(math.isfinite(res_r["rpiq"]))
+            self.assertTrue(
+                math.isclose(res_r["rpiq"], 2.29737622377926e208, rel_tol=1e-12)
+            )
+            self.assertTrue(math.isfinite(res_r["rpd"]))
+            self.assertTrue(math.isfinite(res_r["nrmse"]))
+        self.assertEqual(caught, [])
+
 
 if __name__ == "__main__":
     unittest.main()
