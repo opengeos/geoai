@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import ntpath
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -133,7 +134,7 @@ class PipelineTools:
             or "\\" in filename
             or filename in (".", "..")
             or os.path.isabs(filename)
-            or bool(os.path.splitdrive(filename)[0])
+            or bool(ntpath.splitdrive(filename)[0])
             or Path(filename).name != filename
         ):
             raise ValueError(
@@ -144,15 +145,16 @@ class PipelineTools:
 
     def _validate_filename_fragment(self, fragment: Any) -> Any:
         """Reject path separators, drive prefixes, NUL bytes, or ``..`` in filename fragments."""
-        if not isinstance(fragment, str):
+        if fragment is None:
             return fragment
+        text = fragment if isinstance(fragment, str) else str(fragment)
         if (
-            "\x00" in fragment
-            or "/" in fragment
-            or "\\" in fragment
-            or ".." in fragment
-            or os.path.isabs(fragment)
-            or bool(os.path.splitdrive(fragment)[0])
+            "\x00" in text
+            or "/" in text
+            or "\\" in text
+            or ".." in text
+            or os.path.isabs(text)
+            or bool(ntpath.splitdrive(text)[0])
         ):
             raise ValueError(
                 f"Access denied: filename fragment {fragment!r} must not contain "
@@ -565,6 +567,23 @@ class PipelineTools:
                 # Validate each resolved target so symlinks cannot escape allowed roots.
                 item["input_path"] = self._resolve_and_validate_path(item["input_path"])
                 validated_items.append(item)
+
+        output_dirs_to_check: List[str] = []
+        if resolved_output_dir is not None:
+            output_dirs_to_check.append(resolved_output_dir)
+        elif resolved_input_dir is not None:
+            output_dirs_to_check.append(resolved_input_dir)
+            if validated_items:
+                for item in validated_items:
+                    parent = os.path.dirname(item["input_path"])
+                    if parent and parent not in output_dirs_to_check:
+                        output_dirs_to_check.append(parent)
+
+        for step in pipe.steps:
+            out_name = getattr(step, "output_filename", None)
+            if isinstance(out_name, str):
+                for target_dir in output_dirs_to_check:
+                    self._resolve_and_validate_path(os.path.join(target_dir, out_name))
 
         if dry_run:
             return json.dumps(

@@ -871,6 +871,7 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                 "../escape.tif",
                 "..\\escape.tif",
                 "sub/escape.tif",
+                "C:escape.tif",
                 str(Path(outside) / "escape.tif"),
                 "",
                 ".",
@@ -905,16 +906,24 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             bad_fragments = [
                 ("CleanMaskStep", "suffix", "/../../escape"),
                 ("CleanMaskStep", "suffix", "\\..\\escape"),
+                ("CleanMaskStep", "suffix", "C:escape"),
                 ("CleanMaskStep", "suffix", ".."),
                 ("CleanMaskStep", "suffix", "_ok\x00"),
+                ("CleanMaskStep", "suffix", ["\\..\\x"]),
                 ("SemanticSegmentationStep", "suffix", "/../../escape"),
                 ("SemanticSegmentationStep", "suffix", "\\..\\escape"),
+                ("SemanticSegmentationStep", "suffix", "C:escape"),
                 ("SemanticSegmentationStep", "suffix", ".."),
                 ("SemanticSegmentationStep", "suffix", "_ok\x00"),
+                ("SemanticSegmentationStep", "suffix", ["/../x"]),
                 ("RasterToVectorStep", "output_format", "/../../escape.geojson"),
                 ("RasterToVectorStep", "output_format", "\\..\\escape.gpkg"),
+                ("RasterToVectorStep", "output_format", "C:.geojson"),
+                ("RasterToVectorStep", "output_format", ["/../x.geojson"]),
                 ("RegularizeVectorStep", "output_format", "/../../escape.geojson"),
                 ("RegularizeVectorStep", "output_format", "\\..\\escape.gpkg"),
+                ("RegularizeVectorStep", "output_format", "C:.gpkg"),
+                ("RegularizeVectorStep", "output_format", {"k": "/../x"}),
             ]
             for idx, (step_type, param, bad_val) in enumerate(bad_fragments):
                 with self.subTest(step_type=step_type, param=param, bad_val=bad_val):
@@ -965,6 +974,151 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                     cfg = json.dumps({"name": step["name"], "steps": [step]})
                     val = json.loads(tools.validate_pipeline(cfg))
                     self.assertTrue(val["valid"], val["errors"])
+
+            # Safe non-string fragments bypass Access denied and reach Pipeline.validate().
+            non_str_safe = json.dumps(
+                {
+                    "name": "non_str_safe",
+                    "steps": [{"type": "SpeckleFilterStep", "suffix": 5}],
+                }
+            )
+            non_str_val = json.loads(tools.validate_pipeline(non_str_safe))
+            self.assertFalse(non_str_val["valid"])
+            self.assertFalse(
+                any("Access denied" in e for e in non_str_val["errors"]),
+                non_str_val["errors"],
+            )
+            self.assertTrue(
+                any("suffix" in e for e in non_str_val["errors"]),
+                non_str_val["errors"],
+            )
+
+    def _write_tiny_geotiff(self, path: Path) -> None:
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+
+        data = np.zeros((1, 2, 2), dtype="uint8")
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:4326",
+            transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        ) as dst:
+            dst.write(data)
+
+    def test_mosaic_cog_false_rejects_external_output_symlink(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import MosaicStep
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_tif = in_dir / "tile.tif"
+            self._write_tiny_geotiff(in_tif)
+
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            link_path = out_dir / "link.tif"
+            try:
+                os.symlink(outside_target, link_path)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+
+            tools = PipelineTools(workspace_dir=ws)
+            cfg = json.dumps(
+                {
+                    "name": "mos_symlink",
+                    "steps": [
+                        {
+                            "type": "MosaicStep",
+                            "output_filename": "link.tif",
+                            "cog": False,
+                        }
+                    ],
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "Access denied"):
+                tools.run_pipeline(
+                    cfg, input_dir="inputs", output_dir="outputs", dry_run=True
+                )
+
+            step = MosaicStep(output_filename="link.tif", cog=False)
+            with self.assertRaisesRegex(ValueError, "Access denied"):
+                step.process({"input_paths": [str(in_tif)], "output_dir": str(out_dir)})
+
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_mosaic_cog_false_rejects_simulated_external_output_symlink(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import MosaicStep
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_tif = in_dir / "tile.tif"
+            self._write_tiny_geotiff(in_tif)
+
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            link_path = os.path.normcase(os.path.abspath(str(out_dir / "link.tif")))
+
+            real_realpath = os.path.realpath
+            real_islink = os.path.islink
+
+            def fake_realpath(p):
+                if os.path.normcase(os.path.abspath(os.fspath(p))) == link_path:
+                    return real_realpath(str(outside_target))
+                return real_realpath(p)
+
+            def fake_islink(p):
+                if os.path.normcase(os.path.abspath(os.fspath(p))) == link_path:
+                    return True
+                return real_islink(p)
+
+            tools = PipelineTools(workspace_dir=ws)
+            cfg = json.dumps(
+                {
+                    "name": "mos_sim_symlink",
+                    "steps": [
+                        {
+                            "type": "MosaicStep",
+                            "output_filename": "link.tif",
+                            "cog": False,
+                        }
+                    ],
+                }
+            )
+            with (
+                patch("os.path.realpath", side_effect=fake_realpath),
+                patch("os.path.islink", side_effect=fake_islink),
+            ):
+                with self.assertRaisesRegex(ValueError, "Access denied"):
+                    tools.run_pipeline(
+                        cfg, input_dir="inputs", output_dir="outputs", dry_run=True
+                    )
+                step = MosaicStep(output_filename="link.tif", cog=False)
+                with self.assertRaisesRegex(ValueError, "Access denied"):
+                    step.process(
+                        {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
+                    )
+
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
 
 
 class TestGeoAIWorkflowAgent(unittest.TestCase):

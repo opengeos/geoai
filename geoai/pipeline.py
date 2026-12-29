@@ -1120,6 +1120,23 @@ class CloudMaskStep(PipelineStep):
         return item
 
 
+def _validate_output_path_containment(output_dir: str, output_path: str) -> None:
+    """Reject symlink output targets or paths resolving outside ``output_dir``."""
+    output_dir_real = os.path.realpath(output_dir)
+    output_path_real = os.path.realpath(output_path)
+    try:
+        contained = (
+            os.path.commonpath([output_dir_real, output_path_real]) == output_dir_real
+        )
+    except ValueError:
+        contained = False
+    if os.path.islink(output_path) or not contained:
+        raise ValueError(
+            f"Access denied: output path '{output_path}' resolves outside "
+            f"output directory '{output_dir}' or is a symlink."
+        )
+
+
 class TemporalCompositeStep(PipelineStep):
     """Create a pixel-wise temporal composite from multiple aligned rasters.
 
@@ -1180,6 +1197,7 @@ class TemporalCompositeStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         out_name = item.get("composite_filename", self.output_filename)
         output_path = os.path.join(output_dir, out_name)
+        _validate_output_path_containment(output_dir, output_path)
 
         result_path = create_temporal_composite(
             input_paths=list(input_paths),
@@ -2439,8 +2457,6 @@ class MosaicStep(PipelineStep):
         import rasterio
         from rasterio.merge import merge as rio_merge
 
-        from geoai.utils.raster import mosaic_geotiffs, write_cog
-
         source = item[self.input_key]
         out_name = item.get("mosaic_filename", self.output_filename)
 
@@ -2448,7 +2464,10 @@ class MosaicStep(PipelineStep):
             output_dir = item.get("output_dir", str(source))
             os.makedirs(output_dir, exist_ok=True)
             output_path = os.path.join(output_dir, out_name)
+            _validate_output_path_containment(output_dir, output_path)
             try:
+                from geoai.utils.raster import mosaic_geotiffs
+
                 ok = mosaic_geotiffs(str(source), output_path, mask_file=self.mask_file)
                 if ok:
                     item[self.output_key] = output_path
@@ -2462,6 +2481,7 @@ class MosaicStep(PipelineStep):
             output_dir = item.get("output_dir", default_dir or ".")
             os.makedirs(output_dir, exist_ok=True)
             output_path = os.path.join(output_dir, out_name)
+            _validate_output_path_containment(output_dir, output_path)
 
         if not raster_paths:
             raise ValueError(f"Step '{self.name}': no input rasters to mosaic.")
@@ -2476,6 +2496,8 @@ class MosaicStep(PipelineStep):
                 ds.close()
 
         if self.cog:
+            from geoai.utils.raster import write_cog
+
             write_cog(
                 mosaic_arr,
                 output_path,
