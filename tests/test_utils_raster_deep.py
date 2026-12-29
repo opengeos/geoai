@@ -267,6 +267,38 @@ class TestRasterVectorConversion(unittest.TestCase):
         gdf = gpd.read_file(output_path)
         self.assertGreater(len(gdf), 0)
 
+    def test_raster_to_vector_respects_validity_mask(self):
+        # Every pixel of the block has label 1. Only the mask knows how it feels.
+        face = [
+            "..........",
+            "..##..##..",
+            "..##..##..",
+            "..........",
+            "..........",
+            ".#......#.",
+            ".#......#.",
+            ".########.",
+            "..........",
+            "..........",
+        ]
+        invalid = np.array([[cell == "#" for cell in row] for row in face])
+        invalid = invalid.repeat(3, axis=0).repeat(3, axis=1)
+        mask = np.full((50, 50), 255, dtype=np.uint8)
+        mask[10:40, 10:40][invalid] = 0
+        with rasterio.open(self.raster_path, "r+") as src:
+            src.write_mask(mask)
+            pixel_area = abs(src.transform.determinant)
+
+        for classes in (None, [1]):
+            with self.subTest(class_values=classes):
+                result = raster_to_vector(
+                    self.raster_path, min_area=0, class_values=classes
+                )
+                self.assertEqual(result["class"].tolist(), [1])
+                geom = result.geometry.iloc[0]
+                self.assertEqual(len(geom.interiors), 3)  # two eyes and a smile
+                self.assertAlmostEqual(geom.area / pixel_area, 900 - invalid.sum())
+
     def test_vector_to_raster_produces_geotiff(self):
         vector_path = os.path.join(self._tmpdir, "polys.geojson")
         # Create a simple vector
