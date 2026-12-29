@@ -31,7 +31,11 @@ def _load_mask_array(
         with rasterio.open(mask) as src:
             return src.read(band, masked=masked)
     if isinstance(mask, torch.Tensor):
-        return mask.detach().cpu().numpy()
+        mask = mask.detach().cpu()
+        # NumPy cannot represent bfloat16. Float32 preserves all its values.
+        if mask.dtype == torch.bfloat16:
+            mask = mask.float()
+        return mask.numpy()
     return np.asanyarray(mask)
 
 

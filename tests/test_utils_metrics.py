@@ -488,6 +488,17 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
         self.assertAlmostEqual(report["mean_boundary_f1"], 1.0)
         self.assertAlmostEqual(report["mean_boundary_iou"], 1.0)
 
+    def test_bfloat16_probabilities(self):
+        """Binary probabilities from mixed precision inference can be scored directly."""
+        gt = torch.tensor([[0, 1, 1]])
+        probs = torch.tensor(
+            [[0.125, 0.875, 0.875]], dtype=torch.bfloat16, requires_grad=True
+        )
+        report = utils.compute_confusion_matrix_report(
+            gt, gt, probabilities=probs, boundary_tolerance=None
+        )
+        self.assertAlmostEqual(report["ece"], 0.125)
+
     def test_ece_calibration_3d_and_binary(self):
         """Verify Expected Calibration Error calculation on 3D and 2D probabilities."""
         gt = np.array([[0, 0], [1, 1]], dtype=np.int64)
