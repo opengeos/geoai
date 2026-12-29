@@ -81,12 +81,14 @@ def _is_path_like(value: Any) -> bool:
     return isinstance(value, (str, os.PathLike))
 
 
-def _validate_nodata(nodata: float | None) -> float | None:
-    """Validate an optional numeric NoData sentinel."""
+def _validate_nodata(nodata: numbers.Real | None) -> int | float | None:
+    """Validate an optional numeric NoData sentinel, preserving integers exactly."""
     if nodata is None:
         return None
     if isinstance(nodata, bool) or not isinstance(nodata, numbers.Real):
         raise ValueError(f"nodata must be a real number or None, got {nodata!r}.")
+    if isinstance(nodata, (int, np.integer)):
+        return int(nodata)
     return float(nodata)
 
 
@@ -177,7 +179,7 @@ def _nodata_equals_native(raw_arr: np.ndarray, nodata: numbers.Real) -> np.ndarr
 
 
 def _valid_pixel_mask(
-    raw: np.ndarray, nodata: float | None
+    raw: np.ndarray, nodata: numbers.Real | None
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(float64_data, boolean_valid_mask)`` honoring masks, NoData, and finiteness."""
     raw_data = np.ma.getdata(raw)
@@ -249,7 +251,7 @@ def _build_float32_profile(src: Any, count: int) -> dict[str, Any]:
 def _apply_spectral_fn_to_array(
     raw: np.ndarray,
     axis: int | None,
-    nodata: float | None,
+    nodata: numbers.Real | None,
     fn_2d: Callable[[np.ndarray, int], np.ndarray],
     fill_value: float = float("nan"),
 ) -> np.ndarray:
@@ -273,7 +275,7 @@ def _apply_windowed_spectral_op(
     data: _PathLike | np.ndarray,
     output_path: _PathLike | None,
     axis: int | None,
-    nodata: float | None,
+    nodata: numbers.Real | None,
     window_size: int | None,
     fn_2d: Callable[[np.ndarray, int], np.ndarray],
     validate_bands: Callable[[int], None] | None = None,
@@ -651,7 +653,7 @@ def _estimate_haze_from_array(
 
 def _estimate_haze_from_geotiff(
     src: Any,
-    nodata: float | None,
+    nodata: numbers.Real | None,
     window_size: int | None,
     method: str,
     percentile: float,
@@ -676,6 +678,7 @@ def _estimate_haze_from_geotiff(
     total_elements = n_bands * src.height * src.width
     stride = max(1, math.ceil(total_elements / _MAX_EXACT_DOS_SAMPLES))
     chunks: list[list[np.ndarray]] = [[] for _ in range(n_bands)]
+    fallback_mins = np.full(n_bands, np.inf, dtype=np.float64)
     for win in _iter_windows(src.height, src.width, window_size):
         raw_win = src.read(window=win, masked=True)
         arr_win, valid_win = _valid_pixel_mask(raw_win, nodata)
@@ -690,6 +693,11 @@ def _estimate_haze_from_geotiff(
         else:
             sample_mask = None
         for b in range(n_bands):
+            all_vals = arr_win[b][valid_win[b]]
+            if min_value is not None:
+                all_vals = all_vals[all_vals > min_value]
+            if all_vals.size > 0:
+                fallback_mins[b] = min(fallback_mins[b], float(np.min(all_vals)))
             band_valid = (
                 valid_win[b] & sample_mask if sample_mask is not None else valid_win[b]
             )
@@ -704,6 +712,8 @@ def _estimate_haze_from_geotiff(
         if chunks[b]:
             pooled = np.concatenate(chunks[b])
             haze[b] = float(np.percentile(pooled, percentile))
+        elif np.isfinite(fallback_mins[b]):
+            haze[b] = float(fallback_mins[b])
     return haze
 
 
@@ -711,7 +721,7 @@ def _subtract_haze_block(
     raw: np.ndarray,
     haze: np.ndarray,
     spectral_axis: int,
-    nodata: float | None,
+    nodata: numbers.Real | None,
     clip_min: float | None,
     fill_value: float,
 ) -> np.ndarray:

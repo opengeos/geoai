@@ -499,6 +499,48 @@ class TestDarkObjectSubtraction(unittest.TestCase):
         )
         np.testing.assert_allclose(h_f32, [1.0], atol=1e-6)
 
+    def test_dos_exact_uint64_nodata_and_empty_sample_fallback(self):
+        from unittest.mock import patch
+
+        from geoai.tools.spectral import dark_object_subtraction
+
+        u64_arr = np.array([[[2**53, 2**53 + 1, 2**53 + 2]]], dtype=np.uint64)
+        res_u64 = dark_object_subtraction(
+            u64_arr,
+            haze_values=[0.0],
+            nodata=2**53 + 1,
+            clip_min=None,
+        )
+        self.assertEqual(np.isnan(res_u64)[0, 0].tolist(), [False, True, False])
+
+        # Even-width single-band scene where stride=2 samples only zero columns.
+        even_arr = np.zeros((1, 6, 8), dtype=np.float32)
+        even_arr[:, :, 1::2] = 0.2
+        with tempfile.TemporaryDirectory() as tmp:
+            src_even = Path(tmp) / "even_stride.tif"
+            _write_multiband_tif(src_even, even_arr, nodata=None)
+            with patch("geoai.tools.spectral._MAX_EXACT_DOS_SAMPLES", 24):
+                res_full, h_full = dark_object_subtraction(
+                    src_even,
+                    method="percentile",
+                    percentile=1.0,
+                    min_value=0.0,
+                    window_size=None,
+                    return_haze=True,
+                )
+                res_win, h_win = dark_object_subtraction(
+                    src_even,
+                    method="percentile",
+                    percentile=1.0,
+                    min_value=0.0,
+                    window_size=3,
+                    return_haze=True,
+                )
+            np.testing.assert_allclose(h_full, [0.2], atol=1e-6)
+            np.testing.assert_allclose(h_win, h_full, atol=1e-12)
+            np.testing.assert_allclose(res_win, res_full, atol=1e-12)
+            np.testing.assert_allclose(res_win[:, :, 1::2], 0.0, atol=1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()
