@@ -1057,6 +1057,15 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Access denied"):
                 step.process({"input_paths": [str(in_tif)], "output_dir": str(out_dir)})
 
+            from geoai.pipeline import CloudMaskStep
+
+            cloud_link = out_dir / "tile_cloudmask.tif"
+            os.symlink(outside_target, cloud_link)
+            with self.assertRaisesRegex(ValueError, "Access denied"):
+                CloudMaskStep(suffix="_cloudmask").process(
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)}
+                )
+
             self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
 
     def test_mosaic_cog_false_rejects_simulated_external_output_symlink(self):
@@ -1117,6 +1126,116 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                     step.process(
                         {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
                     )
+
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_derived_output_steps_reject_simulated_external_symlink(self):
+        from geoai.pipeline import (
+            CleanMaskStep,
+            CloudMaskStep,
+            RasterToVectorStep,
+            RegularizeVectorStep,
+            SARFloodStep,
+            SmoothVectorStep,
+            SpeckleFilterStep,
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_tif = in_dir / "scene.tif"
+            in_vec = in_dir / "scene.geojson"
+            in_tif.write_bytes(b"tif")
+            in_vec.write_text('{"type":"FeatureCollection","features":[]}')
+
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+
+            cases = [
+                (
+                    "cloud_mask",
+                    CloudMaskStep(suffix="_cloudmask"),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_cloudmask.tif",
+                ),
+                (
+                    "cloud_mask_confidence",
+                    CloudMaskStep(suffix="_cloudmask", export_confidence=True),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_cloudmask_confidence.tif",
+                ),
+                (
+                    "clean_mask",
+                    CleanMaskStep(suffix="_clean"),
+                    {"output_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_clean.tif",
+                ),
+                (
+                    "raster_to_vector",
+                    RasterToVectorStep(output_format=".geojson"),
+                    {"output_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene.geojson",
+                ),
+                (
+                    "speckle_filter",
+                    SpeckleFilterStep(suffix="_speckle"),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_speckle.tif",
+                ),
+                (
+                    "sar_flood_raster",
+                    SARFloodStep(suffix="_flood", export_vector=True),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_flood.tif",
+                ),
+                (
+                    "sar_flood_vector",
+                    SARFloodStep(suffix="_flood", export_vector=True),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_flood.gpkg",
+                ),
+                (
+                    "regularize_vector",
+                    RegularizeVectorStep(suffix="_reg", output_format=".geojson"),
+                    {"vector_path": str(in_vec), "output_dir": str(out_dir)},
+                    out_dir / "scene_reg.geojson",
+                ),
+                (
+                    "smooth_vector",
+                    SmoothVectorStep(suffix="_smooth", output_format=".geojson"),
+                    {"vector_path": str(in_vec), "output_dir": str(out_dir)},
+                    out_dir / "scene_smooth.geojson",
+                ),
+            ]
+
+            real_realpath = os.path.realpath
+            real_islink = os.path.islink
+
+            for label, step, item, symlink_target in cases:
+                with self.subTest(step=label):
+                    link_norm = os.path.normcase(os.path.abspath(str(symlink_target)))
+
+                    def fake_realpath(p, _ln=link_norm):
+                        if os.path.normcase(os.path.abspath(os.fspath(p))) == _ln:
+                            return real_realpath(str(outside_target))
+                        return real_realpath(p)
+
+                    def fake_islink(p, _ln=link_norm):
+                        if os.path.normcase(os.path.abspath(os.fspath(p))) == _ln:
+                            return True
+                        return real_islink(p)
+
+                    with (
+                        patch("os.path.realpath", side_effect=fake_realpath),
+                        patch("os.path.islink", side_effect=fake_islink),
+                    ):
+                        with self.assertRaisesRegex(ValueError, "Access denied"):
+                            step.process(dict(item))
 
             self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
 

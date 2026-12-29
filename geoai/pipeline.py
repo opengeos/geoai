@@ -130,6 +130,23 @@ class PipelineResult:
 # ---------------------------------------------------------------------------
 
 
+def _validate_output_path_containment(output_dir: str, output_path: str) -> None:
+    """Reject symlink output targets or paths resolving outside ``output_dir``."""
+    output_dir_real = os.path.realpath(output_dir)
+    output_path_real = os.path.realpath(output_path)
+    try:
+        contained = (
+            os.path.commonpath([output_dir_real, output_path_real]) == output_dir_real
+        )
+    except ValueError:
+        contained = False
+    if os.path.islink(output_path) or not contained:
+        raise ValueError(
+            f"Access denied: output path '{output_path}' resolves outside "
+            f"output directory '{output_dir}' or is a symlink."
+        )
+
+
 class PipelineStep(ABC):
     """Abstract base class for pipeline steps.
 
@@ -467,17 +484,18 @@ class SemanticSegmentationStep(PipelineStep):
         Returns:
             Item with ``output_path`` key added.
         """
-        from geoai.train import (
-            semantic_inference_on_geotiff,
-            semantic_inference_on_image,
-            semantic_segmentation,
-        )
-
         input_path = item["input_path"]
         output_dir = item.get("output_dir", ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, output_path)
+
+        from geoai.train import (
+            semantic_inference_on_geotiff,
+            semantic_inference_on_image,
+            semantic_segmentation,
+        )
 
         # Hold the lock during lazy model loading and inference on the shared
         # PyTorch model so concurrent workers do not race on shared model or
@@ -607,13 +625,14 @@ class RasterToVectorStep(PipelineStep):
         Returns:
             Item with ``output_key`` added pointing to the vector file.
         """
-        from geoai.utils.raster import raster_to_vector
-
         raster_path = item[self.input_key]
         base_name = os.path.splitext(os.path.basename(raster_path))[0]
         output_dir = item.get("output_dir", os.path.dirname(raster_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         vector_path = os.path.join(output_dir, f"{base_name}{self.output_format}")
+        _validate_output_path_containment(output_dir, vector_path)
+
+        from geoai.utils.raster import raster_to_vector
 
         raster_to_vector(
             raster_path,
@@ -693,6 +712,7 @@ class ONNXInferenceStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, output_path)
 
         with self._lock:
             if self._model is None:
@@ -791,6 +811,7 @@ class CanopyHeightStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, output_path)
 
         with self._lock:
             if self._model is None:
@@ -865,13 +886,14 @@ class CleanMaskStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Clean a single raster mask file."""
-        from geoai.tools.multiclean import clean_raster
-
         raster_path = item[self.input_key]
         base_name = os.path.splitext(os.path.basename(raster_path))[0]
         output_dir = item.get("output_dir", os.path.dirname(raster_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         cleaned_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, cleaned_path)
+
+        from geoai.tools.multiclean import clean_raster
 
         clean_raster(
             input_path=raster_path,
@@ -1095,13 +1117,19 @@ class CloudMaskStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Generate a cloud mask GeoTIFF for a single raster item."""
-        from geoai.tools.cloudmask import predict_cloud_mask_from_raster
-
         input_path = item[self.input_key]
         output_dir = item.get("output_dir", os.path.dirname(input_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, output_path)
+        if self.export_confidence:
+            conf_base, conf_ext = os.path.splitext(output_path)
+            _validate_output_path_containment(
+                output_dir, f"{conf_base}_confidence{conf_ext or '.tif'}"
+            )
+
+        from geoai.tools.cloudmask import predict_cloud_mask_from_raster
 
         predict_cloud_mask_from_raster(
             input_path=input_path,
@@ -1118,23 +1146,6 @@ class CloudMaskStep(PipelineStep):
         )
         item[self.output_key] = output_path
         return item
-
-
-def _validate_output_path_containment(output_dir: str, output_path: str) -> None:
-    """Reject symlink output targets or paths resolving outside ``output_dir``."""
-    output_dir_real = os.path.realpath(output_dir)
-    output_path_real = os.path.realpath(output_path)
-    try:
-        contained = (
-            os.path.commonpath([output_dir_real, output_path_real]) == output_dir_real
-        )
-    except ValueError:
-        contained = False
-    if os.path.islink(output_path) or not contained:
-        raise ValueError(
-            f"Access denied: output path '{output_path}' resolves outside "
-            f"output directory '{output_dir}' or is a symlink."
-        )
 
 
 class TemporalCompositeStep(PipelineStep):
@@ -1727,17 +1738,18 @@ class SpeckleFilterStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Write a speckle-filtered SAR GeoTIFF for a single item."""
-        from geoai.tools.sar import speckle_filter
-
         input_path = item[self.input_key]
         output_dir = item.get("output_dir") or os.path.dirname(input_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, output_path)
         if _paths_refer_to_same_file(output_path, input_path):
             raise ValueError(
                 f"Speckle output '{output_path}' would overwrite the input raster."
             )
+
+        from geoai.tools.sar import speckle_filter
 
         result_path = speckle_filter(
             image=input_path,
@@ -1977,18 +1989,21 @@ class SARFloodStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Run SAR flood detection for a single item."""
-        from geoai.tools.sar import detect_sar_flood
-
         during_path = item[self.input_key]
         output_dir = item.get("output_dir") or os.path.dirname(during_path) or "."
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(during_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        _validate_output_path_containment(output_dir, output_path)
         vector_path = (
             os.path.join(output_dir, f"{base_name}{self.suffix}.gpkg")
             if self.export_vector
             else None
         )
+        if vector_path is not None:
+            _validate_output_path_containment(output_dir, vector_path)
+
+        from geoai.tools.sar import detect_sar_flood
 
         result = detect_sar_flood(
             during_flood_path=during_path,
@@ -2206,6 +2221,7 @@ class AccuracyAssessmentStep(PipelineStep):
             os.makedirs(output_dir, exist_ok=True)
             base_name = os.path.splitext(os.path.basename(pred_path))[0]
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
+            _validate_output_path_containment(output_dir, report_path)
 
             for src in (pred_path, gt_path):
                 if (
@@ -2304,15 +2320,16 @@ class RegularizeVectorStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Regularize vector polygons for a single work item."""
-        from geoai.utils.geometry import regularize
-        from geoai.utils.vector import write_vector
-
         vector_path = item[self.input_key]
         base_name, in_ext = os.path.splitext(os.path.basename(vector_path))
         ext = self.output_format or in_ext or ".geojson"
         output_dir = item.get("output_dir", os.path.dirname(vector_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}{ext}")
+        _validate_output_path_containment(output_dir, output_path)
+
+        from geoai.utils.geometry import regularize
+        from geoai.utils.vector import write_vector
 
         gdf = regularize(
             data=vector_path,
@@ -2387,14 +2404,15 @@ class SmoothVectorStep(PipelineStep):
 
     def process(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Smooth vector geometries for a single work item."""
-        from geoai.utils.vector import smooth_vector, write_vector
-
         vector_path = item[self.input_key]
         base_name, in_ext = os.path.splitext(os.path.basename(vector_path))
         ext = self.output_format or in_ext or ".geojson"
         output_dir = item.get("output_dir", os.path.dirname(vector_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}{ext}")
+        _validate_output_path_containment(output_dir, output_path)
+
+        from geoai.utils.vector import smooth_vector, write_vector
 
         smoothed = smooth_vector(
             vector_data=vector_path,
