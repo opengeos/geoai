@@ -1,5 +1,6 @@
 """Segmentation, confusion-matrix, boundary, calibration, and vector evaluation utilities."""
 
+import itertools
 import math
 import numbers
 import os
@@ -1527,6 +1528,38 @@ def _exact_scaled_sum(arr: np.ndarray, extra_exp: int = 0) -> Tuple[float, int]:
     return m, e + extra_exp
 
 
+def _exact_residual_sum(
+    y_pred: np.ndarray, y_true: np.ndarray
+) -> Tuple[float, int, Optional[float]]:
+    """Return ``(mantissa, exp, exact_total)`` for ``sum(y_pred - y_true)``.
+
+    Feeds ``y_pred`` and ``-y_true`` into a single ``math.fsum`` call so
+    cross-element cancellation is exact across finite and overflowing pairs.
+    """
+    try:
+        total = math.fsum(itertools.chain(y_pred, -y_true))
+    except OverflowError:
+        k = math.frexp(2 * y_pred.size)[1] + 2
+        total_s = math.fsum(
+            itertools.chain(np.ldexp(y_pred, -k), np.ldexp(-y_true, -k))
+        )
+        if total_s == 0.0:
+            return 0.0, 0, 0.0
+        m, e = math.frexp(total_s)
+        return m, e + k, None
+    if total == 0.0:
+        return 0.0, 0, 0.0
+    m, e = math.frexp(total)
+    return m, e, total
+
+
+def _centered_deviations(arr: np.ndarray) -> np.ndarray:
+    """Return two-pass centered deviations preserving small spreads around large means."""
+    mean0 = _scaled_mean(arr)
+    shifted = arr - mean0
+    return shifted - _scaled_mean(shifted)
+
+
 def _choose_work_exp(arr: np.ndarray) -> int:
     """Choose a power-of-two scaling exponent keeping *arr* away from over/underflow."""
     max_abs = float(np.max(np.abs(arr)))
@@ -1727,9 +1760,9 @@ def calc_regression_metrics(
 
     exact_match = bool(np.array_equal(y_true, y_pred))
 
-    # Preserve original-scale residuals wherever subtraction is finite so large
-    # operands do not erase representable tiny residuals, and only downscale
-    # elements whose subtraction overflows.
+    # Compute the exact signed residual sum in one math.fsum pass across all
+    # elements so cancellation holds across finite and overflowing pairs, while
+    # keeping original-scale residuals wherever subtraction is finite.
     if exact_match:
         bias = 0.0
         mae = 0.0
@@ -1738,35 +1771,38 @@ def calc_regression_metrics(
         ubrmse = 0.0
         rmse_u = 0.0
         rmse_exp = 0
+        bias_sum_m = 0.0
+        bias_sum_e = 0
     else:
+        bias_sum_m, bias_sum_e, bias_exact_total = _exact_residual_sum(y_pred, y_true)
+        bias = (
+            bias_exact_total / count
+            if bias_exact_total is not None
+            else _ldexp_or_inf(bias_sum_m / count, bias_sum_e)
+        )
         with np.errstate(over="ignore"):
             raw_diff = y_pred - y_true
         overflow_mask = ~np.isfinite(raw_diff)
         if not np.any(overflow_mask):
-            bias = _scaled_mean(raw_diff)
             mae = _scaled_mean(np.abs(raw_diff))
             rmse, mse, rmse_u, rmse_exp = _scaled_rms_and_mse(raw_diff)
             diff_const = bool(np.all(raw_diff == raw_diff[0]))
             if diff_const:
                 ubrmse = 0.0
             else:
-                # Center in a scaled domain so subnormal bias never rounds to
-                # zero before subtracting from the residuals.
+                # Scale before two-pass centering so subnormal bias and small
+                # spreads around large offsets are both preserved.
                 max_abs_diff = float(np.max(np.abs(raw_diff)))
                 _, diff_shift = math.frexp(max_abs_diff)
                 diff_u = np.ldexp(raw_diff, -diff_shift)
-                diff_u_mean = _scaled_mean(diff_u)
-                ubrmse = _scaled_rms_and_mse(diff_u - diff_u_mean, diff_shift)[0]
+                ubrmse = _scaled_rms_and_mse(_centered_deviations(diff_u), diff_shift)[
+                    0
+                ]
         else:
             over_d = np.ldexp(y_pred[overflow_mask], -3) - np.ldexp(
                 y_true[overflow_mask], -3
             )
             fin_d = raw_diff[~overflow_mask]
-
-            over_m, over_e = _exact_scaled_sum(over_d, 3)
-            fin_m, fin_e = _exact_scaled_sum(fin_d, 0)
-            sum_m, sum_e = _scaled_diff_scalars(over_m, over_e, -fin_m, fin_e)
-            bias = _ldexp_or_inf(sum_m / count, sum_e)
 
             abs_over_m, abs_over_e = _exact_scaled_sum(np.abs(over_d), 3)
             abs_fin_m, abs_fin_e = _exact_scaled_sum(np.abs(fin_d), 0)
@@ -1779,11 +1815,11 @@ def calc_regression_metrics(
             diff_3[overflow_mask] = over_d
             rmse, mse, rmse_u, rmse_exp = _scaled_rms_and_mse(diff_3, 3)
             diff_const = bool(np.all(overflow_mask) and np.all(over_d == over_d[0]))
-            if diff_const:
-                ubrmse = 0.0
-            else:
-                bias_3 = _ldexp_or_inf(sum_m / count, sum_e - 3)
-                ubrmse = _scaled_rms_and_mse(diff_3 - bias_3, 3)[0]
+            ubrmse = (
+                0.0
+                if diff_const
+                else _scaled_rms_and_mse(_centered_deviations(diff_3), 3)[0]
+            )
 
     # Scale each operand independently for means, deviations, IQR, range, and CCC.
     t_exp = _choose_work_exp(y_true)
@@ -1795,9 +1831,8 @@ def calc_regression_metrics(
     y_const = bool(np.all(y_true == y_true[0]))
     p_const = bool(np.all(y_pred == y_pred[0]))
     y_mean_w = float(yt_own[0]) if y_const else _scaled_mean(yt_own)
-    p_mean_w = float(yp_own[0]) if p_const else _scaled_mean(yp_own)
-    dt_own = np.zeros_like(yt_own) if y_const else (yt_own - y_mean_w)
-    dp_own = np.zeros_like(yp_own) if p_const else (yp_own - p_mean_w)
+    dt_own = np.zeros_like(yt_own) if y_const else _centered_deviations(yt_own)
+    dp_own = np.zeros_like(yp_own) if p_const else _centered_deviations(yp_own)
 
     _, _, sd_t_u, sd_t_exp = (
         (0.0, 0.0, 0.0, 0) if y_const else _scaled_rms_and_mse(dt_own, t_exp)
@@ -1848,7 +1883,11 @@ def calc_regression_metrics(
         v_t = float(np.mean(dt_u * dt_u))
         v_p = float(np.mean(dp_u * dp_u))
         cov_u = _scaled_mean(dt_u * dp_u)
-        md_u, em = _scaled_diff_scalars(y_mean_w, t_exp, p_mean_w, p_exp)
+        if bias_sum_m == 0.0:
+            md_u, em = 0.0, 0
+        else:
+            md_m, md_e = math.frexp(bias_sum_m / count)
+            md_u, em = md_m, bias_sum_e + md_e
         active_exps = [et, ep] + ([em] if md_u != 0.0 else [])
         big_e = max(active_exps)
         denom_u = (
@@ -1891,8 +1930,9 @@ def calc_regression_metrics(
         iqr_w = 0.0
         val_range_w = 0.0
     else:
-        q75_w, q25_w = np.percentile(yt_own, [75.0, 25.0])
-        iqr_w = float(q75_w - q25_w)
+        yt_anchor = float(np.partition(yt_own, yt_own.size // 2)[yt_own.size // 2])
+        q75_s, q25_s = np.percentile(yt_own - yt_anchor, [75.0, 25.0])
+        iqr_w = float(q75_s - q25_s)
         val_range_w = float(np.max(yt_own) - np.min(yt_own))
 
     if y_const:

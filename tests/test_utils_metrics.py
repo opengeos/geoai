@@ -1544,6 +1544,62 @@ class TestCalcRegressionMetrics(unittest.TestCase):
             )
         self.assertEqual(caught, [])
 
+    def test_cross_group_cancellation_large_offset_centering_and_iqr(self):
+        import math
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            # 1. Exact cancellation across overflowing and finite residual groups.
+            gt_cg = np.array([-1e308, 0.0, 0.0, 0.0], dtype=np.float64)
+            pred_cg = np.array([1e308, -1e308, -1e308, 1.0], dtype=np.float64)
+            res_cg = utils.calc_regression_metrics(gt_cg, pred_cg)
+            self.assertEqual(res_cg["bias"], 0.25)
+            self.assertTrue(math.isclose(res_cg["mae"], 1e308, rel_tol=1e-12))
+            expected_rmse_cg = math.sqrt(1.5) * 1e308
+            self.assertTrue(
+                math.isclose(res_cg["rmse"], expected_rmse_cg, rel_tol=1e-12)
+            )
+            self.assertTrue(
+                math.isclose(res_cg["ubrmse"], expected_rmse_cg, rel_tol=1e-12)
+            )
+
+            # 2. Large-offset operand centering and offset-adjusted IQR.
+            gt_off = np.array([1e16, 1e16 + 2.0], dtype=np.float64)
+            pred_off = np.array([1e16 + 2.0, 1e16], dtype=np.float64)
+            res_range = utils.calc_regression_metrics(
+                gt_off, pred_off, nrmse_norm="range"
+            )
+            self.assertAlmostEqual(res_range["pearson_r"], -1.0)
+            self.assertAlmostEqual(res_range["ccc"], -1.0)
+            self.assertAlmostEqual(res_range["r2"], -3.0)
+            self.assertAlmostEqual(res_range["rpd"], 0.5)
+            self.assertAlmostEqual(res_range["rpiq"], 0.5)
+            self.assertAlmostEqual(res_range["nrmse"], 1.0)
+            res_std = utils.calc_regression_metrics(gt_off, pred_off, nrmse_norm="std")
+            self.assertAlmostEqual(res_std["nrmse"], 2.0)
+            res_iqr = utils.calc_regression_metrics(gt_off, pred_off, nrmse_norm="iqr")
+            self.assertAlmostEqual(res_iqr["nrmse"], 2.0)
+
+            # 3. Large-offset residual centering preserves ubrmse.
+            res_ub = utils.calc_regression_metrics(
+                np.array([0.0, 0.0], dtype=np.float64),
+                np.array([1e16, 1e16 + 2.0], dtype=np.float64),
+            )
+            self.assertAlmostEqual(res_ub["ubrmse"], 1.0)
+
+            # 4. Non-zero mean offset around large coordinates preserves CCC.
+            res_shift = utils.calc_regression_metrics(
+                np.array([1e16, 1e16 + 2.0], dtype=np.float64),
+                np.array([1e16 + 2.0, 1e16 + 4.0], dtype=np.float64),
+            )
+            self.assertAlmostEqual(res_shift["pearson_r"], 1.0)
+            self.assertAlmostEqual(res_shift["bias"], 2.0)
+            self.assertAlmostEqual(res_shift["ubrmse"], 0.0)
+            self.assertAlmostEqual(res_shift["ccc"], 1.0 / 3.0)
+        self.assertEqual(caught, [])
+
 
 if __name__ == "__main__":
     unittest.main()
