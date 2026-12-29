@@ -34,9 +34,7 @@ def _validate_matching_crs(src1, src2) -> None:
         )
 
 
-def _read_rgb_raw(
-    src, window=None
-) -> Tuple[np.ndarray, Affine, Optional[np.ndarray]]:
+def _read_rgb_raw(src, window=None) -> Tuple[np.ndarray, Affine, Optional[np.ndarray]]:
     """Read up to 3 bands from *src* (or *window*) as HWC with a 2D pixel validity mask.
 
     Returns ``(arr_hwc, transform, valid_2d)`` where ``valid_2d`` is ``None``
@@ -682,9 +680,9 @@ class ChangeDetection:
             if same_grid or joint_c is None:
                 extra_mask = None
             elif joint_cov_c is not None and shrinks_common:
-                extra_mask = _compute_footprint_coverage(
-                    joint_cov_c, target_shape
-                ) >= (0.5 - 1e-12)
+                extra_mask = _compute_footprint_coverage(joint_cov_c, target_shape) >= (
+                    0.5 - 1e-12
+                )
             else:
                 extra_mask = _project_validity_mask(joint_c, target_shape)
             img1_resized, img2_resized = _apply_joint_validity(
