@@ -1313,6 +1313,128 @@ class TestCalcRegressionMetrics(unittest.TestCase):
             self.assertAlmostEqual(res_big_ubrmse["ubrmse"], 5e199, delta=1e185)
         self.assertEqual(caught, [])
 
+    def test_overflow_safe_means_and_mse(self):
+        import math
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            res_mean = utils.calc_regression_metrics(
+                np.zeros(3, dtype=np.float64), np.full(3, 1e308, dtype=np.float64)
+            )
+            self.assertAlmostEqual(res_mean["bias"], 1e308, delta=1e294)
+            self.assertAlmostEqual(res_mean["mae"], 1e308, delta=1e294)
+            self.assertAlmostEqual(res_mean["rmse"], 1e308, delta=1e294)
+            self.assertEqual(res_mean["ubrmse"], 0.0)
+            self.assertTrue(math.isinf(res_mean["mse"]))
+
+            arr_huge = np.array([8e307, 9e307, 1e308], dtype=np.float64)
+            res_corr = utils.calc_regression_metrics(arr_huge, arr_huge)
+            self.assertAlmostEqual(res_corr["pearson_r"], 1.0)
+            self.assertAlmostEqual(res_corr["ccc"], 1.0)
+            self.assertEqual(res_corr["r2"], 1.0)
+            self.assertEqual(res_corr["rmse"], 0.0)
+
+            res_mse = utils.calc_regression_metrics(
+                np.zeros(3, dtype=np.float64), np.full(3, 1e154, dtype=np.float64)
+            )
+            self.assertTrue(math.isfinite(res_mse["mse"]))
+            self.assertAlmostEqual(res_mse["mse"], 1e308, delta=1e294)
+            self.assertAlmostEqual(res_mse["rmse"], 1e154, delta=1e140)
+        self.assertEqual(caught, [])
+
+    def test_prescaled_difference_avoids_overflow(self):
+        import math
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            gt = np.array([-1e308, 0.0, 0.0], dtype=np.float64)
+            pred = np.array([1e308, 0.0, 0.0], dtype=np.float64)
+            res = utils.calc_regression_metrics(gt, pred)
+            self.assertAlmostEqual(
+                res["rmse"], (2.0 / math.sqrt(3.0)) * 1e308, delta=1e294
+            )
+            self.assertAlmostEqual(res["bias"], (2.0 / 3.0) * 1e308, delta=1e294)
+            self.assertAlmostEqual(res["mae"], (2.0 / 3.0) * 1e308, delta=1e294)
+            self.assertAlmostEqual(
+                res["ubrmse"], math.sqrt(8.0 / 9.0) * 1e308, delta=1e294
+            )
+            self.assertAlmostEqual(res["r2"], -5.0, places=12)
+            self.assertAlmostEqual(res["pearson_r"], -1.0, places=12)
+            for k in ("rmse", "bias", "mae", "ubrmse", "r2", "pearson_r", "ccc"):
+                self.assertTrue(math.isfinite(res[k]), f"{k}={res[k]!r}")
+
+            gt_alt = np.array([-1e308, 1e308, 0.0, 0.0], dtype=np.float64)
+            pred_alt = np.array([1e308, -1e308, 0.0, 0.0], dtype=np.float64)
+            res_alt = utils.calc_regression_metrics(gt_alt, pred_alt)
+            self.assertAlmostEqual(res_alt["rmse"], math.sqrt(2.0) * 1e308, delta=1e294)
+            self.assertAlmostEqual(res_alt["bias"], 0.0, delta=1e294)
+            self.assertAlmostEqual(res_alt["mae"], 1e308, delta=1e294)
+            self.assertAlmostEqual(
+                res_alt["ubrmse"], math.sqrt(2.0) * 1e308, delta=1e294
+            )
+            self.assertAlmostEqual(res_alt["r2"], -3.0, places=12)
+            self.assertAlmostEqual(res_alt["pearson_r"], -1.0, places=12)
+            for k in ("rmse", "bias", "mae", "ubrmse", "r2", "pearson_r", "ccc"):
+                self.assertTrue(math.isfinite(res_alt[k]), f"{k}={res_alt[k]!r}")
+        self.assertEqual(caught, [])
+
+    def test_ccc_subnormal_identical_inputs(self):
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            a = np.array([0.0, np.nextafter(0.0, 1.0)], dtype=np.float64)
+            res = utils.calc_regression_metrics(a, a)
+            self.assertAlmostEqual(res["ccc"], 1.0)
+            self.assertAlmostEqual(res["pearson_r"], 1.0)
+            self.assertEqual(res["r2"], 1.0)
+            self.assertEqual(res["rmse"], 0.0)
+        self.assertEqual(caught, [])
+
+    def test_imprecise_64bit_integers_rejected_after_masking(self):
+        # Distinct int64 values that round identically in float64 must fail loudly.
+        with self.assertRaisesRegex(ValueError, "exact float64 range"):
+            utils.calc_regression_metrics(
+                np.array([2**60], dtype=np.int64),
+                np.array([2**60 + 1], dtype=np.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "exact float64 range"):
+            utils.calc_regression_metrics(
+                np.array([np.iinfo(np.int64).min, 0], dtype=np.int64),
+                np.array([0, 0], dtype=np.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "exact float64 range"):
+            utils.calc_regression_metrics(
+                np.array([2**60, 1], dtype=np.uint64),
+                np.array([2**60, 1], dtype=np.uint64),
+            )
+
+        # Boundary +/- 2**53 remain exact in float64 and succeed.
+        bound = 2**53
+        res_bound = utils.calc_regression_metrics(
+            np.array([-bound, bound], dtype=np.int64),
+            np.array([-bound, bound], dtype=np.int64),
+        )
+        self.assertEqual(res_bound["count"], 2)
+        self.assertEqual(res_bound["r2"], 1.0)
+
+        # Out-of-range int64 pixels excluded by explicit nodata or mask are allowed.
+        gt_nd = np.array([2**60, 10, 20], dtype=np.int64)
+        pred_nd = np.array([2**60 + 1, 10, 20], dtype=np.int64)
+        res_nd = utils.calc_regression_metrics(gt_nd, pred_nd, nodata=2**60)
+        self.assertEqual(res_nd["count"], 2)
+        self.assertEqual(res_nd["rmse"], 0.0)
+
+        gt_ma = np.ma.array([2**60, 10, 20], mask=[True, False, False], dtype=np.int64)
+        pred_ma = np.array([0, 10, 20], dtype=np.int64)
+        res_ma = utils.calc_regression_metrics(gt_ma, pred_ma)
+        self.assertEqual(res_ma["count"], 2)
+        self.assertEqual(res_ma["rmse"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1405,6 +1405,7 @@ def evaluate_vector_predictions(
 
 
 _NRMSE_NORMALIZERS = ("range", "std", "mean", "iqr")
+_MAX_EXACT_FLOAT64_INT = 1 << 53
 
 
 def _nodata_equals_native(raw_arr: np.ndarray, nodata: numbers.Real) -> np.ndarray:
@@ -1437,17 +1438,78 @@ def _nodata_equals_native(raw_arr: np.ndarray, nodata: numbers.Real) -> np.ndarr
     )
 
 
-def _scaled_rms(arr: np.ndarray) -> float:
-    """Return ``sqrt(mean(arr**2))`` without overflow or underflow from squaring."""
+def _validate_exact_float64_integers(raw_valid: np.ndarray, name: str) -> None:
+    """Reject valid 64-bit integers outside the exact float64 range ``[-2**53, 2**53]``."""
+    if (
+        raw_valid.size == 0
+        or not np.issubdtype(raw_valid.dtype, np.integer)
+        or raw_valid.dtype.itemsize < 8
+    ):
+        return
+    if np.issubdtype(raw_valid.dtype, np.unsignedinteger):
+        out_of_range = bool(np.any(raw_valid > np.uint64(_MAX_EXACT_FLOAT64_INT)))
+    else:
+        out_of_range = bool(
+            np.any(
+                (raw_valid > _MAX_EXACT_FLOAT64_INT)
+                | (raw_valid < -_MAX_EXACT_FLOAT64_INT)
+            )
+        )
+    if out_of_range:
+        raise ValueError(
+            f"{name} contains valid integer values outside the exact float64 "
+            "range [-2**53, 2**53]; rescale inputs to avoid precision loss."
+        )
+
+
+def _ldexp_or_inf(val: float, shift: int) -> float:
+    """Return ``val * 2**shift``, mapping overflow to signed infinity."""
+    if val == 0.0 or not math.isfinite(val):
+        return val
+    try:
+        return float(math.ldexp(val, shift))
+    except OverflowError:
+        return math.copysign(float("inf"), val)
+
+
+def _scaled_mean(arr: np.ndarray, extra_exp: int = 0) -> float:
+    """Return ``mean(arr) * 2**extra_exp`` without sum overflow or underflow."""
     if arr.size == 0:
         return float("nan")
-    scale = float(np.max(np.abs(arr)))
-    if scale == 0.0:
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs == 0.0:
         return 0.0
-    if not math.isfinite(scale):
-        return float("inf")
-    scaled = arr / scale
-    return float(scale * math.sqrt(float(np.mean(scaled * scaled))))
+    if not math.isfinite(max_abs):
+        return float(np.mean(arr))
+    _, shift = math.frexp(max_abs)
+    mean_s = float(np.mean(np.ldexp(arr, -shift)))
+    return _ldexp_or_inf(mean_s, shift + extra_exp)
+
+
+def _scaled_rms_and_mse(
+    arr: np.ndarray, extra_exp: int = 0
+) -> Tuple[float, float, float, int]:
+    """Return ``(rms, mse, rms_unit, total_exp)`` using power-of-two scaling."""
+    if arr.size == 0:
+        nan = float("nan")
+        return nan, nan, nan, 0
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs == 0.0:
+        return 0.0, 0.0, 0.0, 0
+    if not math.isfinite(max_abs):
+        inf = float("inf")
+        return inf, inf, inf, 0
+    _, shift = math.frexp(max_abs)
+    u = np.ldexp(arr, -shift)
+    mean_u2 = float(np.mean(u * u))
+    rms_u = math.sqrt(mean_u2)
+    total_exp = shift + extra_exp
+    return (
+        _ldexp_or_inf(rms_u, total_exp),
+        _ldexp_or_inf(mean_u2, 2 * total_exp),
+        rms_u,
+        total_exp,
+    )
 
 
 def calc_regression_metrics(
@@ -1489,7 +1551,8 @@ def calc_regression_metrics(
         Correlation Coefficient), ``rpd``, ``rpiq``, and ``nrmse``.
 
     Raises:
-        ValueError: If parameters are invalid, shapes differ, or both raster
+        ValueError: If parameters are invalid, shapes differ, valid 64-bit
+            integer values fall outside ``[-2**53, 2**53]``, or both raster
             paths are georeferenced with mismatched CRS or transforms.
     """
     if isinstance(band, bool) or not isinstance(band, (int, np.integer)) or band < 1:
@@ -1545,6 +1608,9 @@ def calc_regression_metrics(
     if gt_nd_mask is not None and pred_nd_mask is not None:
         valid_mask &= (~gt_nd_mask) & (~pred_nd_mask)
 
+    _validate_exact_float64_integers(gt_raw_data[valid_mask], "ground_truth")
+    _validate_exact_float64_integers(pred_raw_data[valid_mask], "prediction")
+
     y_true = gt_data[valid_mask]
     y_pred = pred_data[valid_mask]
     count = int(y_true.size)
@@ -1567,32 +1633,53 @@ def calc_regression_metrics(
         }
 
     exact_match = bool(np.array_equal(y_true, y_pred))
-    diff = y_pred - y_true
-    bias = 0.0 if exact_match else float(np.mean(diff))
-    with np.errstate(over="ignore", invalid="ignore"):
-        mse = 0.0 if exact_match else float(np.mean(diff * diff))
-    rmse = 0.0 if exact_match else _scaled_rms(diff)
-    mae = 0.0 if exact_match else float(np.mean(np.abs(diff)))
-    diff_const = bool(np.all(diff == diff[0]))
-    ubrmse = 0.0 if (exact_match or diff_const) else _scaled_rms(diff - bias)
+    max_abs = max(float(np.max(np.abs(y_true))), float(np.max(np.abs(y_pred))))
+    if max_abs == 0.0:
+        work_exp = 0
+    else:
+        _, raw_exp = math.frexp(max_abs)
+        if raw_exp >= 1021:
+            work_exp = 3
+        elif raw_exp <= -500:
+            work_exp = raw_exp
+        else:
+            work_exp = 0
+
+    yt_w = y_true if work_exp == 0 else np.ldexp(y_true, -work_exp)
+    yp_w = y_pred if work_exp == 0 else np.ldexp(y_pred, -work_exp)
+
+    diff_w = yp_w - yt_w
+    bias_w = 0.0 if exact_match else _scaled_mean(diff_w)
+    bias = _ldexp_or_inf(bias_w, work_exp)
+    mae = 0.0 if exact_match else _scaled_mean(np.abs(diff_w), work_exp)
+    rmse, mse, rmse_u, rmse_exp = (
+        (0.0, 0.0, 0.0, 0) if exact_match else _scaled_rms_and_mse(diff_w, work_exp)
+    )
+    diff_const = bool(np.all(diff_w == diff_w[0]))
+    ubrmse = (
+        0.0
+        if (exact_match or diff_const)
+        else _scaled_rms_and_mse(diff_w - bias_w, work_exp)[0]
+    )
 
     # Detect exact constancy directly to avoid mean-reduction rounding residuals.
     y_const = bool(np.all(y_true == y_true[0]))
     p_const = bool(np.all(y_pred == y_pred[0]))
-    y_mean = float(y_true[0]) if y_const else float(np.mean(y_true))
-    p_mean = float(y_pred[0]) if p_const else float(np.mean(y_pred))
-    dt = y_true - y_mean
-    dp = y_pred - p_mean
+    y_mean_w = float(yt_w[0]) if y_const else _scaled_mean(yt_w)
+    p_mean_w = float(yp_w[0]) if p_const else _scaled_mean(yp_w)
+    dt_w = np.zeros_like(yt_w) if y_const else (yt_w - y_mean_w)
+    dp_w = np.zeros_like(yp_w) if p_const else (yp_w - p_mean_w)
 
-    sd_true_pop = 0.0 if y_const else _scaled_rms(dt)
-    sd_pred_pop = 0.0 if p_const else _scaled_rms(dp)
+    _, _, sd_t_u, sd_t_exp = (
+        (0.0, 0.0, 0.0, 0) if y_const else _scaled_rms_and_mse(dt_w, work_exp)
+    )
 
     if y_const:
         r2 = 1.0 if exact_match else nan
     elif exact_match:
         r2 = 1.0
-    elif sd_true_pop > 0.0:
-        ratio = rmse / sd_true_pop
+    elif sd_t_u > 0.0:
+        ratio = _ldexp_or_inf(rmse_u / sd_t_u, rmse_exp - sd_t_exp)
         with np.errstate(over="ignore"):
             r2 = float(1.0 - ratio * ratio)
     else:
@@ -1601,11 +1688,13 @@ def calc_regression_metrics(
     if y_const or p_const:
         pearson_r = nan
     else:
-        scale_t = float(np.max(np.abs(dt)))
-        scale_p = float(np.max(np.abs(dp)))
-        if scale_t > 0.0 and scale_p > 0.0:
-            dt_s = dt / scale_t
-            dp_s = dp / scale_p
+        max_dt = float(np.max(np.abs(dt_w)))
+        max_dp = float(np.max(np.abs(dp_w)))
+        if max_dt > 0.0 and max_dp > 0.0:
+            _, t_exp = math.frexp(max_dt)
+            _, p_exp = math.frexp(max_dp)
+            dt_s = np.ldexp(dt_w, -t_exp)
+            dp_s = np.ldexp(dp_w, -p_exp)
             norm_t = math.sqrt(float(np.sum(dt_s * dt_s)))
             norm_p = math.sqrt(float(np.sum(dp_s * dp_s)))
             pearson_r = float(
@@ -1617,63 +1706,80 @@ def calc_regression_metrics(
     if y_const and p_const:
         ccc = 1.0 if exact_match else 0.0
     else:
-        mean_diff = y_mean - p_mean
-        s_ccc = max(sd_true_pop, sd_pred_pop, abs(mean_diff))
-        if s_ccc == 0.0:
+        mean_diff_w = y_mean_w - p_mean_w
+        max_ccc = max(
+            float(np.max(np.abs(dt_w))),
+            float(np.max(np.abs(dp_w))),
+            abs(mean_diff_w),
+        )
+        if max_ccc == 0.0:
             ccc = 1.0 if exact_match else nan
         else:
-            r_t = sd_true_pop / s_ccc
-            r_p = sd_pred_pop / s_ccc
-            r_m = mean_diff / s_ccc
-            cov_s = (
-                0.0
-                if (y_const or p_const)
-                else float(np.mean((dt / s_ccc) * (dp / s_ccc)))
-            )
-            ccc = float(
-                np.clip((2.0 * cov_s) / (r_t * r_t + r_p * r_p + r_m * r_m), -1.0, 1.0)
-            )
+            _, c_exp = math.frexp(max_ccc)
+            dt_c = np.ldexp(dt_w, -c_exp)
+            dp_c = np.ldexp(dp_w, -c_exp)
+            md_c = math.ldexp(mean_diff_w, -c_exp)
+            var_t_c = 0.0 if y_const else float(np.mean(dt_c * dt_c))
+            var_p_c = 0.0 if p_const else float(np.mean(dp_c * dp_c))
+            cov_c = 0.0 if (y_const or p_const) else float(np.mean(dt_c * dp_c))
+            denom_c = var_t_c + var_p_c + md_c * md_c
+            if denom_c > 0.0:
+                ccc = float(np.clip((2.0 * cov_c) / denom_c, -1.0, 1.0))
+            else:
+                ccc = 1.0 if exact_match else nan
 
     if count <= ddof_int:
-        sd_true = nan
+        sd_true_u = nan
+        sd_true_exp = 0
     elif y_const:
-        sd_true = 0.0
+        sd_true_u = 0.0
+        sd_true_exp = 0
     elif ddof_int == 0:
-        sd_true = sd_true_pop
+        sd_true_u = sd_t_u
+        sd_true_exp = sd_t_exp
     else:
-        sd_true = float(sd_true_pop * math.sqrt(count / (count - 1)))
+        sd_true_u = sd_t_u * math.sqrt(count / (count - 1))
+        sd_true_exp = sd_t_exp
 
-    if y_const or math.isnan(sd_true):
+    if y_const or math.isnan(sd_true_u):
         rpd = nan
-    elif rmse == 0.0:
-        rpd = float("inf") if sd_true > 0.0 else nan
+    elif rmse_u == 0.0:
+        rpd = float("inf") if sd_true_u > 0.0 else nan
     else:
-        rpd = float(sd_true / rmse)
+        rpd = _ldexp_or_inf(sd_true_u / rmse_u, sd_true_exp - rmse_exp)
 
     if y_const:
-        iqr = 0.0
-        val_range = 0.0
+        iqr_w = 0.0
+        val_range_w = 0.0
     else:
-        q75, q25 = np.percentile(y_true, [75.0, 25.0])
-        iqr = float(q75 - q25)
-        val_range = float(np.max(y_true) - np.min(y_true))
+        q75_w, q25_w = np.percentile(yt_w, [75.0, 25.0])
+        iqr_w = float(q75_w - q25_w)
+        val_range_w = float(np.max(yt_w) - np.min(yt_w))
 
     if y_const:
         rpiq = nan
-    elif rmse == 0.0:
-        rpiq = float("inf") if iqr > 0.0 else nan
+    elif rmse_u == 0.0:
+        rpiq = float("inf") if iqr_w > 0.0 else nan
     else:
-        rpiq = float(iqr / rmse)
+        rpiq = _ldexp_or_inf(iqr_w / rmse_u, work_exp - rmse_exp)
 
     if nrmse_norm == "range":
-        denom = val_range
+        denom_u, denom_exp = val_range_w, work_exp
     elif nrmse_norm == "std":
-        denom = 0.0 if y_const else sd_true
+        denom_u, denom_exp = (0.0, 0) if y_const else (sd_true_u, sd_true_exp)
     elif nrmse_norm == "mean":
-        denom = abs(y_mean)
+        denom_u, denom_exp = abs(y_mean_w), work_exp
     else:
-        denom = iqr
-    nrmse = float(rmse / denom) if (math.isfinite(denom) and denom > 0.0) else nan
+        denom_u, denom_exp = iqr_w, work_exp
+
+    if math.isfinite(denom_u) and denom_u > 0.0:
+        nrmse = (
+            0.0
+            if rmse_u == 0.0
+            else _ldexp_or_inf(rmse_u / denom_u, rmse_exp - denom_exp)
+        )
+    else:
+        nrmse = nan
 
     return {
         "count": count,
