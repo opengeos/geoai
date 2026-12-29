@@ -136,8 +136,9 @@ class TestSavitzkyGolaySmooth(unittest.TestCase):
                 w = dw.read()
                 f = df.read()
                 self.assertEqual(dw.crs, df.crs)
+                self.assertTrue(np.isnan(dw.nodata))
                 np.testing.assert_array_equal(w, f)
-                self.assertTrue(np.all(w[:, 5, 6] == -9999.0))
+                self.assertTrue(np.all(np.isnan(w[:, 5, 6])))
 
         with self.assertRaises(ValueError):
             savitzky_golay_smooth(np.ones(9), window_length=4, polyorder=2)
@@ -153,6 +154,44 @@ class TestSavitzkyGolaySmooth(unittest.TestCase):
             savitzky_golay_smooth(np.ones(9), window_length=5, mode="invalid")
         with self.assertRaises(ValueError):
             savitzky_golay_smooth(np.ones(9), output_path="unused.tif", window_length=5)
+
+    def test_jpeg_ycbcr_uint8_input_writes_float32_deflate(self):
+        from geoai.tools.spectral import (
+            dark_object_subtraction,
+            savitzky_golay_smooth,
+        )
+
+        arr = np.full((3, 16, 16), 120, dtype=np.uint8)
+        arr[1, :, :] = 80
+        arr[2, :, :] = 40
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "jpeg_src.tif"
+            out_sg = Path(tmp) / "jpeg_sg.tif"
+            out_dos = Path(tmp) / "jpeg_dos.tif"
+            with rasterio.open(
+                src,
+                "w",
+                driver="GTiff",
+                height=16,
+                width=16,
+                count=3,
+                dtype="uint8",
+                compress="jpeg",
+                photometric="ycbcr",
+                crs="EPSG:32610",
+                transform=from_origin(500000.0, 4000000.0, 10.0, 10.0),
+            ) as dst:
+                dst.write(arr)
+
+            savitzky_golay_smooth(src, out_sg, window_length=3, polyorder=1)
+            dark_object_subtraction(src, out_dos, method="min")
+            for out_path in (out_sg, out_dos):
+                with rasterio.open(out_path) as ds:
+                    self.assertEqual(ds.dtypes, ("float32", "float32", "float32"))
+                    self.assertEqual(ds.profile.get("compress"), "deflate")
+                    self.assertNotEqual(ds.profile.get("photometric"), "ycbcr")
+                    self.assertTrue(np.isnan(ds.nodata))
+                    self.assertTrue(np.all(np.isfinite(ds.read())))
 
 
 class TestContinuumRemoval(unittest.TestCase):
@@ -179,6 +218,17 @@ class TestContinuumRemoval(unittest.TestCase):
         cr_nu = continuum_removal(spec_nu, wavelengths=wl_nu)
         np.testing.assert_allclose(cr_nu, [1.0, 0.56, 1.0], atol=1e-12)
 
+        # Tiny (<= 1e-12) spectrum must be scale-invariant; negative hull must divide cleanly
+        tiny = np.array([1e-13, 5e-14, 1e-13])
+        cr_tiny = continuum_removal(tiny)
+        cr_scaled = continuum_removal(tiny * 1e10)
+        np.testing.assert_allclose(cr_tiny, [1.0, 0.5, 1.0], atol=1e-12)
+        np.testing.assert_allclose(cr_tiny, cr_scaled, atol=1e-12)
+
+        neg = np.array([-0.2, -0.5, -0.2])
+        cr_neg = continuum_removal(neg)
+        np.testing.assert_allclose(cr_neg, [1.0, 2.5, 1.0], atol=1e-12)
+
     def test_geotiff_windowed_parity_and_validation(self):
         from geoai.tools.spectral import continuum_removal
 
@@ -196,8 +246,9 @@ class TestContinuumRemoval(unittest.TestCase):
                 src, wavelengths=wl, output_path=out_full, window_size=None
             )
             with rasterio.open(out_win) as dw, rasterio.open(out_full) as df:
+                self.assertTrue(np.isnan(dw.nodata))
                 np.testing.assert_array_equal(dw.read(), df.read())
-                self.assertTrue(np.all(dw.read()[:, 3, 4] == -9999.0))
+                self.assertTrue(np.all(np.isnan(dw.read()[:, 3, 4])))
 
         with self.assertRaises(ValueError):
             continuum_removal(np.array([1.0, 2.0]))
@@ -246,9 +297,10 @@ class TestSpectralDerivative(unittest.TestCase):
             )
             with rasterio.open(out_win) as dw, rasterio.open(out_full) as df:
                 w = dw.read()
+                self.assertTrue(np.isnan(dw.nodata))
                 np.testing.assert_array_equal(w, df.read())
                 np.testing.assert_allclose(w[:, 0, 0], 0.02, atol=1e-6)
-                self.assertTrue(np.all(w[:, 2, 2] == -9999.0))
+                self.assertTrue(np.all(np.isnan(w[:, 2, 2])))
 
         with self.assertRaises(ValueError):
             spectral_derivative(np.ones(5), order=3)
@@ -332,9 +384,14 @@ class TestDarkObjectSubtraction(unittest.TestCase):
                     with rasterio.open(out_win) as dw, rasterio.open(out_full) as df:
                         w = dw.read()
                         f = df.read()
-                        self.assertEqual(float(np.max(np.abs(w - f))), 0.0)
-                        self.assertEqual(w[0, 0, 0], -9999.0)
-                        self.assertEqual(w[1, 31, 31], -9999.0)
+                        self.assertTrue(np.isnan(dw.nodata))
+                        np.testing.assert_array_equal(np.isnan(w), np.isnan(f))
+                        valid = ~np.isnan(w)
+                        self.assertEqual(
+                            float(np.max(np.abs(w[valid] - f[valid]))), 0.0
+                        )
+                        self.assertTrue(np.isnan(w[0, 0, 0]))
+                        self.assertTrue(np.isnan(w[1, 31, 31]))
 
         with self.assertRaises(ValueError):
             dark_object_subtraction(np.ones((2, 4, 4)), method="median")
@@ -344,6 +401,103 @@ class TestDarkObjectSubtraction(unittest.TestCase):
             dark_object_subtraction(np.ones((2, 4, 4)), haze_values=[0.1])
         with self.assertRaises(ValueError):
             dark_object_subtraction(np.ones((2, 4, 4)), output_path="unused.tif")
+
+    def test_nodata_zero_does_not_mask_valid_zeros(self):
+        from geoai.tools.spectral import dark_object_subtraction, spectral_derivative
+
+        arr = np.array([[[0, 1, 2], [2, 2, 2]]], dtype=np.uint8)
+        const_cube = np.full((3, 2, 2), 5, dtype=np.uint8)
+        const_cube[:, 0, 0] = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dos = Path(tmp) / "zero_dos.tif"
+            out_dos = Path(tmp) / "zero_dos_out.tif"
+            src_der = Path(tmp) / "zero_der.tif"
+            out_der = Path(tmp) / "zero_der_out.tif"
+            _write_multiband_tif(src_dos, arr, nodata=0)
+            _write_multiband_tif(src_der, const_cube, nodata=0)
+
+            dark_object_subtraction(src_dos, out_dos, method="min", min_value=0.0)
+            with rasterio.open(out_dos) as ds:
+                self.assertTrue(np.isnan(ds.nodata))
+                masked = ds.read(masked=True)
+                self.assertTrue(bool(masked.mask[0, 0, 0]))
+                self.assertTrue(np.isnan(masked.data[0, 0, 0]))
+                self.assertFalse(bool(masked.mask[0, 0, 1]))
+                self.assertEqual(float(masked.data[0, 0, 1]), 0.0)
+                self.assertEqual(float(masked.data[0, 0, 2]), 1.0)
+
+            spectral_derivative(src_der, order=1, output_path=out_der)
+            with rasterio.open(out_der) as ds:
+                self.assertTrue(np.isnan(ds.nodata))
+                masked = ds.read(masked=True)
+                self.assertTrue(bool(np.all(masked.mask[:, 0, 0])))
+                self.assertFalse(bool(np.any(masked.mask[:, 0, 1])))
+                np.testing.assert_array_equal(masked.data[:, 0, 1], 0.0)
+
+    def test_dos_sampling_window_independence_copy_and_float32_nodata(self):
+        from unittest.mock import patch
+
+        from geoai.tools.spectral import dark_object_subtraction
+
+        arr_small = np.arange(1, 26, dtype=np.float32).reshape(1, 5, 5)
+        arr_masked = np.arange(98, dtype=np.float32).reshape(2, 7, 7)
+        arr_masked[0, 1, 2] = 0.0
+        arr_masked[1, 3, 4] = -9999.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src1 = Path(tmp) / "samp1.tif"
+            src2 = Path(tmp) / "samp2.tif"
+            _write_multiband_tif(src1, arr_small, nodata=-9999.0)
+            _write_multiband_tif(src2, arr_masked, nodata=-9999.0)
+
+            real_concat = np.concatenate
+            seen_owned: list[bool] = []
+
+            def _spy_concat(seq, *args, **kwargs):
+                for item in seq:
+                    if isinstance(item, np.ndarray) and item.dtype == np.float64:
+                        seen_owned.append(item.base is None)
+                return real_concat(seq, *args, **kwargs)
+
+            with (
+                patch("geoai.tools.spectral._MAX_EXACT_DOS_SAMPLES", 12),
+                patch("numpy.concatenate", side_effect=_spy_concat),
+            ):
+                for src_path in (src1, src2):
+                    res_full, h_full = dark_object_subtraction(
+                        src_path,
+                        method="percentile",
+                        percentile=50.0,
+                        window_size=None,
+                        return_haze=True,
+                    )
+                    for ws in (3, 2):
+                        res_win, h_win = dark_object_subtraction(
+                            src_path,
+                            method="percentile",
+                            percentile=50.0,
+                            window_size=ws,
+                            return_haze=True,
+                        )
+                        np.testing.assert_allclose(h_win, h_full, atol=1e-12)
+                        valid = ~np.isnan(res_win)
+                        np.testing.assert_array_equal(
+                            np.isnan(res_win), np.isnan(res_full)
+                        )
+                        self.assertEqual(
+                            float(np.max(np.abs(res_win[valid] - res_full[valid]))),
+                            0.0,
+                        )
+
+            self.assertTrue(seen_owned)
+            self.assertTrue(all(seen_owned))
+
+        # Native-dtype float32 explicit nodata sentinel matching
+        f32_arr = np.array([[[0.1, 1.0, 2.0]]], dtype=np.float32)
+        _, h_f32 = dark_object_subtraction(
+            f32_arr, method="min", min_value=None, nodata=0.1, return_haze=True
+        )
+        np.testing.assert_allclose(h_f32, [1.0], atol=1e-6)
 
 
 if __name__ == "__main__":

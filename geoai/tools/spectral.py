@@ -62,8 +62,8 @@ __all__ = [
 SPECTRAL_DERIVATIVE_ORDERS = (1, 2)
 DOS_METHODS = ("min", "percentile")
 _SAVGOL_MODES = ("mirror", "constant", "nearest", "wrap", "interp")
-_CONTINUUM_EPS = 1e-12
 _MAX_EXACT_DOS_SAMPLES = 50_000_000
+_INCOMPATIBLE_FLOAT32_COMPRESSIONS = frozenset({"jpeg", "jpeg2000", "webp", "lerc"})
 _PathLike = Union[str, os.PathLike]
 
 
@@ -146,16 +146,48 @@ def _validate_wavelengths(
     return wl
 
 
+def _nodata_equals_native(raw_arr: np.ndarray, nodata: numbers.Real) -> np.ndarray:
+    """Compare *raw_arr* against *nodata* in *raw_arr*'s original numeric dtype."""
+    if not isinstance(nodata, (int, np.integer)) and math.isnan(float(nodata)):
+        if np.issubdtype(raw_arr.dtype, np.floating):
+            return np.isnan(raw_arr)
+        return np.zeros(raw_arr.shape, dtype=bool)
+    if np.issubdtype(raw_arr.dtype, np.floating):
+        nd_float = float(nodata)
+        with np.errstate(over="ignore"):
+            nd_native = raw_arr.dtype.type(nd_float)
+        if math.isfinite(nd_float) and not np.isfinite(nd_native):
+            return np.zeros(raw_arr.shape, dtype=bool)
+        return np.asarray(raw_arr == nd_native, dtype=bool)
+    if np.issubdtype(raw_arr.dtype, np.integer):
+        if isinstance(nodata, (int, np.integer)):
+            nd_int = int(nodata)
+        else:
+            nd_float = float(nodata)
+            if not math.isfinite(nd_float) or nd_float != math.trunc(nd_float):
+                return np.zeros(raw_arr.shape, dtype=bool)
+            nd_int = int(nd_float)
+        info = np.iinfo(raw_arr.dtype)
+        if nd_int < info.min or nd_int > info.max:
+            return np.zeros(raw_arr.shape, dtype=bool)
+        return np.asarray(raw_arr == raw_arr.dtype.type(nd_int), dtype=bool)
+    return np.asarray(
+        np.asarray(raw_arr, dtype=np.float64) == float(nodata), dtype=bool
+    )
+
+
 def _valid_pixel_mask(
     raw: np.ndarray, nodata: float | None
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(float64_data, boolean_valid_mask)`` honoring masks, NoData, and finiteness."""
-    arr = np.asarray(np.ma.getdata(raw), dtype=np.float64)
+    raw_data = np.ma.getdata(raw)
+    nd_mask = _nodata_equals_native(raw_data, nodata) if nodata is not None else None
+    arr = np.asarray(raw_data, dtype=np.float64)
     valid = np.isfinite(arr)
     if np.ma.isMaskedArray(raw):
         valid &= ~np.ma.getmaskarray(raw)
-    if nodata is not None and not math.isnan(nodata):
-        valid &= arr != nodata
+    if nd_mask is not None:
+        valid &= ~nd_mask
     return arr, valid
 
 
@@ -197,19 +229,21 @@ def _atomic_geotiff_stage(
             pass
 
 
-def _resolve_output_nodata(
-    src_nodata: float | None, user_nodata: float | None
-) -> float:
-    """Choose a float32-exact output NoData sentinel for GeoTIFF outputs."""
-    if src_nodata is not None:
-        val = float(src_nodata)
-    elif user_nodata is not None:
-        val = float(user_nodata)
-    else:
-        return float("nan")
-    if math.isnan(val):
-        return float("nan")
-    return float(np.float32(val))
+def _build_float32_profile(src: Any, count: int) -> dict[str, Any]:
+    """Build a float32 GeoTIFF profile compatible with arbitrary source formats."""
+    profile = src.profile.copy()
+    for key in ("photometric", "jpeg_quality", "jpegtablesmode", "nbits", "predictor"):
+        profile.pop(key, None)
+    compress = str(profile.get("compress") or "").lower()
+    if compress in _INCOMPATIBLE_FLOAT32_COMPRESSIONS:
+        profile["compress"] = "deflate"
+    profile.update(
+        driver="GTiff",
+        dtype="float32",
+        count=count,
+        nodata=float("nan"),
+    )
+    return profile
 
 
 def _apply_spectral_fn_to_array(
@@ -271,17 +305,16 @@ def _apply_windowed_spectral_op(
             if (src.nodata is not None and not math.isnan(float(src.nodata)))
             else nd
         )
-        out_nd = _resolve_output_nodata(src.nodata, nd)
+        out_nd = float("nan")
 
         if output_path is None:
             raw = src.read(masked=True)
             res = _apply_spectral_fn_to_array(
-                raw, axis=0, nodata=eff_nd, fn_2d=fn_2d, fill_value=float("nan")
+                raw, axis=0, nodata=eff_nd, fn_2d=fn_2d, fill_value=out_nd
             )
             return res.astype(np.float32)
 
-        profile = src.profile.copy()
-        profile.update(dtype="float32", count=n_bands, nodata=out_nd)
+        profile = _build_float32_profile(src, count=n_bands)
         with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
             with rasterio.open(tmp_path, "w", **profile) as dst:
                 for win in _iter_windows(src.height, src.width, win_sz):
@@ -441,9 +474,9 @@ def _upper_hull_continuum(wl: np.ndarray, y: np.ndarray) -> np.ndarray:
     idx_arr = np.asarray(hull_idx, dtype=np.int64)
     continuum = np.interp(wl, wl[idx_arr], y[idx_arr])
     out = np.full(n, np.nan, dtype=np.float64)
-    pos = continuum > _CONTINUUM_EPS
-    out[pos] = y[pos] / continuum[pos]
-    zero_pair = (~pos) & (y == 0.0) & (continuum == 0.0)
+    nonzero = continuum != 0.0
+    out[nonzero] = y[nonzero] / continuum[nonzero]
+    zero_pair = (~nonzero) & (y == 0.0)
     out[zero_pair] = 1.0
     return out
 
@@ -646,14 +679,25 @@ def _estimate_haze_from_geotiff(
     for win in _iter_windows(src.height, src.width, window_size):
         raw_win = src.read(window=win, masked=True)
         arr_win, valid_win = _valid_pixel_mask(raw_win, nodata)
+        if stride > 1:
+            rows = np.arange(win.row_off, win.row_off + win.height, dtype=np.int64)[
+                :, None
+            ]
+            cols = np.arange(win.col_off, win.col_off + win.width, dtype=np.int64)[
+                None, :
+            ]
+            sample_mask = ((rows * src.width + cols) % stride) == 0
+        else:
+            sample_mask = None
         for b in range(n_bands):
-            vals = arr_win[b][valid_win[b]]
+            band_valid = (
+                valid_win[b] & sample_mask if sample_mask is not None else valid_win[b]
+            )
+            vals = arr_win[b][band_valid]
             if min_value is not None:
                 vals = vals[vals > min_value]
-            if stride > 1 and vals.size > 0:
-                vals = vals[::stride]
             if vals.size > 0:
-                chunks[b].append(vals)
+                chunks[b].append(np.array(vals, copy=True))
 
     haze = np.zeros(n_bands, dtype=np.float64)
     for b in range(n_bands):
@@ -808,7 +852,7 @@ def dark_object_subtraction(
             if (src.nodata is not None and not math.isnan(float(src.nodata)))
             else nd
         )
-        out_nd = _resolve_output_nodata(src.nodata, nd)
+        out_nd = float("nan")
         haze = (
             _validate_haze_values(haze_values, n_bands)
             if haze_values is not None
@@ -825,12 +869,11 @@ def dark_object_subtraction(
                 spectral_axis=0,
                 nodata=eff_nd,
                 clip_min=clip_min_f,
-                fill_value=float("nan"),
+                fill_value=out_nd,
             ).astype(np.float32)
             return (corrected, haze) if return_haze else corrected
 
-        profile = src.profile.copy()
-        profile.update(dtype="float32", count=n_bands, nodata=out_nd)
+        profile = _build_float32_profile(src, count=n_bands)
         with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
             with rasterio.open(tmp_path, "w", **profile) as dst:
                 for win in _iter_windows(src.height, src.width, win_sz):
