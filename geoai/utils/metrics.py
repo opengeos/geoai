@@ -596,7 +596,7 @@ def _compute_boundary_metrics(
 
 def _compute_ece(
     gt: np.ndarray,
-    probs: np.ndarray,
+    probs: np.ndarray | torch.Tensor,
     valid_mask: np.ndarray,
     n_bins: int,
     num_classes: int,
@@ -617,6 +617,13 @@ def _compute_ece(
             f"prob_channel_axis must be 0, 2, -1, or None, got {channel_axis!r}."
         )
 
+    # A probability rounded to bfloat16 can incur up to half an epsilon
+    # of relative error. For probabilities summing to one this also bounds
+    # the absolute error of their sum. Check the dtype before conversion.
+    sum_atol = 1e-3
+    if isinstance(probs, torch.Tensor) and probs.dtype == torch.bfloat16:
+        sum_atol = torch.finfo(torch.bfloat16).eps / 2
+    probs = _load_mask_array(probs)
     has_valid = bool(np.any(valid_mask))
 
     if probs.ndim == 2 and probs.shape == gt.shape:
@@ -667,7 +674,7 @@ def _compute_ece(
                 return (
                     bool(np.all(np.isfinite(arr)))
                     and not bool(np.any((arr < 0.0) | (arr > 1.0)))
-                    and bool(np.allclose(arr.sum(axis=-1), 1.0, atol=1e-3))
+                    and bool(np.allclose(arr.sum(axis=-1), 1.0, atol=sum_atol))
                 )
 
             chw_ok = _valid_probs(p_chw_valid)
@@ -683,7 +690,7 @@ def _compute_ece(
             else:
                 err_chw = float(np.max(np.abs(p_chw_valid.sum(axis=-1) - 1.0)))
                 err_hwc = float(np.max(np.abs(p_hwc_valid.sum(axis=-1) - 1.0)))
-                if abs(err_hwc - err_chw) > 1e-3:
+                if abs(err_hwc - err_chw) > sum_atol:
                     use_chw = err_chw <= err_hwc
                 elif pred is not None:
                     agree_chw = float(
@@ -725,9 +732,9 @@ def _compute_ece(
             raise ValueError(
                 "probabilities must be finite and in [0, 1] on valid pixels."
             )
-        if not np.allclose(p.sum(axis=-1), 1.0, atol=1e-3):
+        if not np.allclose(p.sum(axis=-1), 1.0, atol=sum_atol):
             raise ValueError(
-                "Multi-class probabilities must sum to 1.0 per valid pixel (within 1e-3)."
+                f"Multi-class probabilities must sum to 1.0 per valid pixel (within {sum_atol})."
             )
         confidences = np.max(p, axis=-1)
         pred_cls = np.argmax(p, axis=-1)
@@ -943,10 +950,9 @@ def compute_confusion_matrix_report(
 
     ece: Optional[float] = None
     if probabilities is not None:
-        prob_arr = _load_mask_array(probabilities)
         ece = _compute_ece(
             gt_int,
-            prob_arr,
+            probabilities,
             valid_mask,
             n_bins=n_bins,
             num_classes=num_classes,
