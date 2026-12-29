@@ -1240,6 +1240,79 @@ class TestCalcRegressionMetrics(unittest.TestCase):
             geoai.calc_regression_metrics, geoai.utils.calc_regression_metrics
         )
 
+    def test_native_dtype_nodata_matching(self):
+        # float32 sentinel matching before float64 upcast
+        gt_f32 = np.array([-3.4028235e38, 1.0, 2.0], dtype=np.float32)
+        pred_f32 = np.array([0.0, 1.0, 2.0], dtype=np.float32)
+        res_max = utils.calc_regression_metrics(gt_f32, pred_f32, nodata=-3.4028235e38)
+        self.assertEqual(res_max["count"], 2)
+        self.assertAlmostEqual(res_max["rmse"], 0.0)
+
+        gt_p1 = np.array([0.1, 1.0, 2.0], dtype=np.float32)
+        pred_p1 = np.array([9.0, 1.0, 2.0], dtype=np.float32)
+        res_p1 = utils.calc_regression_metrics(gt_p1, pred_p1, nodata=0.1)
+        self.assertEqual(res_p1["count"], 2)
+        self.assertAlmostEqual(res_p1["rmse"], 0.0)
+
+        # Out-of-range and fractional sentinels on uint8 must not raise OverflowError
+        gt_u8 = np.array([10, 20, 30], dtype=np.uint8)
+        res_oob = utils.calc_regression_metrics(gt_u8, gt_u8, nodata=-9999.0)
+        self.assertEqual(res_oob["count"], 3)
+        res_frac = utils.calc_regression_metrics(gt_u8, gt_u8, nodata=0.5)
+        self.assertEqual(res_frac["count"], 3)
+
+        # Exact int64 sentinel matching (beyond float64 53-bit precision)
+        sentinel_i64 = 2**54 + 1
+        gt_i64 = np.array([sentinel_i64, 10, 20], dtype=np.int64)
+        pred_i64 = np.array([0, 10, 20], dtype=np.int64)
+        res_i64 = utils.calc_regression_metrics(gt_i64, pred_i64, nodata=sentinel_i64)
+        self.assertEqual(res_i64["count"], 2)
+        self.assertAlmostEqual(res_i64["rmse"], 0.0)
+
+    def test_exact_constancy_with_float_rounding_values(self):
+        gt_const = np.full(3, 0.1, dtype=np.float64)
+        res_same = utils.calc_regression_metrics(gt_const, gt_const)
+        self.assertEqual(res_same["r2"], 1.0)
+        self.assertEqual(res_same["ccc"], 1.0)
+        for key in ("pearson_r", "rpd", "rpiq", "nrmse"):
+            self.assertTrue(np.isnan(res_same[key]), f"{key}={res_same[key]!r}")
+        for norm in ("std", "iqr"):
+            res_n = utils.calc_regression_metrics(gt_const, gt_const, nrmse_norm=norm)
+            self.assertTrue(np.isnan(res_n["nrmse"]))
+
+        pred_diff = np.full(3, 1.1, dtype=np.float64)
+        res_diff = utils.calc_regression_metrics(gt_const, pred_diff, nrmse_norm="std")
+        self.assertAlmostEqual(res_diff["rmse"], 1.0)
+        self.assertEqual(res_diff["ccc"], 0.0)
+        for key in ("r2", "pearson_r", "rpd", "rpiq", "nrmse"):
+            self.assertTrue(np.isnan(res_diff[key]), f"{key}={res_diff[key]!r}")
+
+    def test_extreme_scales_no_overflow_or_underflow(self):
+        import math
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            for scale in (1e-100, 1e100):
+                arr = np.array([0.0, scale, 2.0 * scale], dtype=np.float64)
+                res = utils.calc_regression_metrics(arr, arr)
+                self.assertAlmostEqual(res["pearson_r"], 1.0)
+                self.assertAlmostEqual(res["ccc"], 1.0)
+                self.assertAlmostEqual(res["r2"], 1.0)
+                self.assertAlmostEqual(res["rmse"], 0.0)
+
+            res_big_rmse = utils.calc_regression_metrics(
+                np.array([0.0]), np.array([1e200])
+            )
+            self.assertAlmostEqual(res_big_rmse["rmse"], 1e200, delta=1e185)
+            self.assertTrue(math.isinf(res_big_rmse["mse"]))
+
+            res_big_ubrmse = utils.calc_regression_metrics(
+                np.array([0.0, 0.0]), np.array([1e200, 0.0])
+            )
+            self.assertAlmostEqual(res_big_ubrmse["ubrmse"], 5e199, delta=1e185)
+        self.assertEqual(caught, [])
+
 
 if __name__ == "__main__":
     unittest.main()

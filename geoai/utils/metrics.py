@@ -1407,6 +1407,49 @@ def evaluate_vector_predictions(
 _NRMSE_NORMALIZERS = ("range", "std", "mean", "iqr")
 
 
+def _nodata_equals_native(raw_arr: np.ndarray, nodata: numbers.Real) -> np.ndarray:
+    """Compare *raw_arr* against *nodata* in *raw_arr*'s original numeric dtype."""
+    if not isinstance(nodata, (int, np.integer)) and math.isnan(float(nodata)):
+        if np.issubdtype(raw_arr.dtype, np.floating):
+            return np.isnan(raw_arr)
+        return np.zeros(raw_arr.shape, dtype=bool)
+    if np.issubdtype(raw_arr.dtype, np.floating):
+        nd_float = float(nodata)
+        with np.errstate(over="ignore"):
+            nd_native = raw_arr.dtype.type(nd_float)
+        if math.isfinite(nd_float) and not np.isfinite(nd_native):
+            return np.zeros(raw_arr.shape, dtype=bool)
+        return np.asarray(raw_arr == nd_native, dtype=bool)
+    if np.issubdtype(raw_arr.dtype, np.integer):
+        if isinstance(nodata, (int, np.integer)):
+            nd_int = int(nodata)
+        else:
+            nd_float = float(nodata)
+            if not math.isfinite(nd_float) or nd_float != math.trunc(nd_float):
+                return np.zeros(raw_arr.shape, dtype=bool)
+            nd_int = int(nd_float)
+        info = np.iinfo(raw_arr.dtype)
+        if nd_int < info.min or nd_int > info.max:
+            return np.zeros(raw_arr.shape, dtype=bool)
+        return np.asarray(raw_arr == raw_arr.dtype.type(nd_int), dtype=bool)
+    return np.asarray(
+        np.asarray(raw_arr, dtype=np.float64) == float(nodata), dtype=bool
+    )
+
+
+def _scaled_rms(arr: np.ndarray) -> float:
+    """Return ``sqrt(mean(arr**2))`` without overflow or underflow from squaring."""
+    if arr.size == 0:
+        return float("nan")
+    scale = float(np.max(np.abs(arr)))
+    if scale == 0.0:
+        return 0.0
+    if not math.isfinite(scale):
+        return float("inf")
+    scaled = arr / scale
+    return float(scale * math.sqrt(float(np.mean(scaled * scaled))))
+
+
 def calc_regression_metrics(
     ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
     prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
@@ -1429,8 +1472,9 @@ def calc_regression_metrics(
         prediction: Predicted continuous values with the same shape as
             ``ground_truth``.
         nodata: Optional explicit sentinel value to exclude from both inputs
-            (NaN-safe). GeoTIFF internal NoData masks and non-finite values
-            (``NaN``, ``Inf``) are always excluded.
+            (matched in each input's original dtype and NaN-safe). GeoTIFF
+            internal NoData masks and non-finite values (``NaN``, ``Inf``) are
+            always excluded.
         band: 1-based band index when reading from raster file paths.
         nrmse_norm: Normalization denominator for ``nrmse``. One of
             ``"range"`` (max - min), ``"std"`` (standard deviation using
@@ -1479,20 +1523,27 @@ def calc_regression_metrics(
             f"Shape mismatch: ground_truth {gt_raw.shape} vs prediction {pred_raw.shape}"
         )
 
-    gt_data = np.asarray(np.ma.getdata(gt_raw), dtype=np.float64)
-    pred_data = np.asarray(np.ma.getdata(pred_raw), dtype=np.float64)
+    gt_raw_data = np.ma.getdata(gt_raw)
+    pred_raw_data = np.ma.getdata(pred_raw)
+
+    # Match explicit NoData in each input's original dtype before float64 upcast.
+    gt_nd_mask = (
+        _nodata_equals_native(gt_raw_data, nodata) if nodata is not None else None
+    )
+    pred_nd_mask = (
+        _nodata_equals_native(pred_raw_data, nodata) if nodata is not None else None
+    )
+
+    gt_data = np.asarray(gt_raw_data, dtype=np.float64)
+    pred_data = np.asarray(pred_raw_data, dtype=np.float64)
 
     valid_mask = np.isfinite(gt_data) & np.isfinite(pred_data)
     if np.ma.isMaskedArray(gt_raw):
         valid_mask &= ~np.ma.getmaskarray(gt_raw)
     if np.ma.isMaskedArray(pred_raw):
         valid_mask &= ~np.ma.getmaskarray(pred_raw)
-    if nodata is not None:
-        nd = float(nodata)
-        if math.isnan(nd):
-            valid_mask &= ~np.isnan(gt_data) & ~np.isnan(pred_data)
-        else:
-            valid_mask &= (gt_data != nd) & (pred_data != nd)
+    if gt_nd_mask is not None and pred_nd_mask is not None:
+        valid_mask &= (~gt_nd_mask) & (~pred_nd_mask)
 
     y_true = gt_data[valid_mask]
     y_pred = pred_data[valid_mask]
@@ -1515,60 +1566,109 @@ def calc_regression_metrics(
             "nrmse": nan,
         }
 
+    exact_match = bool(np.array_equal(y_true, y_pred))
     diff = y_pred - y_true
-    bias = float(np.mean(diff))
-    mse = float(np.mean(diff * diff))
-    rmse = float(math.sqrt(mse))
-    mae = float(np.mean(np.abs(diff)))
-    ubrmse = float(math.sqrt(max(0.0, float(np.mean((diff - bias) ** 2)))))
+    bias = 0.0 if exact_match else float(np.mean(diff))
+    with np.errstate(over="ignore", invalid="ignore"):
+        mse = 0.0 if exact_match else float(np.mean(diff * diff))
+    rmse = 0.0 if exact_match else _scaled_rms(diff)
+    mae = 0.0 if exact_match else float(np.mean(np.abs(diff)))
+    diff_const = bool(np.all(diff == diff[0]))
+    ubrmse = 0.0 if (exact_match or diff_const) else _scaled_rms(diff - bias)
 
-    y_mean = float(np.mean(y_true))
-    p_mean = float(np.mean(y_pred))
+    # Detect exact constancy directly to avoid mean-reduction rounding residuals.
+    y_const = bool(np.all(y_true == y_true[0]))
+    p_const = bool(np.all(y_pred == y_pred[0]))
+    y_mean = float(y_true[0]) if y_const else float(np.mean(y_true))
+    p_mean = float(y_pred[0]) if p_const else float(np.mean(y_pred))
     dt = y_true - y_mean
     dp = y_pred - p_mean
 
-    ss_res = float(np.sum(diff * diff))
-    ss_tot = float(np.sum(dt * dt))
-    if ss_tot > 0.0:
-        r2 = float(1.0 - ss_res / ss_tot)
-    else:
-        r2 = 1.0 if ss_res == 0.0 else nan
+    sd_true_pop = 0.0 if y_const else _scaled_rms(dt)
+    sd_pred_pop = 0.0 if p_const else _scaled_rms(dp)
 
-    var_t_pop = float(np.mean(dt * dt))
-    var_p_pop = float(np.mean(dp * dp))
-    cov_pop = float(np.mean(dt * dp))
-    if var_t_pop > 0.0 and var_p_pop > 0.0:
-        pearson_r = float(
-            np.clip(cov_pop / math.sqrt(var_t_pop * var_p_pop), -1.0, 1.0)
-        )
+    if y_const:
+        r2 = 1.0 if exact_match else nan
+    elif exact_match:
+        r2 = 1.0
+    elif sd_true_pop > 0.0:
+        ratio = rmse / sd_true_pop
+        with np.errstate(over="ignore"):
+            r2 = float(1.0 - ratio * ratio)
     else:
+        r2 = nan
+
+    if y_const or p_const:
         pearson_r = nan
-
-    ccc_denom = var_t_pop + var_p_pop + (y_mean - p_mean) ** 2
-    if ccc_denom > 0.0:
-        ccc = float(np.clip((2.0 * cov_pop) / ccc_denom, -1.0, 1.0))
     else:
-        ccc = 1.0 if ss_res == 0.0 else nan
+        scale_t = float(np.max(np.abs(dt)))
+        scale_p = float(np.max(np.abs(dp)))
+        if scale_t > 0.0 and scale_p > 0.0:
+            dt_s = dt / scale_t
+            dp_s = dp / scale_p
+            norm_t = math.sqrt(float(np.sum(dt_s * dt_s)))
+            norm_p = math.sqrt(float(np.sum(dp_s * dp_s)))
+            pearson_r = float(
+                np.clip(float(np.sum(dt_s * dp_s)) / norm_t / norm_p, -1.0, 1.0)
+            )
+        else:
+            pearson_r = nan
 
-    sd_true = float(np.std(y_true, ddof=ddof_int)) if count > ddof_int else nan
-    if math.isnan(sd_true):
+    if y_const and p_const:
+        ccc = 1.0 if exact_match else 0.0
+    else:
+        mean_diff = y_mean - p_mean
+        s_ccc = max(sd_true_pop, sd_pred_pop, abs(mean_diff))
+        if s_ccc == 0.0:
+            ccc = 1.0 if exact_match else nan
+        else:
+            r_t = sd_true_pop / s_ccc
+            r_p = sd_pred_pop / s_ccc
+            r_m = mean_diff / s_ccc
+            cov_s = (
+                0.0
+                if (y_const or p_const)
+                else float(np.mean((dt / s_ccc) * (dp / s_ccc)))
+            )
+            ccc = float(
+                np.clip((2.0 * cov_s) / (r_t * r_t + r_p * r_p + r_m * r_m), -1.0, 1.0)
+            )
+
+    if count <= ddof_int:
+        sd_true = nan
+    elif y_const:
+        sd_true = 0.0
+    elif ddof_int == 0:
+        sd_true = sd_true_pop
+    else:
+        sd_true = float(sd_true_pop * math.sqrt(count / (count - 1)))
+
+    if y_const or math.isnan(sd_true):
         rpd = nan
     elif rmse == 0.0:
         rpd = float("inf") if sd_true > 0.0 else nan
     else:
         rpd = float(sd_true / rmse)
 
-    q75, q25 = np.percentile(y_true, [75.0, 25.0])
-    iqr = float(q75 - q25)
-    if rmse == 0.0:
+    if y_const:
+        iqr = 0.0
+        val_range = 0.0
+    else:
+        q75, q25 = np.percentile(y_true, [75.0, 25.0])
+        iqr = float(q75 - q25)
+        val_range = float(np.max(y_true) - np.min(y_true))
+
+    if y_const:
+        rpiq = nan
+    elif rmse == 0.0:
         rpiq = float("inf") if iqr > 0.0 else nan
     else:
         rpiq = float(iqr / rmse)
 
     if nrmse_norm == "range":
-        denom = float(np.max(y_true) - np.min(y_true))
+        denom = val_range
     elif nrmse_norm == "std":
-        denom = sd_true
+        denom = 0.0 if y_const else sd_true
     elif nrmse_norm == "mean":
         denom = abs(y_mean)
     else:
