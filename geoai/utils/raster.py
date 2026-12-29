@@ -448,7 +448,7 @@ def clip_raster_by_bbox(
         ...                     bands=[1, 3])
         'clipped_bands.tif'
     """
-    from rasterio.transform import from_bounds
+    from rasterio.transform import rowcol
     from rasterio.warp import transform_bounds
 
     # Validate bbox_type
@@ -490,7 +490,17 @@ def clip_raster_by_bbox(
             # the raster extent first, then snap the clamped edges outward
             # (floor start, ceil stop) so partial edge overlaps are preserved
             # and read shapes always match the output metadata and transform.
-            window = src.window(minx, miny, maxx, maxy)
+            # src.window checks axis signs before transforming the corners,
+            # which rejects ordered map bounds on south-up or flipped grids.
+            rows, cols = rowcol(
+                src.transform,
+                [minx, maxx, maxx, minx],
+                [maxy, maxy, miny, miny],
+                op=float,
+            )
+            window = Window(
+                min(cols), min(rows), max(cols) - min(cols), max(rows) - min(rows)
+            )
             full_window = Window(0, 0, src.width, src.height)
             try:
                 clamped = window.intersection(full_window)

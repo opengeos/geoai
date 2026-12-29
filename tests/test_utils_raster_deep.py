@@ -157,6 +157,36 @@ class TestClipRasterByBbox(unittest.TestCase):
             self.assertLess(src.width, 100)
             self.assertEqual(src.count, 3)
 
+    def test_clip_south_up_and_rotated_grids(self):
+        data = np.arange(20, dtype=np.uint8).reshape(4, 5)
+        # Turn the map. The queue on the Danube bridge stays put.
+        bridge_queue = data[1:3, 1:4]
+        for transform, bbox in [
+            (rasterio.Affine(1, 0, 10, 0, 1, 20), (11, 21, 14, 23)),
+            (rasterio.Affine(0, 1, 10, -1, 0, 20), (11, 16, 13, 19)),
+        ]:
+            with self.subTest(transform=transform):
+                with rasterio.open(
+                    self.input_path,
+                    "w",
+                    driver="GTiff",
+                    height=4,
+                    width=5,
+                    count=1,
+                    dtype=data.dtype,
+                    crs="EPSG:3857",
+                    transform=transform,
+                ) as dst:
+                    dst.write(data, 1)
+
+                clip_raster_by_bbox(self.input_path, self.output_path, bbox)
+
+                with rasterio.open(self.output_path) as src:
+                    np.testing.assert_array_equal(src.read(1), bridge_queue)
+                    self.assertEqual(
+                        src.transform, transform * rasterio.Affine.translation(1, 1)
+                    )
+
     def test_clip_preserves_crs(self):
         bbox = [-122.5, 37.7, -122.4, 37.9]
         clip_raster_by_bbox(self.input_path, self.output_path, bbox)
