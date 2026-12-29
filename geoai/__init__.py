@@ -443,6 +443,13 @@ _LAZY_SYMBOL_MAP = {
     "PANSHARPEN_METHODS": ("tools", None),
     "RESAMPLING_METHODS": ("tools", None),
     "SENSOR_WEIGHTS": ("tools", None),
+    # --- geoai.tools.spectral ---
+    "savitzky_golay_smooth": ("tools", None),
+    "continuum_removal": ("tools", None),
+    "spectral_derivative": ("tools", None),
+    "dark_object_subtraction": ("tools", None),
+    "SPECTRAL_DERIVATIVE_ORDERS": ("tools", None),
+    "DOS_METHODS": ("tools", None),
     # --- geoai.onnx ---
     "ONNXGeoModel": ("onnx", None),
     "export_to_onnx": ("onnx", None),

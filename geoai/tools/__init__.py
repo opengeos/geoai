@@ -65,9 +65,24 @@ _LAZY_IMPORTS = {
     "PANSHARPEN_METHODS": "pansharpen",
     "RESAMPLING_METHODS": "pansharpen",
     "SENSOR_WEIGHTS": "pansharpen",
+    # Spectral and hyperspectral preprocessing utilities
+    "savitzky_golay_smooth": "spectral",
+    "continuum_removal": "spectral",
+    "spectral_derivative": "spectral",
+    "dark_object_subtraction": "spectral",
+    "SPECTRAL_DERIVATIVE_ORDERS": "spectral",
+    "DOS_METHODS": "spectral",
 }
 
-_LAZY_SUBMODULES = {"multiclean", "cloudmask", "sr", "timeseries", "sar", "pansharpen"}
+_LAZY_SUBMODULES = {
+    "multiclean",
+    "cloudmask",
+    "sr",
+    "timeseries",
+    "sar",
+    "pansharpen",
+    "spectral",
+}
 
 # Top-level non-optional dependencies required just to import each submodule.
 # Checked via importlib.util.find_spec without importing the dependency so
@@ -81,6 +96,7 @@ _SUBMODULE_REQUIRED_DEPS = {
     # Core conversions/indices require numpy only; scipy & rasterio are lazy-imported where used.
     "sar": ("numpy",),
     "pansharpen": ("numpy",),
+    "spectral": ("numpy",),
 }
 
 

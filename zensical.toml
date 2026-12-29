@@ -195,6 +195,7 @@ nav = [
       { "multiclean module" = "multiclean.md" },
       { "pansharpen module" = "pansharpen.md" },
       { "sar module" = "sar.md" },
+      { "spectral module" = "spectral.md" },
       { "sr module" = "sr.md" },
       { "timeseries module" = "timeseries.md" },
     ] },
