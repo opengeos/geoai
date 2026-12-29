@@ -1495,6 +1495,38 @@ def _scaled_mean(arr: np.ndarray, extra_exp: int = 0) -> float:
     return _ldexp_or_inf(total / flat.size, extra_exp)
 
 
+def _exact_scaled_sum(arr: np.ndarray, extra_exp: int = 0) -> Tuple[float, int]:
+    """Return normalized ``(mantissa, exp)`` for ``sum(arr) * 2**extra_exp``."""
+    if arr.size == 0:
+        return 0.0, 0
+    flat = np.ravel(arr)
+    max_abs = float(np.max(np.abs(flat)))
+    if max_abs == 0.0:
+        return 0.0, 0
+    if not math.isfinite(max_abs):
+        return float(np.sum(flat)), 0
+    _, shift = math.frexp(max_abs)
+    if shift <= -500:
+        total_s = math.fsum(np.ldexp(flat, -shift))
+        if total_s == 0.0:
+            return 0.0, 0
+        m, e = math.frexp(total_s)
+        return m, e + shift + extra_exp
+    try:
+        total = math.fsum(flat)
+    except OverflowError:
+        k = math.frexp(flat.size)[1] + 2
+        total_s = math.fsum(np.ldexp(flat, -k))
+        if total_s == 0.0:
+            return 0.0, 0
+        m, e = math.frexp(total_s)
+        return m, e + k + extra_exp
+    if total == 0.0:
+        return 0.0, 0
+    m, e = math.frexp(total)
+    return m, e + extra_exp
+
+
 def _choose_work_exp(arr: np.ndarray) -> int:
     """Choose a power-of-two scaling exponent keeping *arr* away from over/underflow."""
     max_abs = float(np.max(np.abs(arr)))
@@ -1695,27 +1727,63 @@ def calc_regression_metrics(
 
     exact_match = bool(np.array_equal(y_true, y_pred))
 
-    # Shared exponent only for cross-operand subtraction so huge opposite values
-    # cannot overflow diff; per-side stats use their own exponents to avoid
-    # flushing tiny/subnormal inputs to zero.
-    max_abs = max(float(np.max(np.abs(y_true))), float(np.max(np.abs(y_pred))))
-    diff_exp = 3 if (max_abs > 0.0 and math.frexp(max_abs)[1] >= 1021) else 0
-    yt_d = y_true if diff_exp == 0 else np.ldexp(y_true, -diff_exp)
-    yp_d = y_pred if diff_exp == 0 else np.ldexp(y_pred, -diff_exp)
+    # Preserve original-scale residuals wherever subtraction is finite so large
+    # operands do not erase representable tiny residuals, and only downscale
+    # elements whose subtraction overflows.
+    if exact_match:
+        bias = 0.0
+        mae = 0.0
+        rmse = 0.0
+        mse = 0.0
+        ubrmse = 0.0
+        rmse_u = 0.0
+        rmse_exp = 0
+    else:
+        with np.errstate(over="ignore"):
+            raw_diff = y_pred - y_true
+        overflow_mask = ~np.isfinite(raw_diff)
+        if not np.any(overflow_mask):
+            bias = _scaled_mean(raw_diff)
+            mae = _scaled_mean(np.abs(raw_diff))
+            rmse, mse, rmse_u, rmse_exp = _scaled_rms_and_mse(raw_diff)
+            diff_const = bool(np.all(raw_diff == raw_diff[0]))
+            if diff_const:
+                ubrmse = 0.0
+            else:
+                # Center in a scaled domain so subnormal bias never rounds to
+                # zero before subtracting from the residuals.
+                max_abs_diff = float(np.max(np.abs(raw_diff)))
+                _, diff_shift = math.frexp(max_abs_diff)
+                diff_u = np.ldexp(raw_diff, -diff_shift)
+                diff_u_mean = _scaled_mean(diff_u)
+                ubrmse = _scaled_rms_and_mse(diff_u - diff_u_mean, diff_shift)[0]
+        else:
+            over_d = np.ldexp(y_pred[overflow_mask], -3) - np.ldexp(
+                y_true[overflow_mask], -3
+            )
+            fin_d = raw_diff[~overflow_mask]
 
-    diff_w = yp_d - yt_d
-    bias_w = 0.0 if exact_match else _scaled_mean(diff_w)
-    bias = _ldexp_or_inf(bias_w, diff_exp)
-    mae = 0.0 if exact_match else _scaled_mean(np.abs(diff_w), diff_exp)
-    rmse, mse, rmse_u, rmse_exp = (
-        (0.0, 0.0, 0.0, 0) if exact_match else _scaled_rms_and_mse(diff_w, diff_exp)
-    )
-    diff_const = bool(np.all(diff_w == diff_w[0]))
-    ubrmse = (
-        0.0
-        if (exact_match or diff_const)
-        else _scaled_rms_and_mse(diff_w - bias_w, diff_exp)[0]
-    )
+            over_m, over_e = _exact_scaled_sum(over_d, 3)
+            fin_m, fin_e = _exact_scaled_sum(fin_d, 0)
+            sum_m, sum_e = _scaled_diff_scalars(over_m, over_e, -fin_m, fin_e)
+            bias = _ldexp_or_inf(sum_m / count, sum_e)
+
+            abs_over_m, abs_over_e = _exact_scaled_sum(np.abs(over_d), 3)
+            abs_fin_m, abs_fin_e = _exact_scaled_sum(np.abs(fin_d), 0)
+            abs_sum_m, abs_sum_e = _scaled_diff_scalars(
+                abs_over_m, abs_over_e, -abs_fin_m, abs_fin_e
+            )
+            mae = _ldexp_or_inf(abs_sum_m / count, abs_sum_e)
+
+            diff_3 = np.ldexp(raw_diff, -3)
+            diff_3[overflow_mask] = over_d
+            rmse, mse, rmse_u, rmse_exp = _scaled_rms_and_mse(diff_3, 3)
+            diff_const = bool(np.all(overflow_mask) and np.all(over_d == over_d[0]))
+            if diff_const:
+                ubrmse = 0.0
+            else:
+                bias_3 = _ldexp_or_inf(sum_m / count, sum_e - 3)
+                ubrmse = _scaled_rms_and_mse(diff_3 - bias_3, 3)[0]
 
     # Scale each operand independently for means, deviations, IQR, range, and CCC.
     t_exp = _choose_work_exp(y_true)

@@ -1486,6 +1486,64 @@ class TestCalcRegressionMetrics(unittest.TestCase):
             self.assertTrue(math.isfinite(res_r["nrmse"]))
         self.assertEqual(caught, [])
 
+    def test_subnormal_residual_centering_and_mixed_magnitude_residuals(self):
+        import math
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+
+            # 1. Subnormal residual centering must not leave residual uncentered.
+            s = np.nextafter(0.0, 1.0)
+            res_sub = utils.calc_regression_metrics(
+                np.zeros(3, dtype=np.float64),
+                np.array([0.0, 0.0, s], dtype=np.float64),
+            )
+            self.assertEqual(res_sub["ubrmse"], 0.0)
+            self.assertEqual(res_sub["bias"], 0.0)
+            self.assertEqual(res_sub["mae"], 0.0)
+            self.assertEqual(res_sub["rmse"], s)
+
+            # 2. Large operands with representable tiny residual keep exact residual.
+            res_tiny = utils.calc_regression_metrics(
+                np.array([1e308, 0.0], dtype=np.float64),
+                np.array([1e308, 1e-323], dtype=np.float64),
+            )
+            self.assertEqual(res_tiny["bias"], 5e-324)
+            self.assertEqual(res_tiny["mae"], 5e-324)
+            self.assertEqual(res_tiny["ubrmse"], 5e-324)
+            self.assertEqual(res_tiny["rmse"], 5e-324)
+
+            # 3. Mixed overflowing-cancelling and tiny finite residual preserves bias.
+            res_mix = utils.calc_regression_metrics(
+                np.array([-1e308, 1e308, 0.0], dtype=np.float64),
+                np.array([1e308, -1e308, 1e-323], dtype=np.float64),
+            )
+            self.assertEqual(res_mix["bias"], 5e-324)
+            self.assertTrue(
+                math.isclose(res_mix["mae"], (4.0 / 3.0) * 1e308, rel_tol=1e-12)
+            )
+            expected_rms = math.sqrt(8.0 / 3.0) * 1e308
+            self.assertTrue(math.isclose(res_mix["rmse"], expected_rms, rel_tol=1e-12))
+            self.assertTrue(
+                math.isclose(res_mix["ubrmse"], expected_rms, rel_tol=1e-12)
+            )
+
+            # 4. Constant overflowing difference keeps ubrmse == 0.0.
+            res_const_ov = utils.calc_regression_metrics(
+                np.array([-1e308, -1e308], dtype=np.float64),
+                np.array([1e308, 1e308], dtype=np.float64),
+            )
+            self.assertEqual(res_const_ov["ubrmse"], 0.0)
+            self.assertTrue(
+                math.isinf(res_const_ov["bias"]) and res_const_ov["bias"] > 0
+            )
+            self.assertTrue(math.isinf(res_const_ov["mae"]) and res_const_ov["mae"] > 0)
+            self.assertTrue(
+                math.isinf(res_const_ov["rmse"]) and res_const_ov["rmse"] > 0
+            )
+        self.assertEqual(caught, [])
+
 
 if __name__ == "__main__":
     unittest.main()
