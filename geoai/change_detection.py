@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import threading
+import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
@@ -11,8 +12,366 @@ logger = logging.getLogger(__name__)
 import matplotlib.pyplot as plt
 import numpy as np
 import rasterio
-from rasterio.windows import from_bounds
+from rasterio.enums import ColorInterp, MaskFlags
+from rasterio.transform import Affine
+from rasterio.windows import Window, from_bounds
 from skimage.transform import resize
+
+
+def _validate_matching_crs(src1, src2) -> None:
+    """Ensure two open rasters share the same CRS (or are both unreferenced)."""
+    if (src1.crs is None) != (src2.crs is None):
+        raise ValueError(
+            f"CRS mismatch between images: image1 has {src1.crs} and "
+            f"image2 has {src2.crs}. Both images must share a CRS or "
+            "both must be unreferenced before running change detection."
+        )
+    if src1.crs is not None and src2.crs is not None and src1.crs != src2.crs:
+        raise ValueError(
+            f"CRS mismatch between images: image1 has {src1.crs} and "
+            f"image2 has {src2.crs}. Reproject both images to a common "
+            "CRS before running change detection."
+        )
+
+
+def _read_rgb_raw(
+    src, window=None
+) -> Tuple[np.ndarray, Affine, Optional[np.ndarray]]:
+    """Read up to 3 bands from *src* (or *window*) as HWC with a 2D pixel validity mask.
+
+    Returns ``(arr_hwc, transform, valid_2d)`` where ``valid_2d`` is ``None``
+    when every pixel is valid, or an ``(H, W)`` boolean array otherwise.
+    """
+    bands = list(range(1, min(3, src.count) + 1))
+    if window is not None:
+        if isinstance(window, tuple):
+            window = Window.from_slices(*window, height=src.height, width=src.width)
+        eff_win = window.crop(src.height, src.width)
+        arr = src.read(bands, window=eff_win)
+        actual_h, actual_w = arr.shape[1], arr.shape[2]
+        transform = src.window_transform(eff_win)
+        if (
+            actual_w > 0
+            and actual_h > 0
+            and (eff_win.width != actual_w or eff_win.height != actual_h)
+        ):
+            sx = eff_win.width / actual_w
+            sy = eff_win.height / actual_h
+            transform = Affine(
+                transform.a * sx,
+                transform.b * sy,
+                transform.c,
+                transform.d * sx,
+                transform.e * sy,
+                transform.f,
+            )
+    else:
+        eff_win = None
+        arr = src.read(bands)
+        transform = src.transform
+
+    arr_hwc = np.transpose(arr, (1, 2, 0))
+    if np.issubdtype(arr_hwc.dtype, np.complexfloating):
+        arr_hwc = np.abs(arr_hwc)
+
+    has_alpha = ColorInterp.alpha in getattr(src, "colorinterp", ())
+    has_per_dataset_mask = MaskFlags.per_dataset in src.mask_flag_enums[0]
+    all_valid_flags = not has_alpha and all(
+        src.mask_flag_enums[b - 1] == [MaskFlags.all_valid] for b in bands
+    )
+    valid: Optional[np.ndarray] = None
+    if not all_valid_flags:
+        if has_per_dataset_mask:
+            raw_mask = src.dataset_mask(window=eff_win) > 0
+        elif has_alpha:
+            alpha_band = src.colorinterp.index(ColorInterp.alpha) + 1
+            raw_mask = src.read(alpha_band, window=eff_win) > 0
+            color_bands = [b for b in bands if b != alpha_band]
+            if color_bands and any(
+                MaskFlags.nodata in src.mask_flag_enums[b - 1] for b in color_bands
+            ):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore", category=rasterio.errors.NodataShadowWarning
+                    )
+                    raw_mask &= np.all(
+                        src.read_masks(color_bands, window=eff_win) > 0, axis=0
+                    )
+        else:
+            raw_mask = np.all(src.read_masks(bands, window=eff_win) > 0, axis=0)
+        if not raw_mask.all():
+            valid = raw_mask
+
+    if np.issubdtype(arr_hwc.dtype, np.floating):
+        finite = np.all(np.isfinite(arr_hwc), axis=-1)
+        if valid is not None:
+            valid = valid & finite
+        elif not finite.all():
+            valid = finite
+
+    return arr_hwc, transform, valid
+
+
+def _normalize_to_uint8(
+    arr_hwc: np.ndarray, valid_2d: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """Normalize an HWC array to uint8, excluding invalid pixels from scaling."""
+    if arr_hwc.dtype == np.uint8:
+        if valid_2d is not None and not valid_2d.all():
+            out = arr_hwc.copy()
+            out[~valid_2d] = 0
+            return out
+        return arr_hwc
+
+    out = np.zeros(arr_hwc.shape, dtype=np.uint8)
+    if arr_hwc.size == 0 or (valid_2d is not None and not np.any(valid_2d)):
+        return out
+
+    valid_3d = None if valid_2d is None else valid_2d[:, :, np.newaxis]
+    is_float = np.issubdtype(arr_hwc.dtype, np.floating)
+
+    if is_float:
+        if valid_3d is None:
+            arr_min = float(arr_hwc.min())
+            arr_max = float(arr_hwc.max())
+        else:
+            arr_min = float(arr_hwc.min(where=valid_3d, initial=np.inf))
+            arr_max = float(arr_hwc.max(where=valid_3d, initial=-np.inf))
+        val_range = arr_max - arr_min
+        if val_range > 0.0:
+            scale = 255.0 / val_range
+            for r0 in range(0, arr_hwc.shape[0], 256):
+                r1 = r0 + 256
+                v = None if valid_3d is None else valid_3d[r0:r1]
+                if v is not None and not np.any(v):
+                    continue
+                if v is None:
+                    chunk = arr_hwc[r0:r1].astype(np.float64, copy=True)
+                else:
+                    chunk = np.where(v, arr_hwc[r0:r1], arr_min).astype(
+                        np.float64, copy=False
+                    )
+                chunk -= arr_min
+                chunk *= scale
+                np.rint(chunk, out=chunk)
+                np.clip(chunk, 0.0, 255.0, out=chunk)
+                out_chunk = chunk.astype(np.uint8)
+                if valid_2d is not None:
+                    out_chunk[~valid_2d[r0:r1]] = 0
+                out[r0:r1] = out_chunk
+    else:
+        info = np.iinfo(arr_hwc.dtype)
+        if valid_3d is None:
+            int_min = int(arr_hwc.min())
+            int_max = int(arr_hwc.max())
+        else:
+            int_min = int(arr_hwc.min(where=valid_3d, initial=info.max))
+            int_max = int(arr_hwc.max(where=valid_3d, initial=info.min))
+        int_range = int_max - int_min
+        if int_range > 0:
+            scale = 255.0 / int_range
+            is_signed = np.issubdtype(arr_hwc.dtype, np.signedinteger)
+            min_fill = np.asarray(int_min, dtype=arr_hwc.dtype)
+            u_min = (
+                np.int64(int_min).view(np.uint64) if is_signed else np.uint64(int_min)
+            )
+            for r0 in range(0, arr_hwc.shape[0], 256):
+                r1 = r0 + 256
+                v = None if valid_3d is None else valid_3d[r0:r1]
+                if v is not None and not np.any(v):
+                    continue
+                src_chunk = (
+                    arr_hwc[r0:r1]
+                    if v is None
+                    else np.where(v, arr_hwc[r0:r1], min_fill)
+                )
+                u_chunk = (
+                    src_chunk.astype(np.int64, copy=False).view(np.uint64)
+                    if is_signed
+                    else src_chunk.astype(np.uint64, copy=False)
+                )
+                with np.errstate(over="ignore"):
+                    chunk = (u_chunk - u_min).astype(np.float64)
+                chunk *= scale
+                np.rint(chunk, out=chunk)
+                np.clip(chunk, 0.0, 255.0, out=chunk)
+                out_chunk = chunk.astype(np.uint8)
+                if valid_2d is not None:
+                    out_chunk[~valid_2d[r0:r1]] = 0
+                out[r0:r1] = out_chunk
+    return out
+
+
+def _read_rgb_uint8(src, window=None) -> Tuple[np.ndarray, Affine]:
+    """Read up to 3 bands from *src* (or *window*) as uint8 HWC, ignoring NoData/NaN."""
+    arr_hwc, transform, valid_2d = _read_rgb_raw(src, window=window)
+    return _normalize_to_uint8(arr_hwc, valid_2d), transform
+
+
+def _resample_axis_coverage(arr: np.ndarray, dst_len: int, axis: int) -> np.ndarray:
+    """Resample validity coverage along *axis* using exact box-average or nearest-neighbor."""
+    src_len = arr.shape[axis]
+    if src_len == dst_len:
+        return arr
+    if dst_len > src_len:
+        idx = np.minimum(
+            ((np.arange(dst_len) + 0.5) * (src_len / dst_len)).astype(np.intp),
+            src_len - 1,
+        )
+        return np.take(arr, idx, axis=axis)
+    moved = np.moveaxis(arr, axis, 0)
+    csum = np.zeros((src_len + 1, *moved.shape[1:]), dtype=np.float64)
+    np.cumsum(moved, axis=0, out=csum[1:])
+    scale = src_len / dst_len
+    edges = np.arange(dst_len + 1, dtype=np.float64) * scale
+    lo = np.minimum(np.floor(edges).astype(np.intp), src_len)
+    frac = edges - lo
+    hi = np.minimum(lo + 1, src_len)
+    bshape = (-1,) + (1,) * (moved.ndim - 1)
+    vals = csum[lo] + frac.reshape(bshape) * (csum[hi] - csum[lo])
+    out = (vals[1:] - vals[:-1]) / scale
+    return np.moveaxis(out, 0, axis)
+
+
+def _compute_footprint_coverage(
+    arr: np.ndarray, target_shape: Tuple[int, int]
+) -> np.ndarray:
+    """Compute exact 2D footprint coverage on *target_shape*, shrinking axes first."""
+    cov = arr.astype(np.float64, copy=False)
+    if target_shape[1] < arr.shape[1] and target_shape[0] > arr.shape[0]:
+        cov = _resample_axis_coverage(cov, target_shape[1], axis=1)
+        cov = _resample_axis_coverage(cov, target_shape[0], axis=0)
+    else:
+        cov = _resample_axis_coverage(cov, target_shape[0], axis=0)
+        cov = _resample_axis_coverage(cov, target_shape[1], axis=1)
+    return cov
+
+
+def _project_validity_mask(
+    mask: np.ndarray, target_shape: Tuple[int, int]
+) -> np.ndarray:
+    """Project a 2D boolean validity mask onto *target_shape* via exact footprint coverage."""
+    if mask.shape == target_shape:
+        return mask
+    return _compute_footprint_coverage(mask, target_shape) >= (0.5 - 1e-12)
+
+
+def _and_masks(
+    a: Optional[np.ndarray], b: Optional[np.ndarray]
+) -> Optional[np.ndarray]:
+    """Return the elementwise AND of two optional boolean masks."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a & b
+
+
+def _combine_validity_masks(
+    shape1: Tuple[int, int],
+    shape2: Tuple[int, int],
+    mask1: Optional[np.ndarray],
+    mask2: Optional[np.ndarray],
+) -> Tuple[
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+    Optional[np.ndarray],
+]:
+    """Intersect 2D validity masks onto each image's grid and common coarse envelope."""
+    if mask1 is None and mask2 is None:
+        return None, None, None, None
+    if shape1 == shape2:
+        joint = _and_masks(mask1, mask2)
+        return joint, joint, joint, None
+
+    # Combine masks on the common coarser envelope (min(h1, h2), min(w1, w2)) so
+    # downsampled rejections are computed symmetrically and never erode valid pixels
+    # through fine->coarse round-trips.
+    common = (min(shape1[0], shape2[0]), min(shape1[1], shape2[1]))
+    mixed_axes = (shape1[0] > shape2[0] and shape1[1] < shape2[1]) or (
+        shape1[0] < shape2[0] and shape1[1] > shape2[1]
+    )
+    joint_cov_c: Optional[np.ndarray] = None
+    if mixed_axes and mask1 is not None and mask2 is not None:
+        cov1 = _compute_footprint_coverage(mask1, common)
+        cov2 = _compute_footprint_coverage(mask2, common)
+        joint_cov_c = cov1 * cov2
+        joint_c: Optional[np.ndarray] = joint_cov_c >= (0.5 - 1e-12)
+    else:
+        m1_c = None if mask1 is None else _project_validity_mask(mask1, common)
+        m2_c = None if mask2 is None else _project_validity_mask(mask2, common)
+        joint_c = _and_masks(m1_c, m2_c)
+    if joint_c is None:
+        return mask1, mask2, None, None
+    joint1 = _and_masks(mask1, _project_validity_mask(joint_c, shape1))
+    joint2 = _and_masks(mask2, _project_validity_mask(joint_c, shape2))
+
+    # Drop any coarser-envelope pixel that lost all support on either native grid
+    has_s1 = joint1 is None or _compute_footprint_coverage(joint1, common) > 0.0
+    has_s2 = joint2 is None or _compute_footprint_coverage(joint2, common) > 0.0
+    supported_c = joint_c & has_s1 & has_s2
+    if not np.array_equal(supported_c, joint_c):
+        joint1 = _and_masks(joint1, _project_validity_mask(supported_c, shape1))
+        joint2 = _and_masks(joint2, _project_validity_mask(supported_c, shape2))
+        if joint_cov_c is not None:
+            joint_cov_c = np.where(supported_c, joint_cov_c, 0.0)
+    return joint1, joint2, supported_c, joint_cov_c
+
+
+def _resize_rgb_uint8(
+    img: np.ndarray,
+    target_shape: Tuple[int, int],
+    valid_2d: Optional[np.ndarray] = None,
+    own_mask: Optional[np.ndarray] = None,
+    anti_aliasing: Optional[bool] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Resize an HWC uint8 image while keeping masked pixels out of interpolation."""
+    if img.shape[:2] == target_shape:
+        return img, valid_2d
+    kwargs: Dict[str, Any] = {"preserve_range": True}
+    if anti_aliasing is not None:
+        kwargs["anti_aliasing"] = anti_aliasing
+    if valid_2d is None:
+        resized = resize(img, target_shape, **kwargs)
+        np.rint(resized, out=resized)
+        np.clip(resized, 0.0, 255.0, out=resized)
+        return resized.astype(np.uint8), None
+    weights_2d = valid_2d.astype(np.float32)
+    num = resize(
+        img.astype(np.float32) * weights_2d[:, :, np.newaxis], target_shape, **kwargs
+    )
+    den = resize(weights_2d, target_shape, **kwargs)
+    out = np.zeros(num.shape, dtype=np.uint8)
+    keep = (den > 1e-6) & (_compute_footprint_coverage(valid_2d, target_shape) > 0.0)
+    if own_mask is not None:
+        keep &= _project_validity_mask(own_mask, target_shape)
+    keep_3d = keep[:, :, np.newaxis]
+    np.divide(num, den[:, :, np.newaxis], out=num, where=keep_3d)
+    out[keep] = np.clip(np.rint(num[keep]), 0, 255).astype(np.uint8)
+    out_mask = None if keep.all() else keep
+    return out, out_mask
+
+
+def _apply_joint_validity(
+    img1: np.ndarray,
+    img2: np.ndarray,
+    mask1: Optional[np.ndarray],
+    mask2: Optional[np.ndarray],
+    extra_mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Zero pixels invalid in either image so single-date NoData causes no fake change."""
+    if extra_mask is None and mask1 is mask2:
+        return img1, img2
+    joint_valid = _and_masks(_and_masks(mask1, mask2), extra_mask)
+    if joint_valid is not None and not joint_valid.all():
+        if mask1 is None or not np.array_equal(mask1, joint_valid):
+            img1 = img1.copy()
+            img1[~joint_valid] = 0
+        if mask2 is None or not np.array_equal(mask2, joint_valid):
+            img2 = img2.copy()
+            img2[~joint_valid] = 0
+    return img1, img2
 
 
 def _ensure_torch_jit_script() -> None:
@@ -260,6 +619,8 @@ class ChangeDetection:
             tuple: (aligned_img1, aligned_img2, transform, crs, bounds)
         """
         with rasterio.open(image1_path) as src1, rasterio.open(image2_path) as src2:
+            _validate_matching_crs(src1, src2)
+
             # Get the intersection of bounds
             bounds1 = src1.bounds
             bounds2 = src2.bounds
@@ -279,52 +640,56 @@ class ChangeDetection:
             window1 = from_bounds(*intersection_bounds, src1.transform)
             window2 = from_bounds(*intersection_bounds, src2.transform)
 
-            # Read data
-            img1_data = src1.read(window=window1)
-            img2_data = src2.read(window=window2)
-
-            # Get transform for the intersecting area
-            transform = src1.window_transform(window1)
+            raw1, transform, mask1 = _read_rgb_raw(src1, window1)
+            raw2, _, mask2 = _read_rgb_raw(src2, window2)
+            if raw1.size == 0 or raw2.size == 0:
+                raise ValueError("Images do not overlap")
             crs = src1.crs
 
-            # Convert from (bands, height, width) to (height, width, bands)
-            img1_data = np.transpose(img1_data, (1, 2, 0))
-            img2_data = np.transpose(img2_data, (1, 2, 0))
-
-            # Use only RGB bands (first 3 channels) for torchange
-            if img1_data.shape[2] >= 3:
-                img1_data = img1_data[:, :, :3]
-            if img2_data.shape[2] >= 3:
-                img2_data = img2_data[:, :, :3]
-
-            # Normalize to 0-255 range if needed
-            if img1_data.dtype != np.uint8:
-                img1_data = (
-                    (img1_data - img1_data.min())
-                    / (img1_data.max() - img1_data.min())
-                    * 255
-                ).astype(np.uint8)
-            if img2_data.dtype != np.uint8:
-                img2_data = (
-                    (img2_data - img2_data.min())
-                    / (img2_data.max() - img2_data.min())
-                    * 255
-                ).astype(np.uint8)
+            # Intersect validity masks before scaling/resizing so asymmetric NoData
+            # cannot skew one date's stretch or contribute to downsampling.
+            same_grid = raw1.shape[:2] == raw2.shape[:2]
+            common_shape = (
+                min(raw1.shape[0], raw2.shape[0]),
+                min(raw1.shape[1], raw2.shape[1]),
+            )
+            own_mask1 = mask1
+            own_mask2 = mask2
+            mask1, mask2, joint_c, joint_cov_c = _combine_validity_masks(
+                raw1.shape[:2], raw2.shape[:2], mask1, mask2
+            )
+            img1_data = _normalize_to_uint8(raw1, mask1)
+            del raw1
+            img2_data = _normalize_to_uint8(raw2, mask2)
+            del raw2
 
             # Store original size for later use
             original_shape = img1_data.shape[:2]
 
             # Resize each image independently to target size for torchange processing
-            img1_resized = img1_data
-            img2_resized = img2_data
-            if img1_data.shape[:2] != (target_size, target_size):
-                img1_resized = resize(
-                    img1_data, (target_size, target_size), preserve_range=True
-                ).astype(np.uint8)
-            if img2_data.shape[:2] != (target_size, target_size):
-                img2_resized = resize(
-                    img2_data, (target_size, target_size), preserve_range=True
-                ).astype(np.uint8)
+            target_shape = (target_size, target_size)
+            shrinks_common = (
+                target_shape[0] < common_shape[0] or target_shape[1] < common_shape[1]
+            )
+            cov_mask1 = mask1 if (same_grid or shrinks_common) else own_mask1
+            cov_mask2 = mask2 if (same_grid or shrinks_common) else own_mask2
+            img1_resized, mask1 = _resize_rgb_uint8(
+                img1_data, target_shape, mask1, own_mask=cov_mask1
+            )
+            img2_resized, mask2 = _resize_rgb_uint8(
+                img2_data, target_shape, mask2, own_mask=cov_mask2
+            )
+            if same_grid or joint_c is None:
+                extra_mask = None
+            elif joint_cov_c is not None and shrinks_common:
+                extra_mask = _compute_footprint_coverage(
+                    joint_cov_c, target_shape
+                ) >= (0.5 - 1e-12)
+            else:
+                extra_mask = _project_validity_mask(joint_c, target_shape)
+            img1_resized, img2_resized = _apply_joint_validity(
+                img1_resized, img2_resized, mask1, mask2, extra_mask=extra_mask
+            )
 
             return (img1_resized, img2_resized, transform, crs, original_shape)
 
@@ -1881,32 +2246,8 @@ class ChangeStarDetection:
                 - shape: original (height, width) of the read region.
         """
         with rasterio.open(path) as src:
-            if window is not None:
-                img_data = src.read(window=window)
-                transform = src.window_transform(window)
-            else:
-                img_data = src.read()
-                transform = src.transform
+            img_data, transform = _read_rgb_uint8(src, window=window)
             crs = src.crs
-
-            # Convert from (bands, height, width) to (height, width, bands)
-            img_data = np.transpose(img_data, (1, 2, 0))
-
-            # Use only RGB bands (first 3 channels)
-            if img_data.shape[2] >= 3:
-                img_data = img_data[:, :, :3]
-
-            # Normalize to 0-255 range if needed
-            if img_data.dtype != np.uint8:
-                img_min = img_data.min()
-                img_max = img_data.max()
-                if img_max > img_min:
-                    img_data = (
-                        (img_data - img_min) / (img_max - img_min) * 255
-                    ).astype(np.uint8)
-                else:
-                    img_data = np.zeros_like(img_data, dtype=np.uint8)
-
             shape = img_data.shape[:2]
             return img_data, transform, crs, shape
 
@@ -1931,18 +2272,7 @@ class ChangeStarDetection:
             ValueError: If the images do not overlap.
         """
         with rasterio.open(image1_path) as src1, rasterio.open(image2_path) as src2:
-            if (src1.crs is None) != (src2.crs is None):
-                raise ValueError(
-                    f"CRS mismatch between images: image1 has {src1.crs} and "
-                    f"image2 has {src2.crs}. Both images must share a CRS or "
-                    "both must be unreferenced before running change detection."
-                )
-            if src1.crs is not None and src2.crs is not None and src1.crs != src2.crs:
-                raise ValueError(
-                    f"CRS mismatch between images: image1 has {src1.crs} and "
-                    f"image2 has {src2.crs}. Reproject both images to a common "
-                    "CRS before running change detection."
-                )
+            _validate_matching_crs(src1, src2)
 
             bounds1 = src1.bounds
             bounds2 = src2.bounds
@@ -1960,46 +2290,32 @@ class ChangeStarDetection:
             window1 = from_bounds(*intersection_bounds, src1.transform)
             window2 = from_bounds(*intersection_bounds, src2.transform)
 
-            img1_data = src1.read(window=window1)
-            img2_data = src2.read(window=window2)
-
-            transform = src1.window_transform(window1)
+            raw1, transform, mask1 = _read_rgb_raw(src1, window1)
+            raw2, _, mask2 = _read_rgb_raw(src2, window2)
+            if raw1.size == 0 or raw2.size == 0:
+                raise ValueError("Images do not overlap")
             crs = src1.crs
 
-            img1_data = np.transpose(img1_data, (1, 2, 0))
-            img2_data = np.transpose(img2_data, (1, 2, 0))
-
-            # Use only RGB bands
-            if img1_data.shape[2] >= 3:
-                img1_data = img1_data[:, :, :3]
-            if img2_data.shape[2] >= 3:
-                img2_data = img2_data[:, :, :3]
-
-            # Normalize to uint8
-            for arr_name in ["img1_data", "img2_data"]:
-                arr = locals()[arr_name]
-                if arr.dtype != np.uint8:
-                    arr_min = arr.min()
-                    arr_max = arr.max()
-                    if arr_max > arr_min:
-                        arr = ((arr - arr_min) / (arr_max - arr_min) * 255).astype(
-                            np.uint8
-                        )
-                    else:
-                        arr = np.zeros_like(arr, dtype=np.uint8)
-                    if arr_name == "img1_data":
-                        img1_data = arr
-                    else:
-                        img2_data = arr
+            own_mask2 = mask2
+            mask1, mask2, _, _ = _combine_validity_masks(
+                raw1.shape[:2], raw2.shape[:2], mask1, mask2
+            )
+            img1_data = _normalize_to_uint8(raw1, mask1)
+            del raw1
+            img2_data = _normalize_to_uint8(raw2, mask2)
+            del raw2
 
             # Ensure same size by resizing img2 to match img1
-            if img1_data.shape[:2] != img2_data.shape[:2]:
-                img2_data = resize(
-                    img2_data,
-                    img1_data.shape[:2],
-                    preserve_range=True,
-                    anti_aliasing=True,
-                ).astype(np.uint8)
+            img2_data, mask2 = _resize_rgb_uint8(
+                img2_data,
+                img1_data.shape[:2],
+                mask2,
+                own_mask=own_mask2,
+                anti_aliasing=True,
+            )
+            img1_data, img2_data = _apply_joint_validity(
+                img1_data, img2_data, mask1, mask2
+            )
 
             shape = img1_data.shape[:2]
             return img1_data, img2_data, transform, crs, shape

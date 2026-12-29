@@ -434,6 +434,605 @@ class TestReadAndAlignImages(unittest.TestCase):
             self.assertEqual(img2.dtype, np.uint8)
 
 
+class TestReadAndAlignNoDataAndCRS(unittest.TestCase):
+    """Tests for NoData/NaN normalization, CRS validation, and fractional windows."""
+
+    def setUp(self):
+        from geoai.change_detection import ChangeDetection, ChangeStarDetection
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.cd = ChangeDetection.__new__(ChangeDetection)
+        self.cs = ChangeStarDetection.__new__(ChangeStarDetection)
+
+    def _write_raster(
+        self,
+        name,
+        data,
+        *,
+        crs="EPSG:32618",
+        transform=None,
+        nodata=None,
+    ):
+        import rasterio
+        from rasterio.transform import Affine
+
+        path = os.path.join(self._tmpdir.name, name)
+        c, h, w = data.shape
+        if transform is None:
+            transform = Affine(1.0, 0.0, 500000.0, 0.0, -1.0, 4500000.0)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=h,
+            width=w,
+            count=c,
+            dtype=data.dtype,
+            crs=crs,
+            transform=transform,
+            nodata=nodata,
+        ) as dst:
+            dst.write(data)
+        return path
+
+    def test_nan_nodata_preserves_valid_contrast(self):
+        """A NaN pixel must not wipe float32 satellite imagery to all zeros."""
+        arr = np.linspace(0.1, 0.9, 3 * 32 * 32, dtype=np.float32).reshape(3, 32, 32)
+        arr[:, 0, 0] = np.nan
+        p1 = self._write_raster("nan1.tif", arr, nodata=np.nan)
+        p2 = self._write_raster("nan2.tif", arr, nodata=np.nan)
+
+        for img in (
+            self.cd._read_and_align_images(p1, p2, target_size=32)[0],
+            self.cs._read_and_align_images(p1, p2)[0],
+            self.cs._read_geotiff(p1)[0],
+        ):
+            self.assertEqual(img.dtype, np.uint8)
+            self.assertTrue(np.all(img[0, 0] == 0))
+            self.assertEqual(int(img.max()), 255)
+            self.assertGreater(int(img[16, 16, 1]), 100)
+
+    def test_numeric_nodata_excluded_from_scaling(self):
+        """Numeric NoData (-9999) must not crush valid reflectance dynamic range."""
+        arr = np.linspace(0.1, 0.9, 3 * 32 * 32, dtype=np.float32).reshape(3, 32, 32)
+        arr[:, 0, 0] = -9999.0
+        p1 = self._write_raster("nd1.tif", arr, nodata=-9999.0)
+        p2 = self._write_raster("nd2.tif", arr, nodata=-9999.0)
+
+        for img in (
+            self.cd._read_and_align_images(p1, p2, target_size=32)[0],
+            self.cs._read_and_align_images(p1, p2)[0],
+        ):
+            self.assertTrue(np.all(img[0, 0] == 0))
+            valid = img[1:, :, :]
+            self.assertLess(int(valid.min()), 10)
+            self.assertEqual(int(valid.max()), 255)
+
+    def test_constant_and_all_nan_float_return_zeros_without_warning(self):
+        """Constant or all-NaN float rasters return clean uint8 zeros."""
+        import warnings
+
+        const = np.full((3, 16, 16), 0.5, dtype=np.float32)
+        all_nan = np.full((3, 16, 16), np.nan, dtype=np.float32)
+        p_const = self._write_raster("const.tif", const)
+        p_nan = self._write_raster("all_nan.tif", all_nan, nodata=np.nan)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            img_c1, img_c2, _, _, _ = self.cd._read_and_align_images(
+                p_const, p_const, target_size=16
+            )
+            img_n1, img_n2, _, _, _ = self.cd._read_and_align_images(
+                p_nan, p_nan, target_size=16
+            )
+        self.assertEqual(caught, [])
+        self.assertTrue(np.all(img_c1 == 0))
+        self.assertTrue(np.all(img_c2 == 0))
+        self.assertTrue(np.all(img_n1 == 0))
+        self.assertTrue(np.all(img_n2 == 0))
+
+    def test_change_detection_rejects_mismatched_crs(self):
+        """ChangeDetection must raise ValueError when CRS differs or one is missing."""
+        arr = np.full((3, 32, 32), 100, dtype=np.uint8)
+        p_z18 = self._write_raster("z18.tif", arr, crs="EPSG:32618")
+        p_z19 = self._write_raster("z19.tif", arr, crs="EPSG:32619")
+        p_none = self._write_raster("none_crs.tif", arr, crs=None)
+
+        with self.assertRaisesRegex(ValueError, "CRS mismatch"):
+            self.cd._read_and_align_images(p_z18, p_z19, target_size=32)
+        with self.assertRaisesRegex(ValueError, "CRS mismatch"):
+            self.cd._read_and_align_images(p_z18, p_none, target_size=32)
+
+    def test_fractional_overlap_window_transform_matches_extent(self):
+        """Fractional overlap windows scale output transform to the read array shape."""
+        from rasterio.transform import Affine
+
+        p1 = self._write_raster(
+            "t1.tif",
+            np.full((3, 100, 100), 100, dtype=np.uint8),
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 100.0),
+        )
+        p2 = self._write_raster(
+            "t2.tif",
+            np.full((3, 100, 100), 120, dtype=np.uint8),
+            transform=Affine(1.0, 0.0, 20.6, 0.0, -1.0, 80.4),
+        )
+        img1, _, transform, _, shape = self.cs._read_and_align_images(p1, p2)
+        h, w = shape
+        self.assertEqual(img1.shape[:2], (h, w))
+        self.assertEqual((h, w), (80, 79))
+        # Upper-left and lower-right corners of the output array match intersection bounds
+        self.assertAlmostEqual(transform.c, 20.6, places=6)
+        self.assertAlmostEqual(transform.f, 80.4, places=6)
+        right_x = transform.c + transform.a * w + transform.b * h
+        bottom_y = transform.f + transform.d * w + transform.e * h
+        self.assertAlmostEqual(right_x, 100.0, places=6)
+        self.assertAlmostEqual(bottom_y, 0.0, places=6)
+
+    def test_uint8_nodata_and_explicit_mask_precedence(self):
+        """uint8 NoData pixels are zeroed; explicit raster masks override nodata."""
+        import rasterio
+        from rasterio.transform import Affine
+
+        # uint8 with nodata=255 zeros masked corner while preserving valid pixels
+        arr_u8 = np.full((3, 16, 16), 120, dtype=np.uint8)
+        arr_u8[:, 0, 0] = 255
+        p_u8 = self._write_raster("u8_nd.tif", arr_u8, nodata=255)
+        img_u8, _, _, _ = self.cs._read_geotiff(p_u8)
+        self.assertTrue(np.all(img_u8[0, 0] == 0))
+        self.assertTrue(np.all(img_u8[1:, :, :] == 120))
+
+        # Tuple window still works with _read_geotiff
+        sub, _, _, shape = self.cs._read_geotiff(p_u8, window=((2, 10), (4, 12)))
+        self.assertEqual(shape, (8, 8))
+        self.assertEqual(sub.shape, (8, 8, 3))
+
+        # uint16 with nodata=0 but an explicit all-valid internal mask keeps 0 valid
+        arr_u16 = np.full((3, 8, 8), 200, dtype=np.uint16)
+        arr_u16[:, 0, 0] = 0
+        arr_u16[:, 0, 1] = 100
+        p_mask = os.path.join(self._tmpdir.name, "explicit_mask.tif")
+        with rasterio.open(
+            p_mask,
+            "w",
+            driver="GTiff",
+            height=8,
+            width=8,
+            count=3,
+            dtype="uint16",
+            crs="EPSG:32618",
+            transform=Affine(1.0, 0.0, 500000.0, 0.0, -1.0, 4500000.0),
+            nodata=0,
+        ) as dst:
+            dst.write(arr_u16)
+            dst.write_mask(np.full((8, 8), 255, dtype=np.uint8))
+        img_u16, _, _, _ = self.cs._read_geotiff(p_mask)
+        # With 0 kept in range [0, 200], 100 scales to ~128 (not crushed to 0)
+        self.assertTrue(np.all(img_u16[0, 0] == 0))
+        self.assertGreater(int(img_u16[0, 1, 0]), 100)
+        self.assertEqual(int(img_u16[1, 1, 0]), 255)
+
+    def test_masked_resize_and_uint64_precision(self):
+        """Masked pixels do not darken valid neighbors, zero jointly, and uint64/complex work."""
+        arr_masked = np.full((3, 16, 16), 120, dtype=np.uint8)
+        arr_masked[:, :8, :8] = 255
+        arr_clean = np.full((3, 16, 16), 120, dtype=np.uint8)
+        p_masked = self._write_raster("masked_u8.tif", arr_masked, nodata=255)
+        p_clean = self._write_raster("clean_u8.tif", arr_clean)
+
+        img_m, img_c, _, _, _ = self.cd._read_and_align_images(
+            p_masked, p_clean, target_size=8
+        )
+        # Valid region adjacent to masked quadrant stays 120 (no zero-bleeding halo)
+        self.assertTrue(np.all(img_m[4:, :, :] == 120))
+        self.assertTrue(np.all(img_m[:, 4:, :] == 120))
+        self.assertTrue(np.all(img_m[:4, :4, :] == 0))
+        # Joint validity zeroes the masked quadrant in both images so no fake change occurs
+        self.assertTrue(np.array_equal(img_m, img_c))
+
+        # High-baseline uint64 retains full dynamic range without float64 cancellation
+        base = np.uint64(1 << 60)
+        vals = base + np.arange(3 * 8 * 8, dtype=np.uint64).reshape(3, 8, 8)
+        p_u64 = self._write_raster("u64.tif", vals)
+        img_u64, _, _, _ = self.cs._read_geotiff(p_u64)
+        self.assertEqual(int(img_u64.min()), 0)
+        self.assertEqual(int(img_u64.max()), 255)
+
+        # Complex64 SAR imagery scales by magnitude cleanly without crashing
+        real_part = np.linspace(0.0, 3.0, 3 * 8 * 8, dtype=np.float32)
+        imag_part = np.linspace(0.0, 4.0, 3 * 8 * 8, dtype=np.float32)
+        cplx = (real_part + 1j * imag_part).astype(np.complex64).reshape(3, 8, 8)
+        p_cplx = self._write_raster("cplx.tif", cplx)
+        img_cplx, _, _, _ = self.cs._read_geotiff(p_cplx)
+        self.assertEqual(img_cplx.dtype, np.uint8)
+        self.assertEqual(int(img_cplx.min()), 0)
+        self.assertEqual(int(img_cplx.max()), 255)
+
+        # Asymmetric mask on uint16 excludes the outlier from BOTH images' stretches
+        row = np.array([1, 2, 3, 100], dtype=np.uint16)
+        u16_pair = np.broadcast_to(row, (3, 4, 4)).copy()
+        p_u16_m = self._write_raster("u16_asym_m.tif", u16_pair, nodata=100)
+        p_u16_c = self._write_raster("u16_asym_c.tif", u16_pair)
+        a1, a2, _, _, _ = self.cs._read_and_align_images(p_u16_m, p_u16_c)
+        self.assertTrue(np.array_equal(a1, a2))
+        self.assertEqual(a1[0, :, 0].tolist(), [0, 128, 255, 0])
+
+        # Complementary masks before downsampling produce identical zero outputs
+        alt = np.tile(np.array([10, 200], dtype=np.uint8), (3, 8, 4))
+        p_comp1 = self._write_raster("comp1.tif", alt, nodata=200)
+        p_comp2 = self._write_raster("comp2.tif", alt, nodata=10)
+        c1, c2, _, _, _ = self.cd._read_and_align_images(
+            p_comp1, p_comp2, target_size=4
+        )
+        self.assertTrue(np.all(c1 == 0))
+        self.assertTrue(np.all(c2 == 0))
+
+        # Differing band counts (1-band masked vs 3-band) combine without IndexError
+        p_1b = self._write_raster(
+            "oneband.tif", np.full((1, 8, 8), 50, dtype=np.uint8), nodata=50
+        )
+        p_3b = self._write_raster(
+            "threeband.tif", np.full((3, 8, 8), 80, dtype=np.uint8)
+        )
+        b1, b2, _, _, _ = self.cs._read_and_align_images(p_1b, p_3b)
+        self.assertEqual(b1.shape, (8, 8, 1))
+        self.assertEqual(b2.shape, (8, 8, 3))
+        self.assertTrue(np.all(b1 == 0))
+        self.assertTrue(np.all(b2 == 0))
+
+        # Mixed-resolution upsampled mask preserves full invalid pixel footprint
+        from rasterio.transform import Affine
+
+        fine = np.full((3, 16, 16), 20, dtype=np.uint16)
+        fine[:, 0, 0] = 10
+        fine[:, 4:8, 4:8] = 1000  # falls inside coarse (1, 1) masked pixel
+        coarse = np.full((3, 4, 4), 20, dtype=np.uint16)
+        coarse[:, 1, 1] = 9999
+        p_fine = self._write_raster(
+            "fine16.tif", fine, transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 16.0)
+        )
+        p_coarse = self._write_raster(
+            "coarse4.tif",
+            coarse,
+            transform=Affine(4.0, 0.0, 0.0, 0.0, -4.0, 16.0),
+            nodata=9999,
+        )
+        f_img, c_img, _, _, _ = self.cs._read_and_align_images(p_fine, p_coarse)
+        # Outlier 1000 inside coarse masked footprint must be excluded from fine stretch
+        # and the full 4x4 upsampled NoData footprint must stay zero in both outputs
+        self.assertTrue(np.all(f_img[4:8, 4:8, :] == 0))
+        self.assertTrue(np.all(c_img[4:8, 4:8, :] == 0))
+        self.assertEqual(int(f_img[0, 1, 0]), 255)
+
+        # Mixed-resolution mask combination is order-independent and preserves isolated valid pixels
+        r_fine = np.tile(
+            np.array([10, 10, 20, 20, 30, 30, 0, 1000], dtype=np.uint16), (3, 8, 1)
+        )
+        r_coarse = np.tile(np.array([10, 20, 0, 30], dtype=np.uint16), (3, 4, 1))
+        p_rf = self._write_raster(
+            "ord_fine.tif",
+            r_fine,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 8.0),
+            nodata=0,
+        )
+        p_rc = self._write_raster(
+            "ord_coarse.tif",
+            r_coarse,
+            transform=Affine(2.0, 0.0, 0.0, 0.0, -2.0, 8.0),
+            nodata=0,
+        )
+        ab1, ab2, _, _, _ = self.cd._read_and_align_images(p_rf, p_rc, target_size=8)
+        ba1, ba2, _, _, _ = self.cd._read_and_align_images(p_rc, p_rf, target_size=8)
+        self.assertTrue(np.array_equal(ab1, ba2))
+        self.assertTrue(np.array_equal(ab2, ba1))
+
+        iso4 = np.zeros((3, 4, 4), dtype=np.uint8)
+        iso4[:, 1, 1] = 100
+        full5 = np.full((3, 5, 5), 100, dtype=np.uint8)
+        full5[:, 4, 4] = 0  # unrelated corner NoData must not erode valid (1, 1)
+        p_iso4 = self._write_raster(
+            "iso4.tif",
+            iso4,
+            transform=Affine(5.0, 0.0, 0.0, 0.0, -5.0, 20.0),
+            nodata=0,
+        )
+        p_full5 = self._write_raster(
+            "full5.tif",
+            full5,
+            transform=Affine(4.0, 0.0, 0.0, 0.0, -4.0, 20.0),
+            nodata=0,
+        )
+        i1, i2, _, _, _ = self.cs._read_and_align_images(p_iso4, p_full5)
+        self.assertEqual(int(i1[1, 1, 0]), 100)
+        self.assertEqual(int(i2[1, 1, 0]), 100)
+
+        # Fine-only mask whose coarse block is rejected also excludes the fine outlier
+        fine_only = np.full((3, 16, 16), 20, dtype=np.uint16)
+        fine_only[:, 0, 0] = 10
+        fine_only[:, 4:8, 4:8] = 0
+        # 1/16 valid in coarse block -> rejected on coarse grid
+        fine_only[:, 4, 4] = 1000
+        coarse_clean = np.full((3, 4, 4), 20, dtype=np.uint16)
+        coarse_clean[:, 0, 0] = 10
+        p_fo = self._write_raster(
+            "fine_only.tif",
+            fine_only,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 16.0),
+            nodata=0,
+        )
+        p_cc = self._write_raster(
+            "coarse_clean.tif",
+            coarse_clean,
+            transform=Affine(4.0, 0.0, 0.0, 0.0, -4.0, 16.0),
+        )
+        fo_img, cc_img, _, _, _ = self.cs._read_and_align_images(p_fo, p_cc)
+        self.assertEqual(int(fo_img[0, 6, 0]), 255)
+        self.assertEqual(int(cc_img[0, 6, 0]), 255)
+
+        # Exact footprint coverage rejects a fully masked 30x30 block on 120x120 -> 4x4
+        f120 = np.full((3, 120, 120), 20, dtype=np.uint16)
+        f120[:, 0, 0] = 10
+        f120[:, 30:60, 30:60] = 0
+        c4 = np.full((3, 4, 4), 20, dtype=np.uint16)
+        c4[:, 0, 0] = 10
+        c4[:, 1, 1] = 1000
+        p_f120 = self._write_raster(
+            "f120.tif",
+            f120,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 120.0),
+            nodata=0,
+        )
+        p_c4 = self._write_raster(
+            "c4.tif",
+            c4,
+            transform=Affine(30.0, 0.0, 0.0, 0.0, -30.0, 120.0),
+        )
+        out_f120, out_c4, _, _, _ = self.cs._read_and_align_images(p_f120, p_c4)
+        self.assertEqual(int(out_f120[0, 45, 0]), 255)
+        self.assertEqual(int(out_c4[0, 45, 0]), 255)
+        self.assertTrue(np.all(out_c4[30:60, 30:60, :] == 0))
+
+        # Mixed-axis (16x4 vs 4x16) excludes unsupported isolated row from both stretches
+        thin1 = np.zeros((3, 16, 4), dtype=np.uint16)
+        thin1[:, 4, :] = 1000
+        thin1[:, 8:12, :] = 10
+        thin1[:, 12:16, :] = 20
+        thin2 = np.full((3, 4, 16), 20, dtype=np.uint16)
+        thin2[:, 2, :] = 10
+        p_t1 = self._write_raster(
+            "thin1.tif",
+            thin1,
+            transform=Affine(4.0, 0.0, 0.0, 0.0, -1.0, 16.0),
+            nodata=0,
+        )
+        p_t2 = self._write_raster(
+            "thin2.tif",
+            thin2,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -4.0, 16.0),
+        )
+        t1_out, t2_out, _, _, _ = self.cs._read_and_align_images(p_t1, p_t2)
+        self.assertEqual(int(t1_out[15, 2, 0]), 255)
+        self.assertGreater(int(t2_out[15, 2, 0]), 150)
+        self.assertTrue(np.all(t1_out[4, :, :] == 0))
+        self.assertTrue(np.all(t2_out[4, :, :] == 0))
+
+        # Complementary masks inside one downsampled 2x2 block stay zeroed
+        m_a = np.full((3, 4, 4), 100, dtype=np.uint8)
+        m_a[:, :2, 0] = 0
+        m_b = np.full((3, 4, 4), 100, dtype=np.uint8)
+        m_b[:, :2, 1] = 0
+        p_ma = self._write_raster("comp_blk_a.tif", m_a, nodata=0)
+        p_mb = self._write_raster("comp_blk_b.tif", m_b, nodata=0)
+        qa, qb, _, _, _ = self.cd._read_and_align_images(p_ma, p_mb, target_size=2)
+        self.assertTrue(np.all(qa[0, 0] == 0))
+        self.assertTrue(np.all(qb[0, 0] == 0))
+
+        # Unsupported coarse pixel at non-integer ratio (5x5 vs 6x6) excluded from stretch
+        g5 = np.zeros((3, 5, 5), dtype=np.uint16)
+        g5[:, 1, 1] = 1000
+        g5[:, 4, :2] = 10
+        g5[:, 4, 2:] = 20
+        g6 = np.full((3, 6, 6), 20, dtype=np.uint16)
+        g6[:, 1, 1] = 0
+        g6[:, 5, :2] = 10
+        p_g5 = self._write_raster(
+            "g5.tif",
+            g5,
+            transform=Affine(6.0, 0.0, 0.0, 0.0, -6.0, 30.0),
+            nodata=0,
+        )
+        p_g6 = self._write_raster(
+            "g6.tif",
+            g6,
+            transform=Affine(5.0, 0.0, 0.0, 0.0, -5.0, 30.0),
+            nodata=0,
+        )
+        o5, o6, _, _, _ = self.cs._read_and_align_images(p_g5, p_g6)
+        self.assertEqual(int(o5[4, 4, 0]), 255)
+        self.assertEqual(int(o6[4, 4, 0]), 255)
+
+        # Mixed-resolution complementary masks downsampled to 2x2 stay zeroed
+        mix4 = np.full((3, 4, 4), 120, dtype=np.uint8)
+        mix4[:, :, 0] = 0
+        mix8 = np.full((3, 8, 8), 120, dtype=np.uint8)
+        mix8[:, :, 2:4] = 0
+        p_m4 = self._write_raster(
+            "mix4.tif",
+            mix4,
+            transform=Affine(2.0, 0.0, 0.0, 0.0, -2.0, 8.0),
+            nodata=0,
+        )
+        p_m8 = self._write_raster(
+            "mix8.tif",
+            mix8,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 8.0),
+            nodata=0,
+        )
+        m4_out, m8_out, _, _, _ = self.cd._read_and_align_images(
+            p_m4, p_m8, target_size=2
+        )
+        self.assertTrue(np.all(m4_out[:, 0, :] == 0))
+        self.assertTrue(np.all(m8_out[:, 0, :] == 0))
+
+        # RGBA with nodata=255 still honors alpha transparency (not inverted by nodata)
+        import rasterio
+        from rasterio.enums import ColorInterp
+
+        rgba = np.full((4, 8, 8), 200, dtype=np.uint8)
+        rgba[3, :, :] = 255
+        rgba[3, 0, 0] = 0
+        p_rgba = os.path.join(self._tmpdir.name, "rgba_nd255.tif")
+        with rasterio.open(
+            p_rgba,
+            "w",
+            driver="GTiff",
+            height=8,
+            width=8,
+            count=4,
+            dtype="uint8",
+            crs="EPSG:32618",
+            transform=Affine(1.0, 0.0, 500000.0, 0.0, -1.0, 4500000.0),
+            nodata=255,
+        ) as dst:
+            dst.write(rgba)
+            dst.colorinterp = [
+                ColorInterp.red,
+                ColorInterp.green,
+                ColorInterp.blue,
+                ColorInterp.alpha,
+            ]
+        rgba_out, _, _, _ = self.cs._read_geotiff(p_rgba)
+        self.assertTrue(np.all(rgba_out[0, 0] == 0))
+        self.assertTrue(np.all(rgba_out[1:, :, :] == 200))
+
+        # Mixed-resolution downsampling uses joint coverage (not pixels under coarse NoData)
+        f8 = np.tile(np.array([100, 0, 100, 100], dtype=np.uint8), (3, 8, 2))
+        c4_half = np.tile(np.array([100, 0], dtype=np.uint8), (3, 4, 2))
+        p_f8 = self._write_raster(
+            "f8_joint.tif",
+            f8,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 8.0),
+            nodata=0,
+        )
+        p_c4h = self._write_raster(
+            "c4_joint.tif",
+            c4_half,
+            transform=Affine(2.0, 0.0, 0.0, 0.0, -2.0, 8.0),
+            nodata=0,
+        )
+        j1, j2, _, _, _ = self.cd._read_and_align_images(p_f8, p_c4h, target_size=2)
+        self.assertTrue(np.all(j1 == 0))
+        self.assertTrue(np.all(j2 == 0))
+
+        # ChangeDetection at target_size=4 also preserves isolated coarse valid pixel
+        cd_i1, cd_i2, _, _, _ = self.cd._read_and_align_images(
+            p_iso4, p_full5, target_size=4
+        )
+        self.assertEqual(int(cd_i1[1, 1, 0]), 100)
+        self.assertEqual(int(cd_i2[1, 1, 0]), 100)
+
+        # RGBA float raster with opaque RGB NoData (-9999) excludes -9999 from stretch
+        rgba_f = np.full((4, 8, 8), 20.0, dtype=np.float32)
+        rgba_f[:3, 0, 0] = 10.0
+        rgba_f[:3, 0, 1] = -9999.0
+        rgba_f[3, :, :] = 1.0
+        rgba_f[3, 0, 2] = 0.0
+        p_rgbaf = os.path.join(self._tmpdir.name, "rgba_float_nd.tif")
+        with rasterio.open(
+            p_rgbaf,
+            "w",
+            driver="GTiff",
+            height=8,
+            width=8,
+            count=4,
+            dtype="float32",
+            crs="EPSG:32618",
+            transform=Affine(1.0, 0.0, 500000.0, 0.0, -1.0, 4500000.0),
+            nodata=-9999.0,
+        ) as dst:
+            dst.write(rgba_f)
+            dst.colorinterp = [
+                ColorInterp.red,
+                ColorInterp.green,
+                ColorInterp.blue,
+                ColorInterp.alpha,
+            ]
+        rgbaf_out, _, _, _ = self.cs._read_geotiff(p_rgbaf)
+        self.assertTrue(np.all(rgbaf_out[0, 0] == 0))
+        self.assertTrue(np.all(rgbaf_out[0, 1] == 0))
+        self.assertTrue(np.all(rgbaf_out[0, 2] == 0))
+        self.assertEqual(int(rgbaf_out[1, 1, 0]), 255)
+
+        # Mixed-axis orthogonal 50% masks (8x4 rows vs 4x8 cols) have 25% joint coverage -> 0
+        mx_r = np.zeros((3, 8, 4), dtype=np.uint8)
+        mx_r[:, ::2, :] = 100
+        mx_c = np.zeros((3, 4, 8), dtype=np.uint8)
+        mx_c[:, :, ::2] = 100
+        p_mxr = self._write_raster(
+            "mx_r.tif",
+            mx_r,
+            transform=Affine(2.0, 0.0, 0.0, 0.0, -1.0, 8.0),
+            nodata=0,
+        )
+        p_mxc = self._write_raster(
+            "mx_c.tif",
+            mx_c,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -2.0, 8.0),
+            nodata=0,
+        )
+        mr_out, mc_out, _, _, _ = self.cd._read_and_align_images(
+            p_mxr, p_mxc, target_size=4
+        )
+        self.assertTrue(np.all(mr_out == 0))
+        self.assertTrue(np.all(mc_out == 0))
+
+        # Grayscale + alpha with nodata=255 must not treat opaque alpha=255 as NoData
+        ga = np.zeros((2, 4, 4), dtype=np.uint8)
+        ga[0] = 60
+        ga[1] = 255
+        ga[1, 0, 0] = 0
+        p_ga = os.path.join(self._tmpdir.name, "gray_alpha.tif")
+        with rasterio.open(
+            p_ga,
+            "w",
+            driver="GTiff",
+            height=4,
+            width=4,
+            count=2,
+            dtype="uint8",
+            crs="EPSG:32618",
+            transform=Affine(1.0, 0.0, 500000.0, 0.0, -1.0, 4500000.0),
+            nodata=255,
+            alpha="yes",
+        ) as dst:
+            dst.write(ga)
+        ga_out, _, _, _ = self.cs._read_geotiff(p_ga)
+        self.assertEqual(int(ga_out[0, 0, 0]), 0)
+        self.assertEqual(int(ga_out[1, 1, 0]), 60)
+
+        # Intermediate target resolution (3 between 2 and 6) rejects unsupported middle col
+        mid2 = np.tile(np.array([0, 100], dtype=np.uint8), (3, 2, 1))
+        mid6 = np.tile(np.array([120, 0, 120, 0, 120, 120], dtype=np.uint8), (3, 6, 1))
+        p_mid2 = self._write_raster(
+            "mid2.tif",
+            mid2,
+            transform=Affine(3.0, 0.0, 0.0, 0.0, -3.0, 6.0),
+            nodata=0,
+        )
+        p_mid6 = self._write_raster(
+            "mid6.tif",
+            mid6,
+            transform=Affine(1.0, 0.0, 0.0, 0.0, -1.0, 6.0),
+            nodata=0,
+        )
+        m2_out, m6_out, _, _, _ = self.cd._read_and_align_images(
+            p_mid2, p_mid6, target_size=3
+        )
+        self.assertTrue(np.all(m2_out[:, 1, :] == 0))
+        self.assertTrue(np.all(m6_out[:, 1, :] == 0))
+
+
 # ---------------------------------------------------------------------------
 # detect_changes
 # ---------------------------------------------------------------------------
