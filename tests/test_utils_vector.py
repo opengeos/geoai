@@ -168,3 +168,41 @@ def test_print_vector_info_preview_reads_geoparquet(tmp_path, monkeypatch):
 
     print_vector_info(str(path), show_preview=True)
     assert shown == [True]
+
+
+@pytest.mark.parametrize(
+    "options", [{"mode": "a"}, {"engine": "pyogrio", "append": True}]
+)
+def test_write_vector_appends_to_existing_geopackage(tmp_path, options):
+    if "engine" in options:
+        pytest.importorskip("pyogrio")
+    path = tmp_path / "parcels.gpkg"
+    parcels = gpd.GeoDataFrame(
+        {"name": ["west", "east"]},
+        geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)],
+        crs="EPSG:4326",
+    )
+    vector_utils.write_vector(parcels.iloc[:1], path, layer="lots")
+    vector_utils.write_vector(parcels.iloc[1:], path, layer="lots", **options)
+
+    result = gpd.read_file(path, layer="lots")
+    assert sorted(result["name"]) == ["east", "west"]
+
+
+def test_write_vector_failed_append_preserves_destination(tmp_path, monkeypatch):
+    path = tmp_path / "parcels.gpkg"
+    parcels = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
+    vector_utils.write_vector(parcels, path)
+    original = path.read_bytes()
+
+    def fail_write(self, filename, **kwargs):
+        with open(filename, "ab") as dst:
+            dst.write(b"partial write")
+        raise OSError("append failed")
+
+    monkeypatch.setattr(gpd.GeoDataFrame, "to_file", fail_write)
+    with pytest.raises(OSError, match="append failed"):
+        vector_utils.write_vector(parcels, path, mode="a")
+
+    assert path.read_bytes() == original
+    assert not list(tmp_path.glob(".geoai_vec_*"))

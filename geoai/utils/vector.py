@@ -1176,6 +1176,10 @@ def write_vector(
     tmp_dir = tempfile.mkdtemp(dir=parent_dir, prefix=".geoai_vec_")
     tmp_path = os.path.join(tmp_dir, os.path.basename(out_path))
     try:
+        # Append to a copy so the existing features survive the atomic replace.
+        append = kwargs.get("mode") == "a" or kwargs.get("append", False)
+        if append and os.path.isfile(out_path):
+            shutil.copyfile(out_path, tmp_path)
         gdf.to_file(tmp_path, driver=resolved_driver, **kwargs)
         os.replace(tmp_path, out_path)
     finally:
