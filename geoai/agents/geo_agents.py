@@ -39,13 +39,35 @@ try:
 except ImportError:
     display = None  # type: ignore[assignment]
 
+
+def _unavailable_model(name: str, error: ImportError) -> type:
+    """Create a stand-in for a strands model class that cannot be imported.
+
+    Args:
+        name: Name of the model class.
+        error: The error raised when importing it.
+
+    Returns:
+        type: Class that raises an ``ImportError`` when instantiated. Being a
+            real class, it can also be used with ``isinstance``.
+    """
+    message = (
+        f"{name} is not available ({error}). Install the missing package, or the "
+        'common agent dependencies with: pip install "geoai-py[agents]"'
+    )
+
+    class _UnavailableModel:
+        """Placeholder for a model whose dependencies are not installed."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise ImportError(message)
+
+    _UnavailableModel.__name__ = _UnavailableModel.__qualname__ = name
+    return _UnavailableModel
+
+
 try:
     from strands import Agent
-    from strands.models import BedrockModel
-    from strands.models.anthropic import AnthropicModel
-    from strands.models.ollama import OllamaModel as _OllamaModel
-    from strands.models.openai import OpenAIModel
-    from strands.models.gemini import GeminiModel
 
     _STRANDS_AVAILABLE = True
 except ImportError:
@@ -60,19 +82,32 @@ except ImportError:
                 "Install it with: pip install strands-agents"
             )
 
-    class _OllamaModel:  # type: ignore[no-redef]
-        """Fallback placeholder when strands-agents is not installed."""
 
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            raise ImportError(
-                "strands-agents is required for OllamaModel. "
-                "Install it with: pip install strands-agents"
-            )
+# Each provider needs its own package, so one missing must not disable the rest.
+try:
+    from strands.models import BedrockModel
+except ImportError as exc:
+    BedrockModel = _unavailable_model("BedrockModel", exc)  # type: ignore[misc]
 
-    BedrockModel = Any  # type: ignore[misc, assignment]
-    AnthropicModel = Any  # type: ignore[misc, assignment]
-    OpenAIModel = Any  # type: ignore[misc, assignment]
-    GeminiModel = Any  # type: ignore[misc, assignment]
+try:
+    from strands.models.anthropic import AnthropicModel
+except ImportError as exc:
+    AnthropicModel = _unavailable_model("AnthropicModel", exc)  # type: ignore[misc]
+
+try:
+    from strands.models.ollama import OllamaModel as _OllamaModel
+except ImportError as exc:
+    _OllamaModel = _unavailable_model("OllamaModel", exc)  # type: ignore[misc]
+
+try:
+    from strands.models.openai import OpenAIModel
+except ImportError as exc:
+    OpenAIModel = _unavailable_model("OpenAIModel", exc)  # type: ignore[misc]
+
+try:
+    from strands.models.gemini import GeminiModel
+except ImportError as exc:
+    GeminiModel = _unavailable_model("GeminiModel", exc)  # type: ignore[misc]
 
 from .catalog_tools import CatalogTools
 from .data_tools import DataTools
