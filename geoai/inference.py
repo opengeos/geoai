@@ -429,7 +429,7 @@ def predict_geotiff(
     from rasterio.windows import Window
     from .progress import tqdm
 
-    from geoai._torch_io import _use_geotiff_driver
+    from geoai._raster_profile import _use_geotiff_driver
     from geoai.utils import get_device
 
     # ---- validation ----
@@ -698,7 +698,7 @@ def predict_geotiff_superres(
     from rasterio.windows import Window
     from .progress import tqdm
 
-    from geoai._torch_io import _use_geotiff_driver
+    from geoai._raster_profile import _use_geotiff_driver
     from geoai.utils import get_device
 
     if scale <= 0:

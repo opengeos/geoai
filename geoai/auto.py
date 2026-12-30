@@ -55,6 +55,7 @@ from transformers import (
 
 from transformers.utils import logging as hf_logging
 
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 from .utils import get_device
 
@@ -450,6 +451,7 @@ class AutoGeoImageProcessor:
             Path to saved file.
         """
         profile = metadata["profile"].copy()
+        _use_geotiff_driver(profile)
 
         if dtype is None:
             dtype = str(data.dtype)
@@ -1741,6 +1743,7 @@ class AutoGeoModel:
             Path to saved file.
         """
         profile = metadata["profile"].copy()
+        _use_geotiff_driver(profile)
 
         if dtype is None:
             dtype = str(data.dtype)

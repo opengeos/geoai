@@ -32,6 +32,7 @@ from rasterio.windows import Window
 from scipy.ndimage import binary_fill_holes
 from shapely.affinity import affine_transform
 from shapely.geometry import Polygon, box, shape
+from .._raster_profile import _mask_extension, _use_driver_for_output
 from ..progress import tqdm
 
 logger = logging.getLogger(__name__)
@@ -567,9 +568,7 @@ def clip_raster_by_bbox(
             }
         )
         # The source driver may be VRT (read-only) or JPEG 2000 (lossy)
-        output_ext = os.path.splitext(output_raster)[1].lower()
-        if src.driver == "VRT" or output_ext in (".tif", ".tiff"):
-            out_meta["driver"] = "GTiff"
+        _use_driver_for_output(out_meta, output_raster)
 
         # Read the data for the selected bands
         data = []
@@ -2207,7 +2206,8 @@ def clean_instance_mask(
         input_path: Path to the input GeoTIFF instance mask where each
             non-zero pixel value is a unique instance ID.
         output_path: Path to save the cleaned GeoTIFF.  If None, a
-            ``_cleaned`` suffix is appended to the input filename.
+            ``_cleaned`` suffix is appended to the input filename, and the
+            extension becomes ``.tif`` for VRT, JPEG and JPEG 2000 inputs.
         min_area: Minimum area in pixels for an instance to be kept.
             Instances smaller than this are set to 0 (background).
             Defaults to 50.
@@ -2240,7 +2240,7 @@ def clean_instance_mask(
 
     if output_path is None:
         name, ext = os.path.splitext(input_path)
-        output_path = f"{name}_cleaned{ext}"
+        output_path = f"{name}_cleaned{_mask_extension(ext)}"
 
     with rasterio.open(input_path) as src:
         mask = src.read(band)
@@ -2420,6 +2420,7 @@ def clean_instance_mask(
         else:
             cleaned[mask == nodata_val] = nodata_val
 
+    _use_driver_for_output(profile, output_path)
     profile.update(dtype=cleaned.dtype, count=1, compress="lzw")
 
     output_dir = os.path.dirname(os.path.abspath(output_path))

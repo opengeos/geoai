@@ -41,7 +41,7 @@ except ImportError:
         "Please install it: pip install rasterio"
     )
 
-from ._torch_io import _use_geotiff_driver
+from ._raster_profile import _use_geotiff_driver
 
 __all__ = [
     "CanopyHeightEstimation",

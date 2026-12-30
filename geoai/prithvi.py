@@ -18,6 +18,7 @@ from huggingface_hub import hf_hub_download
 from timm.layers import to_2tuple
 from timm.models.vision_transformer import Block
 
+from ._raster_profile import _use_geotiff_driver
 from .utils import get_device
 
 logger = logging.getLogger(__name__)
@@ -1258,6 +1259,7 @@ class PrithviProcessor:
 
             # Update metadata
             meta = metas[t].copy()
+            _use_geotiff_driver(meta)
             meta.pop("photometric", None)
             meta.update(
                 dtype=str(rec_arr.dtype),

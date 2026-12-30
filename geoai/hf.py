@@ -12,6 +12,7 @@ import pandas as pd
 import rasterio
 from PIL import Image
 from transformers import AutoConfig, AutoModelForMaskedImageModeling, pipeline
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 
 __all__ = [
@@ -183,6 +184,7 @@ def image_segmentation(
         )
 
     # Update metadata for the output raster
+    _use_geotiff_driver(meta)
     meta.update(
         {
             "count": 1,  # One band for the mask
@@ -471,6 +473,7 @@ def mask_generation(
     # Save the mask raster as a GeoTIFF
     logger.info(f"Saving mask GeoTIFF to {output_mask_path}")
     output_profile = profile.copy()
+    _use_geotiff_driver(output_profile)
     output_profile.update(dtype=rasterio.uint32, count=1, compress="lzw", nodata=0)
 
     with rasterio.open(output_mask_path, "w", **output_profile) as dst:

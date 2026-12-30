@@ -13,6 +13,8 @@ import os
 from typing import Optional, List, Tuple, Dict, Any, Union
 import numpy as np
 
+from .._raster_profile import _mask_filenames, _use_driver_for_output
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -232,6 +234,7 @@ def predict_cloud_mask_from_raster(
         mask = result
 
     # Update profile for output
+    _use_driver_for_output(profile, output_path)
     profile.update(
         dtype=np.uint8,
         count=1,
@@ -279,7 +282,8 @@ def predict_cloud_mask_batch(
 
     Args:
         input_paths (list of str): Paths to input GeoTIFF files.
-        output_dir (str): Directory to save cloud masks.
+        output_dir (str): Directory to save cloud masks. Each keeps the extension of
+            its input, except that VRT, JPEG and JPEG 2000 inputs give ``.tif``.
         red_band (int): Red band index. Defaults to 1.
         green_band (int): Green band index. Defaults to 2.
         nir_band (int): NIR band index. Defaults to 3.
@@ -313,16 +317,14 @@ def predict_cloud_mask_batch(
     os.makedirs(output_dir, exist_ok=True)
 
     output_paths = []
+    output_filenames = _mask_filenames(input_paths, suffix)
 
     for i, input_path in enumerate(input_paths):
         if verbose:
             logger.info("Processing %d/%d: %s", i + 1, len(input_paths), input_path)
 
         # Generate output filename
-        basename = os.path.basename(input_path)
-        name, ext = os.path.splitext(basename)
-        output_filename = f"{name}{suffix}{ext}"
-        output_path = os.path.join(output_dir, output_filename)
+        output_path = os.path.join(output_dir, output_filenames[i])
 
         try:
             # Predict cloud mask
