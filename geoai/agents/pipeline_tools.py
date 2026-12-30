@@ -364,6 +364,7 @@ class PipelineTools:
                 ]
                 for pipe_step in pipe_steps:
                     pipe_step._confine_outputs = True
+                    pipe_step._allowed_input_roots = tuple(self.allowed_roots)
                 candidate_pipe = pipeline_mod.Pipeline(steps=pipe_steps, **pipe_kwargs)
                 validation = candidate_pipe.validate()
             except Exception as exc:

@@ -32,7 +32,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .progress import tqdm
 
@@ -205,6 +205,8 @@ class PipelineStep(ABC):
     _confine_outputs: bool = False
     # Resolved input files that a confined run must not overwrite.
     _protected_inputs: frozenset = frozenset()
+    # Resolved directories a confined run may read from.
+    _allowed_input_roots: Tuple[str, ...] = ()
 
     def __init__(self, name: str) -> None:
         """Initialize the pipeline step.
@@ -234,6 +236,33 @@ class PipelineStep(ABC):
                 f"Access denied: output path '{output_path}' would overwrite an "
                 "input file. Use a separate output_dir or another suffix."
             )
+
+    def _check_input_paths(self, paths: Sequence[Any]) -> None:
+        """Enforce input containment when this step runs in a sandbox.
+
+        Args:
+            paths: Files the step is about to read, such as the files it found
+                by listing a directory.
+
+        Raises:
+            ValueError: If the step is confined and a path resolves outside the
+                allowed roots.
+        """
+        if not self._confine_outputs:
+            return
+        for path in paths:
+            resolved = os.path.realpath(path)
+            for root in self._allowed_input_roots:
+                try:
+                    if os.path.commonpath([root, resolved]) == root:
+                        break
+                except ValueError:
+                    continue
+            else:
+                raise ValueError(
+                    f"Access denied: input path '{path}' resolves outside the "
+                    "allowed directories."
+                )
 
     def setup(self) -> None:
         """Called once before processing any items.
@@ -2553,6 +2582,8 @@ class MosaicStep(PipelineStep):
             os.makedirs(output_dir, exist_ok=True)
             output_path = os.path.join(output_dir, out_name)
             self._check_output_path(output_dir, output_path)
+            raster_paths = sorted(glob_module.glob(os.path.join(str(source), "*.tif")))
+            self._check_input_paths(raster_paths)
             try:
                 from geoai.utils.raster import mosaic_geotiffs
 
@@ -2562,9 +2593,9 @@ class MosaicStep(PipelineStep):
                     return item
             except ImportError:
                 pass
-            raster_paths = sorted(glob_module.glob(os.path.join(str(source), "*.tif")))
         else:
             raster_paths = list(source)
+            self._check_input_paths(raster_paths)
             default_dir = os.path.dirname(raster_paths[0]) if raster_paths else "."
             output_dir = item.get("output_dir", default_dir or ".")
             os.makedirs(output_dir, exist_ok=True)
