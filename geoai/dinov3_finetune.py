@@ -1025,6 +1025,10 @@ def dinov3_segment_geotiff(
 ) -> None:
     """Run sliding-window segmentation inference on a GeoTIFF.
 
+    The nodata value of the input is kept in the mask unless a pixel is
+    predicted as that value, which would hide it (for example class 0 when
+    the input nodata is 0). In that case the mask has no nodata value.
+
     Args:
         input_path: Path to input GeoTIFF.
         output_path: Path for the output segmentation mask GeoTIFF.
@@ -1050,6 +1054,7 @@ def dinov3_segment_geotiff(
     """
     import rasterio
     from rasterio.windows import Window
+    from ._raster_profile import _contains_nodata
     from .progress import tqdm
 
     if overlap >= window_size:
@@ -1193,12 +1198,16 @@ def dinov3_segment_geotiff(
                 img = padded
             return img, h, w
 
+        # The prediction is never held in full, so record whether it uses nodata
+        nodata_predicted = False
+
         def _flush_batch(
             batch_imgs: List[np.ndarray],
             batch_meta: List[Tuple[int, int, int, int, int, int, int, int, int, int]],
             dst: Any,
         ) -> None:
             """Run inference on a batch and write each output window."""
+            nonlocal nodata_predicted
             tensor = torch.from_numpy(np.stack(batch_imgs)).to(dev)
             logits = model_module(tensor)
             preds = torch.argmax(logits, dim=1).cpu().numpy().astype(np.uint8)
@@ -1214,6 +1223,9 @@ def dinov3_segment_geotiff(
                 pred = pred[local_rs:local_re, local_cs:local_ce]
                 out_window = Window(wcs, wrs, wce - wcs, wre - wrs)
                 dst.write(pred, 1, window=out_window)
+                nodata_predicted = nodata_predicted or _contains_nodata(
+                    pred, meta.get("nodata")
+                )
 
         meta.pop("photometric", None)
         if meta.get("nodata") is not None:
@@ -1284,6 +1296,9 @@ def dinov3_segment_geotiff(
                 if batch_imgs:
                     _flush_batch(batch_imgs, batch_meta, dst)
                     pbar.update(len(batch_imgs))
+
+                if nodata_predicted:
+                    dst.nodata = None
 
             pbar.close()
 

@@ -4,12 +4,14 @@ import logging
 import os
 import pickle
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
-import numpy as np
 import torch
 
-from ._raster_profile import _use_geotiff_driver  # noqa: F401 (re-exported)
+from ._raster_profile import (  # noqa: F401 (re-exported)
+    _clear_incompatible_nodata,
+    _use_geotiff_driver,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,25 +88,3 @@ def _safe_torch_load(
             exc,
         )
         return torch.load(path, map_location=map_location, weights_only=False)
-
-
-def _clear_incompatible_nodata(meta: Dict[str, Any], dtype: str) -> None:
-    """Clear inherited nodata if it cannot be represented in the target dtype."""
-    nodata = meta.get("nodata")
-    if nodata is None:
-        return
-    np_dtype = np.dtype(dtype)
-    if np.issubdtype(np_dtype, np.integer):
-        info = np.iinfo(np_dtype)
-        try:
-            if (
-                (
-                    isinstance(nodata, (float, np.floating))
-                    and (not np.isfinite(nodata) or not nodata.is_integer())
-                )
-                or nodata < info.min
-                or nodata > info.max
-            ):
-                meta["nodata"] = None
-        except TypeError:
-            meta["nodata"] = None

@@ -24,7 +24,11 @@ from PIL import Image
 from shapely.geometry import Point, box
 
 from ._geo_vision import compute_tile_grid, nms_boxes, normalize_percentile_uint8
-from ._raster_profile import _use_geotiff_driver
+from ._raster_profile import (
+    _clear_incompatible_nodata,
+    _clear_predicted_nodata,
+    _use_geotiff_driver,
+)
 from .progress import tqdm
 from .utils import get_device
 
@@ -773,6 +777,10 @@ class MoondreamGeo:
     ) -> Tuple[np.ndarray, Optional[Dict]]:
         """Create a binary mask from object detections.
 
+        A GeoTIFF mask keeps the nodata value of the input unless the mask holds
+        that value, which would hide those pixels (for example the background
+        when the input nodata is 0).
+
         Args:
             source: Image source.
             object_type: Type of object to detect.
@@ -837,6 +845,9 @@ class MoondreamGeo:
                 "compress": "lzw",
             }
         )
+
+        _clear_incompatible_nodata(profile, "uint8")
+        _clear_predicted_nodata(profile, mask)
 
         with rasterio.open(output_path, "w", **profile) as dst:
             dst.write(mask, 1)

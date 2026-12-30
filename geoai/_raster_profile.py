@@ -1,7 +1,9 @@
 """Internal helpers for the profiles of output rasters. Must not import torch."""
 
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+import numpy as np
 
 # Extensions of formats that are read-only (VRT) or lossy by default, so an output
 # name derived from such an input must not reuse the extension for a class mask.
@@ -32,6 +34,68 @@ def _use_geotiff_driver(profile: Dict[str, Any]) -> None:
             "photometric",
         ):
             profile.pop(key, None)
+
+
+def _clear_incompatible_nodata(meta: Dict[str, Any], dtype: str) -> None:
+    """Clear inherited nodata if it cannot be represented in the target dtype.
+
+    Args:
+        meta (dict): Rasterio metadata, modified in place.
+        dtype (str): Data type of the output raster.
+    """
+    nodata = meta.get("nodata")
+    if nodata is None:
+        return
+    np_dtype = np.dtype(dtype)
+    if np.issubdtype(np_dtype, np.integer):
+        info = np.iinfo(np_dtype)
+        try:
+            if (
+                (
+                    isinstance(nodata, (float, np.floating))
+                    and (not np.isfinite(nodata) or not nodata.is_integer())
+                )
+                or nodata < info.min
+                or nodata > info.max
+            ):
+                meta["nodata"] = None
+        except TypeError:
+            meta["nodata"] = None
+
+
+def _contains_nodata(data: np.ndarray, nodata: Optional[float]) -> bool:
+    """Return whether an array holds a nodata value.
+
+    Args:
+        data (numpy.ndarray): Pixel values to search.
+        nodata (float, optional): Nodata value, which may be NaN or None.
+
+    Returns:
+        bool: True if at least one pixel equals ``nodata``. NaN matches NaN, and
+            None matches nothing.
+    """
+    if nodata is None:
+        return False
+    if np.isnan(nodata):
+        return bool(np.isnan(data).any())
+    return bool((data == nodata).any())
+
+
+def _clear_predicted_nodata(meta: Dict[str, Any], *arrays: np.ndarray) -> None:
+    """Clear inherited nodata if it equals a value in the output.
+
+    A class, ID or mask raster that keeps the nodata value of its input hides
+    every pixel predicted as that value, most often class 0. A value that no
+    pixel uses is kept.
+
+    Args:
+        meta (dict): Rasterio metadata, modified in place.
+        *arrays (numpy.ndarray): Final arrays of all bands of the dataset. GeoTIFF
+            stores one nodata value per dataset, so a match in any band clears it.
+    """
+    nodata = meta.get("nodata")
+    if any(_contains_nodata(data, nodata) for data in arrays):
+        meta["nodata"] = None
 
 
 def _use_driver_for_output(profile: Dict[str, Any], output_path: str) -> None:
