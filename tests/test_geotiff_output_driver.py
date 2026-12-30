@@ -523,3 +523,17 @@ def test_batch_output_names(tool, mask, tmp_path, monkeypatch):
     for path in outputs:
         with rasterio.open(path) as src:
             np.testing.assert_array_equal(src.read(1), data)
+
+
+@pytest.mark.parametrize(
+    "inputs, expected",
+    [
+        (["a.jp2", "a.tif", "a_jp2.tif"], ["a_jp2_2.tif", "a.tif", "a_jp2.tif"]),
+        (["x/a.vrt", "y/a.vrt", "A.jpg"], ["a.tif", "a_vrt.tif", "A_jpg.tif"]),
+        (["a.tif", "b.png"], ["a.tif", "b.png"]),
+    ],
+)
+def test_mask_filenames_are_unique(inputs, expected):
+    from geoai._raster_profile import _mask_filenames
+
+    assert _mask_filenames(inputs, "") == expected

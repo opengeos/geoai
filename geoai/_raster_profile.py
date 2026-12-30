@@ -73,18 +73,26 @@ def _mask_filenames(input_paths: List[str], suffix: str) -> List[str]:
 
     Returns:
         list of str: ``<name><suffix><extension>`` per input, with the extension
-            from :func:`_mask_extension`. If a changed extension would make two
-            inputs share a name (``a.tif`` and ``a.vrt``), the original extension
-            is added to the stem (``a<suffix>_vrt.tif``).
+            from :func:`_mask_extension`. If a changed extension would give a name
+            that another output uses (``a.tif`` and ``a.vrt``), the original
+            extension is added to the stem (``a<suffix>_vrt.tif``), followed by a
+            number if that name is used too.
     """
     parts = [os.path.splitext(os.path.basename(path)) for path in input_paths]
-    names = [f"{name}{suffix}{_mask_extension(ext)}" for name, ext in parts]
-    lowered = [name.lower() for name in names]
-    return [
-        (
-            f"{name}{suffix}_{ext[1:]}.tif"
-            if _mask_extension(ext) != ext and lowered.count(output.lower()) > 1
-            else output
-        )
-        for (name, ext), output in zip(parts, names)
-    ]
+    # Names that keep their extension are fixed, so the others must avoid them
+    used = {
+        f"{name}{suffix}{ext}".lower()
+        for name, ext in parts
+        if _mask_extension(ext) == ext
+    }
+    outputs = []
+    for name, ext in parts:
+        output = f"{name}{suffix}{_mask_extension(ext)}"
+        if _mask_extension(ext) != ext:
+            stem, number = f"{name}{suffix}_{ext[1:]}", 1
+            while output.lower() in used:
+                output = f"{stem}.tif" if number == 1 else f"{stem}_{number}.tif"
+                number += 1
+            used.add(output.lower())
+        outputs.append(output)
+    return outputs
