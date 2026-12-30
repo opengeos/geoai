@@ -645,6 +645,12 @@ class PipelineTools:
                 indent=2,
             )
 
+        protected = frozenset(
+            os.path.normcase(item["input_path"]) for item in validated_items or []
+        )
+        for step in pipe.steps:
+            step._protected_inputs = protected
+
         result = pipe.run(
             items=validated_items or [],
             output_dir=resolved_output_dir,

@@ -130,17 +130,8 @@ class PipelineResult:
 # ---------------------------------------------------------------------------
 
 
-_SINGLE_FILE_OUTPUT_EXTS = frozenset(
-    {
-        ".tif",
-        ".json",
-        ".geojson",
-        ".gpkg",
-        ".fgb",
-        ".parquet",
-        ".pq",
-        ".geoparquet",
-    }
+_SHAPEFILE_COMPANION_EXTS = frozenset(
+    {".shx", ".dbf", ".prj", ".cpg", ".qix", ".sbn", ".sbx", ".idm", ".ind"}
 )
 
 
@@ -151,21 +142,22 @@ def _companion_output_paths(output_path: str) -> List[str]:
         output_path: Output file path about to be written.
 
     Returns:
-        GDAL sidecar paths, plus every existing file with the same stem when
-        the format may span several files (e.g. ``.shp`` with ``.dbf``).
+        GDAL sidecar paths, plus any existing shapefile companions (matched
+        case-insensitively) when ``output_path`` is a ``.shp`` file.
     """
     from geoai.tools._io import GDAL_SIDECAR_EXTS
 
     paths = [f"{output_path}{ext}" for ext in GDAL_SIDECAR_EXTS]
     parent, filename = os.path.split(output_path)
     stem, ext = os.path.splitext(filename)
-    if ext.lower() not in _SINGLE_FILE_OUTPUT_EXTS and os.path.isdir(parent or "."):
-        prefix = f"{stem}.".lower()
-        paths.extend(
-            os.path.join(parent, entry)
-            for entry in os.listdir(parent or ".")
-            if entry.lower().startswith(prefix)
-        )
+    if ext.lower() == ".shp" and os.path.isdir(parent or "."):
+        for entry in os.listdir(parent or "."):
+            entry_stem, entry_ext = os.path.splitext(entry)
+            if (
+                entry_stem.lower() == stem.lower()
+                and entry_ext.lower() in _SHAPEFILE_COMPANION_EXTS
+            ):
+                paths.append(os.path.join(parent, entry))
     return paths
 
 
@@ -211,6 +203,8 @@ class PipelineStep(ABC):
     # Set by sandboxed callers such as ``PipelineTools``. Off by default, so
     # trusted callers can still write to absolute paths or through symlinks.
     _confine_outputs: bool = False
+    # Resolved input files that a confined run must not overwrite.
+    _protected_inputs: frozenset = frozenset()
 
     def __init__(self, name: str) -> None:
         """Initialize the pipeline step.
@@ -229,10 +223,17 @@ class PipelineStep(ABC):
 
         Raises:
             ValueError: If the step is confined and ``output_path`` is a
-                symlink or resolves outside ``output_dir``.
+                symlink, resolves outside ``output_dir``, or is a pipeline
+                input.
         """
-        if self._confine_outputs:
-            _validate_output_path_containment(output_dir, output_path)
+        if not self._confine_outputs:
+            return
+        _validate_output_path_containment(output_dir, output_path)
+        if os.path.normcase(os.path.realpath(output_path)) in self._protected_inputs:
+            raise ValueError(
+                f"Access denied: output path '{output_path}' would overwrite an "
+                "input file. Use a separate output_dir or another suffix."
+            )
 
     def setup(self) -> None:
         """Called once before processing any items.

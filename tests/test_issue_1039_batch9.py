@@ -1332,11 +1332,50 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                         self.skipTest(f"Symlinks unavailable: {exc}")
                     with self.assertRaisesRegex(ValueError, "Access denied"):
                         _validate_output_path_containment(ws, shp)
-                    # Single-file formats ignore unrelated files sharing the stem.
+                    # Single-file formats ignore shapefile companions.
                     _validate_output_path_containment(
                         ws, os.path.join(ws, "tile.geojson")
                     )
                     link.unlink()
+            # Other files sharing the stem, such as a linked input, are fine.
+            try:
+                os.symlink(target, Path(ws) / "tile.tif")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+            _validate_output_path_containment(ws, shp)
+
+    def test_run_pipeline_refuses_to_overwrite_inputs(self):
+        """A sandboxed step must not write over any of the run's input files."""
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        cases = [("", ["a.tif"]), ("_mask", ["a.tif", "a_mask.tif"])]
+        for suffix, names in cases:
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as ws:
+                in_dir = Path(ws) / "inputs"
+                in_dir.mkdir()
+                for name in names:
+                    self._write_tiny_geotiff(in_dir / name)
+                before = {name: (in_dir / name).read_bytes() for name in names}
+                step = {
+                    "type": "SemanticSegmentationStep",
+                    "model_path": "m.pth",
+                    "suffix": suffix,
+                }
+                cfg = json.dumps({"name": "seg", "steps": [step]})
+                with patch.dict(
+                    sys.modules, {"geoai.train": MagicMock(name="geoai.train")}
+                ):
+                    result = json.loads(
+                        PipelineTools(workspace_dir=ws).run_pipeline(
+                            cfg, input_dir="inputs", dry_run=False
+                        )
+                    )
+                self.assertFalse(result["success"])
+                self.assertIn(
+                    "would overwrite an input", result["failed_items"][0]["error"]
+                )
+                for name, content in before.items():
+                    self.assertEqual((in_dir / name).read_bytes(), content)
 
     def test_direct_pipeline_use_is_not_confined(self):
         """Outside PipelineTools, users may pick any output path or symlink."""
