@@ -2,7 +2,6 @@
 
 """Tests for `geoai.vllm_geo` module."""
 
-import importlib.util
 import inspect
 import json
 import os
@@ -611,7 +610,23 @@ class TestMissingModelProvider(unittest.TestCase):
     """A missing provider package must not affect the other providers."""
 
     SCRIPT = """
+import importlib.util
 import sys
+import types
+
+if importlib.util.find_spec("strands") is None:
+    # Minimal stand-ins, so this also runs without the agents extra
+    strands = types.ModuleType("strands")
+    strands.__path__ = []
+    strands.Agent = type("Agent", (), {})
+    strands.tool = lambda *args, **kwargs: (
+        args[0] if args and callable(args[0]) else lambda func: func
+    )
+    models = types.ModuleType("strands.models")
+    models.__path__ = []
+    models.BedrockModel = type("BedrockModel", (), {})
+    strands.models = models
+    sys.modules.update({"strands": strands, "strands.models": models})
 
 for name in ("openai", "strands.models.openai"):
     sys.modules[name] = None
@@ -627,19 +642,20 @@ else:
     raise AssertionError("expected ImportError")
 
 assert not isinstance(object(), geo_agents.OpenAIModel)
-if STRANDS:
-    import strands
-    from strands.models import BedrockModel
 
-    assert geo_agents.Agent is strands.Agent
-    assert geo_agents.BedrockModel is BedrockModel
+import strands
+from strands.models import BedrockModel
+
+assert geo_agents.Agent is strands.Agent
+assert geo_agents.BedrockModel is BedrockModel
 """
 
     def test_missing_openai_is_reported_and_isolated(self):
-        has_strands = importlib.util.find_spec("strands") is not None
-        script = self.SCRIPT.replace("STRANDS", str(has_strands))
         result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True
+            [sys.executable, "-c", self.SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
