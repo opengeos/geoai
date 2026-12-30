@@ -3105,6 +3105,7 @@ class AgricultureFieldDelineator(ObjectDetector):
         mask_threshold = kwargs.get("mask_threshold", self.mask_threshold)
         min_object_area = kwargs.get("min_object_area", self.min_object_area)
         simplify_tolerance = kwargs.get("simplify_tolerance", self.simplify_tolerance)
+        max_object_area = kwargs.get("max_object_area", self.max_object_area)
 
         if not (0 <= overlap < 1):
             raise ValueError(f"Overlap must be in [0, 1), got {overlap}")
@@ -3241,6 +3242,7 @@ class AgricultureFieldDelineator(ObjectDetector):
             nms_iou_threshold=nms_iou_threshold,
             mask_threshold=mask_threshold,
             min_object_area=min_object_area,
+            max_object_area=max_object_area,
             simplify_tolerance=simplify_tolerance,
             dataset=dataset,
         )
