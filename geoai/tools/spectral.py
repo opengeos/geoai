@@ -246,7 +246,9 @@ def _resolve_file_nodata(src: Any, nodata: numbers.Real | None) -> numbers.Real 
     if src.nodata is None or math.isnan(float(src.nodata)):
         return nodata
     tagged = float(src.nodata)
-    if nodata is not None and float(nodata) != tagged:
+    # Compare in the raster dtype: 0.1 and float32(0.1) are the same sentinel.
+    sentinel = np.array([tagged], dtype=src.dtypes[0])
+    if nodata is not None and not _nodata_equals_native(sentinel, nodata)[0]:
         logger.warning(
             "Ignoring nodata=%s: '%s' is tagged with nodata=%s.",
             nodata,
@@ -298,6 +300,8 @@ def _write_float32_geotiff(
     with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.update_tags(**src.tags())
+            if src.rpcs:
+                dst.rpcs = src.rpcs
             # Band descriptions often carry the wavelengths.
             dst.descriptions = src.descriptions
             for win in _iter_windows(src.height, src.width, window_size):
@@ -418,6 +422,7 @@ def savitzky_golay_smooth(
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
             (2D, one spectrum per row), or ``0`` (3D, rasterio ``(C, H, W)``).
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
+            Ignored, with a warning, when a file has its own finite NoData tag.
         window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
             since memory grows with the band count. Pass ``None`` for a
             single full-scene read.
@@ -556,6 +561,7 @@ def continuum_removal(
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
             (2D), or ``0`` (3D ``(C, H, W)``).
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
+            Ignored, with a warning, when a file has its own finite NoData tag.
         window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
             since memory grows with the band count. Pass ``None`` for a
             single full-scene read.
@@ -617,6 +623,7 @@ def spectral_derivative(
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
             (2D), or ``0`` (3D ``(C, H, W)``).
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
+            Ignored, with a warning, when a file has its own finite NoData tag.
         window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
             since memory grows with the band count. Pass ``None`` for a
             single full-scene read.
@@ -704,6 +711,29 @@ def _estimate_haze_from_array(
     return haze
 
 
+def _sample_mask(win: Any, width: int, stride: int) -> np.ndarray:
+    """Select about one pixel in *stride*, independently of the window layout.
+
+    The scene-wide pixel index goes through the SplitMix64 finalizer. Taking it
+    modulo *stride* instead would read only a few columns for some widths.
+
+    Args:
+        win: Rasterio window to build the mask for.
+        width: Full scene width in pixels.
+        stride: Average number of pixels per sample.
+
+    Returns:
+        Boolean mask with the shape of *win*.
+    """
+    rows = np.arange(win.row_off, win.row_off + win.height, dtype=np.uint64)
+    cols = np.arange(win.col_off, win.col_off + win.width, dtype=np.uint64)
+    x = rows[:, None] * np.uint64(width) + cols[None, :]
+    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    x ^= x >> np.uint64(31)
+    return x <= np.uint64((2**64 - 1) // stride)
+
+
 def _estimate_haze_from_geotiff(
     src: Any,
     nodata: numbers.Real | None,
@@ -736,17 +766,7 @@ def _estimate_haze_from_geotiff(
         raw_win = src.read(window=win, masked=True)
         arr_win, valid_win = _valid_pixel_mask(raw_win, nodata)
         if stride > 1:
-            rows = np.arange(win.row_off, win.row_off + win.height, dtype=np.int64)[
-                :, None
-            ]
-            cols = np.arange(win.col_off, win.col_off + win.width, dtype=np.int64)[
-                None, :
-            ]
-            # Hash the pixel index: a plain modulo would pick the same few
-            # columns whenever the stride divides the scene width.
-            index = (rows * src.width + cols).astype(np.uint64)
-            hashed = (index * np.uint64(2654435761)) & np.uint64(0xFFFFFFFF)
-            sample_mask = hashed < np.uint64(2**32 // stride)
+            sample_mask = _sample_mask(win, src.width, stride)
         else:
             sample_mask = None
         for b in range(n_bands):
@@ -834,6 +854,7 @@ def dark_object_subtraction(
         haze_values: Optional explicit per-band additive haze values to
             subtract instead of estimating them from the scene.
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
+            Ignored, with a warning, when a file has its own finite NoData tag.
         clip_min: Optional lower clip applied to corrected valid values.
             Defaults to ``0.0``; pass ``None`` to keep negative values.
         window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,

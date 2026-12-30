@@ -278,22 +278,69 @@ class TestSavitzkyGolaySmooth(unittest.TestCase):
                     [(g.row, g.col, g.x, g.y) for g in gcps],
                 )
 
-    def test_dos_sampling_covers_all_columns(self):
+    def test_matching_float32_nodata_does_not_warn_and_rpcs_are_kept(self):
+        from rasterio.rpc import RPC
+
+        from geoai.tools.spectral import spectral_derivative
+
+        coeff = [1.0] + [0.0] * 19
+        rpcs = RPC(
+            height_off=100.0,
+            height_scale=500.0,
+            lat_off=40.0,
+            lat_scale=0.1,
+            line_den_coeff=coeff,
+            line_num_coeff=coeff,
+            line_off=4.0,
+            line_scale=4.0,
+            long_off=-120.0,
+            long_scale=0.1,
+            samp_den_coeff=coeff,
+            samp_num_coeff=coeff,
+            samp_off=4.0,
+            samp_scale=4.0,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "rpc.tif", Path(tmp) / "out.tif"
+            _write_multiband_tif(src, np.ones((3, 8, 8), np.float32), nodata=0.1)
+            with rasterio.open(src, "r+") as ds:
+                ds.rpcs = rpcs
+            with self.assertNoLogs("geoai.tools.spectral", level="WARNING"):
+                spectral_derivative(src, out, nodata=0.1)
+            with rasterio.open(src) as ds_in, rasterio.open(out) as ds_out:
+                self.assertIsNotNone(ds_out.rpcs)
+                self.assertEqual(ds_out.rpcs.to_dict(), ds_in.rpcs.to_dict())
+
+    def test_dos_sampling_is_unbiased_and_falls_back_when_empty(self):
         from unittest.mock import patch
 
-        from geoai.tools.spectral import dark_object_subtraction
+        from rasterio.windows import Window
 
-        # Column striping whose period equals the stride: 80 * 80 / 800 = 8.
-        arr = np.full((1, 80, 80), 10.0, dtype=np.float32)
-        arr += (np.arange(80) % 8).astype(np.float32)
+        from geoai.tools.spectral import _sample_mask, dark_object_subtraction
+
+        # 10946 with stride 11 locks a multiplicative hash onto a few columns.
+        for width, stride in ((10946, 11), (10980, 10), (4096, 16)):
+            with self.subTest(width=width, stride=stride):
+                mask = _sample_mask(Window(0, 0, width, 500), width, stride)
+                self.assertTrue(mask.any(axis=0).all())
+                self.assertAlmostEqual(float(mask.mean()) * stride, 1.0, delta=0.02)
+                part = _sample_mask(Window(300, 200, 64, 32), width, stride)
+                np.testing.assert_array_equal(part, mask[200:232, 300:364])
+
+        # The only pixel above min_value is not sampled, so the minimum is used.
+        mask = _sample_mask(Window(0, 0, 8, 6), 8, 2)
+        row, col = np.argwhere(~mask)[0]
+        arr = np.zeros((1, 6, 8), dtype=np.float32)
+        arr[0, row, col] = 0.2
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "striped.tif"
+            src = Path(tmp) / "empty.tif"
             _write_multiband_tif(src, arr, nodata=None)
-            with patch("geoai.tools.spectral._MAX_EXACT_DOS_SAMPLES", 800):
-                _, haze = dark_object_subtraction(
-                    src, percentile=50.0, return_haze=True
-                )
-        np.testing.assert_allclose(haze, np.median(arr), atol=1.0)
+            with patch("geoai.tools.spectral._MAX_EXACT_DOS_SAMPLES", 24):
+                for window_size in (None, 3):
+                    _, haze = dark_object_subtraction(
+                        src, window_size=window_size, return_haze=True
+                    )
+                    np.testing.assert_allclose(haze, [0.2], atol=1e-6)
 
 
 class TestContinuumRemoval(unittest.TestCase):
@@ -615,7 +662,7 @@ class TestDarkObjectSubtraction(unittest.TestCase):
         )
         self.assertEqual(np.isnan(res_u64)[0, 0].tolist(), [False, True, False])
 
-        # Even-width single-band scene where stride=2 samples only zero columns.
+        # Even-width single-band scene sampled with stride=2.
         even_arr = np.zeros((1, 6, 8), dtype=np.float32)
         even_arr[:, :, 1::2] = 0.2
         with tempfile.TemporaryDirectory() as tmp:
