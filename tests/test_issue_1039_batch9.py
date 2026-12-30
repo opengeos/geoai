@@ -1054,6 +1054,7 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                 )
 
             step = MosaicStep(output_filename="link.tif", cog=False)
+            step._confine_outputs = True
             with self.assertRaisesRegex(ValueError, "Access denied"):
                 step.process({"input_paths": [str(in_tif)], "output_dir": str(out_dir)})
 
@@ -1061,8 +1062,10 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
 
             cloud_link = out_dir / "tile_cloudmask.tif"
             os.symlink(outside_target, cloud_link)
+            cloud_step = CloudMaskStep(suffix="_cloudmask")
+            cloud_step._confine_outputs = True
             with self.assertRaisesRegex(ValueError, "Access denied"):
-                CloudMaskStep(suffix="_cloudmask").process(
+                cloud_step.process(
                     {"input_path": str(in_tif), "output_dir": str(out_dir)}
                 )
 
@@ -1122,6 +1125,7 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                         cfg, input_dir="inputs", output_dir="outputs", dry_run=True
                     )
                 step = MosaicStep(output_filename="link.tif", cog=False)
+                step._confine_outputs = True
                 with self.assertRaisesRegex(ValueError, "Access denied"):
                     step.process(
                         {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
@@ -1217,6 +1221,7 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             real_islink = os.path.islink
 
             for label, step, item, symlink_target in cases:
+                step._confine_outputs = True
                 with self.subTest(step=label):
                     link_norm = os.path.normcase(os.path.abspath(str(symlink_target)))
 
@@ -1238,6 +1243,67 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                             step.process(dict(item))
 
             self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_run_pipeline_confines_derived_output_symlink(self):
+        """A sandboxed run must not write through a derived-name symlink."""
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            self._write_tiny_geotiff(in_dir / "tile.tif")
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            try:
+                os.symlink(outside_target, out_dir / "tile.geojson")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+
+            step = {"type": "RasterToVectorStep", "input_key": "input_path"}
+            cfg = json.dumps({"name": "vectorize", "steps": [step]})
+            result = json.loads(
+                PipelineTools(workspace_dir=ws).run_pipeline(
+                    cfg, input_dir="inputs", output_dir="outputs", dry_run=False
+                )
+            )
+            self.assertFalse(result["success"])
+            self.assertIn("Access denied", result["failed_items"][0]["error"])
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_direct_pipeline_use_is_not_confined(self):
+        """Outside PipelineTools, users may pick any output path or symlink."""
+        from geoai.pipeline import MosaicStep, Pipeline
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as elsewhere,
+        ):
+            in_tif = Path(ws) / "tile.tif"
+            self._write_tiny_geotiff(in_tif)
+            out_dir = Path(ws) / "outputs"
+            out_dir.mkdir()
+            item = {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
+
+            absolute = Path(elsewhere) / "mosaic.tif"
+            step = MosaicStep(output_filename=str(absolute), cog=False)
+            result = Pipeline([step], quiet=True).run(items=[dict(item)])
+            self.assertEqual(result.failed, [])
+            self.assertTrue(absolute.is_file())
+
+            linked = Path(elsewhere) / "linked.tif"
+            try:
+                os.symlink(linked, out_dir / "link.tif")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+            step = MosaicStep(output_filename="link.tif", cog=False)
+            result = Pipeline([step], quiet=True).run(items=[dict(item)])
+            self.assertEqual(result.failed, [])
+            self.assertTrue(linked.is_file())
 
 
 class TestGeoAIWorkflowAgent(unittest.TestCase):

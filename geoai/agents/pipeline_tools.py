@@ -125,7 +125,17 @@ class PipelineTools:
         return resolved
 
     def _validate_simple_filename(self, filename: Any) -> str:
-        """Ensure ``filename`` is a single safe filename without path components."""
+        """Ensure ``filename`` is a single safe filename without path components.
+
+        Args:
+            filename: Candidate filename from a step config.
+
+        Returns:
+            The unchanged filename.
+
+        Raises:
+            ValueError: If ``filename`` is not a non-empty simple name.
+        """
         if (
             not isinstance(filename, str)
             or not filename.strip()
@@ -144,7 +154,19 @@ class PipelineTools:
         return filename
 
     def _validate_filename_fragment(self, fragment: Any) -> Any:
-        """Reject path separators, drive prefixes, NUL bytes, or ``..`` in filename fragments."""
+        """Reject path separators, drive prefixes, NUL bytes, or ``..`` in fragments.
+
+        Args:
+            fragment: Suffix or extension that a step joins into a filename.
+                Non-string values are checked by their rendered text.
+
+        Returns:
+            The unchanged fragment, so ``Pipeline.validate()`` can report
+            type errors itself.
+
+        Raises:
+            ValueError: If the rendered fragment could alter the output path.
+        """
         if fragment is None:
             return fragment
         text = fragment if isinstance(fragment, str) else str(fragment)
@@ -340,6 +362,8 @@ class PipelineTools:
                 pipe_steps = [
                     pipeline_mod._step_from_dict(d) for d in resolved_step_dicts
                 ]
+                for pipe_step in pipe_steps:
+                    pipe_step._confine_outputs = True
                 candidate_pipe = pipeline_mod.Pipeline(steps=pipe_steps, **pipe_kwargs)
                 validation = candidate_pipe.validate()
             except Exception as exc:

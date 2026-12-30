@@ -131,7 +131,17 @@ class PipelineResult:
 
 
 def _validate_output_path_containment(output_dir: str, output_path: str) -> None:
-    """Reject symlink output targets or paths resolving outside ``output_dir``."""
+    """Reject symlink output targets or paths resolving outside ``output_dir``.
+
+    Args:
+        output_dir: Directory the output must stay inside. It may itself be a
+            symlink.
+        output_path: Output file path about to be written.
+
+    Raises:
+        ValueError: If ``output_path`` is a symlink or resolves outside
+            ``output_dir``.
+    """
     output_dir_real = os.path.realpath(output_dir)
     output_path_real = os.path.realpath(output_path)
     try:
@@ -157,6 +167,10 @@ class PipelineStep(ABC):
         name: Human-readable name for this step.
     """
 
+    # Set by sandboxed callers such as ``PipelineTools``. Off by default, so
+    # trusted callers can still write to absolute paths or through symlinks.
+    _confine_outputs: bool = False
+
     def __init__(self, name: str) -> None:
         """Initialize the pipeline step.
 
@@ -164,6 +178,20 @@ class PipelineStep(ABC):
             name: Human-readable name for this step.
         """
         self.name = name
+
+    def _check_output_path(self, output_dir: str, output_path: str) -> None:
+        """Enforce output containment when this step runs in a sandbox.
+
+        Args:
+            output_dir: Directory the output must stay inside.
+            output_path: Output file path about to be written.
+
+        Raises:
+            ValueError: If the step is confined and ``output_path`` is a
+                symlink or resolves outside ``output_dir``.
+        """
+        if self._confine_outputs:
+            _validate_output_path_containment(output_dir, output_path)
 
     def setup(self) -> None:
         """Called once before processing any items.
@@ -489,7 +517,7 @@ class SemanticSegmentationStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
 
         from geoai.train import (
             semantic_inference_on_geotiff,
@@ -630,7 +658,7 @@ class RasterToVectorStep(PipelineStep):
         output_dir = item.get("output_dir", os.path.dirname(raster_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         vector_path = os.path.join(output_dir, f"{base_name}{self.output_format}")
-        _validate_output_path_containment(output_dir, vector_path)
+        self._check_output_path(output_dir, vector_path)
 
         from geoai.utils.raster import raster_to_vector
 
@@ -712,7 +740,7 @@ class ONNXInferenceStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
 
         with self._lock:
             if self._model is None:
@@ -811,7 +839,7 @@ class CanopyHeightStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
 
         with self._lock:
             if self._model is None:
@@ -891,7 +919,7 @@ class CleanMaskStep(PipelineStep):
         output_dir = item.get("output_dir", os.path.dirname(raster_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         cleaned_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, cleaned_path)
+        self._check_output_path(output_dir, cleaned_path)
 
         from geoai.tools.multiclean import clean_raster
 
@@ -1122,10 +1150,10 @@ class CloudMaskStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
         if self.export_confidence:
             conf_base, conf_ext = os.path.splitext(output_path)
-            _validate_output_path_containment(
+            self._check_output_path(
                 output_dir, f"{conf_base}_confidence{conf_ext or '.tif'}"
             )
 
@@ -1208,7 +1236,7 @@ class TemporalCompositeStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         out_name = item.get("composite_filename", self.output_filename)
         output_path = os.path.join(output_dir, out_name)
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
 
         result_path = create_temporal_composite(
             input_paths=list(input_paths),
@@ -1743,7 +1771,7 @@ class SpeckleFilterStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
         if _paths_refer_to_same_file(output_path, input_path):
             raise ValueError(
                 f"Speckle output '{output_path}' would overwrite the input raster."
@@ -1994,14 +2022,14 @@ class SARFloodStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(during_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
         vector_path = (
             os.path.join(output_dir, f"{base_name}{self.suffix}.gpkg")
             if self.export_vector
             else None
         )
         if vector_path is not None:
-            _validate_output_path_containment(output_dir, vector_path)
+            self._check_output_path(output_dir, vector_path)
 
         from geoai.tools.sar import detect_sar_flood
 
@@ -2221,7 +2249,7 @@ class AccuracyAssessmentStep(PipelineStep):
             os.makedirs(output_dir, exist_ok=True)
             base_name = os.path.splitext(os.path.basename(pred_path))[0]
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
-            _validate_output_path_containment(output_dir, report_path)
+            self._check_output_path(output_dir, report_path)
 
             for src in (pred_path, gt_path):
                 if (
@@ -2326,7 +2354,7 @@ class RegularizeVectorStep(PipelineStep):
         output_dir = item.get("output_dir", os.path.dirname(vector_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}{ext}")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
 
         from geoai.utils.geometry import regularize
         from geoai.utils.vector import write_vector
@@ -2410,7 +2438,7 @@ class SmoothVectorStep(PipelineStep):
         output_dir = item.get("output_dir", os.path.dirname(vector_path) or ".")
         os.makedirs(output_dir, exist_ok=True)
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}{ext}")
-        _validate_output_path_containment(output_dir, output_path)
+        self._check_output_path(output_dir, output_path)
 
         from geoai.utils.vector import smooth_vector, write_vector
 
@@ -2482,7 +2510,7 @@ class MosaicStep(PipelineStep):
             output_dir = item.get("output_dir", str(source))
             os.makedirs(output_dir, exist_ok=True)
             output_path = os.path.join(output_dir, out_name)
-            _validate_output_path_containment(output_dir, output_path)
+            self._check_output_path(output_dir, output_path)
             try:
                 from geoai.utils.raster import mosaic_geotiffs
 
@@ -2499,7 +2527,7 @@ class MosaicStep(PipelineStep):
             output_dir = item.get("output_dir", default_dir or ".")
             os.makedirs(output_dir, exist_ok=True)
             output_path = os.path.join(output_dir, out_name)
-            _validate_output_path_containment(output_dir, output_path)
+            self._check_output_path(output_dir, output_path)
 
         if not raster_paths:
             raise ValueError(f"Step '{self.name}': no input rasters to mosaic.")
