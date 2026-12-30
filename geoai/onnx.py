@@ -2817,6 +2817,11 @@ class ONNXGeoModel:
             Path to the saved file.
         """
         profile = metadata["profile"].copy()
+        if profile.get("driver") != "GTiff":
+            # Same as _torch_io._use_geotiff_driver, but works without PyTorch
+            profile["driver"] = "GTiff"
+            for key in ("blockxsize", "blockysize", "tiled"):
+                profile.pop(key, None)
         if dtype is None:
             dtype = str(data.dtype)
 

@@ -106,3 +106,12 @@ def _clear_incompatible_nodata(meta: Dict[str, Any], dtype: str) -> None:
                 meta["nodata"] = None
         except TypeError:
             meta["nodata"] = None
+
+
+def _use_geotiff_driver(profile: Dict[str, Any]) -> None:
+    """Make a profile copied from a source in any format describe a GeoTIFF."""
+    if profile.get("driver") != "GTiff":
+        profile["driver"] = "GTiff"
+        # JPEG 2000 allows block sizes that GeoTIFF rejects (not a multiple of 16)
+        for key in ("blockxsize", "blockysize", "tiled"):
+            profile.pop(key, None)

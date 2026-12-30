@@ -457,6 +457,7 @@ class GroundedSAM:
         with rasterio.open(input_path) as src:
             # Get metadata
             meta = src.meta
+            meta["driver"] = "GTiff"
             height = src.height
             width = src.width
             transform = src.transform
@@ -837,6 +838,7 @@ class CLIPSegmentation:
         with rasterio.open(input_path) as src:
             # Get metadata
             meta = src.meta
+            meta["driver"] = "GTiff"
             height = src.height
             width = src.width
 

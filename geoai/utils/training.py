@@ -24,6 +24,7 @@ from PIL import Image
 from rasterio import features
 from rasterio.windows import Window
 from shapely.geometry import Polygon, box
+from .._torch_io import _use_geotiff_driver
 from ..progress import tqdm
 
 logger = logging.getLogger(__name__)
@@ -672,6 +673,7 @@ def export_flipnslide_tiles(
             )
 
             image_profile = src.profile.copy()
+            _use_geotiff_driver(image_profile)
             image_profile.update(
                 {
                     "height": tile_size,
@@ -1952,6 +1954,7 @@ def _save_tile_geotiff(
     """
     image_path = os.path.join(image_dir, f"tile_{tile_id:06d}.tif")
     profile = src_profile.copy()
+    _use_geotiff_driver(profile)
     profile.update(
         {
             "height": tile_size,
@@ -2472,6 +2475,7 @@ def export_geotiff_tiles(
 
                     # Update profile
                     img_profile_copy = img_profile.copy()
+                    _use_geotiff_driver(img_profile_copy)
                     img_profile_copy.update(
                         {
                             "height": tile_size,
@@ -3601,6 +3605,7 @@ def _process_image_mask_pair(
 
                 # Create profile for image GeoTIFF
                 image_profile = src.profile.copy()
+                _use_geotiff_driver(image_profile)
                 image_profile.update(
                     {
                         "height": tile_size,
@@ -4531,6 +4536,7 @@ def export_training_data(
 
                     # Create profile for the GeoTIFF (updating count/dtype if transformed)
                     profile = src.profile.copy()
+                    _use_geotiff_driver(profile)
                     profile.update(
                         {
                             "height": tile_size_y,

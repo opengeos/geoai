@@ -25,6 +25,7 @@ from torchvision.models.detection import (
 )
 
 # Local Imports
+from ._torch_io import _use_geotiff_driver
 from .progress import tqdm
 from .utils import get_raster_stats
 from .utils.raster import _mask_outlines
@@ -1249,6 +1250,7 @@ class ObjectDetector:
         with rasterio.open(raster_path) as src:
             # Create output binary mask raster with same dimensions as input
             output_profile = src.profile.copy()
+            _use_geotiff_driver(output_profile)
             output_profile.update(
                 dtype=rasterio.uint8,
                 count=1,  # Single band for object mask
@@ -2130,6 +2132,7 @@ class ObjectDetector:
 
             # Create output profile
             output_profile = src.profile.copy()
+            _use_geotiff_driver(output_profile)
             output_profile.update(
                 dtype=rasterio.uint8,
                 count=2,  # Two bands: mask and confidence
