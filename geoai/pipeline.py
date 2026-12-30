@@ -130,31 +130,72 @@ class PipelineResult:
 # ---------------------------------------------------------------------------
 
 
+_SINGLE_FILE_OUTPUT_EXTS = frozenset(
+    {
+        ".tif",
+        ".json",
+        ".geojson",
+        ".gpkg",
+        ".fgb",
+        ".parquet",
+        ".pq",
+        ".geoparquet",
+    }
+)
+
+
+def _companion_output_paths(output_path: str) -> List[str]:
+    """List files a GDAL writer may touch next to ``output_path``.
+
+    Args:
+        output_path: Output file path about to be written.
+
+    Returns:
+        GDAL sidecar paths, plus every existing file with the same stem when
+        the format may span several files (e.g. ``.shp`` with ``.dbf``).
+    """
+    from geoai.tools._io import GDAL_SIDECAR_EXTS
+
+    paths = [f"{output_path}{ext}" for ext in GDAL_SIDECAR_EXTS]
+    parent, filename = os.path.split(output_path)
+    stem, ext = os.path.splitext(filename)
+    if ext.lower() not in _SINGLE_FILE_OUTPUT_EXTS and os.path.isdir(parent or "."):
+        prefix = f"{stem}.".lower()
+        paths.extend(
+            os.path.join(parent, entry)
+            for entry in os.listdir(parent or ".")
+            if entry.lower().startswith(prefix)
+        )
+    return paths
+
+
 def _validate_output_path_containment(output_dir: str, output_path: str) -> None:
     """Reject symlink output targets or paths resolving outside ``output_dir``.
 
     Args:
         output_dir: Directory the output must stay inside. It may itself be a
             symlink.
-        output_path: Output file path about to be written.
+        output_path: Output file path about to be written. Its sidecar files
+            are checked too.
 
     Raises:
-        ValueError: If ``output_path`` is a symlink or resolves outside
-            ``output_dir``.
+        ValueError: If ``output_path`` or a sidecar is a symlink or resolves
+            outside ``output_dir``.
     """
     output_dir_real = os.path.realpath(output_dir)
-    output_path_real = os.path.realpath(output_path)
-    try:
-        contained = (
-            os.path.commonpath([output_dir_real, output_path_real]) == output_dir_real
-        )
-    except ValueError:
-        contained = False
-    if os.path.islink(output_path) or not contained:
-        raise ValueError(
-            f"Access denied: output path '{output_path}' resolves outside "
-            f"output directory '{output_dir}' or is a symlink."
-        )
+    for path in [output_path, *_companion_output_paths(output_path)]:
+        path_real = os.path.realpath(path)
+        try:
+            contained = (
+                os.path.commonpath([output_dir_real, path_real]) == output_dir_real
+            )
+        except ValueError:
+            contained = False
+        if os.path.islink(path) or not contained:
+            raise ValueError(
+                f"Access denied: output path '{path}' resolves outside "
+                f"output directory '{output_dir}' or is a symlink."
+            )
 
 
 class PipelineStep(ABC):

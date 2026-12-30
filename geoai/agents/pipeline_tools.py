@@ -538,6 +538,7 @@ class PipelineTools:
                 config file inside ``workspace_dir``.
             input_dir: Optional input directory inside ``workspace_dir``.
             output_dir: Optional output directory inside ``workspace_dir``.
+                Defaults to the directory of each input file.
             dry_run: When True (default), validates and plans execution without
                 loading models or running inference.
 
@@ -590,6 +591,9 @@ class PipelineTools:
             for item in glob_step.expand(base_item):
                 # Validate each resolved target so symlinks cannot escape allowed roots.
                 item["input_path"] = self._resolve_and_validate_path(item["input_path"])
+                # Some steps fall back to the process working directory, which
+                # may be outside the workspace, so always set an output_dir.
+                item.setdefault("output_dir", os.path.dirname(item["input_path"]))
                 validated_items.append(item)
 
         output_dirs_to_check: List[str] = []

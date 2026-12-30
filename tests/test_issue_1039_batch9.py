@@ -1275,6 +1275,69 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             self.assertIn("Access denied", result["failed_items"][0]["error"])
             self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
 
+    def test_run_pipeline_defaults_output_dir_to_input_dir(self):
+        """Without output_dir, steps must not fall back to the working directory."""
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import SemanticSegmentationStep
+
+        seen = []
+
+        def record(_self, item):
+            """Record the output directory a step would write to."""
+            seen.append(item.get("output_dir"))
+            return item
+
+        with tempfile.TemporaryDirectory() as ws:
+            in_dir = Path(ws) / "inputs"
+            in_dir.mkdir()
+            self._write_tiny_geotiff(in_dir / "tile.tif")
+            cfg = json.dumps(
+                {
+                    "name": "seg",
+                    "steps": [
+                        {"type": "SemanticSegmentationStep", "model_path": "m.pth"}
+                    ],
+                }
+            )
+            with (
+                patch.object(SemanticSegmentationStep, "setup", lambda _self: None),
+                patch.object(SemanticSegmentationStep, "process", record),
+            ):
+                result = json.loads(
+                    PipelineTools(workspace_dir=ws).run_pipeline(
+                        cfg, input_dir="inputs", dry_run=False
+                    )
+                )
+            self.assertTrue(result["success"], result)
+            self.assertEqual(seen, [os.path.realpath(in_dir)])
+
+    def test_confined_shapefile_rejects_sidecar_symlink(self):
+        """A shapefile's companion files must be contained like the .shp."""
+        from geoai.pipeline import _validate_output_path_containment
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            shp = os.path.join(ws, "tile.shp")
+            _validate_output_path_containment(ws, shp)
+            target = Path(outside) / "target"
+            target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            for ext in (".dbf", ".shx", ".prj", ".cpg", ".DBF"):
+                with self.subTest(ext=ext):
+                    link = Path(ws) / f"tile{ext}"
+                    try:
+                        os.symlink(target, link)
+                    except (OSError, NotImplementedError) as exc:
+                        self.skipTest(f"Symlinks unavailable: {exc}")
+                    with self.assertRaisesRegex(ValueError, "Access denied"):
+                        _validate_output_path_containment(ws, shp)
+                    # Single-file formats ignore unrelated files sharing the stem.
+                    _validate_output_path_containment(
+                        ws, os.path.join(ws, "tile.geojson")
+                    )
+                    link.unlink()
+
     def test_direct_pipeline_use_is_not_confined(self):
         """Outside PipelineTools, users may pick any output path or symlink."""
         from geoai.pipeline import MosaicStep, Pipeline
