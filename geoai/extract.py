@@ -3089,13 +3089,16 @@ class AgricultureFieldDelineator(ObjectDetector):
             edge_buffer: Size of edge buffer in pixels to filter out objects
             **kwargs: Additional parameters that override the instance defaults:
                 confidence_threshold: Minimum confidence score to keep an object
-                overlap: Overlap between adjacent chips, in the range [0, 1)
+                overlap: Overlap between adjacent chips, in the range [0, 1) and
+                    small enough to leave a stride of at least one pixel
                 chip_size: Size of the image chips as (height, width)
                 nms_iou_threshold: IoU threshold for non-maximum suppression
                 mask_threshold: Threshold for mask binarization
                 min_object_area: Minimum area in pixels to keep an object
                 max_object_area: Maximum area in pixels to keep an object
                 simplify_tolerance: Tolerance for polygon simplification
+                update_stats: Whether to recompute the band statistics from
+                    this raster first (default: True)
 
         Returns:
             GeoDataFrame with field boundaries
