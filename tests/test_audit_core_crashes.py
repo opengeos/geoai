@@ -552,7 +552,7 @@ class TestVectorFixes(unittest.TestCase):
     def test_add_geometric_properties_measures_mercator_in_true_metres(self):
         """Mercator stretches lengths by 1 / cos(latitude), 1.6 times in London."""
         from pyproj import Geod
-        from shapely.geometry import box
+        from shapely.geometry import Polygon, box
 
         from geoai.utils.vector import add_geometric_properties
 
@@ -586,8 +586,12 @@ class TestVectorFixes(unittest.TestCase):
             assert coordinates.loc[0, "centroid_y"] == pytest.approx(centroid.y)
             assert coordinates.loc[0, "minx"] == gdf.total_bounds[0]
 
+        # Nothing to find a UTM zone for: no rows, or no shapes in them
         empty = gpd.GeoDataFrame(geometry=[], crs="EPSG:3857")
         assert add_geometric_properties(empty, properties=["area"]).empty
+        no_shapes = gpd.GeoDataFrame(geometry=[None, Polygon()], crs="EPSG:3857")
+        result = add_geometric_properties(no_shapes, properties=["area"])
+        assert result["area_m2"].fillna(0).tolist() == [0, 0]
 
     def test_add_geometric_properties_measures_rotated_rectangles(self):
         """Axes of rotated rectangles must be the side lengths, not the bounds."""

@@ -544,7 +544,8 @@ def add_geometric_properties(
     # Ensure we're working with a projected CRS for accurate measurements
     original_crs = result.crs
     was_reprojected = False
-    if result.crs.is_geographic or (_is_mercator(result.crs) and not result.empty):
+    no_shapes = (result.geometry.isna() | result.geometry.is_empty).all()
+    if result.crs.is_geographic or (_is_mercator(result.crs) and not no_shapes):
         # Reproject to a suitable projected CRS for accurate measurements
         result = result.to_crs(result.estimate_utm_crs())
         was_reprojected = True
