@@ -566,6 +566,10 @@ def clip_raster_by_bbox(
                 "count": len(bands_to_read),
             }
         )
+        # The source driver may be VRT (read-only) or JPEG 2000 (lossy)
+        output_ext = os.path.splitext(output_raster)[1].lower()
+        if src.driver == "VRT" or output_ext in (".tif", ".tiff"):
+            out_meta["driver"] = "GTiff"
 
         # Read the data for the selected bands
         data = []
@@ -632,19 +636,12 @@ def raster_to_vector(
         # Initialize list to store features
         all_features = []
 
-        # Build valid-data mask excluding src.nodata (including NaN nodata)
-        nodata_val = src.nodata
-        if nodata_val is not None:
-            if isinstance(nodata_val, (float, np.floating)) and np.isnan(nodata_val):
-                valid_mask = ~np.isnan(data)
-            else:
-                valid_mask = data != nodata_val
-                if np.issubdtype(data.dtype, np.floating):
-                    valid_mask &= ~np.isnan(data)
-        elif np.issubdtype(data.dtype, np.floating):
-            valid_mask = ~np.isnan(data)
-        else:
-            valid_mask = np.ones(data.shape, dtype=bool)
+        # An explicit mask can override nodata in GDAL. Exclude both.
+        valid_mask = src.read_masks(1) > 0
+        if src.nodata is not None:
+            valid_mask &= data != src.nodata
+        if np.issubdtype(data.dtype, np.floating):
+            valid_mask &= ~np.isnan(data)
 
         if class_values is not None:
             # Create a mask for each specified class value and vectorize per class

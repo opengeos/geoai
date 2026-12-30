@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import ntpath
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,8 +48,13 @@ _PATH_LIKE_STEP_KEYS = frozenset(
         "input_dir",
         "output_dir",
         "checkpoint_dir",
+        "checkpoint_path",
+        "mask_file",
     }
 )
+
+_FILENAME_STEP_KEYS = frozenset({"output_filename"})
+_FILENAME_FRAGMENT_STEP_KEYS = frozenset({"suffix", "output_format"})
 
 
 class PipelineTools:
@@ -117,6 +123,66 @@ class PipelineTools:
                 f"Access denied: path '{path}' resolves outside workspace '{self.workspace_dir}'."
             )
         return resolved
+
+    def _validate_simple_filename(self, filename: Any) -> str:
+        """Ensure ``filename`` is a single safe filename without path components.
+
+        Args:
+            filename: Candidate filename from a step config.
+
+        Returns:
+            The unchanged filename.
+
+        Raises:
+            ValueError: If ``filename`` is not a non-empty simple name.
+        """
+        if (
+            not isinstance(filename, str)
+            or not filename.strip()
+            or "\x00" in filename
+            or "/" in filename
+            or "\\" in filename
+            or filename in (".", "..")
+            or os.path.isabs(filename)
+            or bool(ntpath.splitdrive(filename)[0])
+            or Path(filename).name != filename
+        ):
+            raise ValueError(
+                f"Access denied: filename {filename!r} must be a simple name "
+                "without directory separators or traversal."
+            )
+        return filename
+
+    def _validate_filename_fragment(self, fragment: Any) -> Any:
+        """Reject path separators, drive prefixes, NUL bytes, or ``..`` in fragments.
+
+        Args:
+            fragment: Suffix or extension that a step joins into a filename.
+                Non-string values are checked by their rendered text.
+
+        Returns:
+            The unchanged fragment, so ``Pipeline.validate()`` can report
+            type errors itself.
+
+        Raises:
+            ValueError: If the rendered fragment could alter the output path.
+        """
+        if fragment is None:
+            return fragment
+        text = fragment if isinstance(fragment, str) else str(fragment)
+        if (
+            "\x00" in text
+            or "/" in text
+            or "\\" in text
+            or ".." in text
+            or os.path.isabs(text)
+            or bool(ntpath.splitdrive(text)[0])
+        ):
+            raise ValueError(
+                f"Access denied: filename fragment {fragment!r} must not contain "
+                "path separators, drive prefixes, NUL bytes, or traversal ('..')."
+            )
+        return fragment
 
     def _parse_config_input(
         self, config_json_or_path: str
@@ -244,9 +310,35 @@ class PipelineTools:
 
             resolved_step: Dict[str, Any] = {"type": step_type, **step_copy}
             for key, val in step_copy.items():
-                if key in _PATH_LIKE_STEP_KEYS and val is not None:
+                if key in _FILENAME_STEP_KEYS:
+                    try:
+                        resolved_step[key] = self._validate_simple_filename(val)
+                    except ValueError as exc:
+                        errors.append(
+                            f"Step {idx} ({step_type}) parameter '{key}': {exc}"
+                        )
+                    continue
+                if val is None:
+                    continue
+                if key in _PATH_LIKE_STEP_KEYS:
                     try:
                         resolved_step[key] = self._resolve_and_validate_path(str(val))
+                    except ValueError as exc:
+                        errors.append(
+                            f"Step {idx} ({step_type}) parameter '{key}': {exc}"
+                        )
+                elif key == "aoi" and isinstance(val, (str, os.PathLike)):
+                    try:
+                        resolved_step[key] = self._resolve_and_validate_path(
+                            os.fspath(val)
+                        )
+                    except ValueError as exc:
+                        errors.append(
+                            f"Step {idx} ({step_type}) parameter '{key}': {exc}"
+                        )
+                elif key in _FILENAME_FRAGMENT_STEP_KEYS:
+                    try:
+                        resolved_step[key] = self._validate_filename_fragment(val)
                     except ValueError as exc:
                         errors.append(
                             f"Step {idx} ({step_type}) parameter '{key}': {exc}"
@@ -270,6 +362,8 @@ class PipelineTools:
                 pipe_steps = [
                     pipeline_mod._step_from_dict(d) for d in resolved_step_dicts
                 ]
+                for pipe_step in pipe_steps:
+                    pipe_step._confine_outputs = True
                 candidate_pipe = pipeline_mod.Pipeline(steps=pipe_steps, **pipe_kwargs)
                 validation = candidate_pipe.validate()
             except Exception as exc:
@@ -444,6 +538,7 @@ class PipelineTools:
                 config file inside ``workspace_dir``.
             input_dir: Optional input directory inside ``workspace_dir``.
             output_dir: Optional output directory inside ``workspace_dir``.
+                Defaults to the directory of each input file.
             dry_run: When True (default), validates and plans execution without
                 loading models or running inference.
 
@@ -496,7 +591,27 @@ class PipelineTools:
             for item in glob_step.expand(base_item):
                 # Validate each resolved target so symlinks cannot escape allowed roots.
                 item["input_path"] = self._resolve_and_validate_path(item["input_path"])
+                # Some steps fall back to the process working directory, which
+                # may be outside the workspace, so always set an output_dir.
+                item.setdefault("output_dir", os.path.dirname(item["input_path"]))
                 validated_items.append(item)
+
+        output_dirs_to_check: List[str] = []
+        if resolved_output_dir is not None:
+            output_dirs_to_check.append(resolved_output_dir)
+        elif resolved_input_dir is not None:
+            output_dirs_to_check.append(resolved_input_dir)
+            if validated_items:
+                for item in validated_items:
+                    parent = os.path.dirname(item["input_path"])
+                    if parent and parent not in output_dirs_to_check:
+                        output_dirs_to_check.append(parent)
+
+        for step in pipe.steps:
+            out_name = getattr(step, "output_filename", None)
+            if isinstance(out_name, str):
+                for target_dir in output_dirs_to_check:
+                    self._resolve_and_validate_path(os.path.join(target_dir, out_name))
 
         if dry_run:
             return json.dumps(
@@ -529,6 +644,12 @@ class PipelineTools:
                 },
                 indent=2,
             )
+
+        protected = frozenset(
+            os.path.normcase(item["input_path"]) for item in validated_items or []
+        )
+        for step in pipe.steps:
+            step._protected_inputs = protected
 
         result = pipe.run(
             items=validated_items or [],
