@@ -1095,10 +1095,10 @@ def write_vector(
     Pass ``mode="a"`` to append to an existing non-Parquet file. Except for
     shapefiles, each append copies the whole file first so that a failed write
     leaves the original intact; combine many small batches before writing.
-    Before writing to an existing GeoPackage, close other connections and make
-    sure no ``-wal`` or ``-journal`` file remains beside it, or features can be
-    lost. If a crashed writer left either one, open the file with SQLite, run
-    ``PRAGMA wal_checkpoint(TRUNCATE)`` and close it first.
+    Close other connections to an existing GeoPackage before writing to it, or
+    features can be lost. If a crashed writer left a ``-wal`` or ``-journal``
+    file, first open the GeoPackage with SQLite, run
+    ``PRAGMA wal_checkpoint(TRUNCATE)`` and close it to recover.
 
     Args:
         gdf: Input ``geopandas.GeoDataFrame`` to write.
