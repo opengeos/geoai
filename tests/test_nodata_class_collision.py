@@ -157,9 +157,7 @@ SEMANTIC = [_semantic, _timm]
         (0, 1, None, None),
     ],
 )
-def test_semantic_writers(
-    run, low, high, nodata, expected, monkeypatch, tmp_path
-):
+def test_semantic_writers(run, low, high, nodata, expected, monkeypatch, tmp_path):
     src = _image(tmp_path / "in.tif", nodata)
     out = str(tmp_path / "out.tif")
     run(src, out, low, high, monkeypatch, tmp_path)
@@ -333,9 +331,7 @@ def test_moondream_mask(x_max, nodata, expected, tmp_path):
         (0, None, None, None),
     ],
 )
-def test_flipnslide_labels_agree(
-    background, class_nodata, nodata, expected, tmp_path
-):
+def test_flipnslide_labels_agree(background, class_nodata, nodata, expected, tmp_path):
     from geoai.utils.training import export_flipnslide_tiles
 
     src = _image(tmp_path / "in.tif", nodata)
