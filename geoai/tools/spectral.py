@@ -10,7 +10,7 @@ hyperspectral preprocessing steps without deep-learning dependencies:
   increasing wavelength grids.
 - :func:`spectral_derivative`: 1st- and 2nd-order spectral derivatives via
   :func:`numpy.gradient`, supporting non-uniform band spacing.
-- :func:`dark_object_subtraction`: DOS1 additive haze correction with two-pass
+- :func:`dark_object_subtraction`: additive haze correction with two-pass
   whole-scene dark-object estimation for seamless windowed GeoTIFF output.
 
 This module keeps top-level imports restricted to standard library modules,
@@ -63,7 +63,9 @@ SPECTRAL_DERIVATIVE_ORDERS = (1, 2)
 DOS_METHODS = ("min", "percentile")
 _SAVGOL_MODES = ("mirror", "constant", "nearest", "wrap", "interp")
 _MAX_EXACT_DOS_SAMPLES = 50_000_000
-_INCOMPATIBLE_FLOAT32_COMPRESSIONS = frozenset({"jpeg", "jpeg2000", "webp", "lerc"})
+# Hyperspectral cubes hold hundreds of bands, so tiles are smaller than in the
+# other raster tools: a 1024 x 1024 tile of 200 bands peaks near 10 GB.
+_DEFAULT_WINDOW_SIZE = 256
 _PathLike = Union[str, os.PathLike]
 
 
@@ -231,21 +233,55 @@ def _atomic_geotiff_stage(
             pass
 
 
-def _build_float32_profile(src: Any, count: int) -> dict[str, Any]:
-    """Build a float32 GeoTIFF profile compatible with arbitrary source formats."""
-    profile = src.profile.copy()
-    for key in ("photometric", "jpeg_quality", "jpegtablesmode", "nbits", "predictor"):
-        profile.pop(key, None)
-    compress = str(profile.get("compress") or "").lower()
-    if compress in _INCOMPATIBLE_FLOAT32_COMPRESSIONS:
-        profile["compress"] = "deflate"
-    profile.update(
-        driver="GTiff",
-        dtype="float32",
-        count=count,
-        nodata=float("nan"),
-    )
-    return profile
+def _write_float32_geotiff(
+    src: Any,
+    output_path: _PathLike,
+    window_size: int | None,
+    block_fn: Callable[[np.ndarray], np.ndarray],
+) -> str:
+    """Apply *block_fn* to each window of *src* and publish a float32 GeoTIFF.
+
+    The output profile is built from scratch rather than copied from *src*,
+    because block sizes and compression of other formats (JPEG 2000, VRT, JPEG)
+    are not always valid for a float32 GeoTIFF.
+
+    Args:
+        src: Open rasterio dataset to read from.
+        output_path: Destination GeoTIFF path.
+        window_size: Tile size in pixels, or ``None`` for a full-scene read.
+        block_fn: Maps a masked ``(C, H, W)`` block to an array of equal shape.
+
+    Returns:
+        The output path as a string.
+    """
+    profile = {
+        "driver": "GTiff",
+        "height": src.height,
+        "width": src.width,
+        "count": src.count,
+        "dtype": "float32",
+        "crs": src.crs,
+        "transform": src.transform,
+        "nodata": float("nan"),
+        "compress": "deflate",
+        "tiled": True,
+        # Large float outputs can pass the 4 GB classic TIFF limit.
+        "BIGTIFF": "IF_SAFER",
+    }
+    with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
+        with rasterio.open(tmp_path, "w", **profile) as dst:
+            dst.update_tags(**src.tags())
+            # Band descriptions often carry the wavelengths.
+            dst.descriptions = src.descriptions
+            for win in _iter_windows(src.height, src.width, window_size):
+                block = block_fn(src.read(window=win, masked=True))
+                dst.write(block.astype(np.float32), window=win)
+        with publish_locks([pinned_out]):
+            validate_destination_path(pinned_out)
+            preserve_existing_mode(tmp_path, pinned_out)
+            os.replace(tmp_path, pinned_out)
+            remove_stale_sidecars(pinned_out)
+    return out_str
 
 
 def _apply_spectral_fn_to_array(
@@ -316,31 +352,20 @@ def _apply_windowed_spectral_op(
             )
             return res.astype(np.float32)
 
-        profile = _build_float32_profile(src, count=n_bands)
-        with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
-            with rasterio.open(tmp_path, "w", **profile) as dst:
-                for win in _iter_windows(src.height, src.width, win_sz):
-                    raw_win = src.read(window=win, masked=True)
-                    out_win = _apply_spectral_fn_to_array(
-                        raw_win,
-                        axis=0,
-                        nodata=eff_nd,
-                        fn_2d=fn_2d,
-                        fill_value=out_nd,
-                    ).astype(np.float32)
-                    dst.write(out_win, window=win)
-                dst.update_tags(**src.tags())
-            with publish_locks([pinned_out]):
-                validate_destination_path(pinned_out)
-                preserve_existing_mode(tmp_path, pinned_out)
-                os.replace(tmp_path, pinned_out)
-                remove_stale_sidecars(pinned_out)
-        return out_str
+        return _write_float32_geotiff(
+            src,
+            output_path,
+            win_sz,
+            lambda block: _apply_spectral_fn_to_array(
+                block, axis=0, nodata=eff_nd, fn_2d=fn_2d, fill_value=out_nd
+            ),
+        )
 
 
 def savitzky_golay_smooth(
     data: _PathLike | np.ndarray,
     output_path: _PathLike | None = None,
+    *,
     window_length: int = 11,
     polyorder: int = 2,
     deriv: int = 0,
@@ -348,7 +373,7 @@ def savitzky_golay_smooth(
     mode: str = "interp",
     axis: int | None = None,
     nodata: float | None = None,
-    window_size: int | None = 1024,
+    window_size: int | None = _DEFAULT_WINDOW_SIZE,
 ) -> str | np.ndarray:
     """Apply Savitzky-Golay smoothing (or smoothed derivatives) along spectra.
 
@@ -370,7 +395,8 @@ def savitzky_golay_smooth(
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
             (2D, one spectrum per row), or ``0`` (3D, rasterio ``(C, H, W)``).
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
-        window_size: Tile size in pixels for GeoTIFF I/O, or ``None`` for a
+        window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
+            since memory grows with the band count. Pass ``None`` for a
             single full-scene read.
 
     Returns:
@@ -485,11 +511,12 @@ def _upper_hull_continuum(wl: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 def continuum_removal(
     data: _PathLike | np.ndarray,
-    wavelengths: Sequence[float] | None = None,
     output_path: _PathLike | None = None,
+    *,
+    wavelengths: Sequence[float] | None = None,
     axis: int | None = None,
     nodata: float | None = None,
-    window_size: int | None = 1024,
+    window_size: int | None = _DEFAULT_WINDOW_SIZE,
 ) -> str | np.ndarray:
     """Compute upper-convex-hull continuum-removed reflectance spectra.
 
@@ -500,13 +527,14 @@ def continuum_removal(
 
     Args:
         data: 1D, 2D, or 3D NumPy array, or path to a multi-band GeoTIFF.
+        output_path: Destination GeoTIFF path when ``data`` is a file path.
         wavelengths: Optional strictly increasing 1D band centers matching the
             spectral axis length. Defaults to uniform indices ``0..B-1``.
-        output_path: Destination GeoTIFF path when ``data`` is a file path.
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
             (2D), or ``0`` (3D ``(C, H, W)``).
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
-        window_size: Tile size in pixels for GeoTIFF I/O, or ``None`` for a
+        window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
+            since memory grows with the band count. Pass ``None`` for a
             single full-scene read.
 
     Returns:
@@ -543,12 +571,13 @@ def continuum_removal(
 
 def spectral_derivative(
     data: _PathLike | np.ndarray,
+    output_path: _PathLike | None = None,
+    *,
     order: int = 1,
     wavelengths: Sequence[float] | None = None,
-    output_path: _PathLike | None = None,
     axis: int | None = None,
     nodata: float | None = None,
-    window_size: int | None = 1024,
+    window_size: int | None = _DEFAULT_WINDOW_SIZE,
 ) -> str | np.ndarray:
     """Compute 1st- or 2nd-order spectral derivatives using ``numpy.gradient``.
 
@@ -558,14 +587,15 @@ def spectral_derivative(
 
     Args:
         data: 1D, 2D, or 3D NumPy array, or path to a multi-band GeoTIFF.
+        output_path: Destination GeoTIFF path when ``data`` is a file path.
         order: Derivative order (``1`` or ``2``). Defaults to ``1``.
         wavelengths: Optional strictly increasing 1D band centers matching the
             spectral axis length. Defaults to uniform indices ``0..B-1``.
-        output_path: Destination GeoTIFF path when ``data`` is a file path.
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
             (2D), or ``0`` (3D ``(C, H, W)``).
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
-        window_size: Tile size in pixels for GeoTIFF I/O, or ``None`` for a
+        window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
+            since memory grows with the band count. Pass ``None`` for a
             single full-scene read.
 
     Returns:
@@ -741,17 +771,22 @@ def _subtract_haze_block(
 def dark_object_subtraction(
     data: _PathLike | np.ndarray,
     output_path: _PathLike | None = None,
+    *,
     method: str = "percentile",
     percentile: float = 1.0,
     min_value: float | None = 0.0,
     haze_values: Sequence[float] | None = None,
     nodata: float | None = None,
     clip_min: float | None = 0.0,
-    window_size: int | None = 1024,
+    window_size: int | None = _DEFAULT_WINDOW_SIZE,
     return_haze: bool = False,
     axis: int | None = None,
 ) -> str | np.ndarray | tuple[str | np.ndarray, np.ndarray]:
-    """Apply DOS1 (Dark Object Subtraction) additive haze correction per band.
+    """Apply dark object subtraction (additive haze correction) per band.
+
+    Subtracts the dark-object value itself, in the units of the input. Unlike
+    the DOS1 reflectance model, it does not assume that dark objects reflect 1%
+    and does not convert radiance to reflectance.
 
     For GeoTIFF inputs with ``haze_values=None``, uses two-pass processing:
     Pass 1 estimates scene-wide per-band dark-object haze across all windows
@@ -774,7 +809,8 @@ def dark_object_subtraction(
         nodata: Optional NoData sentinel for arrays or untagged GeoTIFFs.
         clip_min: Optional lower clip applied to corrected valid values.
             Defaults to ``0.0``; pass ``None`` to keep negative values.
-        window_size: Tile size in pixels for GeoTIFF I/O, or ``None`` for a
+        window_size: Tile size in pixels for GeoTIFF I/O. Defaults to 256,
+            since memory grows with the band count. Pass ``None`` for a
             single full-scene pass.
         return_haze: If ``True``, return ``(result, haze_array)``.
         axis: Spectral axis for array inputs. Defaults to ``0`` (1D), ``1``
@@ -883,24 +919,17 @@ def dark_object_subtraction(
             ).astype(np.float32)
             return (corrected, haze) if return_haze else corrected
 
-        profile = _build_float32_profile(src, count=n_bands)
-        with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
-            with rasterio.open(tmp_path, "w", **profile) as dst:
-                for win in _iter_windows(src.height, src.width, win_sz):
-                    raw_win = src.read(window=win, masked=True)
-                    out_win = _subtract_haze_block(
-                        raw_win,
-                        haze=haze,
-                        spectral_axis=0,
-                        nodata=eff_nd,
-                        clip_min=clip_min_f,
-                        fill_value=out_nd,
-                    ).astype(np.float32)
-                    dst.write(out_win, window=win)
-                dst.update_tags(**src.tags())
-            with publish_locks([pinned_out]):
-                validate_destination_path(pinned_out)
-                preserve_existing_mode(tmp_path, pinned_out)
-                os.replace(tmp_path, pinned_out)
-                remove_stale_sidecars(pinned_out)
+        out_str = _write_float32_geotiff(
+            src,
+            output_path,
+            win_sz,
+            lambda block: _subtract_haze_block(
+                block,
+                haze=haze,
+                spectral_axis=0,
+                nodata=eff_nd,
+                clip_min=clip_min_f,
+                fill_value=out_nd,
+            ),
+        )
         return (out_str, haze) if return_haze else out_str

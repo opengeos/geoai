@@ -193,6 +193,56 @@ class TestSavitzkyGolaySmooth(unittest.TestCase):
                     self.assertTrue(np.isnan(ds.nodata))
                     self.assertTrue(np.all(np.isfinite(ds.read())))
 
+    def test_non_geotiff_inputs_and_band_descriptions(self):
+        from rasterio.shutil import copy as rio_copy
+
+        from geoai.tools import spectral
+
+        rng = np.random.default_rng(11)
+        arr = rng.integers(100, 3000, size=(5, 60, 70)).astype(np.uint16)
+        names = tuple(f"{wl} nm" for wl in range(400, 900, 100))
+        with tempfile.TemporaryDirectory() as tmp:
+            tif = Path(tmp) / "src.tif"
+            _write_multiband_tif(tif, arr, nodata=None)
+            with rasterio.open(tif, "r+") as ds:
+                ds.descriptions = names
+            sources = [tif, Path(tmp) / "src.vrt"]
+            rio_copy(tif, sources[1], driver="VRT")
+            with rasterio.Env() as env:
+                has_jp2 = "JP2OpenJPEG" in env.drivers()
+            if has_jp2:
+                # GeoTIFF rejects block sizes that are not a multiple of 16.
+                sources.append(Path(tmp) / "src.jp2")
+                rio_copy(
+                    tif,
+                    sources[2],
+                    driver="JP2OpenJPEG",
+                    QUALITY=100,
+                    REVERSIBLE="YES",
+                    BLOCKXSIZE=50,
+                    BLOCKYSIZE=50,
+                )
+
+            for src in sources:
+                for name in (
+                    "savitzky_golay_smooth",
+                    "continuum_removal",
+                    "spectral_derivative",
+                    "dark_object_subtraction",
+                ):
+                    with self.subTest(src=src.name, function=name):
+                        kwargs = {"window_length": 5} if "golay" in name else {}
+                        out = Path(tmp) / f"{name}.tif"
+                        # output_path is the second positional argument everywhere
+                        getattr(spectral, name)(src, out, **kwargs)
+                        expected = getattr(spectral, name)(arr, **kwargs)
+                        with rasterio.open(out) as ds:
+                            self.assertEqual(ds.driver, "GTiff")
+                            self.assertEqual(ds.crs.to_epsg(), 32610)
+                            np.testing.assert_allclose(ds.read(), expected, rtol=1e-5)
+                            if src == tif:
+                                self.assertEqual(ds.descriptions, names)
+
 
 class TestContinuumRemoval(unittest.TestCase):
     """Tests for continuum_removal via Andrew's monotone chain."""
