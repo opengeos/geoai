@@ -9,7 +9,14 @@ from geoai.extract import AgricultureFieldDelineator
 
 
 def _two_fields(images):
-    """Stand-in model: one 10x10 pixel field and one 30x30 pixel field per tile."""
+    """Stand-in model: one 10x10 pixel field and one 30x30 pixel field per tile.
+
+    Args:
+        images: Batch of image tiles.
+
+    Returns:
+        One Mask R-CNN style prediction dict per tile.
+    """
     masks = torch.zeros((2, 1, 64, 64))
     masks[0, 0, 5:15, 5:15] = 1
     masks[1, 0, 25:55, 25:55] = 1
@@ -22,6 +29,11 @@ def _two_fields(images):
 
 
 def test_process_sentinel_raster_applies_max_object_area(tmp_path):
+    """Fields larger than max_object_area are dropped; the default keeps all.
+
+    Args:
+        tmp_path: Pytest temporary directory.
+    """
     path = str(tmp_path / "s2.tif")
     with rasterio.open(
         path,
