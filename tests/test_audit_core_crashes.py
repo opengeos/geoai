@@ -549,6 +549,46 @@ class TestVectorFixes(unittest.TestCase):
         self.assertEqual(result.crs, gdf.crs)
         self.assertTrue(result.geometry.equals(gdf.geometry))
 
+    def test_add_geometric_properties_measures_mercator_in_true_metres(self):
+        """Mercator stretches lengths by 1 / cos(latitude), 1.6 times in London."""
+        from pyproj import Geod
+        from shapely.geometry import box
+
+        from geoai.utils.vector import add_geometric_properties
+
+        # A 20 m x 10 m building in London
+        utm = gpd.GeoDataFrame(
+            {"name": ["house"]},
+            geometry=[box(699000, 5710000, 699020, 5710010)],
+            crs="EPSG:32630",
+        )
+        lonlat = utm.to_crs("EPSG:4326").geometry.iloc[0]
+        geodesic_area = abs(Geod(ellps="WGS84").geometry_area_perimeter(lonlat)[0])
+
+        for crs in ("EPSG:3857", "EPSG:3395", "ESRI:102100"):
+            gdf = utm.to_crs(crs)
+            result = add_geometric_properties(gdf)
+            coordinates = add_geometric_properties(
+                gdf, properties=["centroid_x", "centroid_y", "bounds"]
+            )
+
+            assert result.loc[0, "area_m2"] == pytest.approx(geodesic_area, rel=2e-3)
+            assert result.loc[0, "area_bbox_m2"] == pytest.approx(200, rel=2e-3)
+            assert result.loc[0, "perimeter_m"] == pytest.approx(60, rel=2e-3)
+            assert result.loc[0, "major_length_m"] == pytest.approx(20, rel=2e-3)
+            assert result.loc[0, "minor_length_m"] == pytest.approx(10, rel=2e-3)
+
+            # Geometry and coordinate columns stay in the input CRS
+            self.assertEqual(result.crs, gdf.crs)
+            self.assertTrue(result.geometry.equals(gdf.geometry))
+            centroid = gdf.geometry.centroid.iloc[0]
+            assert coordinates.loc[0, "centroid_x"] == pytest.approx(centroid.x)
+            assert coordinates.loc[0, "centroid_y"] == pytest.approx(centroid.y)
+            assert coordinates.loc[0, "minx"] == gdf.total_bounds[0]
+
+        empty = gpd.GeoDataFrame(geometry=[], crs="EPSG:3857")
+        assert add_geometric_properties(empty, properties=["area"]).empty
+
     def test_add_geometric_properties_measures_rotated_rectangles(self):
         """Axes of rotated rectangles must be the side lengths, not the bounds."""
         from shapely.affinity import rotate
