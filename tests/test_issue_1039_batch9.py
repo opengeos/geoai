@@ -1055,7 +1055,8 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
 
             step = MosaicStep(output_filename="link.tif", cog=False)
             step._confine_outputs = True
-            with self.assertRaisesRegex(ValueError, "Access denied"):
+            step._allowed_input_roots = (os.path.realpath(ws),)
+            with self.assertRaisesRegex(ValueError, "Access denied: output path"):
                 step.process({"input_paths": [str(in_tif)], "output_dir": str(out_dir)})
 
             from geoai.pipeline import CloudMaskStep
@@ -1126,7 +1127,8 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                     )
                 step = MosaicStep(output_filename="link.tif", cog=False)
                 step._confine_outputs = True
-                with self.assertRaisesRegex(ValueError, "Access denied"):
+                step._allowed_input_roots = (os.path.realpath(ws),)
+                with self.assertRaisesRegex(ValueError, "Access denied: output path"):
                     step.process(
                         {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
                     )

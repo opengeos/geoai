@@ -205,7 +205,8 @@ class PipelineStep(ABC):
     _confine_outputs: bool = False
     # Resolved input files that a confined run must not overwrite.
     _protected_inputs: frozenset = frozenset()
-    # Resolved directories a confined run may read from.
+    # Resolved directories a confined run may read from. When empty, a confined
+    # step rejects every input it checks.
     _allowed_input_roots: Tuple[str, ...] = ()
 
     def __init__(self, name: str) -> None:
