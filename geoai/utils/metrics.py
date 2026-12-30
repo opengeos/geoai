@@ -1,6 +1,5 @@
 """Segmentation, confusion-matrix, boundary, calibration, and vector evaluation utilities."""
 
-import itertools
 import math
 import numbers
 import os
@@ -1463,181 +1462,6 @@ def _validate_exact_float64_integers(raw_valid: np.ndarray, name: str) -> None:
         )
 
 
-def _ldexp_or_inf(val: float, shift: int) -> float:
-    """Return ``val * 2**shift``, mapping overflow to signed infinity."""
-    if val == 0.0 or not math.isfinite(val):
-        return val
-    try:
-        return float(math.ldexp(val, shift))
-    except OverflowError:
-        return math.copysign(float("inf"), val)
-
-
-def _scaled_mean(arr: np.ndarray, extra_exp: int = 0) -> float:
-    """Return ``mean(arr) * 2**extra_exp`` preserving cancellation without overflow."""
-    if arr.size == 0:
-        return float("nan")
-    flat = np.ravel(arr)
-    max_abs = float(np.max(np.abs(flat)))
-    if max_abs == 0.0:
-        return 0.0
-    if not math.isfinite(max_abs):
-        return float(np.mean(flat))
-    _, shift = math.frexp(max_abs)
-    if shift <= -500:
-        mean_s = math.fsum(np.ldexp(flat, -shift)) / flat.size
-        return _ldexp_or_inf(mean_s, shift + extra_exp)
-    try:
-        total = math.fsum(flat)
-    except OverflowError:
-        k = math.frexp(flat.size)[1] + 2
-        mean_s = math.fsum(np.ldexp(flat, -k)) / flat.size
-        return _ldexp_or_inf(mean_s, k + extra_exp)
-    return _ldexp_or_inf(total / flat.size, extra_exp)
-
-
-def _exact_scaled_sum(arr: np.ndarray, extra_exp: int = 0) -> Tuple[float, int]:
-    """Return normalized ``(mantissa, exp)`` for ``sum(arr) * 2**extra_exp``."""
-    if arr.size == 0:
-        return 0.0, 0
-    flat = np.ravel(arr)
-    max_abs = float(np.max(np.abs(flat)))
-    if max_abs == 0.0:
-        return 0.0, 0
-    if not math.isfinite(max_abs):
-        return float(np.sum(flat)), 0
-    _, shift = math.frexp(max_abs)
-    if shift <= -500:
-        total_s = math.fsum(np.ldexp(flat, -shift))
-        if total_s == 0.0:
-            return 0.0, 0
-        m, e = math.frexp(total_s)
-        return m, e + shift + extra_exp
-    try:
-        total = math.fsum(flat)
-    except OverflowError:
-        k = math.frexp(flat.size)[1] + 2
-        total_s = math.fsum(np.ldexp(flat, -k))
-        if total_s == 0.0:
-            return 0.0, 0
-        m, e = math.frexp(total_s)
-        return m, e + k + extra_exp
-    if total == 0.0:
-        return 0.0, 0
-    m, e = math.frexp(total)
-    return m, e + extra_exp
-
-
-def _exact_residual_sum(
-    y_pred: np.ndarray, y_true: np.ndarray
-) -> Tuple[float, int, Optional[float]]:
-    """Return ``(mantissa, exp, exact_total)`` for ``sum(y_pred - y_true)``.
-
-    Feeds ``y_pred`` and ``-y_true`` into a single ``math.fsum`` call so
-    cross-element cancellation is exact across finite and overflowing pairs.
-    """
-    try:
-        total = math.fsum(itertools.chain(y_pred, -y_true))
-    except OverflowError:
-        k = math.frexp(2 * y_pred.size)[1] + 2
-        total_s = math.fsum(
-            itertools.chain(np.ldexp(y_pred, -k), np.ldexp(-y_true, -k))
-        )
-        if total_s == 0.0:
-            return 0.0, 0, 0.0
-        m, e = math.frexp(total_s)
-        return m, e + k, None
-    if total == 0.0:
-        return 0.0, 0, 0.0
-    m, e = math.frexp(total)
-    return m, e, total
-
-
-def _centered_deviations(arr: np.ndarray) -> np.ndarray:
-    """Return two-pass centered deviations preserving small spreads around large means."""
-    mean0 = _scaled_mean(arr)
-    shifted = arr - mean0
-    return shifted - _scaled_mean(shifted)
-
-
-def _choose_work_exp(arr: np.ndarray) -> int:
-    """Choose a power-of-two scaling exponent keeping *arr* away from over/underflow."""
-    max_abs = float(np.max(np.abs(arr)))
-    if max_abs == 0.0 or not math.isfinite(max_abs):
-        return 0
-    _, raw_exp = math.frexp(max_abs)
-    if raw_exp >= 1021:
-        return 3
-    if raw_exp <= -500:
-        return raw_exp
-    return 0
-
-
-def _scaled_ratio(num: float, num_exp: int, den: float, den_exp: int) -> float:
-    """Return ``(num * 2**num_exp) / (den * 2**den_exp)`` without premature overflow."""
-    if num == 0.0:
-        return 0.0
-    if not math.isfinite(num) or not math.isfinite(den):
-        return float(num / den)
-    n_m, n_e = math.frexp(num)
-    d_m, d_e = math.frexp(den)
-    return _ldexp_or_inf(n_m / d_m, (num_exp + n_e) - (den_exp + d_e))
-
-
-def _scaled_diff_scalars(
-    a_val: float, a_exp: int, b_val: float, b_exp: int
-) -> Tuple[float, int]:
-    """Return normalized ``(mantissa, exp)`` for ``a_val * 2**a_exp - b_val * 2**b_exp``."""
-    if a_val == 0.0 and b_val == 0.0:
-        return 0.0, 0
-    if a_val == 0.0:
-        bm, be = math.frexp(-b_val)
-        return bm, b_exp + be
-    if b_val == 0.0:
-        am, ae = math.frexp(a_val)
-        return am, a_exp + ae
-    am, ae = math.frexp(a_val)
-    bm, be = math.frexp(-b_val)
-    ta = a_exp + ae
-    tb = b_exp + be
-    if ta - tb > 60:
-        return am, ta
-    if tb - ta > 60:
-        return bm, tb
-    hi = max(ta, tb)
-    s = math.ldexp(am, ta - hi) + math.ldexp(bm, tb - hi)
-    if s == 0.0:
-        return 0.0, 0
-    sm, se = math.frexp(s)
-    return sm, hi + se
-
-
-def _scaled_rms_and_mse(
-    arr: np.ndarray, extra_exp: int = 0
-) -> Tuple[float, float, float, int]:
-    """Return ``(rms, mse, rms_unit, total_exp)`` using power-of-two scaling."""
-    if arr.size == 0:
-        nan = float("nan")
-        return nan, nan, nan, 0
-    max_abs = float(np.max(np.abs(arr)))
-    if max_abs == 0.0:
-        return 0.0, 0.0, 0.0, 0
-    if not math.isfinite(max_abs):
-        inf = float("inf")
-        return inf, inf, inf, 0
-    _, shift = math.frexp(max_abs)
-    u = np.ldexp(arr, -shift)
-    mean_u2 = float(np.mean(u * u))
-    rms_u = math.sqrt(mean_u2)
-    total_exp = shift + extra_exp
-    return (
-        _ldexp_or_inf(rms_u, total_exp),
-        _ldexp_or_inf(mean_u2, 2 * total_exp),
-        rms_u,
-        total_exp,
-    )
-
-
 def calc_regression_metrics(
     ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
     prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
@@ -1759,204 +1583,97 @@ def calc_regression_metrics(
         }
 
     exact_match = bool(np.array_equal(y_true, y_pred))
+    y_const = bool(np.all(y_true == y_true[0]))
+    p_const = bool(np.all(y_pred == y_pred[0]))
 
-    # Compute the exact signed residual sum in one math.fsum pass across all
-    # elements so cancellation holds across finite and overflowing pairs, while
-    # keeping original-scale residuals wherever subtraction is finite.
     if exact_match:
         bias = 0.0
         mae = 0.0
-        rmse = 0.0
         mse = 0.0
+        rmse = 0.0
         ubrmse = 0.0
-        rmse_u = 0.0
-        rmse_exp = 0
-        bias_sum_m = 0.0
-        bias_sum_e = 0
     else:
-        bias_sum_m, bias_sum_e, bias_exact_total = _exact_residual_sum(y_pred, y_true)
-        bias = (
-            bias_exact_total / count
-            if bias_exact_total is not None
-            else _ldexp_or_inf(bias_sum_m / count, bias_sum_e)
-        )
-        with np.errstate(over="ignore"):
-            raw_diff = y_pred - y_true
-        overflow_mask = ~np.isfinite(raw_diff)
-        if not np.any(overflow_mask):
-            mae = _scaled_mean(np.abs(raw_diff))
-            rmse, mse, rmse_u, rmse_exp = _scaled_rms_and_mse(raw_diff)
-            diff_const = bool(np.all(raw_diff == raw_diff[0]))
-            if diff_const:
-                ubrmse = 0.0
-            else:
-                # Scale before two-pass centering so subnormal bias and small
-                # spreads around large offsets are both preserved.
-                max_abs_diff = float(np.max(np.abs(raw_diff)))
-                _, diff_shift = math.frexp(max_abs_diff)
-                diff_u = np.ldexp(raw_diff, -diff_shift)
-                ubrmse = _scaled_rms_and_mse(_centered_deviations(diff_u), diff_shift)[
-                    0
-                ]
-        else:
-            over_d = np.ldexp(y_pred[overflow_mask], -3) - np.ldexp(
-                y_true[overflow_mask], -3
-            )
-            fin_d = raw_diff[~overflow_mask]
+        diff = y_pred - y_true
+        bias = float(np.mean(diff))
+        mae = float(np.mean(np.abs(diff)))
+        mse = float(np.mean(diff * diff))
+        rmse = math.sqrt(mse)
+        diff_const = bool(np.all(diff == diff[0]))
+        ubrmse = 0.0 if diff_const else float(np.sqrt(np.mean((diff - bias) ** 2)))
 
-            abs_over_m, abs_over_e = _exact_scaled_sum(np.abs(over_d), 3)
-            abs_fin_m, abs_fin_e = _exact_scaled_sum(np.abs(fin_d), 0)
-            abs_sum_m, abs_sum_e = _scaled_diff_scalars(
-                abs_over_m, abs_over_e, -abs_fin_m, abs_fin_e
-            )
-            mae = _ldexp_or_inf(abs_sum_m / count, abs_sum_e)
+    y_mean = float(y_true[0]) if y_const else float(np.mean(y_true))
+    p_mean = float(y_pred[0]) if p_const else float(np.mean(y_pred))
+    dt = np.zeros_like(y_true) if y_const else (y_true - y_mean)
+    dp = np.zeros_like(y_pred) if p_const else (y_pred - p_mean)
 
-            diff_3 = np.ldexp(raw_diff, -3)
-            diff_3[overflow_mask] = over_d
-            rmse, mse, rmse_u, rmse_exp = _scaled_rms_and_mse(diff_3, 3)
-            diff_const = bool(np.all(overflow_mask) and np.all(over_d == over_d[0]))
-            ubrmse = (
-                0.0
-                if diff_const
-                else _scaled_rms_and_mse(_centered_deviations(diff_3), 3)[0]
-            )
-
-    # Scale each operand independently for means, deviations, IQR, range, and CCC.
-    t_exp = _choose_work_exp(y_true)
-    p_exp = _choose_work_exp(y_pred)
-    yt_own = y_true if t_exp == 0 else np.ldexp(y_true, -t_exp)
-    yp_own = y_pred if p_exp == 0 else np.ldexp(y_pred, -p_exp)
-
-    # Detect exact constancy directly to avoid mean-reduction rounding residuals.
-    y_const = bool(np.all(y_true == y_true[0]))
-    p_const = bool(np.all(y_pred == y_pred[0]))
-    y_mean_w = float(yt_own[0]) if y_const else _scaled_mean(yt_own)
-    dt_own = np.zeros_like(yt_own) if y_const else _centered_deviations(yt_own)
-    dp_own = np.zeros_like(yp_own) if p_const else _centered_deviations(yp_own)
-
-    _, _, sd_t_u, sd_t_exp = (
-        (0.0, 0.0, 0.0, 0) if y_const else _scaled_rms_and_mse(dt_own, t_exp)
-    )
+    var_t = 0.0 if y_const else float(np.mean(dt * dt))
+    var_p = 0.0 if p_const else float(np.mean(dp * dp))
 
     if y_const:
         r2 = 1.0 if exact_match else nan
     elif exact_match:
         r2 = 1.0
-    elif sd_t_u > 0.0:
-        ratio = _scaled_ratio(rmse_u, rmse_exp, sd_t_u, sd_t_exp)
-        with np.errstate(over="ignore"):
-            r2 = float(1.0 - ratio * ratio)
+    elif var_t > 0.0:
+        r2 = float(1.0 - mse / var_t)
     else:
         r2 = nan
 
-    dt_u: Optional[np.ndarray] = None
-    dp_u: Optional[np.ndarray] = None
-    et = t_exp
-    ep = p_exp
-    if not y_const:
-        max_dt = float(np.max(np.abs(dt_own)))
-        if max_dt > 0.0:
-            _, t_dev_exp = math.frexp(max_dt)
-            dt_u = np.ldexp(dt_own, -t_dev_exp)
-            et = t_exp + t_dev_exp
-    if not p_const:
-        max_dp = float(np.max(np.abs(dp_own)))
-        if max_dp > 0.0:
-            _, p_dev_exp = math.frexp(max_dp)
-            dp_u = np.ldexp(dp_own, -p_dev_exp)
-            ep = p_exp + p_dev_exp
-
-    if dt_u is None or dp_u is None:
+    if y_const or p_const or var_t == 0.0 or var_p == 0.0:
         pearson_r = nan
+        ccc = (1.0 if exact_match else 0.0) if (y_const and p_const) else 0.0
     else:
-        norm_t = math.sqrt(float(np.sum(dt_u * dt_u)))
-        norm_p = math.sqrt(float(np.sum(dp_u * dp_u)))
+        cov = float(np.mean(dt * dp))
         pearson_r = float(
-            np.clip(float(np.sum(dt_u * dp_u)) / norm_t / norm_p, -1.0, 1.0)
+            np.clip(cov / (math.sqrt(var_t) * math.sqrt(var_p)), -1.0, 1.0)
         )
-
-    if y_const and p_const:
-        ccc = 1.0 if exact_match else 0.0
-    elif dt_u is None or dp_u is None:
-        ccc = 0.0
-    else:
-        v_t = float(np.mean(dt_u * dt_u))
-        v_p = float(np.mean(dp_u * dp_u))
-        cov_u = _scaled_mean(dt_u * dp_u)
-        if bias_sum_m == 0.0:
-            md_u, em = 0.0, 0
-        else:
-            md_m, md_e = math.frexp(bias_sum_m / count)
-            md_u, em = md_m, bias_sum_e + md_e
-        active_exps = [et, ep] + ([em] if md_u != 0.0 else [])
-        big_e = max(active_exps)
-        denom_u = (
-            _ldexp_or_inf(v_t, 2 * (et - big_e))
-            + _ldexp_or_inf(v_p, 2 * (ep - big_e))
-            + (_ldexp_or_inf(md_u * md_u, 2 * (em - big_e)) if md_u != 0.0 else 0.0)
-        )
-        if denom_u > 0.0:
-            ccc = float(
-                np.clip(
-                    _scaled_ratio(2.0 * cov_u, et + ep, denom_u, 2 * big_e),
-                    -1.0,
-                    1.0,
-                )
-            )
+        denom_ccc = var_t + var_p + (y_mean - p_mean) ** 2
+        if denom_ccc > 0.0:
+            ccc = float(np.clip(2.0 * cov / denom_ccc, -1.0, 1.0))
         else:
             ccc = 1.0 if exact_match else nan
 
     if count <= ddof_int:
-        sd_true_u = nan
-        sd_true_exp = 0
+        sd_true = nan
     elif y_const:
-        sd_true_u = 0.0
-        sd_true_exp = 0
+        sd_true = 0.0
     elif ddof_int == 0:
-        sd_true_u = sd_t_u
-        sd_true_exp = sd_t_exp
+        sd_true = math.sqrt(var_t)
     else:
-        sd_true_u = sd_t_u * math.sqrt(count / (count - 1))
-        sd_true_exp = sd_t_exp
+        sd_true = math.sqrt(var_t * count / (count - 1))
 
-    if y_const or math.isnan(sd_true_u):
+    if y_const or math.isnan(sd_true):
         rpd = nan
-    elif rmse_u == 0.0:
-        rpd = float("inf") if sd_true_u > 0.0 else nan
+    elif rmse == 0.0:
+        rpd = float("inf") if sd_true > 0.0 else nan
     else:
-        rpd = _scaled_ratio(sd_true_u, sd_true_exp, rmse_u, rmse_exp)
+        rpd = float(sd_true / rmse)
 
     if y_const:
-        iqr_w = 0.0
-        val_range_w = 0.0
+        iqr = 0.0
+        val_range = 0.0
     else:
-        yt_anchor = float(np.partition(yt_own, yt_own.size // 2)[yt_own.size // 2])
-        q75_s, q25_s = np.percentile(yt_own - yt_anchor, [75.0, 25.0])
-        iqr_w = float(q75_s - q25_s)
-        val_range_w = float(np.max(yt_own) - np.min(yt_own))
+        q75, q25 = np.percentile(y_true, [75.0, 25.0])
+        iqr = float(q75 - q25)
+        val_range = float(np.max(y_true) - np.min(y_true))
 
     if y_const:
         rpiq = nan
-    elif rmse_u == 0.0:
-        rpiq = float("inf") if iqr_w > 0.0 else nan
+    elif rmse == 0.0:
+        rpiq = float("inf") if iqr > 0.0 else nan
     else:
-        rpiq = _scaled_ratio(iqr_w, t_exp, rmse_u, rmse_exp)
+        rpiq = float(iqr / rmse)
 
     if nrmse_norm == "range":
-        denom_u, denom_exp = val_range_w, t_exp
+        denom = val_range
     elif nrmse_norm == "std":
-        denom_u, denom_exp = (0.0, 0) if y_const else (sd_true_u, sd_true_exp)
+        denom = 0.0 if y_const else sd_true
     elif nrmse_norm == "mean":
-        denom_u, denom_exp = abs(y_mean_w), t_exp
+        denom = abs(y_mean)
     else:
-        denom_u, denom_exp = iqr_w, t_exp
+        denom = iqr
 
-    if math.isfinite(denom_u) and denom_u > 0.0:
-        nrmse = (
-            0.0
-            if rmse_u == 0.0
-            else _scaled_ratio(rmse_u, rmse_exp, denom_u, denom_exp)
-        )
+    if math.isfinite(denom) and denom > 0.0:
+        nrmse = 0.0 if rmse == 0.0 else float(rmse / denom)
     else:
         nrmse = nan
 
