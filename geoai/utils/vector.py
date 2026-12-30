@@ -1095,8 +1095,9 @@ def write_vector(
     Pass ``mode="a"`` to append to an existing non-Parquet file. Except for
     shapefiles, each append copies the whole file first so that a failed write
     leaves the original intact; combine many small batches before writing.
-    Close other connections to a GeoPackage before writing to it, because
-    changes still held in its ``-wal`` file are not copied.
+    Before writing to an existing GeoPackage, close other connections and make
+    sure no ``-wal`` file remains beside it, or features can be lost. If a
+    crashed writer left one, run ``PRAGMA wal_checkpoint(TRUNCATE)`` first.
 
     Args:
         gdf: Input ``geopandas.GeoDataFrame`` to write.
@@ -1105,7 +1106,7 @@ def write_vector(
             ``"FlatGeobuf"``, ``"ESRI Shapefile"``, or ``"Parquet"``). When
             ``None``, inferred from the file extension.
         overwrite: If ``False`` and ``output_path`` already exists, raises
-            ``FileExistsError``. Defaults to ``True``.
+            ``FileExistsError``, even when appending. Defaults to ``True``.
         **kwargs: Additional keyword arguments forwarded to ``gdf.to_parquet``
             or ``gdf.to_file``.
 
