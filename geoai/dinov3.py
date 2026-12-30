@@ -26,6 +26,7 @@ from rasterio.io import DatasetReader
 from rasterio.transform import rowcol as rasterio_rowcol
 from rasterio.windows import Window
 
+from ._raster_profile import _use_geotiff_driver
 from .utils import coords_to_xy, dict_to_image, dict_to_rioxarray, get_device
 
 
@@ -375,6 +376,7 @@ class DINOv3GeoProcessor:
             dtype: Output data type
         """
         profile = metadata["profile"].copy()
+        _use_geotiff_driver(profile)
         profile.update(
             {
                 "dtype": dtype,

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 
 try:
@@ -908,6 +909,7 @@ def create_regression_tiles(
 
                     # Save input tile
                     profile = src_input.profile.copy()
+                    _use_geotiff_driver(profile)
                     profile.update(
                         width=tile_size,
                         height=tile_size,
@@ -926,6 +928,7 @@ def create_regression_tiles(
 
                     # Save target tile
                     profile = src_target.profile.copy()
+                    _use_geotiff_driver(profile)
                     profile.update(
                         width=tile_size,
                         height=tile_size,
@@ -1446,6 +1449,7 @@ def predict_raster(
 
         # Save output
         profile = src.profile.copy()
+        _use_geotiff_driver(profile)
         profile.update(
             count=1,
             dtype=np.float32,

@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 import numpy as np
 
+from .._raster_profile import _use_geotiff_driver
+
 try:
     import rasterio
 
@@ -563,6 +565,7 @@ def create_temporal_composite(
     with rasterio.open(input_paths[0]) as ref:
         profile = ref.profile.copy()
 
+    _use_geotiff_driver(profile)
     profile.update(
         dtype="float32",
         count=num_bands,
@@ -755,9 +758,12 @@ def create_cloud_free_composite(
             # Save the binary mask as a GeoTIFF (prefix index to avoid collisions)
             basename = os.path.basename(path)
             name, ext = os.path.splitext(basename)
+            if profile["driver"] != "GTiff":
+                ext = ".tif"
             mask_path = os.path.join(mask_dir, f"{i:04d}_{name}_clearmask{ext}")
 
             mask_profile = profile.copy()
+            _use_geotiff_driver(mask_profile)
             mask_profile.update(
                 dtype="uint8",
                 count=1,
@@ -985,6 +991,7 @@ def calculate_spectral_index_timeseries(
     with rasterio.open(input_paths[0]) as ref:
         profile = ref.profile.copy()
 
+    _use_geotiff_driver(profile)
     profile.update(
         dtype="float32",
         count=num_scenes,
@@ -1171,6 +1178,7 @@ def detect_change(
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
 
+    _use_geotiff_driver(profile)
     profile.update(
         dtype=output_dtype,
         count=1,
@@ -1320,6 +1328,7 @@ def calculate_temporal_statistics(
     with rasterio.open(input_paths[0]) as ref:
         profile = ref.profile.copy()
 
+    _use_geotiff_driver(profile)
     profile.update(
         dtype="float32",
         count=num_output_bands,

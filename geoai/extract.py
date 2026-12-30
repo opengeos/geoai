@@ -25,7 +25,7 @@ from torchvision.models.detection import (
 )
 
 # Local Imports
-from ._torch_io import _use_geotiff_driver
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 from .utils import get_raster_stats
 from .utils.raster import _mask_outlines
@@ -746,7 +746,7 @@ class ObjectDetector:
             simplify_tolerance: Tolerance for polygon simplification (default: self.simplify_tolerance)
             mask_threshold: Threshold for mask binarization (default: self.mask_threshold)
             min_object_area: Minimum area in pixels to keep an object (default: self.min_object_area)
-            max_object_area: Minimum area in pixels to keep an object (default: self.max_object_area)
+            max_object_area: Maximum area in pixels to keep an object (default: self.max_object_area)
             nms_iou_threshold: IoU threshold for non-maximum suppression (default: self.nms_iou_threshold)
             regularize: Whether to regularize objects to right angles (default: True)
             angle_threshold: Maximum deviation from 90 degrees for regularization (default: 15)
@@ -3087,7 +3087,18 @@ class AgricultureFieldDelineator(ObjectDetector):
             use_ndvi: Whether to include NDVI (None = use instance default)
             filter_edges: Whether to filter out objects at the edges of the image
             edge_buffer: Size of edge buffer in pixels to filter out objects
-            **kwargs: Additional parameters for processing
+            **kwargs: Additional parameters that override the instance defaults:
+                confidence_threshold: Minimum confidence score to keep an object
+                overlap: Overlap between adjacent chips, in the range [0, 1) and
+                    small enough to leave a stride of at least one pixel
+                chip_size: Size of the image chips as (height, width)
+                nms_iou_threshold: IoU threshold for non-maximum suppression
+                mask_threshold: Threshold for mask binarization
+                min_object_area: Minimum area in pixels to keep an object
+                max_object_area: Maximum area in pixels to keep an object
+                simplify_tolerance: Tolerance for polygon simplification
+                update_stats: Whether to recompute the band statistics from
+                    this raster first (default: True)
 
         Returns:
             GeoDataFrame with field boundaries

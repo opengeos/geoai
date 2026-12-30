@@ -24,6 +24,8 @@ from omegaconf import OmegaConf
 from rasterio.transform import Affine
 from rasterio.windows import Window
 
+from .._raster_profile import _use_geotiff_driver
+
 try:
     import opensr_model
 
@@ -317,6 +319,7 @@ def save_geotiff(
 
     # Update profile and transform
     profile = reference_profile.copy()
+    _use_geotiff_driver(profile)
     old_transform = profile["transform"]
     new_transform = old_transform * Affine.scale(1 / scale, 1 / scale)
     profile.update(

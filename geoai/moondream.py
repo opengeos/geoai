@@ -24,6 +24,7 @@ from PIL import Image
 from shapely.geometry import Point, box
 
 from ._geo_vision import compute_tile_grid, nms_boxes, normalize_percentile_uint8
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 from .utils import get_device
 
@@ -826,6 +827,7 @@ class MoondreamGeo:
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
 
         profile = metadata["profile"].copy()
+        _use_geotiff_driver(profile)
         profile.update(
             {
                 "dtype": "uint8",

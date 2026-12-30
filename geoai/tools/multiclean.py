@@ -11,6 +11,8 @@ import os
 from typing import Optional, List, Union, Tuple
 import numpy as np
 
+from .._raster_profile import _mask_filenames, _use_driver_for_output
+
 try:
     from multiclean import clean_array
 
@@ -265,6 +267,7 @@ def clean_raster(
             cleaned = cleaned.astype(np.float32)
 
     # Update profile for output
+    _use_driver_for_output(profile, output_path)
     profile.update(
         dtype=cleaned.dtype,
         count=1,
@@ -301,7 +304,8 @@ def clean_raster_batch(
 
     Args:
         input_paths (list of str): List of paths to input GeoTIFF files.
-        output_dir (str): Directory to save cleaned files.
+        output_dir (str): Directory to save cleaned files. Each keeps the extension
+            of its input, except that VRT, JPEG and JPEG 2000 inputs give ``.tif``.
         class_values (int, list of int, or None): Target class values.
             Defaults to None (auto-detect).
         smooth_edge_size (int): Kernel width for edge smoothing. Defaults to 2.
@@ -334,16 +338,14 @@ def clean_raster_batch(
     os.makedirs(output_dir, exist_ok=True)
 
     output_paths = []
+    output_filenames = _mask_filenames(input_paths, suffix)
 
     for i, input_path in enumerate(input_paths):
         if verbose:
             logger.info("Processing %s/%s: %s", i + 1, len(input_paths), input_path)
 
         # Generate output filename
-        basename = os.path.basename(input_path)
-        name, ext = os.path.splitext(basename)
-        output_filename = f"{name}{suffix}{ext}"
-        output_path = os.path.join(output_dir, output_filename)
+        output_path = os.path.join(output_dir, output_filenames[i])
 
         try:
             # Clean the raster

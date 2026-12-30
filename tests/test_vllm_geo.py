@@ -5,6 +5,8 @@
 import inspect
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -555,9 +557,9 @@ class TestConvenienceFunctions(unittest.TestCase):
 class TestCreateVllmModel(unittest.TestCase):
     def setUp(self):
         try:
-            import strands  # noqa: F401
-        except ImportError:
-            self.skipTest("strands-agents not installed")
+            import strands.models.openai  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"strands OpenAI support not installed: {exc}")
 
     def test_create_vllm_model_defaults(self):
         from geoai.agents.geo_agents import create_vllm_model
@@ -602,6 +604,60 @@ class TestCreateVllmModel(unittest.TestCase):
             with self.subTest(kwargs=kwargs, client_args=client_args):
                 model = create_vllm_model(**kwargs, client_args=client_args)
                 self.assertEqual(model.client_args["api_key"], expected)
+
+
+class TestMissingModelProvider(unittest.TestCase):
+    """A missing provider package must not affect the other providers."""
+
+    SCRIPT = """
+import importlib.util
+import sys
+import types
+
+if importlib.util.find_spec("strands") is None:
+    # Minimal stand-ins, so this also runs without the agents extra
+    strands = types.ModuleType("strands")
+    strands.__path__ = []
+    strands.Agent = type("Agent", (), {})
+    strands.tool = lambda *args, **kwargs: (
+        args[0] if args and callable(args[0]) else lambda func: func
+    )
+    models = types.ModuleType("strands.models")
+    models.__path__ = []
+    models.BedrockModel = type("BedrockModel", (), {})
+    strands.models = models
+    sys.modules.update({"strands": strands, "strands.models": models})
+
+for name in ("openai", "strands.models.openai"):
+    sys.modules[name] = None
+
+from geoai.agents import geo_agents
+
+try:
+    geo_agents.create_vllm_model()
+except ImportError as exc:
+    assert "OpenAIModel is not available" in str(exc), exc
+    assert "geoai-py[agents]" in str(exc), exc
+else:
+    raise AssertionError("expected ImportError")
+
+assert not isinstance(object(), geo_agents.OpenAIModel)
+
+import strands
+from strands.models import BedrockModel
+
+assert geo_agents.Agent is strands.Agent
+assert geo_agents.BedrockModel is BedrockModel
+"""
+
+    def test_missing_openai_is_reported_and_isolated(self):
+        result = subprocess.run(
+            [sys.executable, "-c", self.SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

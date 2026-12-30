@@ -1,6 +1,10 @@
 """Focused tests for vector utility functions."""
 
 import json
+import os
+import sqlite3
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import geopandas as gpd
@@ -206,3 +210,118 @@ def test_write_vector_failed_append_preserves_destination(tmp_path, monkeypatch)
 
     assert path.read_bytes() == original
     assert not list(tmp_path.glob(".geoai_vec_*"))
+
+
+def _points(name):
+    """Return a one-feature GeoDataFrame whose ``name`` column holds *name*."""
+    return gpd.GeoDataFrame({"name": [name]}, geometry=[box(0, 0, 1, 1)], crs=4326)
+
+
+# Adds a feature, then exits without closing so the change stays in a sidecar.
+_UNCLOSED_WRITER = """
+import os, sqlite3, sys
+path, journal_mode, commit = sys.argv[1:]
+con = sqlite3.connect(path, isolation_level=None)
+for func in ("ST_IsEmpty", "ST_MinX", "ST_MaxX", "ST_MinY", "ST_MaxY"):
+    con.create_function(func, 1, lambda blob: 0)
+con.execute(f"PRAGMA journal_mode={journal_mode}")
+con.execute("PRAGMA wal_autocheckpoint=0")
+con.execute("PRAGMA cache_size=1")
+con.execute("BEGIN")
+con.execute("INSERT INTO places (geom, name) SELECT geom, 'pending' FROM places")
+if commit == "yes":
+    con.execute("COMMIT")
+else:
+    con.execute("CREATE TABLE filler (x)")
+    con.executemany("INSERT INTO filler VALUES (?)", [("x" * 4000,)] * 200)
+os._exit(0)
+"""
+
+
+@pytest.mark.parametrize(
+    "journal_mode, commit, sidecar, kept",
+    [("wal", "yes", "-wal", ["old", "pending"]), ("delete", "no", "-journal", ["old"])],
+)
+@pytest.mark.parametrize("append", [False, True])
+def test_write_vector_recovers_leftover_geopackage_sidecar(
+    tmp_path, journal_mode, commit, sidecar, kept, append
+):
+    path = tmp_path / "places.gpkg"
+    vector_utils.write_vector(_points("old"), path)
+    subprocess.run(
+        [sys.executable, "-c", _UNCLOSED_WRITER, str(path), journal_mode, commit],
+        check=True,
+    )
+    assert os.path.getsize(f"{path}{sidecar}") > 0
+
+    vector_utils.write_vector(_points("new"), path, **({"mode": "a"} if append else {}))
+
+    expected = sorted(kept + ["new"]) if append else ["new"]
+    assert sorted(gpd.read_file(path)["name"]) == expected
+
+
+def test_write_vector_recovers_sidecar_beside_symlink_target(tmp_path):
+    target = tmp_path / "data" / "places.gpkg"
+    vector_utils.write_vector(_points("old"), target)
+    link = tmp_path / "places.gpkg"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable on this platform: {exc}")
+    subprocess.run(
+        [sys.executable, "-c", _UNCLOSED_WRITER, str(target), "wal", "yes"],
+        check=True,
+    )
+
+    vector_utils.write_vector(_points("new"), link, mode="a")
+
+    assert sorted(gpd.read_file(link)["name"]) == ["new", "old", "pending"]
+
+
+def test_write_vector_ignores_sidecar_for_other_drivers(tmp_path):
+    path = tmp_path / "places.gpkg"
+    (tmp_path / "places.gpkg-wal").write_bytes(b"unrelated")
+    vector_utils.write_vector(_points("new"), path, driver="GeoJSON")
+    assert json.loads(path.read_text())["type"] == "FeatureCollection"
+
+
+def test_write_vector_refuses_geopackage_open_in_wal_mode(tmp_path):
+    path = tmp_path / "places.gpkg"
+    vector_utils.write_vector(_points("old"), path)
+    con = sqlite3.connect(path)
+    try:
+        con.execute("PRAGMA journal_mode=wal")
+        con.execute("CREATE TABLE notes (x)")
+        con.commit()
+        with pytest.raises(RuntimeError, match="still in use"):
+            vector_utils.write_vector(_points("new"), path)
+    finally:
+        con.close()
+
+    assert list(gpd.read_file(path, layer="places")["name"]) == ["old"]
+    vector_utils.write_vector(_points("new"), path)
+    assert list(gpd.read_file(path)["name"]) == ["new"]
+
+
+def test_write_vector_rejects_sidecar_without_geopackage(tmp_path):
+    path = tmp_path / "places.gpkg"
+    (tmp_path / "places.gpkg-wal").write_bytes(b"leftover")
+    with pytest.raises(RuntimeError, match="without its GeoPackage"):
+        vector_utils.write_vector(_points("new"), path)
+    assert not path.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+@pytest.mark.parametrize("ext", ["geojson", "gpkg", "fgb", "parquet"])
+def test_write_vector_keeps_file_permissions(tmp_path, ext):
+    path = tmp_path / f"places.{ext}"
+    default = tmp_path / "default.txt"
+    default.touch()
+    vector_utils.write_vector(_points("old"), path)
+    # Others can read a new file whenever the default permissions allow it
+    assert path.stat().st_mode & 0o044 == default.stat().st_mode & 0o044
+
+    for mode in (0o600, 0o664):
+        path.chmod(mode)
+        vector_utils.write_vector(_points("new"), path)
+        assert path.stat().st_mode & 0o777 == mode

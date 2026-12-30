@@ -31,6 +31,7 @@ from rasterio import features
 from rasterio.windows import Window
 from skimage.filters import threshold_multiotsu
 from sklearn.linear_model import LinearRegression
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 
 __all__ = [
@@ -453,6 +454,7 @@ def _save_raster(filepath: str, img: np.ndarray, profile: dict) -> None:
     if img.ndim != 3:
         raise ValueError(f"Expected 3-D array (H, W, B), got shape {img.shape}")
     out_profile = profile.copy()
+    _use_geotiff_driver(out_profile)
     out_profile.update(
         dtype="float64",
         count=img.shape[2],
