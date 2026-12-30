@@ -774,6 +774,639 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                 self.assertTrue(res[key])
                 self.assertTrue(any("GlobStep" in w for w in res["warnings"]))
 
+    def test_rejects_uncovered_step_path_parameters(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            tools = PipelineTools(workspace_dir=ws)
+            bad_cases = [
+                (
+                    "CanopyHeightStep",
+                    "checkpoint_path",
+                    str(Path(outside) / "escape.ckpt"),
+                ),
+                ("CanopyHeightStep", "checkpoint_path", "../escape.ckpt"),
+                ("MosaicStep", "mask_file", str(Path(outside) / "mask.tif")),
+                ("MosaicStep", "mask_file", "../mask.tif"),
+                (
+                    "STACDownloadStep",
+                    "aoi",
+                    str(Path(outside) / "outside.geojson"),
+                ),
+                ("STACDownloadStep", "aoi", "../aoi.geojson"),
+            ]
+            for idx, (step_type, param, bad_val) in enumerate(bad_cases):
+                with self.subTest(step_type=step_type, param=param, bad_val=bad_val):
+                    steps = [{"type": step_type, param: bad_val}]
+                    cfg = json.dumps({"name": f"bad_{idx}", "steps": steps})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertFalse(val["valid"])
+                    self.assertTrue(
+                        any("Access denied" in e for e in val["errors"]),
+                        val["errors"],
+                    )
+                    out_cfg = f"configs/bad_{idx}.json"
+                    built = json.loads(
+                        tools.build_pipeline_config(
+                            steps=steps, name=f"bad_{idx}", output_path=out_cfg
+                        )
+                    )
+                    self.assertFalse(built["valid"])
+                    self.assertFalse((Path(ws) / out_cfg).exists())
+                    with self.assertRaises(ValueError):
+                        tools.run_pipeline(cfg, dry_run=True)
+
+            valid_steps = [
+                {
+                    "type": "STACDownloadStep",
+                    "name": "stac_rel",
+                    "aoi": "aois/study.geojson",
+                },
+                {
+                    "type": "STACDownloadStep",
+                    "name": "stac_bbox",
+                    "aoi": [-122.5, 37.5, -122.0, 38.0],
+                },
+                {
+                    "type": "STACDownloadStep",
+                    "name": "stac_geojson",
+                    "aoi": {
+                        "type": "Polygon",
+                        "coordinates": [
+                            [
+                                [-122.5, 37.5],
+                                [-122.0, 37.5],
+                                [-122.0, 38.0],
+                                [-122.5, 38.0],
+                                [-122.5, 37.5],
+                            ]
+                        ],
+                    },
+                },
+                {
+                    "type": "CanopyHeightStep",
+                    "name": "canopy_none",
+                    "checkpoint_path": None,
+                },
+                {"type": "MosaicStep", "name": "mosaic_none", "mask_file": None},
+            ]
+            for step in valid_steps:
+                with self.subTest(valid_step=step["name"]):
+                    cfg = json.dumps({"name": step["name"], "steps": [step]})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertTrue(val["valid"], val["errors"])
+
+    def test_rejects_filename_and_fragment_traversal_in_steps(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            tools = PipelineTools(workspace_dir=ws)
+            bad_filenames = [
+                "../escape.tif",
+                "..\\escape.tif",
+                "sub/escape.tif",
+                "C:escape.tif",
+                str(Path(outside) / "escape.tif"),
+                "",
+                ".",
+                "..",
+                None,
+                "bad\x00.tif",
+            ]
+            for step_type in ("TemporalCompositeStep", "MosaicStep"):
+                for idx, bad_name in enumerate(bad_filenames):
+                    with self.subTest(step_type=step_type, output_filename=bad_name):
+                        steps = [{"type": step_type, "output_filename": bad_name}]
+                        cfg = json.dumps({"name": f"fn_{idx}", "steps": steps})
+                        val = json.loads(tools.validate_pipeline(cfg))
+                        self.assertFalse(val["valid"])
+                        self.assertTrue(
+                            any("Access denied" in e for e in val["errors"]),
+                            val["errors"],
+                        )
+                        out_cfg = f"configs/fn_{step_type}_{idx}.json"
+                        built = json.loads(
+                            tools.build_pipeline_config(
+                                steps=steps,
+                                name=f"fn_{idx}",
+                                output_path=out_cfg,
+                            )
+                        )
+                        self.assertFalse(built["valid"])
+                        self.assertFalse((Path(ws) / out_cfg).exists())
+                        with self.assertRaises(ValueError):
+                            tools.run_pipeline(cfg, dry_run=True)
+
+            bad_fragments = [
+                ("CleanMaskStep", "suffix", "/../../escape"),
+                ("CleanMaskStep", "suffix", "\\..\\escape"),
+                ("CleanMaskStep", "suffix", "C:escape"),
+                ("CleanMaskStep", "suffix", ".."),
+                ("CleanMaskStep", "suffix", "_ok\x00"),
+                ("CleanMaskStep", "suffix", ["\\..\\x"]),
+                ("SemanticSegmentationStep", "suffix", "/../../escape"),
+                ("SemanticSegmentationStep", "suffix", "\\..\\escape"),
+                ("SemanticSegmentationStep", "suffix", "C:escape"),
+                ("SemanticSegmentationStep", "suffix", ".."),
+                ("SemanticSegmentationStep", "suffix", "_ok\x00"),
+                ("SemanticSegmentationStep", "suffix", ["/../x"]),
+                ("RasterToVectorStep", "output_format", "/../../escape.geojson"),
+                ("RasterToVectorStep", "output_format", "\\..\\escape.gpkg"),
+                ("RasterToVectorStep", "output_format", "C:.geojson"),
+                ("RasterToVectorStep", "output_format", ["/../x.geojson"]),
+                ("RegularizeVectorStep", "output_format", "/../../escape.geojson"),
+                ("RegularizeVectorStep", "output_format", "\\..\\escape.gpkg"),
+                ("RegularizeVectorStep", "output_format", "C:.gpkg"),
+                ("RegularizeVectorStep", "output_format", {"k": "/../x"}),
+            ]
+            for idx, (step_type, param, bad_val) in enumerate(bad_fragments):
+                with self.subTest(step_type=step_type, param=param, bad_val=bad_val):
+                    steps = [{"type": step_type, param: bad_val}]
+                    cfg = json.dumps({"name": f"frag_{idx}", "steps": steps})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertFalse(val["valid"])
+                    self.assertTrue(
+                        any("Access denied" in e for e in val["errors"]),
+                        val["errors"],
+                    )
+                    out_cfg = f"configs/frag_{idx}.json"
+                    built = json.loads(
+                        tools.build_pipeline_config(
+                            steps=steps, name=f"frag_{idx}", output_path=out_cfg
+                        )
+                    )
+                    self.assertFalse(built["valid"])
+                    self.assertFalse((Path(ws) / out_cfg).exists())
+                    with self.assertRaises(ValueError):
+                        tools.run_pipeline(cfg, dry_run=True)
+
+            valid_steps = [
+                {
+                    "type": "TemporalCompositeStep",
+                    "name": "comp_ok",
+                    "output_filename": "composite_2026.tif",
+                },
+                {
+                    "type": "MosaicStep",
+                    "name": "mos_ok",
+                    "output_filename": "mosaic_out.tif",
+                },
+                {"type": "CleanMaskStep", "name": "clean_ok", "suffix": "_mask"},
+                {
+                    "type": "RasterToVectorStep",
+                    "name": "r2v_ok",
+                    "output_format": ".geojson",
+                },
+                {
+                    "type": "RegularizeVectorStep",
+                    "name": "reg_none",
+                    "output_format": None,
+                },
+            ]
+            for step in valid_steps:
+                with self.subTest(valid_step=step["name"]):
+                    cfg = json.dumps({"name": step["name"], "steps": [step]})
+                    val = json.loads(tools.validate_pipeline(cfg))
+                    self.assertTrue(val["valid"], val["errors"])
+
+            # Safe non-string fragments bypass Access denied and reach Pipeline.validate().
+            non_str_safe = json.dumps(
+                {
+                    "name": "non_str_safe",
+                    "steps": [{"type": "SpeckleFilterStep", "suffix": 5}],
+                }
+            )
+            non_str_val = json.loads(tools.validate_pipeline(non_str_safe))
+            self.assertFalse(non_str_val["valid"])
+            self.assertFalse(
+                any("Access denied" in e for e in non_str_val["errors"]),
+                non_str_val["errors"],
+            )
+            self.assertTrue(
+                any("suffix" in e for e in non_str_val["errors"]),
+                non_str_val["errors"],
+            )
+
+    def _write_tiny_geotiff(self, path: Path) -> None:
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+
+        data = np.zeros((1, 2, 2), dtype="uint8")
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="uint8",
+            crs="EPSG:4326",
+            transform=from_origin(0.0, 2.0, 1.0, 1.0),
+        ) as dst:
+            dst.write(data)
+
+    def test_mosaic_cog_false_rejects_external_output_symlink(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import MosaicStep
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_tif = in_dir / "tile.tif"
+            self._write_tiny_geotiff(in_tif)
+
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            link_path = out_dir / "link.tif"
+            try:
+                os.symlink(outside_target, link_path)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+
+            tools = PipelineTools(workspace_dir=ws)
+            cfg = json.dumps(
+                {
+                    "name": "mos_symlink",
+                    "steps": [
+                        {
+                            "type": "MosaicStep",
+                            "output_filename": "link.tif",
+                            "cog": False,
+                        }
+                    ],
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "Access denied"):
+                tools.run_pipeline(
+                    cfg, input_dir="inputs", output_dir="outputs", dry_run=True
+                )
+
+            step = MosaicStep(output_filename="link.tif", cog=False)
+            step._confine_outputs = True
+            with self.assertRaisesRegex(ValueError, "Access denied"):
+                step.process({"input_paths": [str(in_tif)], "output_dir": str(out_dir)})
+
+            from geoai.pipeline import CloudMaskStep
+
+            cloud_link = out_dir / "tile_cloudmask.tif"
+            os.symlink(outside_target, cloud_link)
+            cloud_step = CloudMaskStep(suffix="_cloudmask")
+            cloud_step._confine_outputs = True
+            with self.assertRaisesRegex(ValueError, "Access denied"):
+                cloud_step.process(
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)}
+                )
+
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_mosaic_cog_false_rejects_simulated_external_output_symlink(self):
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import MosaicStep
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_tif = in_dir / "tile.tif"
+            self._write_tiny_geotiff(in_tif)
+
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            link_path = os.path.normcase(os.path.abspath(str(out_dir / "link.tif")))
+
+            real_realpath = os.path.realpath
+            real_islink = os.path.islink
+
+            def fake_realpath(p):
+                if os.path.normcase(os.path.abspath(os.fspath(p))) == link_path:
+                    return real_realpath(str(outside_target))
+                return real_realpath(p)
+
+            def fake_islink(p):
+                if os.path.normcase(os.path.abspath(os.fspath(p))) == link_path:
+                    return True
+                return real_islink(p)
+
+            tools = PipelineTools(workspace_dir=ws)
+            cfg = json.dumps(
+                {
+                    "name": "mos_sim_symlink",
+                    "steps": [
+                        {
+                            "type": "MosaicStep",
+                            "output_filename": "link.tif",
+                            "cog": False,
+                        }
+                    ],
+                }
+            )
+            with (
+                patch("os.path.realpath", side_effect=fake_realpath),
+                patch("os.path.islink", side_effect=fake_islink),
+            ):
+                with self.assertRaisesRegex(ValueError, "Access denied"):
+                    tools.run_pipeline(
+                        cfg, input_dir="inputs", output_dir="outputs", dry_run=True
+                    )
+                step = MosaicStep(output_filename="link.tif", cog=False)
+                step._confine_outputs = True
+                with self.assertRaisesRegex(ValueError, "Access denied"):
+                    step.process(
+                        {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
+                    )
+
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_derived_output_steps_reject_simulated_external_symlink(self):
+        from geoai.pipeline import (
+            CleanMaskStep,
+            CloudMaskStep,
+            RasterToVectorStep,
+            RegularizeVectorStep,
+            SARFloodStep,
+            SmoothVectorStep,
+            SpeckleFilterStep,
+        )
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            in_tif = in_dir / "scene.tif"
+            in_vec = in_dir / "scene.geojson"
+            in_tif.write_bytes(b"tif")
+            in_vec.write_text('{"type":"FeatureCollection","features":[]}')
+
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+
+            cases = [
+                (
+                    "cloud_mask",
+                    CloudMaskStep(suffix="_cloudmask"),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_cloudmask.tif",
+                ),
+                (
+                    "cloud_mask_confidence",
+                    CloudMaskStep(suffix="_cloudmask", export_confidence=True),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_cloudmask_confidence.tif",
+                ),
+                (
+                    "clean_mask",
+                    CleanMaskStep(suffix="_clean"),
+                    {"output_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_clean.tif",
+                ),
+                (
+                    "raster_to_vector",
+                    RasterToVectorStep(output_format=".geojson"),
+                    {"output_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene.geojson",
+                ),
+                (
+                    "speckle_filter",
+                    SpeckleFilterStep(suffix="_speckle"),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_speckle.tif",
+                ),
+                (
+                    "sar_flood_raster",
+                    SARFloodStep(suffix="_flood", export_vector=True),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_flood.tif",
+                ),
+                (
+                    "sar_flood_vector",
+                    SARFloodStep(suffix="_flood", export_vector=True),
+                    {"input_path": str(in_tif), "output_dir": str(out_dir)},
+                    out_dir / "scene_flood.gpkg",
+                ),
+                (
+                    "regularize_vector",
+                    RegularizeVectorStep(suffix="_reg", output_format=".geojson"),
+                    {"vector_path": str(in_vec), "output_dir": str(out_dir)},
+                    out_dir / "scene_reg.geojson",
+                ),
+                (
+                    "smooth_vector",
+                    SmoothVectorStep(suffix="_smooth", output_format=".geojson"),
+                    {"vector_path": str(in_vec), "output_dir": str(out_dir)},
+                    out_dir / "scene_smooth.geojson",
+                ),
+            ]
+
+            real_realpath = os.path.realpath
+            real_islink = os.path.islink
+
+            for label, step, item, symlink_target in cases:
+                step._confine_outputs = True
+                with self.subTest(step=label):
+                    link_norm = os.path.normcase(os.path.abspath(str(symlink_target)))
+
+                    def fake_realpath(p, _ln=link_norm):
+                        if os.path.normcase(os.path.abspath(os.fspath(p))) == _ln:
+                            return real_realpath(str(outside_target))
+                        return real_realpath(p)
+
+                    def fake_islink(p, _ln=link_norm):
+                        if os.path.normcase(os.path.abspath(os.fspath(p))) == _ln:
+                            return True
+                        return real_islink(p)
+
+                    with (
+                        patch("os.path.realpath", side_effect=fake_realpath),
+                        patch("os.path.islink", side_effect=fake_islink),
+                    ):
+                        with self.assertRaisesRegex(ValueError, "Access denied"):
+                            step.process(dict(item))
+
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_run_pipeline_confines_derived_output_symlink(self):
+        """A sandboxed run must not write through a derived-name symlink."""
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            self._write_tiny_geotiff(in_dir / "tile.tif")
+            outside_target = Path(outside) / "target.tif"
+            outside_target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            try:
+                os.symlink(outside_target, out_dir / "tile.geojson")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+
+            step = {"type": "RasterToVectorStep", "input_key": "input_path"}
+            cfg = json.dumps({"name": "vectorize", "steps": [step]})
+            result = json.loads(
+                PipelineTools(workspace_dir=ws).run_pipeline(
+                    cfg, input_dir="inputs", output_dir="outputs", dry_run=False
+                )
+            )
+            self.assertFalse(result["success"])
+            self.assertIn("Access denied", result["failed_items"][0]["error"])
+            self.assertEqual(outside_target.read_bytes(), b"ORIGINAL_OUTSIDE_CONTENT")
+
+    def test_run_pipeline_defaults_output_dir_to_input_dir(self):
+        """Without output_dir, steps must not fall back to the working directory."""
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import SemanticSegmentationStep
+
+        seen = []
+
+        def record(_self, item):
+            """Record the output directory a step would write to."""
+            seen.append(item.get("output_dir"))
+            return item
+
+        with tempfile.TemporaryDirectory() as ws:
+            in_dir = Path(ws) / "inputs"
+            in_dir.mkdir()
+            self._write_tiny_geotiff(in_dir / "tile.tif")
+            cfg = json.dumps(
+                {
+                    "name": "seg",
+                    "steps": [
+                        {"type": "SemanticSegmentationStep", "model_path": "m.pth"}
+                    ],
+                }
+            )
+            with (
+                patch.object(SemanticSegmentationStep, "setup", lambda _self: None),
+                patch.object(SemanticSegmentationStep, "process", record),
+            ):
+                result = json.loads(
+                    PipelineTools(workspace_dir=ws).run_pipeline(
+                        cfg, input_dir="inputs", dry_run=False
+                    )
+                )
+            self.assertTrue(result["success"], result)
+            self.assertEqual(seen, [os.path.realpath(in_dir)])
+
+    def test_confined_shapefile_rejects_sidecar_symlink(self):
+        """A shapefile's companion files must be contained like the .shp."""
+        from geoai.pipeline import _validate_output_path_containment
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            shp = os.path.join(ws, "tile.shp")
+            _validate_output_path_containment(ws, shp)
+            target = Path(outside) / "target"
+            target.write_bytes(b"ORIGINAL_OUTSIDE_CONTENT")
+            for ext in (".dbf", ".shx", ".prj", ".cpg", ".DBF"):
+                with self.subTest(ext=ext):
+                    link = Path(ws) / f"tile{ext}"
+                    try:
+                        os.symlink(target, link)
+                    except (OSError, NotImplementedError) as exc:
+                        self.skipTest(f"Symlinks unavailable: {exc}")
+                    with self.assertRaisesRegex(ValueError, "Access denied"):
+                        _validate_output_path_containment(ws, shp)
+                    # Single-file formats ignore shapefile companions.
+                    _validate_output_path_containment(
+                        ws, os.path.join(ws, "tile.geojson")
+                    )
+                    link.unlink()
+            # Other files sharing the stem, such as a linked input, are fine.
+            try:
+                os.symlink(target, Path(ws) / "tile.tif")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable: {exc}")
+            _validate_output_path_containment(ws, shp)
+
+    def test_run_pipeline_refuses_to_overwrite_inputs(self):
+        """A sandboxed step must not write over any of the run's input files."""
+        from geoai.agents.pipeline_tools import PipelineTools
+
+        cases = [("", ["a.tif"]), ("_mask", ["a.tif", "a_mask.tif"])]
+        for suffix, names in cases:
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as ws:
+                in_dir = Path(ws) / "inputs"
+                in_dir.mkdir()
+                for name in names:
+                    self._write_tiny_geotiff(in_dir / name)
+                before = {name: (in_dir / name).read_bytes() for name in names}
+                step = {
+                    "type": "SemanticSegmentationStep",
+                    "model_path": "m.pth",
+                    "suffix": suffix,
+                }
+                cfg = json.dumps({"name": "seg", "steps": [step]})
+                with patch.dict(
+                    sys.modules, {"geoai.train": MagicMock(name="geoai.train")}
+                ):
+                    result = json.loads(
+                        PipelineTools(workspace_dir=ws).run_pipeline(
+                            cfg, input_dir="inputs", dry_run=False
+                        )
+                    )
+                self.assertFalse(result["success"])
+                self.assertIn(
+                    "would overwrite an input", result["failed_items"][0]["error"]
+                )
+                for name, content in before.items():
+                    self.assertEqual((in_dir / name).read_bytes(), content)
+
+    def test_direct_pipeline_use_is_not_confined(self):
+        """Outside PipelineTools, users may pick any output path or symlink."""
+        from geoai.pipeline import MosaicStep, Pipeline
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as elsewhere,
+        ):
+            in_tif = Path(ws) / "tile.tif"
+            self._write_tiny_geotiff(in_tif)
+            out_dir = Path(ws) / "outputs"
+            out_dir.mkdir()
+            item = {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
+
+            absolute = Path(elsewhere) / "mosaic.tif"
+            step = MosaicStep(output_filename=str(absolute), cog=False)
+            result = Pipeline([step], quiet=True).run(items=[dict(item)])
+            self.assertEqual(result.failed, [])
+            self.assertTrue(absolute.is_file())
+
+            linked = Path(elsewhere) / "linked.tif"
+            try:
+                os.symlink(linked, out_dir / "link.tif")
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+            step = MosaicStep(output_filename="link.tif", cog=False)
+            result = Pipeline([step], quiet=True).run(items=[dict(item)])
+            self.assertEqual(result.failed, [])
+            self.assertTrue(linked.is_file())
+
 
 class TestGeoAIWorkflowAgent(unittest.TestCase):
     """Tests for GeoAIWorkflowAgent tool composition with stubbed strands/boto3."""
