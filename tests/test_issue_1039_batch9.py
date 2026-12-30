@@ -1055,7 +1055,8 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
 
             step = MosaicStep(output_filename="link.tif", cog=False)
             step._confine_outputs = True
-            with self.assertRaisesRegex(ValueError, "Access denied"):
+            step._allowed_input_roots = (os.path.realpath(ws),)
+            with self.assertRaisesRegex(ValueError, "Access denied: output path"):
                 step.process({"input_paths": [str(in_tif)], "output_dir": str(out_dir)})
 
             from geoai.pipeline import CloudMaskStep
@@ -1126,7 +1127,8 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                     )
                 step = MosaicStep(output_filename="link.tif", cog=False)
                 step._confine_outputs = True
-                with self.assertRaisesRegex(ValueError, "Access denied"):
+                step._allowed_input_roots = (os.path.realpath(ws),)
+                with self.assertRaisesRegex(ValueError, "Access denied: output path"):
                     step.process(
                         {"input_paths": [str(in_tif)], "output_dir": str(out_dir)}
                     )
@@ -1376,6 +1378,71 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
                 )
                 for name, content in before.items():
                     self.assertEqual((in_dir / name).read_bytes(), content)
+
+    def test_run_pipeline_mosaic_checks_directory_inputs(self):
+        """A sandboxed mosaic must check each raster it finds in a directory."""
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import MosaicStep
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            out_dir = Path(ws) / "outputs"
+            in_dir.mkdir()
+            out_dir.mkdir()
+            self._write_tiny_geotiff(in_dir / "tile.tif")
+            self._write_tiny_geotiff(out_dir / "ready.tif")
+            outside_tif = Path(outside) / "other.tif"
+            self._write_tiny_geotiff(outside_tif)
+
+            step = {"type": "MosaicStep", "input_key": "output_dir", "cog": False}
+            cfg = json.dumps({"name": "mosaic", "steps": [step]})
+
+            def run(**kwargs):
+                """Run the mosaic without GDAL and return the parsed result."""
+                tools = PipelineTools(workspace_dir=ws, **kwargs)
+                with patch(
+                    "geoai.utils.raster.mosaic_geotiffs", side_effect=ImportError
+                ):
+                    return json.loads(
+                        tools.run_pipeline(
+                            cfg, input_dir="inputs", output_dir="outputs", dry_run=False
+                        )
+                    )
+
+            # Rasters inside the workspace still work
+            self.assertTrue(run()["success"])
+            mosaic = out_dir / "mosaic.tif"
+            self.assertTrue(mosaic.is_file())
+            mosaic.unlink()
+
+            link = out_dir / "linked.tif"
+            try:
+                os.symlink(outside_tif, link)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlinks unavailable on this platform: {exc}")
+
+            result = run()
+            self.assertFalse(result["success"])
+            self.assertIn("Access denied", result["failed_items"][0]["error"])
+            self.assertFalse(mosaic.exists())
+
+            # The check must come before the GDAL code path, and cover path lists
+            confined = MosaicStep(cog=False)
+            confined._confine_outputs = True
+            confined._allowed_input_roots = (os.path.realpath(ws),)
+            with patch("geoai.utils.raster.mosaic_geotiffs") as gdal_mosaic:
+                for source in (str(out_dir), [str(link)]):
+                    with self.assertRaisesRegex(ValueError, "Access denied"):
+                        confined.process(
+                            {"input_paths": source, "output_dir": str(out_dir)}
+                        )
+                gdal_mosaic.assert_not_called()
+
+            # A link into an explicitly allowed root is fine
+            self.assertTrue(run(allowed_roots=[outside])["success"])
 
     def test_direct_pipeline_use_is_not_confined(self):
         """Outside PipelineTools, users may pick any output path or symlink."""
