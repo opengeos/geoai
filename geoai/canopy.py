@@ -41,6 +41,8 @@ except ImportError:
         "Please install it: pip install rasterio"
     )
 
+from ._torch_io import _use_geotiff_driver
+
 __all__ = [
     "CanopyHeightEstimation",
     "canopy_height_estimation",
@@ -1251,6 +1253,7 @@ class CanopyHeightEstimation:
         # Save output if requested
         if output_path is not None:
             out_profile = profile.copy()
+            _use_geotiff_driver(out_profile)
             out_profile.update(
                 dtype="float32",
                 count=1,
