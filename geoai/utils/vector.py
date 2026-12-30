@@ -1072,6 +1072,60 @@ def smooth_vector(
     return smoothed_vector_data
 
 
+def _recover_geopackage(path: str) -> None:
+    """Finish pending SQLite recovery so *path* can be copied or replaced safely.
+
+    SQLite applies a leftover ``-wal`` or hot ``-journal`` file to whichever
+    database sits beside it, so one left by an earlier writer would undo a
+    replacement. Opening the database merges or rolls back those changes and
+    removes the file, unless another connection still has the database open.
+
+    Args:
+        path: GeoPackage path, which may not exist.
+
+    Raises:
+        RuntimeError: If pending changes cannot be recovered, or another
+            connection still has the GeoPackage open.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    def _pending() -> List[str]:
+        """Return the sidecar files SQLite would still act on."""
+        found = [path + "-wal"] if os.path.exists(path + "-wal") else []
+        try:
+            with open(path + "-journal", "rb") as journal:
+                # SQLite ignores a journal that is empty or has a zeroed header
+                if journal.read(1) not in (b"", b"\0"):
+                    found.append(path + "-journal")
+        except FileNotFoundError:
+            pass
+        return found
+
+    pending = _pending()
+    if not pending:
+        return
+    if not os.path.exists(path):
+        raise RuntimeError(
+            f"Cannot write {path}: found {', '.join(pending)} without its "
+            "GeoPackage. Restore the GeoPackage or remove the leftover file first."
+        )
+    try:
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except sqlite3.Error as exc:
+        raise RuntimeError(
+            f"Cannot write {path}: recovering its pending changes failed ({exc})."
+        ) from exc
+    pending = _pending()
+    if pending:
+        raise RuntimeError(
+            f"Cannot write {path}: {', '.join(pending)} is still in use. Close "
+            "other programs or connections using the GeoPackage and try again."
+        )
+
+
 def write_vector(
     gdf: gpd.GeoDataFrame,
     output_path: Union[str, os.PathLike],
@@ -1095,10 +1149,11 @@ def write_vector(
     Pass ``mode="a"`` to append to an existing non-Parquet file. Except for
     shapefiles, each append copies the whole file first so that a failed write
     leaves the original intact; combine many small batches before writing.
-    Close other connections to an existing GeoPackage before writing to it, or
-    features can be lost. If a ``-wal`` or ``-journal`` file is still beside it,
-    first open the GeoPackage with SQLite, run
-    ``PRAGMA wal_checkpoint(TRUNCATE)`` and close it to recover.
+    Close other connections to an existing GeoPackage before writing to it.
+    Changes left in a ``-wal`` or ``-journal`` file by an earlier writer are
+    recovered first.
+
+    Replacing an existing file keeps its permissions.
 
     Args:
         gdf: Input ``geopandas.GeoDataFrame`` to write.
@@ -1118,7 +1173,11 @@ def write_vector(
         TypeError: If ``gdf`` is not a ``geopandas.GeoDataFrame``.
         FileExistsError: If ``overwrite`` is ``False`` and the file exists.
         ValueError: If the extension is unsupported and no ``driver`` is given.
+        RuntimeError: If an existing GeoPackage is still open elsewhere, or its
+            pending changes cannot be recovered.
     """
+    import shutil
+    import stat
     import tempfile
 
     if not isinstance(gdf, gpd.GeoDataFrame):
@@ -1146,25 +1205,8 @@ def write_vector(
         driver is not None and driver.lower() in {"parquet", "geoparquet"}
     ) or (driver is None and ext in parquet_exts)
 
-    if use_parquet:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=parent_dir, prefix=".geoai_vec_", suffix=ext or ".parquet"
-        )
-        os.close(fd)
-        try:
-            gdf.to_parquet(tmp_path, **kwargs)
-            os.replace(tmp_path, out_path)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
-        return out_path
-
     resolved_driver = driver if driver is not None else ext_to_driver.get(ext)
-    if resolved_driver is None:
+    if resolved_driver is None and not use_parquet:
         supported = sorted(list(parquet_exts) + list(ext_to_driver.keys()))
         raise ValueError(
             f"Unsupported vector file extension {ext!r}. "
@@ -1172,23 +1214,31 @@ def write_vector(
         )
 
     # Shapefiles write multiple sidecar files (.dbf, .shx, .prj), so write directly
-    if resolved_driver.lower() == "esri shapefile" or ext == ".shp":
+    if not use_parquet and (
+        resolved_driver.lower() == "esri shapefile" or ext == ".shp"
+    ):
         gdf.to_file(out_path, driver=resolved_driver, **kwargs)
         return out_path
 
-    # Single-file OGR formats can be written atomically inside a sibling temp
-    # directory using the target basename so drivers like GPKG preserve the
-    # expected default layer name.
-    import shutil
+    if not use_parquet and (resolved_driver.lower() == "gpkg" or ext == ".gpkg"):
+        _recover_geopackage(out_path)
 
+    # Single-file formats can be written atomically inside a sibling temp
+    # directory using the target basename so drivers like GPKG preserve the
+    # expected default layer name. New files get the usual default permissions.
     tmp_dir = tempfile.mkdtemp(dir=parent_dir, prefix=".geoai_vec_")
     tmp_path = os.path.join(tmp_dir, os.path.basename(out_path))
     try:
-        # Append to a copy so the existing features survive the atomic replace.
-        append = kwargs.get("mode") == "a" or kwargs.get("append", False)
-        if append and os.path.isfile(out_path):
-            shutil.copyfile(out_path, tmp_path)
-        gdf.to_file(tmp_path, driver=resolved_driver, **kwargs)
+        if use_parquet:
+            gdf.to_parquet(tmp_path, **kwargs)
+        else:
+            # Append to a copy so the existing features survive the atomic replace.
+            append = kwargs.get("mode") == "a" or kwargs.get("append", False)
+            if append and os.path.isfile(out_path):
+                shutil.copyfile(out_path, tmp_path)
+            gdf.to_file(tmp_path, driver=resolved_driver, **kwargs)
+        if os.name != "nt" and os.path.isfile(out_path):
+            os.chmod(tmp_path, stat.S_IMODE(os.stat(out_path).st_mode))
         os.replace(tmp_path, out_path)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
