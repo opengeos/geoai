@@ -153,3 +153,56 @@ def test_geotiff_layout_is_kept(tmp_path):
     )
     with rasterio.open(out) as src:
         assert src.block_shapes == [(32, 64)]
+
+
+def test_clip_vrt_to_other_extension(tmp_path):
+    """A VRT cannot be written, so its clip is a GeoTIFF under any name."""
+    data = np.arange(64 * 64, dtype="uint16").reshape(1, 64, 64)
+    tif, vrt = str(tmp_path / "source.tif"), str(tmp_path / "source.vrt")
+    with rasterio.open(
+        tif, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint16"
+    ) as dst:
+        dst.write(data)
+    rasterio.shutil.copy(tif, vrt, driver="VRT")
+    out = str(tmp_path / "clip")
+    clip_raster_by_bbox(vrt, out, (0, 0, 32, 32), bbox_type="pixel")
+    np.testing.assert_array_equal(_read(out), data[:, :32, :32])
+
+
+@pytest.mark.parametrize("driver", ["JPEG", "VRT"])
+def test_jpeg_encoding_is_not_inherited(driver, tmp_path):
+    """Outputs of a JPEG source, or a VRT over JPEG tiles, must be lossless."""
+    from geoai.onnx import ONNXGeoModel
+
+    data = np.random.default_rng(0).integers(1, 255, (3, 128, 128), dtype="uint8")
+    tif, path = str(tmp_path / "source.tif"), str(tmp_path / f"source.{driver.lower()}")
+    with rasterio.open(
+        tif,
+        "w",
+        driver="GTiff",
+        height=128,
+        width=128,
+        count=3,
+        dtype="uint8",
+        compress="jpeg",
+        photometric="ycbcr",
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(data)
+    rasterio.shutil.copy(tif, path, driver=driver)
+    with rasterio.open(path) as src:
+        assert src.profile["compress"] == "jpeg"
+        metadata = {"profile": src.profile.copy()}
+        pixels = src.read()
+
+    export_geotiff_tiles(
+        path, str(tmp_path / "tiles"), tile_size=32, stride=32, quiet=True
+    )
+    first = str(tmp_path / "tiles" / "images" / "tile_000000.tif")
+    np.testing.assert_array_equal(_read(first), pixels[:, :32, :32])
+
+    mask = (pixels[0] > 120).astype("uint8")
+    out = str(tmp_path / "mask.tif")
+    ONNXGeoModel._save_geotiff(mask, out, metadata)
+    np.testing.assert_array_equal(_read(out)[0], mask)

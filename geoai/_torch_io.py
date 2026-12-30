@@ -109,9 +109,26 @@ def _clear_incompatible_nodata(meta: Dict[str, Any], dtype: str) -> None:
 
 
 def _use_geotiff_driver(profile: Dict[str, Any]) -> None:
-    """Make a profile copied from a source in any format describe a GeoTIFF."""
+    """Make a profile copied from a source in any format describe a GeoTIFF.
+
+    The profile is modified in place. Profiles that already use the GTiff driver
+    are left unchanged. For any other driver, the layout and encoding options of
+    the source are dropped: JPEG 2000 allows block sizes that GeoTIFF rejects
+    (not a multiple of 16), and a JPEG source, or a VRT over JPEG-compressed
+    files, carries ``compress="jpeg"`` and ``photometric="ycbcr"``, which make
+    the output lossy or impossible to create.
+
+    Args:
+        profile (dict): Rasterio profile to update.
+    """
     if profile.get("driver") != "GTiff":
         profile["driver"] = "GTiff"
-        # JPEG 2000 allows block sizes that GeoTIFF rejects (not a multiple of 16)
-        for key in ("blockxsize", "blockysize", "tiled"):
+        for key in (
+            "blockxsize",
+            "blockysize",
+            "tiled",
+            "compress",
+            "interleave",
+            "photometric",
+        ):
             profile.pop(key, None)

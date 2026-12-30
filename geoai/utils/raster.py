@@ -567,7 +567,8 @@ def clip_raster_by_bbox(
             }
         )
         # The source driver may be VRT (read-only) or JPEG 2000 (lossy)
-        if os.path.splitext(output_raster)[1].lower() in (".tif", ".tiff"):
+        output_ext = os.path.splitext(output_raster)[1].lower()
+        if src.driver == "VRT" or output_ext in (".tif", ".tiff"):
             out_meta["driver"] = "GTiff"
 
         # Read the data for the selected bands

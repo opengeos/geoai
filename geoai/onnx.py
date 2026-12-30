@@ -2820,7 +2820,14 @@ class ONNXGeoModel:
         if profile.get("driver") != "GTiff":
             # Same as _torch_io._use_geotiff_driver, but works without PyTorch
             profile["driver"] = "GTiff"
-            for key in ("blockxsize", "blockysize", "tiled"):
+            for key in (
+                "blockxsize",
+                "blockysize",
+                "tiled",
+                "compress",
+                "interleave",
+                "photometric",
+            ):
                 profile.pop(key, None)
         if dtype is None:
             dtype = str(data.dtype)
