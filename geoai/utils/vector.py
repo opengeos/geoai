@@ -1092,6 +1092,12 @@ def write_vector(
 
     Missing parent directories are created automatically.
 
+    Pass ``mode="a"`` to append to an existing non-Parquet file. Except for
+    shapefiles, each append copies the whole file first so that a failed write
+    leaves the original intact; combine many small batches before writing.
+    Close other connections to a GeoPackage before writing to it, because
+    changes still held in its ``-wal`` file are not copied.
+
     Args:
         gdf: Input ``geopandas.GeoDataFrame`` to write.
         output_path: Destination vector file path.
