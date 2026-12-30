@@ -260,6 +260,31 @@ def test_write_vector_recovers_leftover_geopackage_sidecar(
     assert sorted(gpd.read_file(path)["name"]) == expected
 
 
+def test_write_vector_recovers_sidecar_beside_symlink_target(tmp_path):
+    target = tmp_path / "data" / "places.gpkg"
+    vector_utils.write_vector(_points("old"), target)
+    link = tmp_path / "places.gpkg"
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable on this platform: {exc}")
+    subprocess.run(
+        [sys.executable, "-c", _UNCLOSED_WRITER, str(target), "wal", "yes"],
+        check=True,
+    )
+
+    vector_utils.write_vector(_points("new"), link, mode="a")
+
+    assert sorted(gpd.read_file(link)["name"]) == ["new", "old", "pending"]
+
+
+def test_write_vector_ignores_sidecar_for_other_drivers(tmp_path):
+    path = tmp_path / "places.gpkg"
+    (tmp_path / "places.gpkg-wal").write_bytes(b"unrelated")
+    vector_utils.write_vector(_points("new"), path, driver="GeoJSON")
+    assert json.loads(path.read_text())["type"] == "FeatureCollection"
+
+
 def test_write_vector_refuses_geopackage_open_in_wal_mode(tmp_path):
     path = tmp_path / "places.gpkg"
     vector_utils.write_vector(_points("old"), path)

@@ -1090,6 +1090,9 @@ def _recover_geopackage(path: str) -> None:
     import sqlite3
     from contextlib import closing
 
+    # SQLite keeps these files beside the database itself, not beside a symlink
+    path = os.path.realpath(path)
+
     def _pending() -> List[str]:
         """Return the sidecar files SQLite would still act on."""
         found = [path + "-wal"] if os.path.exists(path + "-wal") else []
@@ -1220,7 +1223,7 @@ def write_vector(
         gdf.to_file(out_path, driver=resolved_driver, **kwargs)
         return out_path
 
-    if not use_parquet and (resolved_driver.lower() == "gpkg" or ext == ".gpkg"):
+    if not use_parquet and resolved_driver.lower() == "gpkg":
         _recover_geopackage(out_path)
 
     # Single-file formats can be written atomically inside a sibling temp
