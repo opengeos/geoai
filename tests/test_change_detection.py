@@ -1373,6 +1373,256 @@ class TestTorchJitScriptShim(unittest.TestCase):
         self.assertIs(fake_jit.script, existing)
 
 
+class TestMissingPixelsInOutputs(unittest.TestCase):
+    """Outputs must mark pixels with no data in either input (issue #1206)."""
+
+    def setUp(self):
+        from geoai.change_detection import ChangeDetection, ChangeStarDetection
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.cd = ChangeDetection.__new__(ChangeDetection)
+        self.cd.model = MagicMock()
+
+        self.cs = ChangeStarDetection.__new__(ChangeStarDetection)
+
+        def fake_predict_tile(img1, img2):
+            """Report change everywhere, including on blanked pixels."""
+            ones = np.ones(img1.shape[:2], dtype=np.float32)
+            return {
+                "change_prob": ones,
+                "t1_semantic_prob": ones,
+                "t2_semantic_prob": ones,
+                "num_semantic_classes": 1,
+            }
+
+        self.cs._predict_tile = fake_predict_tile
+
+    def _path(self, name):
+        """Return a path in the temporary folder."""
+        return os.path.join(self._tmpdir.name, name)
+
+    def _write(self, name, valid, res=1.0, left=0.0, top=100.0):
+        """Write a uint8 RGB raster with nodata 0 where *valid* is False."""
+        import rasterio
+        from rasterio.transform import Affine
+
+        path = self._path(name)
+        data = np.random.default_rng(0).integers(50, 200, (3, *valid.shape))
+        data = np.where(valid, data, 0).astype(np.uint8)
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=valid.shape[0],
+            width=valid.shape[1],
+            count=3,
+            dtype="uint8",
+            crs="EPSG:32618",
+            transform=Affine(res, 0.0, left, 0.0, -res, top),
+            nodata=0,
+        ) as dst:
+            dst.write(data)
+        return path
+
+    def _detect(self, path1, path2, target_size, rles=None):
+        """Run detect_changes with a model reporting change everywhere."""
+        if rles is None:
+            n = target_size
+            rles = [{"size": [n, n], "counts": [0, n * n]}]
+        self.cd.model.change_confidence_threshold = 145.0
+        self.cd.model.forward.return_value = ({"rles": rles}, None, None)
+        out = {
+            "change": self._path("change.tif"),
+            "prob": self._path("prob.tif"),
+            "inst": self._path("inst.tif"),
+            "scores": self._path("inst_scores.tif"),
+        }
+        self.cd.detect_changes(
+            path1,
+            path2,
+            output_path=out["change"],
+            target_size=target_size,
+            export_probability=True,
+            probability_output_path=out["prob"],
+            export_instance_masks=True,
+            instance_masks_output_path=out["inst"],
+        )
+        return out
+
+    def _predict(self, path1, path2, **kwargs):
+        """Run ChangeStar and return its raster paths."""
+        out = {k: self._path(f"cs_{k}.tif") for k in ("change", "t1", "t2")}
+        self.cs.predict(
+            path1,
+            path2,
+            output_change=out["change"],
+            output_t1_semantic=out["t1"],
+            output_t2_semantic=out["t2"],
+            **kwargs,
+        )
+        return out
+
+    def _assert_masked(self, paths, valid):
+        """Check that each raster is masked exactly where *valid* is False."""
+        import rasterio
+
+        for name, path in paths.items():
+            with self.subTest(output=name), rasterio.open(path) as src:
+                np.testing.assert_array_equal(src.read_masks(1) > 0, valid)
+                band = src.read(1, masked=True)
+                np.testing.assert_array_equal(~np.ma.getmaskarray(band), valid)
+                # Stored values under the mask are the model result, unchanged.
+                self.assertTrue(np.all(band.data > 0))
+                self.assertIsNone(src.nodata)
+                self.assertEqual(src.compression.name, "lzw")
+                self.assertFalse(os.path.exists(path + ".msk"))
+
+    def _split_inputs(self):
+        """Write two images whose nodata areas differ, and the joint validity.
+
+        The block edges fall on model pixel edges for a target size of 32.
+        """
+        valid1 = np.ones((48, 40), dtype=bool)
+        valid2 = valid1.copy()
+        valid1[:9, :] = False
+        valid2[21:30, 5:20] = False
+        return (
+            self._write("a.tif", valid1),
+            self._write("b.tif", valid2),
+            valid1 & valid2,
+        )
+
+    def test_anychange_outputs_mask_nodata_of_either_input(self):
+        p1, p2, valid = self._split_inputs()
+        for target_size in (32, 64):
+            with self.subTest(target_size=target_size):
+                self._assert_masked(self._detect(p1, p2, target_size), valid)
+
+    def test_changestar_outputs_mask_nodata_of_either_input(self):
+        p1, p2, valid = self._split_inputs()
+        self._assert_masked(self._predict(p1, p2), valid)
+        self._assert_masked(self._predict(p1, p2, tile_size=32, overlap=8), valid)
+
+    def test_changestar_polygons_exclude_missing_pixels(self):
+        import geopandas as gpd
+
+        p1, p2, valid = self._split_inputs()
+        vector = self._path("changes.gpkg")
+        self.cs.predict(p1, p2, output_vector=vector)
+        self.assertEqual(gpd.read_file(vector).area.sum(), valid.sum())
+
+    def test_fully_valid_inputs_write_no_mask(self):
+        import rasterio
+        from rasterio.enums import MaskFlags
+
+        full = np.ones((48, 40), dtype=bool)
+        p1, p2 = self._write("a.tif", full), self._write("b.tif", full)
+        outputs = [*self._detect(p1, p2, 32).values(), *self._predict(p1, p2).values()]
+        for path in outputs:
+            with rasterio.open(path) as src:
+                self.assertEqual(src.mask_flag_enums, ([MaskFlags.all_valid],))
+            self.assertFalse(os.path.exists(path + ".msk"))
+
+    def test_mask_follows_ground_position_across_grids(self):
+        """Differing resolutions and a fractional overlap keep the mask in place."""
+        import rasterio
+
+        valid_fine = np.ones((60, 60), dtype=bool)
+        valid_coarse = np.ones((30, 30), dtype=bool)
+        valid_coarse[8:16, 10:20] = False
+        left, top = 10.6, 90.7
+        fine = self._write("fine.tif", valid_fine)
+        coarse = self._write("coarse.tif", valid_coarse, res=2.0, left=left, top=top)
+        # Ground extent of the nodata block
+        x0, x1, y1, y0 = left + 20, left + 40, top - 16, top - 32
+
+        for p1, p2 in ((fine, coarse), (coarse, fine)):
+            outputs = {**self._detect(p1, p2, 32), **self._predict(p1, p2)}
+            for name, path in outputs.items():
+                with (
+                    self.subTest(first=os.path.basename(p1), output=name),
+                    rasterio.open(path) as src,
+                ):
+                    self.assertAlmostEqual(src.bounds.left, left, places=6)
+                    self.assertAlmostEqual(src.bounds.top, top, places=6)
+                    cols, rows = np.meshgrid(
+                        np.arange(src.width), np.arange(src.height)
+                    )
+                    t = src.transform
+                    x = t.c + t.a * (cols + 0.5)
+                    y = t.f + t.e * (rows + 0.5)
+                    # Signed distance inside the block; the edge is one pixel wide
+                    depth = np.minimum.reduce([x - x0, x1 - x, y - y0, y1 - y])
+                    missing = src.read_masks(1) == 0
+                    self.assertTrue(np.all(missing[depth > 1.0]))
+                    self.assertFalse(np.any(missing[depth < -1.0]))
+
+    def test_valid_slivers_the_model_never_saw_are_missing(self):
+        """Pixels blanked by the resize to the model size were not compared."""
+        import rasterio
+
+        valid = np.ones((64, 64), dtype=bool)
+        valid[:32] = np.arange(32)[:, np.newaxis] % 4 == 0
+        path = self._write("stripes.tif", valid)
+        expected = np.ones((64, 64), dtype=bool)
+        expected[:32] = False
+        for out in self._detect(path, path, 16).values():
+            with rasterio.open(out) as src:
+                np.testing.assert_array_equal(src.read_masks(1) > 0, expected)
+
+    def test_raster_to_vector_skips_missing_pixels(self):
+        from geoai.utils.raster import raster_to_vector
+
+        p1, p2, valid = self._split_inputs()
+        gdf = raster_to_vector(self._detect(p1, p2, 32)["inst"], min_area=0)
+        self.assertEqual(gdf.area.sum(), valid.sum())
+
+    def test_readers_ignore_missing_pixels(self):
+        import matplotlib.pyplot as plt
+
+        self.addCleanup(plt.close, "all")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self._tmpdir.name)  # visualize_results saves to the working folder
+
+        p1, p2, valid = self._split_inputs()
+        out = self._detect(p1, p2, 32)
+        with patch("geoai.change_detection.plt.show"):
+            stats = self.cd.analyze_instances(out["inst"], out["scores"])
+            self.cd.visualize_results(p1, p2, out["change"], out["prob"])
+        self.assertEqual([s["area"] for s in stats], [valid.sum()])
+        self.assertAlmostEqual(float(stats[0]["score"]), 0.5, places=5)
+        titles = [ax.get_title() for ax in plt.gcf().axes]
+        pixels = valid[12:36, 10:30].sum()
+        self.assertIn(f"Probability Distribution\n({pixels:,} pixels)", titles)
+
+    def test_readers_accept_outputs_without_valid_change(self):
+        import matplotlib.pyplot as plt
+
+        self.addCleanup(plt.close, "all")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self._tmpdir.name)
+
+        path = self._write("empty.tif", np.zeros((48, 40), dtype=bool))
+        out = self._detect(path, path, 32)
+        with patch("geoai.change_detection.plt.show"):
+            self.assertEqual(self.cd.analyze_instances(out["inst"], out["scores"]), [])
+            self.cd.visualize_results(path, path, out["change"], out["prob"])
+
+    def test_embedding_change_mask_marks_invalid_pixels(self):
+        import rasterio
+        from geoai.change_detection import embedding_change_detection
+
+        t1 = np.ones((3, 16, 16), dtype=np.float32)
+        t2 = -t1
+        t1[:, :4] = np.nan
+        path = self._path("embedding_mask.tif")
+        embedding_change_detection(t1, t2, threshold=0.5, mask_output_path=path)
+        with rasterio.open(path) as src:
+            np.testing.assert_array_equal(src.read_masks(1)[:4], 0)
+            np.testing.assert_array_equal(src.read_masks(1)[4:], 255)
+
+
 class TestEmbeddingChangeParquetOutput(unittest.TestCase):
     """Tests for the output format of embedding_change_detection."""
 

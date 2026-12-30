@@ -511,6 +511,54 @@ def _apply_joint_validity(
     return img1, img2
 
 
+def _compared_pixels(
+    native_valid: Optional[np.ndarray],
+    model_valid: Optional[np.ndarray],
+    output_shape: Tuple[int, int],
+) -> Optional[np.ndarray]:
+    """Find the output pixels that were compared between the two dates.
+
+    A pixel counts as compared when it is valid in both images and the model
+    pixel it takes its result from was not blanked. The second test matters when
+    the images are shrunk for the model: valid slivers next to missing data are
+    blanked there and must not read as "no change".
+
+    Args:
+        native_valid (np.ndarray, optional): Joint validity on the output grid,
+            or None when every pixel is valid.
+        model_valid (np.ndarray, optional): Joint validity of the images given
+            to the model, covering the same extent, or None when all valid.
+        output_shape (Tuple[int, int]): (height, width) of the output grid.
+
+    Returns:
+        np.ndarray: Boolean mask of shape *output_shape*, True where compared,
+        or None when every pixel was.
+    """
+    seen = model_valid
+    if seen is not None and seen.shape != output_shape:
+        seen = _resample_axis_coverage(seen, output_shape[0], axis=0)
+        seen = _resample_axis_coverage(seen, output_shape[1], axis=1) > 0
+    valid = _and_masks(native_valid, seen)
+    return None if valid is None or valid.all() else valid
+
+
+def _write_validity_mask(dst, valid: Optional[np.ndarray]) -> None:
+    """Mark invalid pixels of an open GeoTIFF with an internal GDAL mask band.
+
+    Pixel values are left unchanged. Nothing is written when every pixel is
+    valid, so those outputs carry no mask band.
+
+    Args:
+        dst: Rasterio dataset open for writing.
+        valid (np.ndarray, optional): Boolean (H, W) mask on the grid of *dst*,
+            True where valid, or None when every pixel is valid.
+    """
+    if valid is None or valid.all():
+        return
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+        dst.write_mask(valid.astype(np.uint8) * 255)
+
+
 def _ensure_torch_jit_script() -> None:
     """Install a passthrough ``torch.jit.script`` decorator on PyTorch 2.16+.
 
@@ -748,7 +796,7 @@ class ChangeDetection:
         Read and align two GeoTIFF images that share a CRS, handling different extents.
 
         Pixels that are NoData, NaN or transparent in either image are set to 0 in
-        both images before inference. The model output itself is not masked.
+        both images before inference.
 
         Args:
             image1_path (str): Path to first image
@@ -757,6 +805,26 @@ class ChangeDetection:
 
         Returns:
             tuple: (aligned_img1, aligned_img2, transform, crs, original_shape)
+
+        Raises:
+            ValueError: If the CRSs do not match or the images do not overlap.
+        """
+        return self._read_and_align_with_validity(
+            image1_path, image2_path, target_size
+        )[:5]
+
+    def _read_and_align_with_validity(self, image1_path, image2_path, target_size=1024):
+        """Read and align two images and report which output pixels are compared.
+
+        Args:
+            image1_path (str): Path to first image
+            image2_path (str): Path to second image
+            target_size (int): Target size for processing (default 1024 for torchange)
+
+        Returns:
+            tuple: The five values of :meth:`_read_and_align_images`, followed by
+                a boolean mask of shape ``original_shape`` that is False where
+                either image has no data, or None when every pixel is valid.
 
         Raises:
             ValueError: If the CRSs do not match or the images do not overlap.
@@ -814,6 +882,7 @@ class ChangeDetection:
             shrinks_common = (
                 target_shape[0] < common_shape[0] or target_shape[1] < common_shape[1]
             )
+            native_valid = mask1  # already on the output grid
             cov_mask1 = mask1 if (same_grid or shrinks_common) else own_mask1
             cov_mask2 = mask2 if (same_grid or shrinks_common) else own_mask2
             img1_resized, mask1 = _resize_rgb_uint8(
@@ -833,8 +902,20 @@ class ChangeDetection:
             img1_resized, img2_resized = _apply_joint_validity(
                 img1_resized, img2_resized, mask1, mask2, extra_mask=extra_mask
             )
+            valid_mask = _compared_pixels(
+                native_valid,
+                _and_masks(_and_masks(mask1, mask2), extra_mask),
+                original_shape,
+            )
 
-            return (img1_resized, img2_resized, transform, crs, original_shape)
+            return (
+                img1_resized,
+                img2_resized,
+                transform,
+                crs,
+                original_shape,
+                valid_mask,
+            )
 
     def detect_changes(
         self,
@@ -851,6 +932,11 @@ class ChangeDetection:
     ) -> Union[Tuple[Any, np.ndarray, np.ndarray], Dict[str, Any], None]:
         """
         Detect changes between two GeoTIFF images with instance segmentation.
+
+        Pixels with no data in either image are marked as missing in every
+        exported raster with an internal GDAL mask band, so read them with
+        ``read(masked=True)``. Their stored values are not changed. No mask
+        band is written when all pixels are valid.
 
         Args:
             image1_path (str): Path to first image
@@ -869,8 +955,8 @@ class ChangeDetection:
             dict: Detailed results if return_detailed_results=True
         """
         # Read and align images
-        img1, img2, transform, crs, original_shape = self._read_and_align_images(
-            image1_path, image2_path, target_size
+        img1, img2, transform, crs, original_shape, valid_mask = (
+            self._read_and_align_with_validity(image1_path, image2_path, target_size)
         )
 
         # Detect changes
@@ -879,7 +965,13 @@ class ChangeDetection:
         # If output path specified, save binary mask as GeoTIFF
         if output_path:
             self._save_change_mask(
-                change_masks, output_path, transform, crs, original_shape, target_size
+                change_masks,
+                output_path,
+                transform,
+                crs,
+                original_shape,
+                target_size,
+                valid_mask=valid_mask,
             )
 
         # If probability export requested, save probability mask
@@ -895,6 +987,7 @@ class ChangeDetection:
                 crs,
                 original_shape,
                 target_size,
+                valid_mask=valid_mask,
             )
 
         # If instance masks export requested, save instance segmentation masks
@@ -910,6 +1003,7 @@ class ChangeDetection:
                 crs,
                 original_shape,
                 target_size,
+                valid_mask=valid_mask,
             )
 
             # Also save instance scores if requested
@@ -921,6 +1015,7 @@ class ChangeDetection:
                 crs,
                 original_shape,
                 target_size,
+                valid_mask=valid_mask,
             )
 
         # Return detailed results if requested
@@ -933,7 +1028,14 @@ class ChangeDetection:
             return change_masks, img1, img2
 
     def _save_change_mask(
-        self, change_masks, output_path, transform, crs, original_shape, target_size
+        self,
+        change_masks,
+        output_path,
+        transform,
+        crs,
+        original_shape,
+        target_size,
+        valid_mask=None,
     ):
         """
         Save change masks as a GeoTIFF with proper georeference.
@@ -945,6 +1047,9 @@ class ChangeDetection:
             crs: Coordinate reference system
             original_shape (tuple): Original image shape
             target_size (int): Processing target size
+            valid_mask (np.ndarray, optional): Boolean mask of shape
+                ``original_shape``, False where pixels are missing. Defaults to
+                None (every pixel valid).
         """
         # Convert MaskData to binary mask by decoding RLE masks
         combined_mask = np.zeros((target_size, target_size), dtype=bool)
@@ -1016,9 +1121,17 @@ class ChangeDetection:
             compress="lzw",
         ) as dst:
             dst.write(combined_mask, 1)
+            _write_validity_mask(dst, valid_mask)
 
     def _save_probability_mask(
-        self, change_masks, output_path, transform, crs, original_shape, target_size
+        self,
+        change_masks,
+        output_path,
+        transform,
+        crs,
+        original_shape,
+        target_size,
+        valid_mask=None,
     ):
         """
         Save probability masks as a GeoTIFF with proper georeference.
@@ -1030,6 +1143,9 @@ class ChangeDetection:
             crs: Coordinate reference system
             original_shape (tuple): Original image shape
             target_size (int): Processing target size
+            valid_mask (np.ndarray, optional): Boolean mask of shape
+                ``original_shape``, False where pixels are missing. Defaults to
+                None (every pixel valid).
         """
         # Extract mask components for probability calculation
         mask_items = dict(change_masks.items())
@@ -1163,6 +1279,7 @@ class ChangeDetection:
             compress="lzw",
         ) as dst:
             dst.write(prob_final.astype(np.float32), 1)
+            _write_validity_mask(dst, valid_mask)
 
     def visualize_changes(
         self, image1_path: str, image2_path: str, figsize: Tuple[int, int] = (15, 5)
@@ -1216,10 +1333,11 @@ class ChangeDetection:
             img2 = np.transpose(img2, (1, 2, 0))
 
         with rasterio.open(binary_path) as src:
-            binary_mask = src.read(1)
+            binary_mask = src.read(1, masked=True).filled(0)
 
         with rasterio.open(prob_path) as src:
-            prob_mask = src.read(1)
+            prob_masked = src.read(1, masked=True)
+            prob_mask = prob_masked.filled(0)
 
         # Create comprehensive visualization
         fig, axes = plt.subplots(2, 4, figsize=(24, 12))
@@ -1250,8 +1368,13 @@ class ChangeDetection:
         axes[0, 2].set_title("Binary Changes\n(Red = Change)", fontweight="bold")
         axes[0, 2].axis("off")
 
-        # Probability heatmap
-        im1 = axes[0, 3].imshow(prob_crop, cmap="hot", vmin=0, vmax=1)
+        # Probability heatmap, with missing pixels in gray
+        im1 = axes[0, 3].imshow(
+            prob_masked[y1:y2, x1:x2],
+            cmap=plt.get_cmap("hot").with_extremes(bad="gray"),
+            vmin=0,
+            vmax=1,
+        )
         axes[0, 3].set_title(
             "Probability Heatmap\n(White = High Confidence)", fontweight="bold"
         )
@@ -1306,11 +1429,12 @@ class ChangeDetection:
             axes[1, 2].grid(True, alpha=0.3)
 
         # Statistics text
+        shown_values = prob_values if len(prob_values) > 0 else np.zeros(1)
         stats_text = f"""Probability Statistics:
-    Min: {np.min(prob_values):.3f}
-    Max: {np.max(prob_values):.3f}
-    Mean: {np.mean(prob_values):.3f}
-    Median: {np.median(prob_values):.3f}
+    Min: {np.min(shown_values):.3f}
+    Max: {np.max(shown_values):.3f}
+    Mean: {np.mean(shown_values):.3f}
+    Median: {np.median(shown_values):.3f}
 
     Confidence Levels:
     High (>0.7): {np.sum(prob_crop > 0.7):,}
@@ -1377,7 +1501,7 @@ class ChangeDetection:
                 )
 
         with rasterio.open(prob_path) as src:
-            prob_mask = src.read(1)
+            prob_mask = src.read(1, masked=True).filled(0)
 
         # Ensure all arrays have the same shape
         h, w = img1.shape[:2]
@@ -1447,21 +1571,25 @@ class ChangeDetection:
 
         # Load instance mask and scores
         with rasterio.open(instance_mask_path) as src:
-            instance_mask = src.read(1)
+            instance_mask = src.read(1, masked=True).filled(0)
 
         with rasterio.open(scores_path) as src:
-            scores_mask = src.read(1)
+            scores_mask = src.read(1, masked=True)
 
         # Get unique instances (excluding background)
         unique_instances = np.unique(instance_mask)
         unique_instances = unique_instances[unique_instances > 0]
+
+        if len(unique_instances) == 0:
+            logger.warning("No instances to analyze")
+            return []
 
         # Calculate statistics for each instance
         instance_stats = []
         for instance_id in unique_instances:
             mask = instance_mask == instance_id
             area = np.sum(mask)
-            score = np.mean(scores_mask[mask])
+            score = np.mean(scores_mask.data[mask])
             instance_stats.append({"id": instance_id, "area": area, "score": score})
 
         # Sort by score
@@ -1486,7 +1614,12 @@ class ChangeDetection:
         axes[0, 0].axis("off")
 
         # 2. Scores heatmap
-        im = axes[0, 1].imshow(scores_mask, cmap="viridis", vmin=0, vmax=1)
+        im = axes[0, 1].imshow(
+            scores_mask,
+            cmap=plt.get_cmap("viridis").with_extremes(bad="gray"),
+            vmin=0,
+            vmax=1,
+        )
         axes[0, 1].set_title("Instance Confidence Scores", fontweight="bold")
         axes[0, 1].axis("off")
         plt.colorbar(im, ax=axes[0, 1], shrink=0.8)
@@ -1794,7 +1927,14 @@ Areas:
         return results
 
     def _save_instance_segmentation_masks(
-        self, change_masks, output_path, transform, crs, original_shape, target_size
+        self,
+        change_masks,
+        output_path,
+        transform,
+        crs,
+        original_shape,
+        target_size,
+        valid_mask=None,
     ):
         """
         Save instance segmentation masks as a single GeoTIFF where each instance has a unique ID.
@@ -1806,6 +1946,9 @@ Areas:
             crs: Coordinate reference system
             original_shape (tuple): Original image shape
             target_size (int): Processing target size
+            valid_mask (np.ndarray, optional): Boolean mask of shape
+                ``original_shape``, False where pixels are missing. Defaults to
+                None (every pixel valid).
         """
         # Extract mask components
         mask_items = dict(change_masks.items())
@@ -1874,6 +2017,7 @@ Areas:
             compress="lzw",
         ) as dst:
             dst.write(instance_mask_final, 1)
+            _write_validity_mask(dst, valid_mask)
 
             # Add metadata
             dst.update_tags(
@@ -1889,7 +2033,14 @@ Areas:
         return len(rles)
 
     def _save_instance_scores_mask(
-        self, change_masks, output_path, transform, crs, original_shape, target_size
+        self,
+        change_masks,
+        output_path,
+        transform,
+        crs,
+        original_shape,
+        target_size,
+        valid_mask=None,
     ):
         """
         Save instance scores/probability mask as a GeoTIFF where each instance has its confidence score.
@@ -1901,6 +2052,9 @@ Areas:
             crs: Coordinate reference system
             original_shape (tuple): Original image shape
             target_size (int): Processing target size
+            valid_mask (np.ndarray, optional): Boolean mask of shape
+                ``original_shape``, False where pixels are missing. Defaults to
+                None (every pixel valid).
         """
         # Extract mask components
         mask_items = dict(change_masks.items())
@@ -2014,6 +2168,7 @@ Areas:
             compress="lzw",
         ) as dst:
             dst.write(scores_mask_final, 1)
+            _write_validity_mask(dst, valid_mask)
 
             # Add metadata
             dst.update_tags(
@@ -2400,7 +2555,7 @@ class ChangeStarDetection:
         """Read and align two GeoTIFF images by their spatial overlap.
 
         Pixels that are NoData, NaN or transparent in either image are set to 0 in
-        both images before inference. The model output itself is not masked.
+        both images before inference.
 
         Args:
             image1_path (str): Path to the first (before) image.
@@ -2413,6 +2568,25 @@ class ChangeStarDetection:
                 - transform: affine transform for the overlap area.
                 - crs: coordinate reference system.
                 - shape: (height, width) of the overlap area.
+
+        Raises:
+            ValueError: If the CRSs do not match or the images do not overlap.
+        """
+        return self._read_and_align_with_validity(image1_path, image2_path)[:5]
+
+    def _read_and_align_with_validity(
+        self, image1_path: str, image2_path: str
+    ) -> Tuple[np.ndarray, np.ndarray, Any, Any, Tuple[int, int], Optional[np.ndarray]]:
+        """Read and align two images and report which output pixels are compared.
+
+        Args:
+            image1_path (str): Path to the first (before) image.
+            image2_path (str): Path to the second (after) image.
+
+        Returns:
+            Tuple of the five values of :meth:`_read_and_align_images`, followed
+            by a boolean mask of the overlap area that is False where either
+            image has no data, or None when every pixel is valid.
 
         Raises:
             ValueError: If the CRSs do not match or the images do not overlap.
@@ -2464,7 +2638,8 @@ class ChangeStarDetection:
             )
 
             shape = img1_data.shape[:2]
-            return img1_data, img2_data, transform, crs, shape
+            valid_mask = _compared_pixels(mask1, mask2, shape)
+            return img1_data, img2_data, transform, crs, shape, valid_mask
 
     def _preprocess_pair(self, img1: np.ndarray, img2: np.ndarray):
         """Preprocess a pair of images for model input.
@@ -2574,6 +2749,10 @@ class ChangeStarDetection:
         each tile is processed independently, and results are stitched
         back together.
 
+        Pixels with no data in either image are marked as missing in the
+        saved rasters with an internal mask band and left out of the change
+        polygons. The stored values and the returned arrays are not masked.
+
         Args:
             image1_path (str): Path to the first (before) GeoTIFF image.
             image2_path (str): Path to the second (after) GeoTIFF image.
@@ -2617,8 +2796,8 @@ class ChangeStarDetection:
             ... )
         """
         # Read and align images
-        img1, img2, transform, crs, shape = self._read_and_align_images(
-            image1_path, image2_path
+        img1, img2, transform, crs, shape, valid_mask = (
+            self._read_and_align_with_validity(image1_path, image2_path)
         )
         h, w = shape
 
@@ -2646,7 +2825,12 @@ class ChangeStarDetection:
         # Save outputs
         if output_change:
             self._save_raster(
-                result["change_map"], output_change, transform, crs, dtype=np.uint8
+                result["change_map"],
+                output_change,
+                transform,
+                crs,
+                dtype=np.uint8,
+                valid_mask=valid_mask,
             )
 
         if output_t1_semantic:
@@ -2656,6 +2840,7 @@ class ChangeStarDetection:
                 transform,
                 crs,
                 dtype=np.uint8,
+                valid_mask=valid_mask,
             )
 
         if output_t2_semantic:
@@ -2665,10 +2850,17 @@ class ChangeStarDetection:
                 transform,
                 crs,
                 dtype=np.uint8,
+                valid_mask=valid_mask,
             )
 
         if output_vector:
-            self._save_vector(result["change_map"], output_vector, transform, crs)
+            self._save_vector(
+                result["change_map"],
+                output_vector,
+                transform,
+                crs,
+                valid_mask=valid_mask,
+            )
 
         return result
 
@@ -2855,6 +3047,7 @@ class ChangeStarDetection:
         transform: Any,
         crs: Any,
         dtype=np.uint8,
+        valid_mask: Optional[np.ndarray] = None,
     ) -> None:
         """Save a 2D array as a GeoTIFF.
 
@@ -2864,6 +3057,8 @@ class ChangeStarDetection:
             transform: Rasterio affine transform.
             crs: Coordinate reference system.
             dtype: Output data type. Defaults to ``np.uint8``.
+            valid_mask (np.ndarray, optional): Boolean (H, W) mask, False where
+                pixels are missing. Defaults to None (every pixel valid).
         """
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
@@ -2880,6 +3075,7 @@ class ChangeStarDetection:
             compress="lzw",
         ) as dst:
             dst.write(data.astype(dtype), 1)
+            _write_validity_mask(dst, valid_mask)
 
     def _save_vector(
         self,
@@ -2887,6 +3083,7 @@ class ChangeStarDetection:
         output_path: str,
         transform: Any,
         crs: Any,
+        valid_mask: Optional[np.ndarray] = None,
     ) -> None:
         """Convert a binary change map to vector polygons and save.
 
@@ -2896,6 +3093,9 @@ class ChangeStarDetection:
                 (GeoJSON, GPKG, etc.).
             transform: Rasterio affine transform.
             crs: Coordinate reference system.
+            valid_mask (np.ndarray, optional): Boolean (H, W) mask, False where
+                pixels are missing and must not be part of a polygon. Defaults
+                to None (every pixel valid).
         """
         try:
             import geopandas as gpd
@@ -2916,7 +3116,7 @@ class ChangeStarDetection:
         geometries = []
         values = []
 
-        for geom, val in shapes(mask, transform=transform):
+        for geom, val in shapes(mask, mask=valid_mask, transform=transform):
             if val == 1:  # Only keep change regions
                 geometries.append(shapely_shape(geom))
                 values.append(int(val))
@@ -3234,6 +3434,8 @@ def embedding_change_detection(
         threshold_method: Automatic thresholding method when ``threshold`` is
             None: ``"otsu"`` (default), ``"percentile"``, or ``"mean_std"``.
         mask_output_path: Optional GeoTIFF path for the binary uint8 change mask.
+            Invalid pixels are stored as 0 and marked as missing with an
+            internal mask band.
         vector_output_path: Optional vector file path (GeoJSON, GeoPackage,
             Shapefile, or GeoParquet) for polygonized change regions.
         min_area: Minimum polygon area (in CRS units) kept during vectorization.
@@ -3463,6 +3665,7 @@ def embedding_change_detection(
             compress="lzw",
         ) as dst:
             dst.write(binary_mask, 1)
+            _write_validity_mask(dst, valid_mask)
 
     gdf = None
     if vector_output_path is not None:
