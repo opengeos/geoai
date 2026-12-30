@@ -638,6 +638,9 @@ def multiclass_detection(
     window approach. Outputs a 2-band raster with class labels and
     instance IDs.
 
+    The nodata value of the input is kept in the output raster
+    unless it is also a predicted value, which would hide those pixels.
+
     If ``model_path`` is None, the pretrained NWPU-VHR-10 model is
     automatically downloaded from HuggingFace Hub with default
     ``num_classes=11`` and ``class_names`` set to NWPU-VHR-10 classes.

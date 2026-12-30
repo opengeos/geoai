@@ -264,6 +264,7 @@ def parse_yolo_annotations(
     return sorted(image_files), sorted(label_files)
 
 
+from geoai._raster_profile import _clear_predicted_nodata
 from geoai._torch_io import _clear_incompatible_nodata, _safe_torch_load
 
 
@@ -2290,6 +2291,10 @@ def inference_on_geotiff(
     """
     Perform inference on a large GeoTIFF using a sliding window approach with improved blending.
 
+    The nodata value of the input is kept in the output unless a pixel is
+    predicted as that value, which would hide it (for example class 0 when
+    the input nodata is 0). In that case the output has no nodata value.
+
     Args:
         model (torch.nn.Module): Trained model for inference.
         geotiff_path (str): Path to input GeoTIFF file.
@@ -2493,6 +2498,8 @@ def inference_on_geotiff(
         logger.info(f"Inference completed in {inference_time:.2f} seconds")
 
         # Save output
+        # Pixels that no window contributed to are 0 but are not predictions
+        _clear_predicted_nodata(out_meta, mask[valid_pixels])
         with rasterio.open(output_path, "w", **out_meta) as dst:
             dst.write(mask, 1)
 
@@ -2528,6 +2535,10 @@ def instance_segmentation_inference_on_geotiff(
 
     Detections are returned with compact window-sized masks and their
     offsets to avoid materializing full-image arrays per instance.
+
+    The nodata value of the input is kept in the instance and class rasters
+    unless a pixel holds that value, which would hide it (for example the
+    background when the input nodata is 0). Each raster is checked separately.
 
     Args:
         model (torch.nn.Module): Trained model for inference.
@@ -2774,6 +2785,7 @@ def instance_segmentation_inference_on_geotiff(
         inst_meta = meta.copy()
         inst_meta.update({"count": 1, "dtype": "uint32"})
         _clear_incompatible_nodata(inst_meta, "uint32")
+        _clear_predicted_nodata(inst_meta, instance_mask)
         with rasterio.open(output_path, "w", **inst_meta) as dst:
             dst.write(instance_mask, 1)
 
@@ -2781,6 +2793,7 @@ def instance_segmentation_inference_on_geotiff(
         cls_meta = meta.copy()
         cls_meta.update({"count": 1, "dtype": "uint16"})
         _clear_incompatible_nodata(cls_meta, "uint16")
+        _clear_predicted_nodata(cls_meta, class_mask)
         with rasterio.open(class_path, "w", **cls_meta) as dst:
             dst.write(class_mask, 1)
 
@@ -2822,6 +2835,10 @@ def multiclass_detection_inference_on_geotiff(
     instance_segmentation_inference_on_geotiff which produces instance IDs
     without class info, this function preserves both class labels and
     instance IDs in the output.
+
+    The nodata value of the input is kept in the output unless a pixel in either
+    band holds that value, which would hide it (for example the background when
+    the input nodata is 0). In that case the output has no nodata value.
 
     Args:
         model (torch.nn.Module): Trained Mask R-CNN model.
@@ -3033,6 +3050,7 @@ def multiclass_detection_inference_on_geotiff(
         # Write class band as uint8, instance band as uint32
         out_meta.update({"count": 2, "dtype": "uint32"})
         _clear_incompatible_nodata(out_meta, "uint32")
+        _clear_predicted_nodata(out_meta, class_mask, instance_mask)
         with rasterio.open(output_path, "w", **out_meta) as dst:
             dst.write(class_mask.astype(np.uint32), 1)
             dst.write(instance_mask, 2)
@@ -3261,6 +3279,9 @@ def object_detection(
 ) -> None:
     """
     Perform object detection on a GeoTIFF using a pre-trained Mask R-CNN model.
+
+    The nodata value of the input is kept in the output mask
+    unless it is also a predicted value, which would hide those pixels.
 
     Args:
         input_path (str): Path to input GeoTIFF file.
@@ -6022,6 +6043,11 @@ def semantic_inference_on_geotiff(
     """
     Perform semantic segmentation inference on a large GeoTIFF using a sliding window approach.
 
+    The nodata value of the input is kept in the output unless a pixel is
+    predicted as that value, which would hide it (for example class 0 when
+    the input nodata is 0). In that case the output has no nodata value.
+    Probability rasters keep the input value.
+
     Args:
         model (torch.nn.Module): Trained semantic segmentation model.
         geotiff_path (str): Path to input GeoTIFF file.
@@ -6209,6 +6235,7 @@ def semantic_inference_on_geotiff(
         # Save output
         out_dir = os.path.abspath(os.path.dirname(output_path))
         os.makedirs(out_dir, exist_ok=True)
+        _clear_predicted_nodata(out_meta, mask)
         with rasterio.open(output_path, "w", **out_meta) as dst:
             dst.write(mask, 1)
 
@@ -6702,6 +6729,9 @@ def semantic_segmentation(
     This function automatically detects the input format and uses the appropriate
     inference method for either GeoTIFF files or regular image formats (JPG, PNG, etc.).
 
+    The nodata value of the input is kept in a GeoTIFF output mask
+    unless it is also a predicted value, which would hide those pixels.
+
     Args:
         input_path (str): Path to input image file (GeoTIFF, JPG, PNG, etc.).
         output_path (str): Path to save output mask file.
@@ -7178,6 +7208,9 @@ def instance_segmentation(
 
     Saves three raster files (instance IDs, class labels, confidence scores)
     and optionally a vector file with polygon geometries and attributes.
+
+    The nodata value of the input is kept in the instance and class rasters
+    unless it is also a predicted value, which would hide those pixels.
 
     Args:
         input_path (str): Path to input GeoTIFF file.

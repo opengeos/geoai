@@ -75,6 +75,7 @@ class _NormalizationModelCheckpoint(_ModelCheckpointBase):
             )
 
 
+from geoai._raster_profile import _clear_predicted_nodata
 from geoai._torch_io import _clear_incompatible_nodata, _safe_torch_load
 
 
@@ -1197,6 +1198,11 @@ def timm_semantic_segmentation(
     and saves the result as a georeferenced raster. Overlapping windows are blended
     using edge-distance weighted averaging of class probabilities.
 
+    The nodata value of the input is kept in the mask unless a pixel is
+    predicted as that value, which would hide it (for example class 0 when
+    the input nodata is 0). In that case the mask has no nodata value.
+    Probability rasters keep the input value.
+
     Args:
         input_path (str): Path to input GeoTIFF file.
         output_path (str): Path to save output mask.
@@ -1562,7 +1568,10 @@ def timm_semantic_segmentation(
     out_dir = os.path.abspath(os.path.dirname(output_path))
     os.makedirs(out_dir, exist_ok=True)
 
-    with rasterio.open(output_path, "w", **meta) as dst:
+    # The probability maps below reuse meta and keep the inherited nodata
+    out_meta = meta.copy()
+    _clear_predicted_nodata(out_meta, output)
+    with rasterio.open(output_path, "w", **out_meta) as dst:
         dst.write(output, 1)
 
     if not quiet:

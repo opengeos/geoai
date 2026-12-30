@@ -24,7 +24,12 @@ from PIL import Image
 from rasterio import features
 from rasterio.windows import Window
 from shapely.geometry import Polygon, box
-from .._raster_profile import _use_geotiff_driver
+from .._raster_profile import (
+    _clear_incompatible_nodata,
+    _clear_predicted_nodata,
+    _contains_nodata,
+    _use_geotiff_driver,
+)
 from ..progress import tqdm
 
 logger = logging.getLogger(__name__)
@@ -480,6 +485,10 @@ def export_flipnslide_tiles(
     Notes:
         Both input raster and class data (if provided) must share the same CRS
         and spatial extent for proper alignment.
+
+        Label tiles keep the nodata value of the input raster unless it is also a
+        class value, which would hide those pixels. All label tiles get the same
+        nodata value.
     """
     from collections import Counter
 
@@ -506,6 +515,7 @@ def export_flipnslide_tiles(
 
         # Read class data if provided (handle both raster and vector)
         class_data = None
+        class_nodata = None
         if has_labels:
             # Detect if input is raster or vector
             is_class_data_raster = False
@@ -555,6 +565,7 @@ def export_flipnslide_tiles(
                             f"({class_src.width}x{class_src.height})"
                         )
                     class_data = class_src.read()
+                    class_nodata = class_src.nodata
                     if not quiet:
                         logger.info(f"  Class data (raster): {in_class_data}")
             else:
@@ -661,6 +672,17 @@ def export_flipnslide_tiles(
             7: "rot90_vflip",
         }
 
+        # Labels take the nodata value of the image unless it is also a class. This
+        # is decided once so that all label tiles agree. A value that the class
+        # raster itself declares as nodata marks missing labels and is kept.
+        label_nodata = {"nodata": src.nodata}
+        if class_tiles is not None:
+            _clear_incompatible_nodata(label_nodata, class_tiles.dtype)
+            if class_nodata is None or not _contains_nodata(
+                np.asarray(class_nodata), label_nodata["nodata"]
+            ):
+                _clear_predicted_nodata(label_nodata, class_tiles)
+
         # Save tiles
         for i, (tile_row, tile_col) in enumerate(tile_positions):
             tile_transform = rasterio.transform.from_bounds(
@@ -696,6 +718,7 @@ def export_flipnslide_tiles(
                     {
                         "count": class_tiles.shape[1],
                         "dtype": class_tiles.dtype,
+                        **label_nodata,
                     }
                 )
                 class_path = os.path.join(label_dir, fname)
