@@ -748,7 +748,7 @@ class ChangeDetection:
         Read and align two GeoTIFF images that share a CRS, handling different extents.
 
         Pixels that are NoData, NaN or transparent in either image are set to 0 in
-        both, so they are not reported as change.
+        both images before inference. The model output itself is not masked.
 
         Args:
             image1_path (str): Path to first image
@@ -2400,7 +2400,7 @@ class ChangeStarDetection:
         """Read and align two GeoTIFF images by their spatial overlap.
 
         Pixels that are NoData, NaN or transparent in either image are set to 0 in
-        both, so they are not reported as change.
+        both images before inference. The model output itself is not masked.
 
         Args:
             image1_path (str): Path to the first (before) image.
