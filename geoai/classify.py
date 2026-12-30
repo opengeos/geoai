@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
+from ._raster_profile import _mask_extension, _use_driver_for_output
+
 if TYPE_CHECKING:
     from torchgeo.trainers import SemanticSegmentationTask
 
@@ -895,6 +897,7 @@ def classify_image(
                     )
 
         # Update profile for output
+        _use_driver_for_output(profile, output_path)
         profile.update({"count": 1, "dtype": "uint8", "nodata": 0})
 
         # Save the result
@@ -946,7 +949,8 @@ def classify_images(
         colormap (dict, optional): Colormap to apply to the output images.
             Defaults to None.
         file_extension (str, optional): File extension to filter by when image_paths
-            is a directory. Defaults to ".tif".
+            is a directory. Also the extension of the outputs, except that
+            VRT, JPEG and JPEG 2000 give ".tif". Defaults to ".tif".
         task (Any, optional): Pre-loaded SemanticSegmentationTask instance to reuse
             across all images without reloading weights from disk.
         device (Any, optional): Compute device for inference. Auto-detected if None.
@@ -1019,7 +1023,8 @@ def classify_images(
 
             # Create output path within output_dir
             output_path = os.path.join(
-                output_dir, f"{base_filename}_classified{file_extension}"
+                output_dir,
+                f"{base_filename}_classified{_mask_extension(file_extension)}",
             )
 
             # Perform classification reusing the pre-loaded model

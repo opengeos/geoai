@@ -25,7 +25,7 @@ from torchvision.models.detection import (
 )
 
 # Local Imports
-from ._torch_io import _use_geotiff_driver
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 from .utils import get_raster_stats
 from .utils.raster import _mask_outlines

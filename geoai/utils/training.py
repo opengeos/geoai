@@ -24,7 +24,7 @@ from PIL import Image
 from rasterio import features
 from rasterio.windows import Window
 from shapely.geometry import Polygon, box
-from .._torch_io import _use_geotiff_driver
+from .._raster_profile import _use_geotiff_driver
 from ..progress import tqdm
 
 logger = logging.getLogger(__name__)

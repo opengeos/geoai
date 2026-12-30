@@ -46,6 +46,7 @@ from PIL import Image
 from rasterio.features import shapes
 from rasterio.windows import Window
 from shapely.geometry import shape
+from ._raster_profile import _use_geotiff_driver
 from .progress import tqdm
 
 
@@ -2817,18 +2818,7 @@ class ONNXGeoModel:
             Path to the saved file.
         """
         profile = metadata["profile"].copy()
-        if profile.get("driver") != "GTiff":
-            # Same as _torch_io._use_geotiff_driver, but works without PyTorch
-            profile["driver"] = "GTiff"
-            for key in (
-                "blockxsize",
-                "blockysize",
-                "tiled",
-                "compress",
-                "interleave",
-                "photometric",
-            ):
-                profile.pop(key, None)
+        _use_geotiff_driver(profile)
         if dtype is None:
             dtype = str(data.dtype)
 
