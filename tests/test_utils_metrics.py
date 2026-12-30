@@ -1066,5 +1066,309 @@ class TestRasterGridAlignment(unittest.TestCase):
         self.assertIsNone(skipped["mean_boundary_iou"])
 
 
+class TestCalcRegressionMetrics(unittest.TestCase):
+    """Tests for continuous regression evaluation in geoai.utils.metrics."""
+
+    def test_perfect_prediction(self):
+        gt = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+        res = utils.calc_regression_metrics(gt, gt)
+        self.assertEqual(res["count"], 5)
+        self.assertAlmostEqual(res["rmse"], 0.0)
+        self.assertAlmostEqual(res["mae"], 0.0)
+        self.assertAlmostEqual(res["mse"], 0.0)
+        self.assertAlmostEqual(res["bias"], 0.0)
+        self.assertAlmostEqual(res["ubrmse"], 0.0)
+        self.assertAlmostEqual(res["r2"], 1.0)
+        self.assertAlmostEqual(res["pearson_r"], 1.0)
+        self.assertAlmostEqual(res["ccc"], 1.0)
+        self.assertTrue(np.isinf(res["rpd"]) and res["rpd"] > 0)
+        self.assertTrue(np.isinf(res["rpiq"]) and res["rpiq"] > 0)
+        self.assertAlmostEqual(res["nrmse"], 0.0)
+
+    def test_analytical_values_and_nrmse_modes(self):
+        gt = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+        pred = np.array([1.5, 1.5, 4.0, 3.5], dtype=np.float64)
+        # diff = [0.5, -0.5, 1.0, -0.5]
+        # bias = 0.125, mse = 1.75 / 4 = 0.4375, rmse = sqrt(0.4375), mae = 0.625
+        res_range = utils.calc_regression_metrics(gt, pred, nrmse_norm="range", ddof=0)
+        self.assertEqual(res_range["count"], 4)
+        self.assertAlmostEqual(res_range["bias"], 0.125)
+        self.assertAlmostEqual(res_range["mse"], 0.4375)
+        self.assertAlmostEqual(res_range["rmse"], np.sqrt(0.4375))
+        self.assertAlmostEqual(res_range["mae"], 0.625)
+        self.assertAlmostEqual(
+            res_range["rmse"] ** 2,
+            res_range["bias"] ** 2 + res_range["ubrmse"] ** 2,
+            places=12,
+        )
+        # ss_tot = 5.0, ss_res = 1.75 -> r2 = 1 - 1.75/5.0 = 0.65
+        self.assertAlmostEqual(res_range["r2"], 0.65)
+        sd_pop = np.std(gt, ddof=0)
+        sd_samp = np.std(gt, ddof=1)
+        expected_r = np.corrcoef(gt, pred)[0, 1]
+        expected_ccc = (
+            2.0
+            * np.mean((gt - gt.mean()) * (pred - pred.mean()))
+            / (np.var(gt) + np.var(pred) + (gt.mean() - pred.mean()) ** 2)
+        )
+        iqr = np.percentile(gt, 75.0) - np.percentile(gt, 25.0)
+        self.assertAlmostEqual(res_range["pearson_r"], expected_r)
+        self.assertAlmostEqual(res_range["ccc"], expected_ccc)
+        self.assertAlmostEqual(res_range["rpd"], sd_pop / np.sqrt(0.4375))
+        self.assertAlmostEqual(res_range["rpiq"], iqr / np.sqrt(0.4375))
+        self.assertAlmostEqual(res_range["nrmse"], np.sqrt(0.4375) / 3.0)
+
+        res_std = utils.calc_regression_metrics(gt, pred, nrmse_norm="std", ddof=1)
+        self.assertAlmostEqual(res_std["rpd"], sd_samp / np.sqrt(0.4375))
+        self.assertAlmostEqual(res_std["nrmse"], np.sqrt(0.4375) / sd_samp)
+
+        res_mean = utils.calc_regression_metrics(gt, pred, nrmse_norm="mean")
+        self.assertAlmostEqual(res_mean["nrmse"], np.sqrt(0.4375) / np.mean(gt))
+
+        res_iqr = utils.calc_regression_metrics(gt, pred, nrmse_norm="iqr")
+        self.assertAlmostEqual(res_iqr["nrmse"], np.sqrt(0.4375) / iqr)
+
+    def test_constant_offset_separates_bias_and_correlation(self):
+        gt = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+        pred = gt + 5.0
+        res = utils.calc_regression_metrics(gt, pred)
+        self.assertAlmostEqual(res["bias"], 5.0)
+        self.assertAlmostEqual(res["rmse"], 5.0)
+        self.assertAlmostEqual(res["ubrmse"], 0.0)
+        self.assertAlmostEqual(res["pearson_r"], 1.0)
+        self.assertLess(res["ccc"], 1.0)
+
+    def test_masks_nan_inf_masked_array_nodata_and_tensors(self):
+        gt = np.array([[1.0, 2.0, np.nan], [3.0, -9999.0, 4.0]], dtype=np.float64)
+        pred = np.array([[1.0, 2.0, 99.0], [np.inf, 5.0, 4.0]], dtype=np.float64)
+        res = utils.calc_regression_metrics(gt, pred, nodata=-9999.0)
+        self.assertEqual(res["count"], 3)
+        self.assertAlmostEqual(res["rmse"], 0.0)
+        self.assertAlmostEqual(res["r2"], 1.0)
+
+        gt_ma = np.ma.array(gt, mask=[[False, False, False], [False, True, False]])
+        pred_ma = np.ma.array(pred, mask=[[False, False, False], [True, False, False]])
+        res_ma = utils.calc_regression_metrics(gt_ma, pred_ma)
+        self.assertEqual(res_ma["count"], 3)
+        self.assertAlmostEqual(res_ma["r2"], 1.0)
+
+        gt_t = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+        pred_t = torch.tensor([1.0, 2.0, 3.0, 5.0], dtype=torch.float32)
+        res_t = utils.calc_regression_metrics(gt_t, pred_t)
+        self.assertEqual(res_t["count"], 4)
+        self.assertAlmostEqual(res_t["mae"], 0.25)
+        self.assertAlmostEqual(res_t["rmse"], 0.5)
+
+    def test_degenerate_edge_cases(self):
+        # All invalid pixels -> count=0, all metrics NaN
+        res_empty = utils.calc_regression_metrics(
+            np.array([np.nan, -9999.0]), np.array([1.0, 2.0]), nodata=-9999.0
+        )
+        self.assertEqual(res_empty["count"], 0)
+        for k, v in res_empty.items():
+            if k != "count":
+                self.assertTrue(np.isnan(v), f"Expected NaN for {k}, got {v!r}")
+
+        # Constant ground truth: exact match vs mismatch
+        const_gt = np.array([3.0, 3.0, 3.0], dtype=np.float64)
+        res_const_ok = utils.calc_regression_metrics(const_gt, const_gt)
+        self.assertEqual(res_const_ok["r2"], 1.0)
+        self.assertEqual(res_const_ok["ccc"], 1.0)
+        self.assertTrue(np.isnan(res_const_ok["pearson_r"]))
+        self.assertTrue(np.isnan(res_const_ok["rpd"]))
+        self.assertTrue(np.isnan(res_const_ok["rpiq"]))
+        self.assertTrue(np.isnan(res_const_ok["nrmse"]))
+
+        res_const_bad = utils.calc_regression_metrics(
+            const_gt, np.array([4.0, 4.0, 4.0], dtype=np.float64)
+        )
+        self.assertAlmostEqual(res_const_bad["rmse"], 1.0)
+        self.assertTrue(np.isnan(res_const_bad["r2"]))
+        self.assertAlmostEqual(res_const_bad["ccc"], 0.0)
+
+        # Single valid pixel with ddof=0 and ddof=1
+        res_one_0 = utils.calc_regression_metrics(
+            np.array([2.0]), np.array([2.0]), ddof=0
+        )
+        self.assertEqual(res_one_0["count"], 1)
+        self.assertEqual(res_one_0["r2"], 1.0)
+        self.assertTrue(np.isnan(res_one_0["rpd"]))
+        res_one_1 = utils.calc_regression_metrics(
+            np.array([2.0]), np.array([3.0]), ddof=1
+        )
+        self.assertEqual(res_one_1["count"], 1)
+        self.assertAlmostEqual(res_one_1["rmse"], 1.0)
+        self.assertTrue(np.isnan(res_one_1["rpd"]))
+
+    def test_geotiff_paths_alignment_multiband_and_nodata(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gt_path = os.path.join(tmp, "gt.tif")
+            pred_path = os.path.join(tmp, "pred.tif")
+            bad_crs_path = os.path.join(tmp, "bad_crs.tif")
+            bad_tf_path = os.path.join(tmp, "bad_tf.tif")
+            tf = from_origin(500000.0, 4000000.0, 10.0, 10.0)
+
+            gt_b1 = np.array([[1.0, 2.0], [3.0, -9999.0]], dtype=np.float32)
+            gt_b2 = np.array([[10.0, 20.0], [30.0, 40.0]], dtype=np.float32)
+            pred_b1 = np.array([[1.0, 2.0], [3.0, 0.0]], dtype=np.float32)
+            pred_b2 = np.array([[11.0, 21.0], [31.0, 41.0]], dtype=np.float32)
+
+            for path, b1, b2, crs, transform in (
+                (gt_path, gt_b1, gt_b2, "EPSG:32610", tf),
+                (pred_path, pred_b1, pred_b2, "EPSG:32610", tf),
+                (bad_crs_path, pred_b1, pred_b2, "EPSG:32611", tf),
+                (
+                    bad_tf_path,
+                    pred_b1,
+                    pred_b2,
+                    "EPSG:32610",
+                    from_origin(500005.0, 4000000.0, 10.0, 10.0),
+                ),
+            ):
+                with rasterio.open(
+                    path,
+                    "w",
+                    driver="GTiff",
+                    height=2,
+                    width=2,
+                    count=2,
+                    dtype="float32",
+                    nodata=-9999.0,
+                    crs=crs,
+                    transform=transform,
+                ) as dst:
+                    dst.write(b1, 1)
+                    dst.write(b2, 2)
+
+            res_b1 = utils.calc_regression_metrics(gt_path, pred_path, band=1)
+            self.assertEqual(res_b1["count"], 3)
+            self.assertAlmostEqual(res_b1["rmse"], 0.0)
+
+            res_b2 = utils.calc_regression_metrics(gt_path, pred_path, band=2)
+            self.assertEqual(res_b2["count"], 4)
+            self.assertAlmostEqual(res_b2["bias"], 1.0)
+            self.assertAlmostEqual(res_b2["rmse"], 1.0)
+
+            with self.assertRaisesRegex(ValueError, "Raster CRS mismatch"):
+                utils.calc_regression_metrics(gt_path, bad_crs_path)
+            with self.assertRaisesRegex(ValueError, "Raster transform mismatch"):
+                utils.calc_regression_metrics(gt_path, bad_tf_path)
+
+    def test_invalid_arguments_and_shape_mismatch(self):
+        arr = np.array([1.0, 2.0, 3.0])
+        with self.assertRaisesRegex(ValueError, "Shape mismatch"):
+            utils.calc_regression_metrics(arr, np.array([1.0, 2.0]))
+        with self.assertRaisesRegex(ValueError, "nrmse_norm"):
+            utils.calc_regression_metrics(arr, arr, nrmse_norm="max")
+        with self.assertRaisesRegex(ValueError, "ddof"):
+            utils.calc_regression_metrics(arr, arr, ddof=2)
+        with self.assertRaisesRegex(ValueError, "ddof"):
+            utils.calc_regression_metrics(arr, arr, ddof=True)
+        with self.assertRaisesRegex(ValueError, "band"):
+            utils.calc_regression_metrics(arr, arr, band=0)
+        with self.assertRaisesRegex(ValueError, "band"):
+            utils.calc_regression_metrics(arr, arr, band=True)
+        with self.assertRaisesRegex(ValueError, "nodata"):
+            utils.calc_regression_metrics(arr, arr, nodata=True)
+
+    def test_lazy_export_surface(self):
+        import geoai
+
+        self.assertIn("calc_regression_metrics", geoai._LAZY_SYMBOL_MAP)
+        self.assertIn("calc_regression_metrics", geoai.utils.__all__)
+        self.assertIs(
+            geoai.calc_regression_metrics, geoai.utils.calc_regression_metrics
+        )
+
+    def test_native_dtype_nodata_matching(self):
+        # float32 sentinel matching before float64 upcast
+        gt_f32 = np.array([-3.4028235e38, 1.0, 2.0], dtype=np.float32)
+        pred_f32 = np.array([0.0, 1.0, 2.0], dtype=np.float32)
+        res_max = utils.calc_regression_metrics(gt_f32, pred_f32, nodata=-3.4028235e38)
+        self.assertEqual(res_max["count"], 2)
+        self.assertAlmostEqual(res_max["rmse"], 0.0)
+
+        gt_p1 = np.array([0.1, 1.0, 2.0], dtype=np.float32)
+        pred_p1 = np.array([9.0, 1.0, 2.0], dtype=np.float32)
+        res_p1 = utils.calc_regression_metrics(gt_p1, pred_p1, nodata=0.1)
+        self.assertEqual(res_p1["count"], 2)
+        self.assertAlmostEqual(res_p1["rmse"], 0.0)
+
+        # Out-of-range and fractional sentinels on uint8 must not raise OverflowError
+        gt_u8 = np.array([10, 20, 30], dtype=np.uint8)
+        res_oob = utils.calc_regression_metrics(gt_u8, gt_u8, nodata=-9999.0)
+        self.assertEqual(res_oob["count"], 3)
+        res_frac = utils.calc_regression_metrics(gt_u8, gt_u8, nodata=0.5)
+        self.assertEqual(res_frac["count"], 3)
+
+        # Exact int64 sentinel matching (beyond float64 53-bit precision)
+        sentinel_i64 = 2**54 + 1
+        gt_i64 = np.array([sentinel_i64, 10, 20], dtype=np.int64)
+        pred_i64 = np.array([0, 10, 20], dtype=np.int64)
+        res_i64 = utils.calc_regression_metrics(gt_i64, pred_i64, nodata=sentinel_i64)
+        self.assertEqual(res_i64["count"], 2)
+        self.assertAlmostEqual(res_i64["rmse"], 0.0)
+
+    def test_exact_constancy_with_float_rounding_values(self):
+        gt_const = np.full(3, 0.1, dtype=np.float64)
+        res_same = utils.calc_regression_metrics(gt_const, gt_const)
+        self.assertEqual(res_same["r2"], 1.0)
+        self.assertEqual(res_same["ccc"], 1.0)
+        for key in ("pearson_r", "rpd", "rpiq", "nrmse"):
+            self.assertTrue(np.isnan(res_same[key]), f"{key}={res_same[key]!r}")
+        for norm in ("std", "iqr"):
+            res_n = utils.calc_regression_metrics(gt_const, gt_const, nrmse_norm=norm)
+            self.assertTrue(np.isnan(res_n["nrmse"]))
+
+        pred_diff = np.full(3, 1.1, dtype=np.float64)
+        res_diff = utils.calc_regression_metrics(gt_const, pred_diff, nrmse_norm="std")
+        self.assertAlmostEqual(res_diff["rmse"], 1.0)
+        self.assertEqual(res_diff["ccc"], 0.0)
+        for key in ("r2", "pearson_r", "rpd", "rpiq", "nrmse"):
+            self.assertTrue(np.isnan(res_diff[key]), f"{key}={res_diff[key]!r}")
+
+    def test_imprecise_64bit_integers_rejected_after_masking(self):
+        # Distinct int64 values that round identically in float64 must fail loudly.
+        with self.assertRaisesRegex(ValueError, "exact float64 range"):
+            utils.calc_regression_metrics(
+                np.array([2**60], dtype=np.int64),
+                np.array([2**60 + 1], dtype=np.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "exact float64 range"):
+            utils.calc_regression_metrics(
+                np.array([np.iinfo(np.int64).min, 0], dtype=np.int64),
+                np.array([0, 0], dtype=np.int64),
+            )
+        with self.assertRaisesRegex(ValueError, "exact float64 range"):
+            utils.calc_regression_metrics(
+                np.array([2**60, 1], dtype=np.uint64),
+                np.array([2**60, 1], dtype=np.uint64),
+            )
+
+        # Boundary +/- 2**53 remain exact in float64 and succeed.
+        bound = 2**53
+        res_bound = utils.calc_regression_metrics(
+            np.array([-bound, bound], dtype=np.int64),
+            np.array([-bound, bound], dtype=np.int64),
+        )
+        self.assertEqual(res_bound["count"], 2)
+        self.assertEqual(res_bound["r2"], 1.0)
+
+        # Out-of-range int64 pixels excluded by explicit nodata or mask are allowed.
+        gt_nd = np.array([2**60, 10, 20], dtype=np.int64)
+        pred_nd = np.array([2**60 + 1, 10, 20], dtype=np.int64)
+        res_nd = utils.calc_regression_metrics(gt_nd, pred_nd, nodata=2**60)
+        self.assertEqual(res_nd["count"], 2)
+        self.assertEqual(res_nd["rmse"], 0.0)
+
+        gt_ma = np.ma.array([2**60, 10, 20], mask=[True, False, False], dtype=np.int64)
+        pred_ma = np.array([0, 10, 20], dtype=np.int64)
+        res_ma = utils.calc_regression_metrics(gt_ma, pred_ma)
+        self.assertEqual(res_ma["count"], 2)
+        self.assertEqual(res_ma["rmse"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

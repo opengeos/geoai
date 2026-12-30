@@ -1,5 +1,7 @@
 """Segmentation, confusion-matrix, boundary, calibration, and vector evaluation utilities."""
 
+import math
+import numbers
 import os
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -13,6 +15,7 @@ __all__ = [
     "calc_iou",
     "calc_f1_score",
     "calc_segmentation_metrics",
+    "calc_regression_metrics",
     "compute_confusion_matrix_report",
     "evaluate_vector_predictions",
 ]
@@ -1409,3 +1412,292 @@ def evaluate_vector_predictions(
     if return_matches:
         out["matches"] = all_matches
     return out
+
+
+_NRMSE_NORMALIZERS = ("range", "std", "mean", "iqr")
+_MAX_EXACT_FLOAT64_INT = 1 << 53
+
+
+def _nodata_equals_native(raw_arr: np.ndarray, nodata: numbers.Real) -> np.ndarray:
+    """Compare *raw_arr* against *nodata* in *raw_arr*'s original numeric dtype."""
+    if not isinstance(nodata, (int, np.integer)) and math.isnan(float(nodata)):
+        if np.issubdtype(raw_arr.dtype, np.floating):
+            return np.isnan(raw_arr)
+        return np.zeros(raw_arr.shape, dtype=bool)
+    if np.issubdtype(raw_arr.dtype, np.floating):
+        nd_float = float(nodata)
+        with np.errstate(over="ignore"):
+            nd_native = raw_arr.dtype.type(nd_float)
+        if math.isfinite(nd_float) and not np.isfinite(nd_native):
+            return np.zeros(raw_arr.shape, dtype=bool)
+        return np.asarray(raw_arr == nd_native, dtype=bool)
+    if np.issubdtype(raw_arr.dtype, np.integer):
+        if isinstance(nodata, (int, np.integer)):
+            nd_int = int(nodata)
+        else:
+            nd_float = float(nodata)
+            if not math.isfinite(nd_float) or nd_float != math.trunc(nd_float):
+                return np.zeros(raw_arr.shape, dtype=bool)
+            nd_int = int(nd_float)
+        info = np.iinfo(raw_arr.dtype)
+        if nd_int < info.min or nd_int > info.max:
+            return np.zeros(raw_arr.shape, dtype=bool)
+        return np.asarray(raw_arr == raw_arr.dtype.type(nd_int), dtype=bool)
+    return np.asarray(
+        np.asarray(raw_arr, dtype=np.float64) == float(nodata), dtype=bool
+    )
+
+
+def _validate_exact_float64_integers(raw_valid: np.ndarray, name: str) -> None:
+    """Reject valid 64-bit integers outside the exact float64 range ``[-2**53, 2**53]``."""
+    if (
+        raw_valid.size == 0
+        or not np.issubdtype(raw_valid.dtype, np.integer)
+        or raw_valid.dtype.itemsize < 8
+    ):
+        return
+    if np.issubdtype(raw_valid.dtype, np.unsignedinteger):
+        out_of_range = bool(np.any(raw_valid > np.uint64(_MAX_EXACT_FLOAT64_INT)))
+    else:
+        out_of_range = bool(
+            np.any(
+                (raw_valid > _MAX_EXACT_FLOAT64_INT)
+                | (raw_valid < -_MAX_EXACT_FLOAT64_INT)
+            )
+        )
+    if out_of_range:
+        raise ValueError(
+            f"{name} contains valid integer values outside the exact float64 "
+            "range [-2**53, 2**53]; rescale inputs to avoid precision loss."
+        )
+
+
+def calc_regression_metrics(
+    ground_truth: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    prediction: Union[str, os.PathLike, np.ndarray, torch.Tensor],
+    nodata: Optional[float] = None,
+    band: int = 1,
+    nrmse_norm: str = "range",
+    ddof: int = 0,
+) -> Dict[str, Any]:
+    """Calculate continuous regression metrics for raster, array, or tensor pairs.
+
+    Supports GeoTIFF file paths (with CRS/transform alignment validation and
+    built-in NoData masking via rasterio), NumPy arrays (including
+    :class:`numpy.ma.MaskedArray`), and PyTorch tensors.
+
+    Error sign convention: ``bias = mean(prediction - ground_truth)`` so
+    positive values indicate over-prediction and ``rmse**2 == bias**2 + ubrmse**2``.
+
+    Args:
+        ground_truth: Reference continuous target values (path, array, or tensor).
+        prediction: Predicted continuous values with the same shape as
+            ``ground_truth``.
+        nodata: Optional explicit sentinel value to exclude from both inputs
+            (matched in each input's original dtype and NaN-safe). GeoTIFF
+            internal NoData masks and non-finite values (``NaN``, ``Inf``) are
+            always excluded.
+        band: 1-based band index when reading from raster file paths.
+        nrmse_norm: Normalization denominator for ``nrmse``. One of
+            ``"range"`` (max - min), ``"std"`` (standard deviation using
+            ``ddof``), ``"mean"`` (``abs(mean(y_true))``), or ``"iqr"``
+            (Q75 - Q25). Defaults to ``"range"``.
+        ddof: Delta degrees of freedom for reference standard deviation used in
+            ``rpd`` and ``nrmse_norm="std"``. Must be ``0`` or ``1``.
+
+    Returns:
+        Dict with keys ``count``, ``rmse``, ``mae``, ``mse``, ``bias``,
+        ``ubrmse``, ``r2``, ``pearson_r``, ``ccc`` (Lin's Concordance
+        Correlation Coefficient), ``rpd``, ``rpiq``, and ``nrmse``.
+
+    Raises:
+        ValueError: If parameters are invalid, shapes differ, valid 64-bit
+            integer values fall outside ``[-2**53, 2**53]``, or both raster
+            paths are georeferenced with mismatched CRS or transforms.
+    """
+    if isinstance(band, bool) or not isinstance(band, (int, np.integer)) or band < 1:
+        raise ValueError(f"band must be a positive integer >= 1, got {band!r}.")
+    band_int = int(band)
+
+    if nrmse_norm not in _NRMSE_NORMALIZERS:
+        raise ValueError(
+            f"Unsupported nrmse_norm {nrmse_norm!r}. "
+            f"Choose from: {', '.join(_NRMSE_NORMALIZERS)}."
+        )
+
+    if (
+        isinstance(ddof, bool)
+        or not isinstance(ddof, (int, np.integer))
+        or int(ddof) not in (0, 1)
+    ):
+        raise ValueError(f"ddof must be 0 or 1, got {ddof!r}.")
+    ddof_int = int(ddof)
+
+    if nodata is not None and (
+        isinstance(nodata, bool) or not isinstance(nodata, numbers.Real)
+    ):
+        raise ValueError(f"nodata must be a real number or None, got {nodata!r}.")
+
+    gt_raw, pred_raw = _load_mask_pair(
+        ground_truth, prediction, band=band_int, require_crs=False, masked=True
+    )
+    if gt_raw.shape != pred_raw.shape:
+        raise ValueError(
+            f"Shape mismatch: ground_truth {gt_raw.shape} vs prediction {pred_raw.shape}"
+        )
+
+    gt_raw_data = np.ma.getdata(gt_raw)
+    pred_raw_data = np.ma.getdata(pred_raw)
+
+    # Match explicit NoData in each input's original dtype before float64 upcast.
+    gt_nd_mask = (
+        _nodata_equals_native(gt_raw_data, nodata) if nodata is not None else None
+    )
+    pred_nd_mask = (
+        _nodata_equals_native(pred_raw_data, nodata) if nodata is not None else None
+    )
+
+    gt_data = np.asarray(gt_raw_data, dtype=np.float64)
+    pred_data = np.asarray(pred_raw_data, dtype=np.float64)
+
+    valid_mask = np.isfinite(gt_data) & np.isfinite(pred_data)
+    if np.ma.isMaskedArray(gt_raw):
+        valid_mask &= ~np.ma.getmaskarray(gt_raw)
+    if np.ma.isMaskedArray(pred_raw):
+        valid_mask &= ~np.ma.getmaskarray(pred_raw)
+    if gt_nd_mask is not None and pred_nd_mask is not None:
+        valid_mask &= (~gt_nd_mask) & (~pred_nd_mask)
+
+    _validate_exact_float64_integers(gt_raw_data[valid_mask], "ground_truth")
+    _validate_exact_float64_integers(pred_raw_data[valid_mask], "prediction")
+
+    y_true = gt_data[valid_mask]
+    y_pred = pred_data[valid_mask]
+    count = int(y_true.size)
+
+    nan = float("nan")
+    if count == 0:
+        return {
+            "count": 0,
+            "rmse": nan,
+            "mae": nan,
+            "mse": nan,
+            "bias": nan,
+            "ubrmse": nan,
+            "r2": nan,
+            "pearson_r": nan,
+            "ccc": nan,
+            "rpd": nan,
+            "rpiq": nan,
+            "nrmse": nan,
+        }
+
+    exact_match = bool(np.array_equal(y_true, y_pred))
+    y_const = bool(np.all(y_true == y_true[0]))
+    p_const = bool(np.all(y_pred == y_pred[0]))
+
+    if exact_match:
+        bias = 0.0
+        mae = 0.0
+        mse = 0.0
+        rmse = 0.0
+        ubrmse = 0.0
+    else:
+        diff = y_pred - y_true
+        bias = float(np.mean(diff))
+        mae = float(np.mean(np.abs(diff)))
+        mse = float(np.mean(diff * diff))
+        rmse = math.sqrt(mse)
+        diff_const = bool(np.all(diff == diff[0]))
+        ubrmse = 0.0 if diff_const else float(np.sqrt(np.mean((diff - bias) ** 2)))
+
+    y_mean = float(y_true[0]) if y_const else float(np.mean(y_true))
+    p_mean = float(y_pred[0]) if p_const else float(np.mean(y_pred))
+    dt = np.zeros_like(y_true) if y_const else (y_true - y_mean)
+    dp = np.zeros_like(y_pred) if p_const else (y_pred - p_mean)
+
+    var_t = 0.0 if y_const else float(np.mean(dt * dt))
+    var_p = 0.0 if p_const else float(np.mean(dp * dp))
+
+    if y_const:
+        r2 = 1.0 if exact_match else nan
+    elif exact_match:
+        r2 = 1.0
+    elif var_t > 0.0:
+        r2 = float(1.0 - mse / var_t)
+    else:
+        r2 = nan
+
+    if y_const or p_const or var_t == 0.0 or var_p == 0.0:
+        pearson_r = nan
+        ccc = (1.0 if exact_match else 0.0) if (y_const and p_const) else 0.0
+    else:
+        cov = float(np.mean(dt * dp))
+        pearson_r = float(
+            np.clip(cov / (math.sqrt(var_t) * math.sqrt(var_p)), -1.0, 1.0)
+        )
+        denom_ccc = var_t + var_p + (y_mean - p_mean) ** 2
+        if denom_ccc > 0.0:
+            ccc = float(np.clip(2.0 * cov / denom_ccc, -1.0, 1.0))
+        else:
+            ccc = 1.0 if exact_match else nan
+
+    if count <= ddof_int:
+        sd_true = nan
+    elif y_const:
+        sd_true = 0.0
+    elif ddof_int == 0:
+        sd_true = math.sqrt(var_t)
+    else:
+        sd_true = math.sqrt(var_t * count / (count - 1))
+
+    if y_const or math.isnan(sd_true):
+        rpd = nan
+    elif rmse == 0.0:
+        rpd = float("inf") if sd_true > 0.0 else nan
+    else:
+        rpd = float(sd_true / rmse)
+
+    if y_const:
+        iqr = 0.0
+        val_range = 0.0
+    else:
+        q75, q25 = np.percentile(y_true, [75.0, 25.0])
+        iqr = float(q75 - q25)
+        val_range = float(np.max(y_true) - np.min(y_true))
+
+    if y_const:
+        rpiq = nan
+    elif rmse == 0.0:
+        rpiq = float("inf") if iqr > 0.0 else nan
+    else:
+        rpiq = float(iqr / rmse)
+
+    if nrmse_norm == "range":
+        denom = val_range
+    elif nrmse_norm == "std":
+        denom = 0.0 if y_const else sd_true
+    elif nrmse_norm == "mean":
+        denom = abs(y_mean)
+    else:
+        denom = iqr
+
+    if math.isfinite(denom) and denom > 0.0:
+        nrmse = 0.0 if rmse == 0.0 else float(rmse / denom)
+    else:
+        nrmse = nan
+
+    return {
+        "count": count,
+        "rmse": rmse,
+        "mae": mae,
+        "mse": mse,
+        "bias": bias,
+        "ubrmse": ubrmse,
+        "r2": r2,
+        "pearson_r": pearson_r,
+        "ccc": ccc,
+        "rpd": rpd,
+        "rpiq": rpiq,
+        "nrmse": nrmse,
+    }

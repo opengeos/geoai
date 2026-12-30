@@ -99,6 +99,7 @@ _LAZY_IMPORTS: dict = {
     # .metrics
     "calc_f1_score": "metrics",
     "calc_iou": "metrics",
+    "calc_regression_metrics": "metrics",
     "calc_segmentation_metrics": "metrics",
     "compute_confusion_matrix_report": "metrics",
     "evaluate_vector_predictions": "metrics",
@@ -170,6 +171,7 @@ __all__ = [
     "plot_batch",
     "calc_stats",
     "calc_iou",
+    "calc_regression_metrics",
     "calc_segmentation_metrics",
     "compute_confusion_matrix_report",
     "evaluate_vector_predictions",

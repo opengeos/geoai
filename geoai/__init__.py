@@ -255,6 +255,7 @@ _LAZY_SYMBOL_MAP = {
     "plot_batch": ("utils", None),
     "calc_stats": ("utils", None),
     "calc_iou": ("utils", None),
+    "calc_regression_metrics": ("utils", None),
     "calc_segmentation_metrics": ("utils", None),
     "compute_confusion_matrix_report": ("utils", None),
     "evaluate_vector_predictions": ("utils", None),
