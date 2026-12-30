@@ -19,7 +19,15 @@ from skimage.transform import resize
 
 
 def _validate_matching_crs(src1, src2) -> None:
-    """Ensure two open rasters share the same CRS (or are both unreferenced)."""
+    """Ensure two open rasters share the same CRS (or are both unreferenced).
+
+    Args:
+        src1: First open rasterio dataset.
+        src2: Second open rasterio dataset.
+
+    Raises:
+        ValueError: If the CRSs differ or only one raster has a CRS.
+    """
     if (src1.crs is None) != (src2.crs is None):
         raise ValueError(
             f"CRS mismatch between images: image1 has {src1.crs} and "
@@ -34,11 +42,39 @@ def _validate_matching_crs(src1, src2) -> None:
         )
 
 
+def _read_band_validity(src, bands: List[int], window=None) -> np.ndarray:
+    """Collapse per-band masks into one 2D pixel validity mask.
+
+    uint8 imagery is not stretched, and its NoData value (usually 0 or 255) is
+    also a legitimate value in a single band (dark water, saturated roofs), so a
+    uint8 pixel is invalid only when every band is masked, as in GDAL's dataset
+    mask. Other dtypes are stretched, where one sentinel such as -9999 would
+    distort the range, so any masked band invalidates the pixel.
+
+    Args:
+        src: Open rasterio dataset.
+        bands (List[int]): 1-based band indexes to combine.
+        window: Optional rasterio window to read.
+
+    Returns:
+        np.ndarray: Boolean array of shape (H, W), True where valid.
+    """
+    masks = src.read_masks(bands, window=window) > 0
+    if all(src.dtypes[b - 1] == "uint8" for b in bands):
+        return np.any(masks, axis=0)
+    return np.all(masks, axis=0)
+
+
 def _read_rgb_raw(src, window=None) -> Tuple[np.ndarray, Affine, Optional[np.ndarray]]:
     """Read up to 3 bands from *src* (or *window*) as HWC with a 2D pixel validity mask.
 
-    Returns ``(arr_hwc, transform, valid_2d)`` where ``valid_2d`` is ``None``
-    when every pixel is valid, or an ``(H, W)`` boolean array otherwise.
+    Args:
+        src: Open rasterio dataset.
+        window: Optional rasterio window, or a tuple of row and column slices.
+
+    Returns:
+        Tuple of (arr_hwc, transform, valid_2d), where ``valid_2d`` is ``None``
+        when every pixel is valid, or an ``(H, W)`` boolean array otherwise.
     """
     bands = list(range(1, min(3, src.count) + 1))
     if window is not None:
@@ -92,11 +128,9 @@ def _read_rgb_raw(src, window=None) -> Tuple[np.ndarray, Affine, Optional[np.nda
                     warnings.filterwarnings(
                         "ignore", category=rasterio.errors.NodataShadowWarning
                     )
-                    raw_mask &= np.all(
-                        src.read_masks(color_bands, window=eff_win) > 0, axis=0
-                    )
+                    raw_mask &= _read_band_validity(src, color_bands, eff_win)
         else:
-            raw_mask = np.all(src.read_masks(bands, window=eff_win) > 0, axis=0)
+            raw_mask = _read_band_validity(src, bands, eff_win)
         if not raw_mask.all():
             valid = raw_mask
 
@@ -113,7 +147,16 @@ def _read_rgb_raw(src, window=None) -> Tuple[np.ndarray, Affine, Optional[np.nda
 def _normalize_to_uint8(
     arr_hwc: np.ndarray, valid_2d: Optional[np.ndarray] = None
 ) -> np.ndarray:
-    """Normalize an HWC array to uint8, excluding invalid pixels from scaling."""
+    """Normalize an HWC array to uint8, excluding invalid pixels from scaling.
+
+    Args:
+        arr_hwc (np.ndarray): Array of shape (H, W, C). uint8 is not rescaled.
+        valid_2d (np.ndarray, optional): Boolean (H, W) validity mask. Defaults
+            to None (every pixel valid).
+
+    Returns:
+        np.ndarray: uint8 array of the same shape with invalid pixels set to 0.
+    """
     if arr_hwc.dtype == np.uint8:
         if valid_2d is not None and not valid_2d.all():
             out = arr_hwc.copy()
@@ -206,13 +249,30 @@ def _normalize_to_uint8(
 
 
 def _read_rgb_uint8(src, window=None) -> Tuple[np.ndarray, Affine]:
-    """Read up to 3 bands from *src* (or *window*) as uint8 HWC, ignoring NoData/NaN."""
+    """Read up to 3 bands from *src* (or *window*) as uint8 HWC, ignoring NoData/NaN.
+
+    Args:
+        src: Open rasterio dataset.
+        window: Optional rasterio window, or a tuple of row and column slices.
+
+    Returns:
+        Tuple of (uint8 HWC array, affine transform).
+    """
     arr_hwc, transform, valid_2d = _read_rgb_raw(src, window=window)
     return _normalize_to_uint8(arr_hwc, valid_2d), transform
 
 
 def _resample_axis_coverage(arr: np.ndarray, dst_len: int, axis: int) -> np.ndarray:
-    """Resample validity coverage along *axis* using exact box-average or nearest-neighbor."""
+    """Resample validity coverage along *axis* by exact box-average or nearest-neighbor.
+
+    Args:
+        arr (np.ndarray): 2D coverage array.
+        dst_len (int): Output length along *axis*.
+        axis (int): Axis to resample.
+
+    Returns:
+        np.ndarray: Coverage with ``dst_len`` samples along *axis*.
+    """
     src_len = arr.shape[axis]
     if src_len == dst_len:
         return arr
@@ -239,7 +299,15 @@ def _resample_axis_coverage(arr: np.ndarray, dst_len: int, axis: int) -> np.ndar
 def _compute_footprint_coverage(
     arr: np.ndarray, target_shape: Tuple[int, int]
 ) -> np.ndarray:
-    """Compute exact 2D footprint coverage on *target_shape*, shrinking axes first."""
+    """Compute exact 2D footprint coverage on *target_shape*, shrinking axes first.
+
+    Args:
+        arr (np.ndarray): 2D validity mask or coverage array.
+        target_shape (Tuple[int, int]): Output (height, width).
+
+    Returns:
+        np.ndarray: Valid fraction of each output pixel, in [0, 1].
+    """
     cov = arr.astype(np.float64, copy=False)
     if target_shape[1] < arr.shape[1] and target_shape[0] > arr.shape[0]:
         cov = _resample_axis_coverage(cov, target_shape[1], axis=1)
@@ -253,7 +321,15 @@ def _compute_footprint_coverage(
 def _project_validity_mask(
     mask: np.ndarray, target_shape: Tuple[int, int]
 ) -> np.ndarray:
-    """Project a 2D boolean validity mask onto *target_shape* via exact footprint coverage."""
+    """Project a 2D boolean validity mask onto *target_shape* by footprint coverage.
+
+    Args:
+        mask (np.ndarray): Boolean (H, W) validity mask.
+        target_shape (Tuple[int, int]): Output (height, width).
+
+    Returns:
+        np.ndarray: Boolean mask, True where at least half the pixel is valid.
+    """
     if mask.shape == target_shape:
         return mask
     return _compute_footprint_coverage(mask, target_shape) >= (0.5 - 1e-12)
@@ -262,7 +338,15 @@ def _project_validity_mask(
 def _and_masks(
     a: Optional[np.ndarray], b: Optional[np.ndarray]
 ) -> Optional[np.ndarray]:
-    """Return the elementwise AND of two optional boolean masks."""
+    """Return the elementwise AND of two optional boolean masks.
+
+    Args:
+        a (np.ndarray, optional): First mask, or None when all valid.
+        b (np.ndarray, optional): Second mask, or None when all valid.
+
+    Returns:
+        np.ndarray: Combined mask, or None when both inputs are None.
+    """
     if a is None:
         return b
     if b is None:
@@ -281,7 +365,32 @@ def _combine_validity_masks(
     Optional[np.ndarray],
     Optional[np.ndarray],
 ]:
-    """Intersect 2D validity masks onto each image's grid and common coarse envelope."""
+    """Intersect 2D validity masks onto each image's grid and a common coarse grid.
+
+    Both arrays cover the same ground extent, so only their shapes matter:
+
+    1. Same shape: AND the masks.
+    2. Different shapes: project both masks onto the common grid, which takes the
+       smaller height and the smaller width. A common pixel is valid when at
+       least half its footprint is valid in both images. Project that result
+       back and AND it with each native mask.
+    3. When each image is finer along a different axis, multiply the two coverage
+       fractions before thresholding, so half-valid rows crossed with half-valid
+       columns count as a quarter valid.
+    4. Drop common pixels left with no valid native pixel in either image, so
+       neither image stretches over data the other one rejects.
+
+    Args:
+        shape1 (Tuple[int, int]): (height, width) of the first image.
+        shape2 (Tuple[int, int]): (height, width) of the second image.
+        mask1 (np.ndarray, optional): Validity of the first image, or None.
+        mask2 (np.ndarray, optional): Validity of the second image, or None.
+
+    Returns:
+        Tuple of (joint1, joint2, joint_common, joint_coverage): the joint mask
+        on each native grid, the joint mask on the common grid, and the joint
+        coverage fraction, set only in case 3. Any of them can be None.
+    """
     if mask1 is None and mask2 is None:
         return None, None, None, None
     if shape1 == shape2:
@@ -329,7 +438,21 @@ def _resize_rgb_uint8(
     own_mask: Optional[np.ndarray] = None,
     anti_aliasing: Optional[bool] = None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Resize an HWC uint8 image while keeping masked pixels out of interpolation."""
+    """Resize an HWC uint8 image while keeping masked pixels out of interpolation.
+
+    Args:
+        img (np.ndarray): uint8 array of shape (H, W, C).
+        target_shape (Tuple[int, int]): Output (height, width).
+        valid_2d (np.ndarray, optional): Pixels that may contribute to the
+            interpolation. Defaults to None (all pixels).
+        own_mask (np.ndarray, optional): Mask that decides which output pixels
+            are kept (at least half valid). Defaults to None (no extra test).
+        anti_aliasing (bool, optional): Passed to ``skimage.transform.resize``.
+            Defaults to None (its default).
+
+    Returns:
+        Tuple of (resized uint8 image, validity mask or None when all valid).
+    """
     if img.shape[:2] == target_shape:
         return img, valid_2d
     kwargs: Dict[str, Any] = {"preserve_range": True}
@@ -363,7 +486,18 @@ def _apply_joint_validity(
     mask2: Optional[np.ndarray],
     extra_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Zero pixels invalid in either image so single-date NoData causes no fake change."""
+    """Zero pixels invalid in either image so single-date NoData causes no fake change.
+
+    Args:
+        img1 (np.ndarray): First uint8 image of shape (H, W, C).
+        img2 (np.ndarray): Second uint8 image with the same height and width.
+        mask1 (np.ndarray, optional): Validity of the first image.
+        mask2 (np.ndarray, optional): Validity of the second image.
+        extra_mask (np.ndarray, optional): Additional validity mask to apply.
+
+    Returns:
+        Tuple of the two images with jointly invalid pixels set to 0.
+    """
     if extra_mask is None and mask1 is mask2:
         return img1, img2
     joint_valid = _and_masks(_and_masks(mask1, mask2), extra_mask)
@@ -611,7 +745,10 @@ class ChangeDetection:
 
     def _read_and_align_images(self, image1_path, image2_path, target_size=1024):
         """
-        Read and align two GeoTIFF images, handling different extents and projections.
+        Read and align two GeoTIFF images that share a CRS, handling different extents.
+
+        Pixels that are NoData, NaN or transparent in either image are set to 0 in
+        both, so they are not reported as change.
 
         Args:
             image1_path (str): Path to first image
@@ -619,7 +756,10 @@ class ChangeDetection:
             target_size (int): Target size for processing (default 1024 for torchange)
 
         Returns:
-            tuple: (aligned_img1, aligned_img2, transform, crs, bounds)
+            tuple: (aligned_img1, aligned_img2, transform, crs, original_shape)
+
+        Raises:
+            ValueError: If the CRSs do not match or the images do not overlap.
         """
         with rasterio.open(image1_path) as src1, rasterio.open(image2_path) as src2:
             _validate_matching_crs(src1, src2)
@@ -2259,6 +2399,9 @@ class ChangeStarDetection:
     ) -> Tuple[np.ndarray, np.ndarray, Any, Any, Tuple[int, int]]:
         """Read and align two GeoTIFF images by their spatial overlap.
 
+        Pixels that are NoData, NaN or transparent in either image are set to 0 in
+        both, so they are not reported as change.
+
         Args:
             image1_path (str): Path to the first (before) image.
             image2_path (str): Path to the second (after) image.
@@ -2272,7 +2415,7 @@ class ChangeStarDetection:
                 - shape: (height, width) of the overlap area.
 
         Raises:
-            ValueError: If the images do not overlap.
+            ValueError: If the CRSs do not match or the images do not overlap.
         """
         with rasterio.open(image1_path) as src1, rasterio.open(image2_path) as src2:
             _validate_matching_crs(src1, src2)

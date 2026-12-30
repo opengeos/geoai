@@ -613,6 +613,25 @@ class TestReadAndAlignNoDataAndCRS(unittest.TestCase):
         self.assertGreater(int(img_u16[0, 1, 0]), 100)
         self.assertEqual(int(img_u16[1, 1, 0]), 255)
 
+    def test_uint8_single_band_nodata_value_stays_valid(self):
+        """A uint8 pixel is NoData only when every band holds the NoData value."""
+        for nodata in (0, 255):
+            with self.subTest(nodata=nodata):
+                before = np.full((3, 16, 16), 100, dtype=np.uint8)
+                before[0, :, 8:] = nodata  # e.g. dark water or a saturated roof
+                before[:, 0, 0] = nodata
+                after = np.full((3, 16, 16), 180, dtype=np.uint8)
+                p1 = self._write_raster(f"b_{nodata}.tif", before, nodata=nodata)
+                p2 = self._write_raster(f"a_{nodata}.tif", after, nodata=nodata)
+                for img1, img2 in (
+                    self.cd._read_and_align_images(p1, p2, target_size=16)[:2],
+                    self.cs._read_and_align_images(p1, p2)[:2],
+                ):
+                    self.assertEqual(img1[4, 12].tolist(), [nodata, 100, 100])
+                    self.assertEqual(img2[4, 12].tolist(), [180, 180, 180])
+                    self.assertTrue(np.all(img1[0, 0] == 0))
+                    self.assertTrue(np.all(img2[0, 0] == 0))
+
     def test_masked_resize_and_uint64_precision(self):
         """Masked pixels do not darken valid neighbors, zero jointly, and uint64/complex work."""
         arr_masked = np.full((3, 16, 16), 120, dtype=np.uint8)
