@@ -135,9 +135,11 @@ def _normalize_to_uint8(
         else:
             arr_min = float(arr_hwc.min(where=valid_3d, initial=np.inf))
             arr_max = float(arr_hwc.max(where=valid_3d, initial=-np.inf))
-        val_range = arr_max - arr_min
-        if val_range > 0.0:
-            scale = 255.0 / val_range
+        if arr_max > arr_min:
+            val_range = arr_max - arr_min
+            use_half = not math.isfinite(val_range)
+            eff_min = arr_min * 0.5 if use_half else arr_min
+            eff_range = (arr_max * 0.5 - eff_min) if use_half else val_range
             for r0 in range(0, arr_hwc.shape[0], 256):
                 r1 = r0 + 256
                 v = None if valid_3d is None else valid_3d[r0:r1]
@@ -149,8 +151,11 @@ def _normalize_to_uint8(
                     chunk = np.where(v, arr_hwc[r0:r1], arr_min).astype(
                         np.float64, copy=False
                     )
-                chunk -= arr_min
-                chunk *= scale
+                if use_half:
+                    chunk *= 0.5
+                chunk -= eff_min
+                chunk /= eff_range
+                chunk *= 255.0
                 np.rint(chunk, out=chunk)
                 np.clip(chunk, 0.0, 255.0, out=chunk)
                 out_chunk = chunk.astype(np.uint8)

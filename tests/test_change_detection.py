@@ -1032,6 +1032,21 @@ class TestReadAndAlignNoDataAndCRS(unittest.TestCase):
         self.assertTrue(np.all(m2_out[:, 1, :] == 0))
         self.assertTrue(np.all(m6_out[:, 1, :] == 0))
 
+        # Extreme float64 ranges (tiny ~1e-310 and huge ±1e308) preserve contrast cleanly
+        import warnings
+
+        tiny = np.tile(np.array([0.0, 1e-310, 2e-310], dtype=np.float64), (3, 4, 2))
+        huge = np.tile(np.array([-1e308, 0.0, 1e308], dtype=np.float64), (3, 4, 2))
+        p_tiny = self._write_raster("tiny_f64.tif", tiny)
+        p_huge = self._write_raster("huge_f64.tif", huge)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            t_img, _, _, _ = self.cs._read_geotiff(p_tiny)
+            h_img, _, _, _ = self.cs._read_geotiff(p_huge)
+        self.assertEqual(caught, [])
+        self.assertEqual(t_img[0, :3, 0].tolist(), [0, 128, 255])
+        self.assertEqual(h_img[0, :3, 0].tolist(), [0, 128, 255])
+
 
 # ---------------------------------------------------------------------------
 # detect_changes
