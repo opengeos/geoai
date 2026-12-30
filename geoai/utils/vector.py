@@ -1092,6 +1092,14 @@ def write_vector(
 
     Missing parent directories are created automatically.
 
+    Pass ``mode="a"`` to append to an existing non-Parquet file. Except for
+    shapefiles, each append copies the whole file first so that a failed write
+    leaves the original intact; combine many small batches before writing.
+    Close other connections to an existing GeoPackage before writing to it, or
+    features can be lost. If a ``-wal`` or ``-journal`` file is still beside it,
+    first open the GeoPackage with SQLite, run
+    ``PRAGMA wal_checkpoint(TRUNCATE)`` and close it to recover.
+
     Args:
         gdf: Input ``geopandas.GeoDataFrame`` to write.
         output_path: Destination vector file path.
@@ -1099,7 +1107,7 @@ def write_vector(
             ``"FlatGeobuf"``, ``"ESRI Shapefile"``, or ``"Parquet"``). When
             ``None``, inferred from the file extension.
         overwrite: If ``False`` and ``output_path`` already exists, raises
-            ``FileExistsError``. Defaults to ``True``.
+            ``FileExistsError``, even when appending. Defaults to ``True``.
         **kwargs: Additional keyword arguments forwarded to ``gdf.to_parquet``
             or ``gdf.to_file``.
 
@@ -1176,6 +1184,10 @@ def write_vector(
     tmp_dir = tempfile.mkdtemp(dir=parent_dir, prefix=".geoai_vec_")
     tmp_path = os.path.join(tmp_dir, os.path.basename(out_path))
     try:
+        # Append to a copy so the existing features survive the atomic replace.
+        append = kwargs.get("mode") == "a" or kwargs.get("append", False)
+        if append and os.path.isfile(out_path):
+            shutil.copyfile(out_path, tmp_path)
         gdf.to_file(tmp_path, driver=resolved_driver, **kwargs)
         os.replace(tmp_path, out_path)
     finally:
