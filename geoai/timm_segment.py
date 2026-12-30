@@ -1556,7 +1556,7 @@ def timm_semantic_segmentation(
                 ).astype(np.uint8)
 
     # Save output
-    meta.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
+    meta.update({"driver": "GTiff", "count": 1, "dtype": "uint8", "compress": "lzw"})
     _clear_incompatible_nodata(meta, "uint8")
 
     out_dir = os.path.abspath(os.path.dirname(output_path))

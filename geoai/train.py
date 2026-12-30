@@ -2316,6 +2316,7 @@ def inference_on_geotiff(
     with rasterio.open(geotiff_path) as src:
         # Read metadata
         meta = src.meta
+        meta["driver"] = "GTiff"
         height = src.height
         width = src.width
 
@@ -2565,6 +2566,7 @@ def instance_segmentation_inference_on_geotiff(
     with rasterio.open(geotiff_path) as src:
         # Read metadata
         meta = src.meta
+        meta["driver"] = "GTiff"
         height = src.height
         width = src.width
 
@@ -2850,6 +2852,7 @@ def multiclass_detection_inference_on_geotiff(
 
     with rasterio.open(geotiff_path) as src:
         meta = src.meta
+        meta["driver"] = "GTiff"
         height = src.height
         width = src.width
 
@@ -6061,6 +6064,7 @@ def semantic_inference_on_geotiff(
     with rasterio.open(geotiff_path) as src:
         # Read metadata
         meta = src.meta
+        meta["driver"] = "GTiff"
         height = src.height
         width = src.width
 

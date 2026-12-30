@@ -429,6 +429,7 @@ def predict_geotiff(
     from rasterio.windows import Window
     from .progress import tqdm
 
+    from geoai._torch_io import _use_geotiff_driver
     from geoai.utils import get_device
 
     # ---- validation ----
@@ -614,6 +615,7 @@ def predict_geotiff(
 
     out_count = output_array.shape[0] if output_array.ndim == 3 else 1
     profile.pop("photometric", None)
+    _use_geotiff_driver(profile)
     profile.update(
         count=out_count,
         dtype=output_dtype,
@@ -696,6 +698,7 @@ def predict_geotiff_superres(
     from rasterio.windows import Window
     from .progress import tqdm
 
+    from geoai._torch_io import _use_geotiff_driver
     from geoai.utils import get_device
 
     if scale <= 0:
@@ -892,6 +895,7 @@ def predict_geotiff_superres(
         os.makedirs(output_dir, exist_ok=True)
 
     out_count = output_array.shape[0] if output_array.ndim == 3 else 1
+    _use_geotiff_driver(profile)
     profile.update(
         height=hr_height,
         width=hr_width,
