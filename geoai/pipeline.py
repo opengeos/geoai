@@ -161,6 +161,98 @@ def _companion_output_paths(output_path: str) -> List[str]:
     return paths
 
 
+def _is_inside_roots(path: str, roots: Sequence[str]) -> bool:
+    """Return whether *path* resolves inside one of the resolved *roots*."""
+    resolved = os.path.realpath(path)
+    for root in roots:
+        try:
+            if os.path.commonpath([root, resolved]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+# Endings of the VRT element and attribute names that hold a file reference
+_VRT_REFERENCE_NAMES = ("filename", "dataset", "dsname", "datasource")
+
+
+def _validate_virtual_sources(
+    path: str, roots: Sequence[str], _seen: Optional[set] = None
+) -> None:
+    """Reject a VRT whose sources are not files inside *roots*.
+
+    GDAL recognizes a VRT by its content rather than its extension and opens
+    the files it refers to, so checking the location of the VRT is not enough.
+    Other files are accepted without further checks.
+
+    Args:
+        path: Existing input file.
+        roots: Resolved directories the sources must stay inside.
+        _seen: Resolved VRT paths already checked, to stop on cycles.
+
+    Raises:
+        ValueError: If *path* is a VRT that cannot be parsed, or that refers to
+            anything other than an existing file inside *roots*.
+    """
+    from xml.etree import ElementTree
+
+    seen = _seen if _seen is not None else set()
+    resolved = os.path.realpath(path)
+    if resolved in seen or not os.path.isfile(resolved):
+        return
+    seen.add(resolved)
+    with open(resolved, "rb") as src:
+        # GDAL searches the header as a C string, so stop at the first NUL byte
+        header = src.read(65536).split(b"\0", 1)[0]
+        if b"<VRTDataset" not in header and b"<OGRVRTDataSource" not in header:
+            return
+        src.seek(0)
+        content = src.read()
+
+    if b"<!DOCTYPE" in content or b"<!ENTITY" in content:
+        raise ValueError(f"Access denied: VRT '{path}' contains a DTD.")
+    try:
+        tree = ElementTree.fromstring(content)
+    except (ElementTree.ParseError, ValueError, LookupError) as exc:
+        raise ValueError(f"Access denied: cannot check VRT '{path}' ({exc}).") from exc
+
+    references = []
+    for element in tree.iter():
+        attributes = {key.lower(): value for key, value in element.attrib.items()}
+        relative = attributes.get("relativetovrt", "0").strip() == "1"
+        # Geolocation arrays are named in metadata, as in key="X_DATASET"
+        names = (str(element.tag), attributes.get("key", ""))
+        if any(name.lower().endswith(_VRT_REFERENCE_NAMES) for name in names):
+            references.append((element.text or "", relative))
+        # GDAL reads an attribute the same way as a child element
+        references.extend(
+            (value, False)
+            for key, value in attributes.items()
+            if key.endswith(_VRT_REFERENCE_NAMES)
+        )
+
+    vrt_dir = os.path.dirname(resolved)
+    for name, relative in references:
+        name = name.strip()
+        if not name:
+            continue
+        in_vrt_dir = os.path.join(vrt_dir, name)
+        in_work_dir = os.path.abspath(name)
+        source = in_vrt_dir if relative else in_work_dir
+        # Connection strings, URLs and /vsi paths are not files, so they fail here
+        if not os.path.isfile(source) or not all(
+            _is_inside_roots(candidate, roots)
+            for candidate in (in_vrt_dir, in_work_dir)
+            if os.path.exists(candidate)
+        ):
+            raise ValueError(
+                f"Access denied: VRT '{path}' refers to '{name}', which is not a "
+                "file inside the allowed directories."
+            )
+        _validate_virtual_sources(source, roots, seen)
+
+
 def _validate_output_path_containment(output_dir: str, output_path: str) -> None:
     """Reject symlink output targets or paths resolving outside ``output_dir``.
 
@@ -246,24 +338,18 @@ class PipelineStep(ABC):
                 by listing a directory.
 
         Raises:
-            ValueError: If the step is confined and a path resolves outside the
-                allowed roots.
+            ValueError: If the step is confined and a path, or a source of a
+                VRT, resolves outside the allowed roots.
         """
         if not self._confine_outputs:
             return
         for path in paths:
-            resolved = os.path.realpath(path)
-            for root in self._allowed_input_roots:
-                try:
-                    if os.path.commonpath([root, resolved]) == root:
-                        break
-                except ValueError:
-                    continue
-            else:
+            if not _is_inside_roots(path, self._allowed_input_roots):
                 raise ValueError(
                     f"Access denied: input path '{path}' resolves outside the "
                     "allowed directories."
                 )
+            _validate_virtual_sources(path, self._allowed_input_roots)
 
     def setup(self) -> None:
         """Called once before processing any items.

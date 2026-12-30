@@ -124,6 +124,25 @@ class PipelineTools:
             )
         return resolved
 
+    def _resolve_and_validate_input(self, path: str) -> str:
+        """Resolve an input path, also checking the sources of a VRT.
+
+        Args:
+            path: Relative or absolute path that a pipeline step may read.
+
+        Returns:
+            Resolved canonical path string.
+
+        Raises:
+            ValueError: If ``path``, or a file it refers to as a VRT, is not
+                inside the allowed workspace roots.
+        """
+        from ..pipeline import _validate_virtual_sources
+
+        resolved = self._resolve_and_validate_path(path)
+        _validate_virtual_sources(resolved, self.allowed_roots)
+        return resolved
+
     def _validate_simple_filename(self, filename: Any) -> str:
         """Ensure ``filename`` is a single safe filename without path components.
 
@@ -322,14 +341,14 @@ class PipelineTools:
                     continue
                 if key in _PATH_LIKE_STEP_KEYS:
                     try:
-                        resolved_step[key] = self._resolve_and_validate_path(str(val))
+                        resolved_step[key] = self._resolve_and_validate_input(str(val))
                     except ValueError as exc:
                         errors.append(
                             f"Step {idx} ({step_type}) parameter '{key}': {exc}"
                         )
                 elif key == "aoi" and isinstance(val, (str, os.PathLike)):
                     try:
-                        resolved_step[key] = self._resolve_and_validate_path(
+                        resolved_step[key] = self._resolve_and_validate_input(
                             os.fspath(val)
                         )
                     except ValueError as exc:
@@ -591,7 +610,9 @@ class PipelineTools:
             validated_items = []
             for item in glob_step.expand(base_item):
                 # Validate each resolved target so symlinks cannot escape allowed roots.
-                item["input_path"] = self._resolve_and_validate_path(item["input_path"])
+                item["input_path"] = self._resolve_and_validate_input(
+                    item["input_path"]
+                )
                 # Some steps fall back to the process working directory, which
                 # may be outside the workspace, so always set an output_dir.
                 item.setdefault("output_dir", os.path.dirname(item["input_path"]))

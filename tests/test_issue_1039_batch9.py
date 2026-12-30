@@ -1444,6 +1444,105 @@ class TestPipelineToolsSandboxing(unittest.TestCase):
             # A link into an explicitly allowed root is fine
             self.assertTrue(run(allowed_roots=[outside])["success"])
 
+    def test_sandbox_checks_vrt_sources(self):
+        """A VRT may only refer to files inside the allowed roots."""
+        import rasterio
+        from geoai.agents.pipeline_tools import PipelineTools
+        from geoai.pipeline import MosaicStep
+
+        def vrt(source, attributes=""):
+            """Return VRT text whose only source is *source*."""
+            return (
+                '<VRTDataset rasterXSize="2" rasterYSize="2">'
+                '<VRTRasterBand dataType="Byte" band="1"><SimpleSource>'
+                f"<SourceFilename{attributes}>{source}</SourceFilename>"
+                "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            tempfile.TemporaryDirectory() as outside,
+        ):
+            in_dir = Path(ws) / "inputs"
+            in_dir.mkdir()
+            data_dir = Path(ws) / "data"
+            data_dir.mkdir()
+            inside_tif = data_dir / "inside.tif"
+            self._write_tiny_geotiff(inside_tif)
+            outside_tif = Path(outside) / "outside.tif"
+            self._write_tiny_geotiff(outside_tif)
+            tile = in_dir / "tile.tif"
+            relative = ' relativeToVRT="1"'
+            cfg = json.dumps({"name": "glob", "steps": [{"type": "GlobStep"}]})
+
+            def run(**kwargs):
+                """Dry-run a sandboxed pipeline over the inputs directory."""
+                tools = PipelineTools(workspace_dir=ws, **kwargs)
+                return json.loads(tools.run_pipeline(cfg, input_dir="inputs"))
+
+            allowed = {
+                "absolute": vrt(inside_tif),
+                "relative": vrt("../data/inside.tif", relative),
+            }
+            for label, text in allowed.items():
+                with self.subTest(allowed=label):
+                    tile.write_text(text)
+                    with rasterio.open(tile) as src:
+                        self.assertEqual(src.driver, "VRT")
+                        src.read(1)
+                    self.assertEqual(run()["matched_count"], 1)
+
+            nested = data_dir / "nested.vrt"
+            nested.write_text(vrt(outside_tif))
+            to_outside = os.path.relpath(
+                os.path.realpath(outside_tif), os.path.realpath(in_dir)
+            )
+            denied = {
+                "absolute": vrt(outside_tif),
+                "relative": vrt(to_outside, relative),
+                "nested": vrt(nested),
+                "url": vrt("/vsicurl/https://example.com/a.tif"),
+                "missing": vrt(data_dir / "missing.tif"),
+                "attribute": vrt("").replace(
+                    "<SimpleSource>", f'<SimpleSource SourceFilename="{outside_tif}">'
+                ),
+                "geolocation": vrt(inside_tif).replace(
+                    "<VRTRasterBand",
+                    '<Metadata domain="GEOLOCATION"><MDI key="X_DATASET">'
+                    f"{outside_tif}</MDI></Metadata><VRTRasterBand",
+                ),
+                "malformed": vrt(inside_tif)[:-1],
+                "doctype": "<!DOCTYPE a>" + vrt(inside_tif),
+                "vector": (
+                    '<OGRVRTDataSource><OGRVRTLayer name="a"><SrcDataSource>'
+                    f"{outside_tif}</SrcDataSource></OGRVRTLayer></OGRVRTDataSource>"
+                ),
+            }
+            for label, text in denied.items():
+                with self.subTest(denied=label):
+                    tile.write_text(text)
+                    with self.assertRaisesRegex(ValueError, "Access denied"):
+                        run()
+
+            # An explicitly allowed root is fine, including for nested files
+            tile.write_text(vrt(nested))
+            self.assertEqual(run(allowed_roots=[outside])["matched_count"], 1)
+
+            # Files a step finds itself, and paths in its config, are checked too
+            step = MosaicStep(cog=False)
+            step._confine_outputs = True
+            step._allowed_input_roots = (os.path.realpath(ws),)
+            with self.assertRaisesRegex(ValueError, "refers to"):
+                step.process({"input_paths": str(in_dir), "output_dir": ws})
+            mask_cfg = {"type": "MosaicStep", "mask_file": "inputs/tile.tif"}
+            result = json.loads(
+                PipelineTools(workspace_dir=ws).validate_pipeline(
+                    json.dumps({"name": "mask", "steps": [mask_cfg]})
+                )
+            )
+            self.assertFalse(result["valid"])
+            self.assertIn("refers to", " ".join(result["errors"]))
+
     def test_direct_pipeline_use_is_not_confined(self):
         """Outside PipelineTools, users may pick any output path or symlink."""
         from geoai.pipeline import MosaicStep, Pipeline
