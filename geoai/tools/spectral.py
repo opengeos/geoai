@@ -233,6 +233,29 @@ def _atomic_geotiff_stage(
             pass
 
 
+def _resolve_file_nodata(src: Any, nodata: numbers.Real | None) -> numbers.Real | None:
+    """Return the NoData sentinel for *src*, preferring its own finite tag.
+
+    Args:
+        src: Open rasterio dataset.
+        nodata: Validated sentinel supplied by the caller, if any.
+
+    Returns:
+        The sentinel to mask, or ``None`` when neither source defines one.
+    """
+    if src.nodata is None or math.isnan(float(src.nodata)):
+        return nodata
+    tagged = float(src.nodata)
+    if nodata is not None and float(nodata) != tagged:
+        logger.warning(
+            "Ignoring nodata=%s: '%s' is tagged with nodata=%s.",
+            nodata,
+            src.name,
+            tagged,
+        )
+    return tagged
+
+
 def _write_float32_geotiff(
     src: Any,
     output_path: _PathLike,
@@ -268,6 +291,10 @@ def _write_float32_geotiff(
         # Large float outputs can pass the 4 GB classic TIFF limit.
         "BIGTIFF": "IF_SAFER",
     }
+    gcps, gcps_crs = src.gcps
+    if gcps and src.transform.is_identity:
+        del profile["transform"]
+        profile.update(gcps=gcps, crs=gcps_crs)
     with _atomic_geotiff_stage(output_path) as (out_str, pinned_out, tmp_path):
         with rasterio.open(tmp_path, "w", **profile) as dst:
             dst.update_tags(**src.tags())
@@ -338,11 +365,7 @@ def _apply_windowed_spectral_op(
         n_bands = src.count
         if validate_bands is not None:
             validate_bands(n_bands)
-        eff_nd = (
-            float(src.nodata)
-            if (src.nodata is not None and not math.isnan(float(src.nodata)))
-            else nd
-        )
+        eff_nd = _resolve_file_nodata(src, nd)
         out_nd = float("nan")
 
         if output_path is None:
@@ -719,7 +742,11 @@ def _estimate_haze_from_geotiff(
             cols = np.arange(win.col_off, win.col_off + win.width, dtype=np.int64)[
                 None, :
             ]
-            sample_mask = ((rows * src.width + cols) % stride) == 0
+            # Hash the pixel index: a plain modulo would pick the same few
+            # columns whenever the stride divides the scene width.
+            index = (rows * src.width + cols).astype(np.uint64)
+            hashed = (index * np.uint64(2654435761)) & np.uint64(0xFFFFFFFF)
+            sample_mask = hashed < np.uint64(2**32 // stride)
         else:
             sample_mask = None
         for b in range(n_bands):
@@ -790,8 +817,8 @@ def dark_object_subtraction(
 
     For GeoTIFF inputs with ``haze_values=None``, uses two-pass processing:
     Pass 1 estimates scene-wide per-band dark-object haze across all windows
-    (using exact pooling up to 50M elements, or deterministic striding above
-    that threshold for bounded memory); Pass 2 subtracts the fixed haze vector
+    (using exact pooling up to 50M elements, or a deterministic sample of about
+    that many above the threshold, which holds roughly 400 MB); Pass 2 subtracts the fixed haze vector
     per window so tiled outputs have zero seams.
 
     Args:
@@ -893,11 +920,7 @@ def dark_object_subtraction(
     _check_rasterio_available()
     with rasterio.open(data) as src:
         n_bands = src.count
-        eff_nd = (
-            float(src.nodata)
-            if (src.nodata is not None and not math.isnan(float(src.nodata)))
-            else nd
-        )
+        eff_nd = _resolve_file_nodata(src, nd)
         out_nd = float("nan")
         haze = (
             _validate_haze_values(haze_values, n_bands)

@@ -243,6 +243,58 @@ class TestSavitzkyGolaySmooth(unittest.TestCase):
                             if src == tif:
                                 self.assertEqual(ds.descriptions, names)
 
+    def test_gcp_georeference_and_conflicting_nodata(self):
+        from rasterio.control import GroundControlPoint
+
+        from geoai.tools.spectral import spectral_derivative
+
+        gcps = [
+            GroundControlPoint(row=r, col=c, x=-120.0 + c / 100, y=40.0 - r / 100)
+            for r, c in ((0, 0), (0, 8), (8, 0), (8, 8))
+        ]
+        arr = np.random.default_rng(5).uniform(0.1, 0.9, (3, 8, 8)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            src, out = Path(tmp) / "gcp.tif", Path(tmp) / "out.tif"
+            with rasterio.open(
+                src,
+                "w",
+                driver="GTiff",
+                height=8,
+                width=8,
+                count=3,
+                dtype="float32",
+                nodata=-9999.0,
+                gcps=gcps,
+                crs="EPSG:4326",
+            ) as dst:
+                dst.write(arr)
+            with self.assertLogs("geoai.tools.spectral", level="WARNING"):
+                spectral_derivative(src, out, nodata=0.0)
+            with rasterio.open(out) as ds:
+                out_gcps, out_crs = ds.gcps
+                self.assertEqual(out_crs.to_epsg(), 4326)
+                self.assertEqual(
+                    [(g.row, g.col, g.x, g.y) for g in out_gcps],
+                    [(g.row, g.col, g.x, g.y) for g in gcps],
+                )
+
+    def test_dos_sampling_covers_all_columns(self):
+        from unittest.mock import patch
+
+        from geoai.tools.spectral import dark_object_subtraction
+
+        # Column striping whose period equals the stride: 80 * 80 / 800 = 8.
+        arr = np.full((1, 80, 80), 10.0, dtype=np.float32)
+        arr += (np.arange(80) % 8).astype(np.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "striped.tif"
+            _write_multiband_tif(src, arr, nodata=None)
+            with patch("geoai.tools.spectral._MAX_EXACT_DOS_SAMPLES", 800):
+                _, haze = dark_object_subtraction(
+                    src, percentile=50.0, return_haze=True
+                )
+        np.testing.assert_allclose(haze, np.median(arr), atol=1.0)
+
 
 class TestContinuumRemoval(unittest.TestCase):
     """Tests for continuum_removal via Andrew's monotone chain."""
