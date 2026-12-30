@@ -488,6 +488,48 @@ class TestComputeConfusionMatrixReport(unittest.TestCase):
         self.assertAlmostEqual(report["mean_boundary_f1"], 1.0)
         self.assertAlmostEqual(report["mean_boundary_iou"], 1.0)
 
+    def test_bfloat16_probabilities(self):
+        """Binary probabilities from mixed precision inference can be scored directly."""
+        gt = torch.tensor([[0, 1, 1]])
+        probs = torch.tensor(
+            [[0.125, 0.875, 0.875]], dtype=torch.bfloat16, requires_grad=True
+        )
+        report = utils.compute_confusion_matrix_report(
+            gt, gt, probabilities=probs, boundary_tolerance=None
+        )
+        self.assertAlmostEqual(report["ece"], 0.125)
+
+    def test_bfloat16_multiclass_probabilities(self):
+        """Rounded softmax values are valid for both CHW and HWC inference."""
+        # Three equal probabilities round to 0.333984375 each in bfloat16.
+        probs = torch.full((3, 3, 3), 1 / 3, dtype=torch.bfloat16)
+        probs[1:] = torch.tensor([1.0, 0.0, 0.0])
+        gt = torch.zeros((3, 3), dtype=torch.long)
+        expected = (1 - probs[0, 0, 0].item()) / 3
+        for values in (probs, probs.movedim(-1, 0)):
+            report = utils.compute_confusion_matrix_report(
+                gt, gt, num_classes=3, probabilities=values, boundary_tolerance=None
+            )
+            self.assertAlmostEqual(report["ece"], expected)
+
+    def test_multiclass_probability_sum_tolerance(self):
+        """Only bfloat16 inputs need extra room for rounding."""
+        gt = torch.zeros((1, 1), dtype=torch.long)
+        probs = torch.full((1, 1, 3), 1 / 3, dtype=torch.bfloat16)
+        report = utils.compute_confusion_matrix_report(
+            gt, gt, num_classes=3, probabilities=probs, boundary_tolerance=None
+        )
+        self.assertAlmostEqual(report["ece"], 1 - probs[0, 0, 0].item())
+        for invalid in (probs.float(), probs.double(), torch.full_like(probs, 0.34)):
+            with self.assertRaisesRegex(ValueError, "sum to 1"):
+                utils.compute_confusion_matrix_report(
+                    gt,
+                    gt,
+                    num_classes=3,
+                    probabilities=invalid,
+                    boundary_tolerance=None,
+                )
+
     def test_ece_calibration_3d_and_binary(self):
         """Verify Expected Calibration Error calculation on 3D and 2D probabilities."""
         gt = np.array([[0, 0], [1, 1]], dtype=np.int64)
