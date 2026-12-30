@@ -1224,7 +1224,9 @@ def dinov3_segment_geotiff(
             else:
                 if not np.isfinite(nd_f) or nd_f < 0 or nd_f > 255 or nd_f != int(nd_f):
                     meta["nodata"] = None
-        meta.update({"count": 1, "dtype": "uint8", "compress": "lzw"})
+        meta.update(
+            {"driver": "GTiff", "count": 1, "dtype": "uint8", "compress": "lzw"}
+        )
         out_dir = os.path.dirname(os.path.abspath(output_path))
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
