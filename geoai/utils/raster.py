@@ -486,6 +486,15 @@ def clip_raster_by_bbox(
                         f"Failed to transform bbox from {bbox_crs} to {src_crs}: {str(e)}"
                     )
 
+            # A rotated footprint and a bbox must overlap on both sets of
+            # axes. The window intersection below checks only rows and columns.
+            if src.transform.b or src.transform.d:
+                left, bottom, right, top = src.bounds
+                if maxx <= left or minx >= right or maxy <= bottom or miny >= top:
+                    raise ValueError(
+                        "Bounding box does not intersect the raster extent"
+                    )
+
             # Calculate the pixel window from geographic coordinates, clamp to
             # the raster extent first, then snap the clamped edges outward
             # (floor start, ceil stop) so partial edge overlaps are preserved
