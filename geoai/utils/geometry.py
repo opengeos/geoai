@@ -665,6 +665,9 @@ def region_groups(
         # That value is read as is, because it may not fit in the dtype either.
         keep_zero = nodata == 0 or da.encoding.get("_FillValue") == 0
         da = da.rio.write_nodata(None, encoded=True).rio.write_nodata(None)
+        # rioxarray falls back to these attributes if there is no _FillValue
+        for name in ("missing_value", "fill_value", "nodata"):
+            da.attrs.pop(name, None)
         if keep_zero:
             da = da.rio.write_nodata(0)
         da.values = label_image

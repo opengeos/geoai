@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import rasterio
 import rioxarray
+import xarray as xr
 from rasterio.transform import from_origin
 
 from geoai.utils.geometry import region_groups
@@ -198,3 +199,21 @@ def test_small_enclosed_nodata_is_filled(tmp_path):
     _, df = region_groups(str(path), min_size=10)
 
     assert df["area"].tolist() == [364.0]
+
+
+@pytest.mark.parametrize(
+    "name", ["_FillValue", "missing_value", "fill_value", "nodata"]
+)
+def test_nodata_attributes_are_not_put_on_labels(name):
+    """Every attribute that rioxarray reads as nodata is cleared."""
+    arr = np.zeros((40, 40), dtype="uint8")
+    arr[2:12, 2:12] = 1
+    arr[20:35, 2:17] = 1
+    arr[:, 30:] = 2
+    image = xr.DataArray(arr, dims=("y", "x"), attrs={name: 2})
+
+    labels, df = region_groups(image)
+
+    assert df["area"].tolist() == [100.0, 225.0]
+    assert labels.copy().rio.nodata is None
+    assert image.attrs == {name: 2}
