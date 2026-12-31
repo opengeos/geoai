@@ -458,6 +458,21 @@ def export_tiles_to_geojson(
     return output_path
 
 
+def _is_mercator(crs: Any) -> bool:
+    """Check for (Web) Mercator, whose scale grows with the latitude.
+
+    Args:
+        crs: The pyproj CRS to check.
+
+    Returns:
+        bool: True for Mercator and Web Mercator, False for any other CRS,
+        including Transverse and Oblique Mercator.
+    """
+    operation = getattr(crs, "coordinate_operation", None)
+    method = getattr(operation, "method_name", None) or ""
+    return method.startswith("Mercator") or "Pseudo Mercator" in method
+
+
 def add_geometric_properties(
     data: gpd.GeoDataFrame,
     properties: Optional[List[str]] = None,
@@ -484,8 +499,10 @@ def add_geometric_properties(
             Defaults to 'm'.
 
     Area, length, axis and diameter columns are always in these metric units,
-    including for projected CRSs measured in feet. Coordinate columns
-    ('centroid_x', 'centroid_y', 'bounds') stay in the units of the input CRS.
+    including for projected CRSs measured in feet. Geographic and Mercator
+    coordinates (such as EPSG:3857) are measured in the UTM zone of the data.
+    Coordinate columns ('centroid_x', 'centroid_y', 'bounds') stay in the units
+    of the input CRS.
 
     Returns:
         geopandas.GeoDataFrame: A copy of the input GeoDataFrame with added
@@ -535,7 +552,13 @@ def add_geometric_properties(
     # Ensure we're working with a projected CRS for accurate measurements
     original_crs = result.crs
     was_reprojected = False
-    if result.crs.is_geographic:
+    no_shapes = (result.geometry.isna() | result.geometry.is_empty).all()
+    # Coordinate columns stay in the input CRS, so they need no UTM zone, which
+    # does not exist for data near the poles
+    needs_measuring = bool(set(properties) - {"centroid_x", "centroid_y", "bounds"})
+    if result.crs.is_geographic or (
+        _is_mercator(result.crs) and needs_measuring and not no_shapes
+    ):
         # Reproject to a suitable projected CRS for accurate measurements
         result = result.to_crs(result.estimate_utm_crs())
         was_reprojected = True
@@ -606,7 +629,9 @@ def add_geometric_properties(
     # Precompute projected centroids while in projected CRS (avoids geographic
     # centroid distortion and warnings), then transform back to original_crs.
     projected_centroids = None
-    if was_reprojected and ("centroid_x" in properties or "centroid_y" in properties):
+    if original_crs.is_geographic and (
+        "centroid_x" in properties or "centroid_y" in properties
+    ):
         projected_centroids = result.geometry.centroid
 
     # Area of bounding box
@@ -851,7 +876,8 @@ def add_geometric_properties(
         result["complexity"] = result.geometry.apply(calc_complexity)
 
     if was_reprojected:
-        result = result.to_crs(original_crs)
+        # Restore the input geometry instead of transforming it back
+        result = result.set_geometry(data.geometry)
 
     # Compute coordinate-valued properties in the returned (original) CRS
     if "centroid_x" in properties or "centroid_y" in properties:
