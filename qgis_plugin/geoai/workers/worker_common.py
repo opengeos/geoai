@@ -14,6 +14,36 @@ _HEARTBEAT_STREAM: Optional[Any] = None
 _STREAM_WRITE_LOCK = threading.Lock()
 
 
+def ensure_torch_jit_script() -> bool:
+    """Install a passthrough ``torch.jit.script`` on PyTorch 2.16+.
+
+    PyTorch 2.16 removed ``torch.jit.script``, which ``sam3`` (<=0.1.4) still
+    uses as a bare decorator at import time and to wrap its image transforms.
+    Returning the object unchanged runs that code in eager mode. Call this
+    before importing ``samgeo`` or ``sam3``.
+
+    Returns:
+        True if the passthrough was installed, False if it was not needed or
+        PyTorch could not be imported.
+    """
+    try:
+        import torch
+    except (ImportError, OSError):
+        return False
+
+    jit = getattr(torch, "jit", None)
+    if jit is None or hasattr(jit, "script"):
+        return False
+
+    def _passthrough_script(obj=None, *_args, **_kwargs):
+        if obj is None:
+            return lambda fn: fn
+        return obj
+
+    jit.script = _passthrough_script
+    return True
+
+
 def reset_worker_peak_metrics() -> None:
     """Reset CUDA peak memory stats before a persistent worker request.
 

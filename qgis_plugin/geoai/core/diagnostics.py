@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from .venv_manager import (
     CACHE_DIR,
     VENV_DIR,
+    _TORCH_JIT_SCRIPT_SHIM_CODE,
     _get_clean_env_for_venv,
     _get_subprocess_kwargs,
     _get_windows_dll_setup_code,
@@ -22,6 +23,10 @@ from .venv_manager import (
     get_venv_site_packages,
     venv_exists,
 )
+
+# Modules whose import needs ``torch.jit.script``, which PyTorch 2.16 removed.
+# The plugin installs a passthrough before using them, so the probe does too.
+_TORCH_JIT_SCRIPT_MODULES = frozenset({"sam3", "samgeo", "torchange"})
 
 PACKAGE_SPECS = [
     ("geoai-py", "geoai", "GeoAI"),
@@ -408,7 +413,18 @@ def _run_probe(
 
 
 def _package_import_probe_script(module_name: str) -> str:
+    """Build the script that reports whether a package imports.
+
+    Args:
+        module_name: Import name of the package.
+
+    Returns:
+        Python source that prints a JSON payload with the import result.
+    """
     module_json = json.dumps(module_name)
+    setup = "pass"
+    if module_name in _TORCH_JIT_SCRIPT_MODULES:
+        setup = f"import torch; {_TORCH_JIT_SCRIPT_SHIM_CODE}"
     return _get_windows_dll_setup_code() + "\n" + textwrap.dedent(f"""
         import importlib
         import json
@@ -422,6 +438,7 @@ def _package_import_probe_script(module_name: str) -> str:
             "import_error": None,
         }}
         try:
+            {setup}
             module = importlib.import_module(module_name)
             payload["import_ok"] = True
             payload["module_version"] = getattr(module, "__version__", None)
