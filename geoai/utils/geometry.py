@@ -444,7 +444,9 @@ def region_groups(
 
     Args:
         image (Union[str, xr.DataArray, np.ndarray]): Input image, can be a file
-            path, xarray DataArray, or numpy array.
+            path, xarray DataArray, or numpy array. Nodata pixels of a file or
+            DataArray are background. Like other background, small nodata areas
+            enclosed by a region are filled (see ``threshold``).
         connectivity (int, optional): Connectivity for labeling. Defaults to 1
             for 4-connectivity. Use 2 for 8-connectivity.
         min_size (int, optional): Minimum size of regions to keep. Defaults to 10.
@@ -497,9 +499,9 @@ def region_groups(
         try:
             nodata = da.rio.nodata
         except (OverflowError, ValueError):
-            # A thresholded raster keeps the nodata attribute of its source, which
-            # may not fit in the dtype of the mask. No pixel can hold such a value,
-            # so there is nothing to clear.
+            # Reading the value fails if it does not fit in the dtype, e.g. for a
+            # thresholded raster that keeps the nodata of its source. It does not
+            # describe the pixels of the mask then, so it is ignored.
             pass
     if nodata is not None:
         array = array.copy()
@@ -660,7 +662,8 @@ def region_groups(
         # Labels use 0 as background. Any other nodata value of the input may not
         # fit in their dtype or may be the label of a region. An input opened with
         # masked=True reports NaN and keeps the value of the file as encoded nodata.
-        keep_zero = nodata == 0 or da.rio.encoded_nodata == 0
+        # That value is read as is, because it may not fit in the dtype either.
+        keep_zero = nodata == 0 or da.encoding.get("_FillValue") == 0
         da = da.rio.write_nodata(None, encoded=True).rio.write_nodata(None)
         if keep_zero:
             da = da.rio.write_nodata(0)

@@ -143,3 +143,58 @@ def test_only_nodata_gives_empty_vector(tmp_path, extension, with_image):
     assert len(df) == 0
     assert {"label", "area", "geometry"} <= set(df.columns)
     assert len(gpd.read_file(out_vector)) == 0
+
+
+def test_mask_in_masked_dataarray(tmp_path):
+    """An encoded nodata value that does not fit in the dtype is ignored."""
+    arr = np.zeros((40, 40), dtype="float32")
+    arr[2:12, 2:12] = 1
+    path = tmp_path / "prediction.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=40,
+        height=40,
+        count=1,
+        dtype="float32",
+        nodata=-9999,
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(arr, 1)
+
+    mask = rioxarray.open_rasterio(path, masked=True)
+    mask.values = (mask.values > 0.5).astype("uint8")
+    out_image = str(tmp_path / "labels.tif")
+    _, df = region_groups(mask, out_image=out_image)
+
+    assert df["area"].tolist() == [100.0]
+    with rasterio.open(out_image) as src:
+        assert src.nodata is None
+
+
+def test_small_enclosed_nodata_is_filled(tmp_path):
+    """Nodata enclosed by a region follows the hole filling threshold."""
+    arr = np.zeros((40, 40), dtype="uint8")
+    arr[2:22, 2:22] = 1
+    arr[5:7, 5:7] = 255
+    arr[10:16, 10:16] = 255
+    path = tmp_path / "mask.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=40,
+        height=40,
+        count=1,
+        dtype="uint8",
+        nodata=255,
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(arr, 1)
+
+    _, df = region_groups(str(path), min_size=10)
+
+    assert df["area"].tolist() == [364.0]
