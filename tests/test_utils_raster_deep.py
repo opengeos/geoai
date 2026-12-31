@@ -157,6 +157,47 @@ class TestClipRasterByBbox(unittest.TestCase):
             self.assertLess(src.width, 100)
             self.assertEqual(src.count, 3)
 
+    def test_clip_south_up_and_rotated_grids(self):
+        data = np.arange(20, dtype=np.uint8).reshape(4, 5)
+        # The same window must come back from every grid orientation.
+        expected = data[1:3, 1:4]
+        for transform, bbox in [
+            (rasterio.Affine(1, 0, 10, 0, 1, 20), (11, 21, 14, 23)),
+            (rasterio.Affine(0, 1, 10, -1, 0, 20), (11, 16, 13, 19)),
+        ]:
+            with self.subTest(transform=transform):
+                with rasterio.open(
+                    self.input_path,
+                    "w",
+                    driver="GTiff",
+                    height=4,
+                    width=5,
+                    count=1,
+                    dtype=data.dtype,
+                    crs="EPSG:3857",
+                    transform=transform,
+                ) as dst:
+                    dst.write(data, 1)
+
+                clip_raster_by_bbox(self.input_path, self.output_path, bbox)
+
+                with rasterio.open(self.output_path) as src:
+                    np.testing.assert_array_equal(src.read(1), expected)
+                    self.assertEqual(
+                        src.transform, transform * rasterio.Affine.translation(1, 1)
+                    )
+
+    def test_clip_outside_rotated_footprint(self):
+        _create_test_raster(self.input_path, width=10, height=10)
+        with rasterio.open(self.input_path, "r+") as src:
+            src.transform = rasterio.Affine(1, -1, 0, 1, 1, 0)
+
+        # The eastern corner is at (10, 10). Touching it has zero area.
+        for bbox in [(11, 0, 12, 20), (10, 0, 12, 20)]:
+            with self.subTest(bbox=bbox):
+                with self.assertRaisesRegex(ValueError, "does not intersect"):
+                    clip_raster_by_bbox(self.input_path, self.output_path, bbox)
+
     def test_clip_preserves_crs(self):
         bbox = [-122.5, 37.7, -122.4, 37.9]
         clip_raster_by_bbox(self.input_path, self.output_path, bbox)
