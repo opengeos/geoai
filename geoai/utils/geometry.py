@@ -498,7 +498,8 @@ def region_groups(
             nodata = da.rio.nodata
         except (OverflowError, ValueError):
             # A thresholded raster keeps the nodata attribute of its source, which
-            # may not fit in the dtype of the mask
+            # may not fit in the dtype of the mask. No pixel can hold such a value,
+            # so there is nothing to clear.
             pass
     if nodata is not None:
         array = array.copy()
@@ -657,9 +658,12 @@ def region_groups(
     else:
         da = da.copy()
         # Labels use 0 as background. Any other nodata value of the input may not
-        # fit in their dtype or may be the label of a region.
-        if nodata != 0:
-            da = da.rio.write_nodata(None, encoded=True).rio.write_nodata(None)
+        # fit in their dtype or may be the label of a region. An input opened with
+        # masked=True reports NaN and keeps the value of the file as encoded nodata.
+        keep_zero = nodata == 0 or da.rio.encoded_nodata == 0
+        da = da.rio.write_nodata(None, encoded=True).rio.write_nodata(None)
+        if keep_zero:
+            da = da.rio.write_nodata(0)
         da.values = label_image
         if out_image is not None:
             da.rio.to_raster(out_image, dtype=dtype)
@@ -687,6 +691,9 @@ def region_groups(
                         unique_attribute_value=False,
                     )
                 gdf = gpd.read_file(tmp_vector)
+                if "value" not in gdf.columns:
+                    # raster_to_vector writes no attributes if there are no polygons
+                    gdf["value"] = pd.Series(dtype=int)
                 gdf["label"] = gdf["value"].astype(int)
                 gdf.drop(columns=["value"], inplace=True)
                 gdf2 = pd.merge(gdf, df, on="label", how="left")

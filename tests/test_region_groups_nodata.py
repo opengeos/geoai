@@ -84,3 +84,62 @@ def test_thresholded_raster(tmp_path, dtype, nodata):
 
     assert df["area"].tolist() == [100.0, 225.0]
     assert sorted(gpd.read_file(out_vector).area.tolist()) == [10000.0, 22500.0]
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_zero_nodata_is_kept(tmp_path, opened):
+    """The labels keep a nodata value of 0, also for a masked DataArray."""
+    arr = np.zeros((40, 40), dtype="uint8")
+    arr[2:12, 2:12] = 1
+    path = tmp_path / "mask.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=40,
+        height=40,
+        count=1,
+        dtype="uint8",
+        nodata=0,
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(arr, 1)
+
+    image = rioxarray.open_rasterio(path, masked=True) if opened else str(path)
+    out_image = str(tmp_path / "labels.tif")
+    labels, df = region_groups(image, out_image=out_image)
+
+    assert df["area"].tolist() == [100.0]
+    assert labels.rio.nodata == 0
+    with rasterio.open(out_image) as src:
+        assert src.nodata == 0
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+@pytest.mark.parametrize("extension", ["gpkg", "geojson"])
+def test_only_nodata_gives_empty_vector(tmp_path, extension, with_image):
+    """A raster without regions gives an empty vector file instead of an error."""
+    path = tmp_path / "mask.tif"
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=40,
+        height=40,
+        count=1,
+        dtype="uint8",
+        nodata=255,
+        crs="EPSG:32611",
+        transform=from_origin(500000, 4000000, 10, 10),
+    ) as dst:
+        dst.write(np.full((40, 40), 255, dtype="uint8"), 1)
+
+    out_image = str(tmp_path / "labels.tif") if with_image else None
+    out_vector = str(tmp_path / f"regions.{extension}")
+    labels, df = region_groups(str(path), out_image=out_image, out_vector=out_vector)
+
+    assert not labels.values.any()
+    assert len(df) == 0
+    assert {"label", "area", "geometry"} <= set(df.columns)
+    assert len(gpd.read_file(out_vector)) == 0
