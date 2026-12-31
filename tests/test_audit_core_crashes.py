@@ -593,6 +593,24 @@ class TestVectorFixes(unittest.TestCase):
         result = add_geometric_properties(no_shapes, properties=["area"])
         assert result["area_m2"].fillna(0).tolist() == [0, 0]
 
+    def test_add_geometric_properties_polar_mercator_coordinates(self):
+        """Coordinate columns must not need a UTM zone, which ends at 84 N."""
+        from shapely.geometry import box
+
+        from geoai.utils.vector import add_geometric_properties
+
+        gdf = gpd.GeoDataFrame(
+            geometry=[box(10, 84.4, 10.01, 84.41)], crs="EPSG:4326"
+        ).to_crs("EPSG:3857")
+        result = add_geometric_properties(
+            gdf, properties=["centroid_x", "centroid_y", "bounds"]
+        )
+
+        centroid = gdf.geometry.centroid.iloc[0]
+        assert result.loc[0, "centroid_x"] == pytest.approx(centroid.x)
+        assert result.loc[0, "centroid_y"] == pytest.approx(centroid.y)
+        assert result.loc[0, "maxy"] == gdf.total_bounds[3]
+
     def test_add_geometric_properties_measures_rotated_rectangles(self):
         """Axes of rotated rectangles must be the side lengths, not the bounds."""
         from shapely.affinity import rotate

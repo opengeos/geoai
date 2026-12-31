@@ -459,7 +459,15 @@ def export_tiles_to_geojson(
 
 
 def _is_mercator(crs: Any) -> bool:
-    """Return True for (Web) Mercator, whose scale grows with the latitude."""
+    """Check for (Web) Mercator, whose scale grows with the latitude.
+
+    Args:
+        crs: The pyproj CRS to check.
+
+    Returns:
+        bool: True for Mercator and Web Mercator, False for any other CRS,
+        including Transverse and Oblique Mercator.
+    """
     operation = getattr(crs, "coordinate_operation", None)
     method = getattr(operation, "method_name", None) or ""
     return method.startswith("Mercator") or "Pseudo Mercator" in method
@@ -545,7 +553,12 @@ def add_geometric_properties(
     original_crs = result.crs
     was_reprojected = False
     no_shapes = (result.geometry.isna() | result.geometry.is_empty).all()
-    if result.crs.is_geographic or (_is_mercator(result.crs) and not no_shapes):
+    # Coordinate columns stay in the input CRS, so they need no UTM zone, which
+    # does not exist for data near the poles
+    needs_measuring = bool(set(properties) - {"centroid_x", "centroid_y", "bounds"})
+    if result.crs.is_geographic or (
+        _is_mercator(result.crs) and needs_measuring and not no_shapes
+    ):
         # Reproject to a suitable projected CRS for accurate measurements
         result = result.to_crs(result.estimate_utm_crs())
         was_reprojected = True
