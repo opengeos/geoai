@@ -444,7 +444,9 @@ def region_groups(
 
     Args:
         image (Union[str, xr.DataArray, np.ndarray]): Input image, can be a file
-            path, xarray DataArray, or numpy array.
+            path, xarray DataArray, or numpy array. Nodata pixels of a file or
+            DataArray are background. Like other background, small nodata areas
+            enclosed by a region are filled (see ``threshold``).
         connectivity (int, optional): Connectivity for labeling. Defaults to 1
             for 4-connectivity. Use 2 for 8-connectivity.
         min_size (int, optional): Minimum size of regions to keep. Defaults to 10.
@@ -490,6 +492,20 @@ def region_groups(
         raise ValueError(
             "The input image must be a file path, xarray DataArray, or numpy array."
         )
+
+    # Nodata pixels are background, not a region
+    nodata = None
+    if not isinstance(image, np.ndarray):
+        try:
+            nodata = da.rio.nodata
+        except (OverflowError, ValueError):
+            # Reading the value fails if it does not fit in the dtype, e.g. for a
+            # thresholded raster that keeps the nodata of its source. It does not
+            # describe the pixels of the mask then, so it is ignored.
+            pass
+    if nodata is not None:
+        array = array.copy()
+        array[np.isnan(array) if np.isnan(nodata) else array == nodata] = 0
 
     if threshold is None:
         threshold = min_size
@@ -643,6 +659,17 @@ def region_groups(
         return label_image, df
     else:
         da = da.copy()
+        # Labels use 0 as background. Any other nodata value of the input may not
+        # fit in their dtype or may be the label of a region. An input opened with
+        # masked=True reports NaN and keeps the value of the file as encoded nodata.
+        # That value is read as is, because it may not fit in the dtype either.
+        keep_zero = nodata == 0 or da.encoding.get("_FillValue") == 0
+        da = da.rio.write_nodata(None, encoded=True).rio.write_nodata(None)
+        # rioxarray falls back to these attributes if there is no _FillValue
+        for name in ("missing_value", "fill_value", "nodata"):
+            da.attrs.pop(name, None)
+        if keep_zero:
+            da = da.rio.write_nodata(0)
         da.values = label_image
         if out_image is not None:
             da.rio.to_raster(out_image, dtype=dtype)
@@ -670,6 +697,9 @@ def region_groups(
                         unique_attribute_value=False,
                     )
                 gdf = gpd.read_file(tmp_vector)
+                if "value" not in gdf.columns:
+                    # raster_to_vector writes no attributes if there are no polygons
+                    gdf["value"] = pd.Series(dtype=int)
                 gdf["label"] = gdf["value"].astype(int)
                 gdf.drop(columns=["value"], inplace=True)
                 gdf2 = pd.merge(gdf, df, on="label", how="left")
