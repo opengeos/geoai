@@ -9,9 +9,12 @@ target Python/platform without installing the large AI packages.
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
+import re
 import sys
 import types
+import urllib.request
 
 
 def _install_qgis_stub() -> None:
@@ -39,6 +42,50 @@ def _install_qgis_stub() -> None:
     setattr(qgis, "core", core)
     sys.modules["qgis"] = qgis
     sys.modules["qgis.core"] = core
+
+
+def _repo_geoai_version(repo_root: pathlib.Path) -> str:
+    """Read the geoai-py version from the repository's pyproject.toml.
+
+    Args:
+        repo_root: Repository root directory.
+
+    Returns:
+        The ``[project]`` version string.
+    """
+    text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r'^version = "([^"]+)"', text, flags=re.MULTILINE)
+    if match is None:
+        raise RuntimeError("Could not read the geoai-py version from pyproject.toml")
+    return match.group(1)
+
+
+def _published_geoai_versions() -> list[str]:
+    """Return the geoai-py versions available on PyPI."""
+    with urllib.request.urlopen(  # nosec B310 - fixed https URL
+        "https://pypi.org/pypi/geoai-py/json", timeout=30
+    ) as response:
+        return list(json.load(response)["releases"])
+
+
+def _needs_unreleased_geoai(spec, repo_version, published, satisfies) -> bool:
+    """Check whether only the version in this repository satisfies *spec*.
+
+    True on a release PR that raises the plugin's minimum geoai-py to the
+    version being released, which PyPI cannot provide yet.
+
+    Args:
+        spec: The plugin's geoai-py specifier.
+        repo_version: geoai-py version in this repository.
+        published: Versions available on PyPI.
+        satisfies: Callable taking a version and a specifier.
+
+    Returns:
+        True if no published version satisfies *spec* but *repo_version* does.
+    """
+    return satisfies(repo_version, spec) and not any(
+        satisfies(version, spec) for version in published
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,19 +128,38 @@ def main(argv: list[str] | None = None) -> int:
     venv_manager_path = plugin_root / "geoai" / "core" / "venv_manager.py"
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location(
+    module_spec = importlib.util.spec_from_file_location(
         "geoai_qgis_venv_manager", venv_manager_path
     )
-    if spec is None or spec.loader is None:
+    if module_spec is None or module_spec.loader is None:
         raise RuntimeError(f"Could not load {venv_manager_path}")
-    venv_manager = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = venv_manager
-    spec.loader.exec_module(venv_manager)
+    venv_manager = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = venv_manager
+    module_spec.loader.exec_module(venv_manager)
 
     geoai_requirements = None
     if args.local_geoai_requirements:
         req_path = pathlib.Path(args.local_geoai_requirements)
         geoai_requirements = req_path.read_text(encoding="utf-8").splitlines()
+    else:
+        repo_root = plugin_root.parent
+        spec = dict(venv_manager.REQUIRED_PACKAGES)["geoai-py"]
+        repo_version = _repo_geoai_version(repo_root)
+        if _needs_unreleased_geoai(
+            spec,
+            repo_version,
+            _published_geoai_versions(),
+            venv_manager._venv_constants._version_satisfies,
+        ):
+            print(
+                f"geoai-py{spec} is not on PyPI yet; resolving with the "
+                f"requirements of the in-repo version {repo_version}."
+            )
+            geoai_requirements = (
+                (repo_root / "requirements.txt")
+                .read_text(encoding="utf-8")
+                .splitlines()
+            )
 
     success, message = venv_manager.resolve_qgis_dependencies(
         python_version=args.python_version,

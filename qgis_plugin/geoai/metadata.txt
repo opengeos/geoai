@@ -3,7 +3,7 @@ name=GeoAI
 qgisMinimumVersion=3.28
 qgisMaximumVersion=4.99
 description=GeoAI plugin for QGIS providing AI-powered geospatial analysis including tree segmentation (DeepForest), water segmentation (OmniWaterMask), Moondream vision-language model, Segment Anything (SAM1/SAM2/SAM3), semantic segmentation, instance segmentation (Mask R-CNN), and change detection (AnyChange).
-version=1.10.0
+version=1.10.1
 author=Qiusheng Wu
 email=giswqs@gmail.com
 
@@ -63,6 +63,11 @@ experimental=False
 deprecated=False
 
 changelog=
+    1.10.1
+        - Fix the dependency check and SAM 3 loading on PyTorch 2.16+ by shimming torch.jit.script for sam3 (#1219, #1221)
+        - Add an Accuracy Assessment panel and Processing algorithms (#1160)
+        - Add SAR speckle filter, SAR indices, SAR flood detection and temporal gap-fill Processing algorithms (#1162)
+        - Require geoai-py>=0.45.1, which the SAR flood algorithm needs
     1.10.0
         - Add ChangeStar to the Change Detection panel (#1096)
         - Use the transformers backend for SAM 3 on CPU and Apple MPS (#1112)
