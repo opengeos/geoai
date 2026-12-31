@@ -3537,6 +3537,16 @@ def _get_verification_timeout(package_name: str) -> int:
         return 60
 
 
+# PyTorch 2.16 removed ``torch.jit.script``, which sam3 and torchange (through
+# ever) still use at import time. One-line equivalent of
+# ``worker_common.ensure_torch_jit_script`` for ``python -c`` checks.
+_TORCH_JIT_SCRIPT_SHIM_CODE = (
+    "(setattr(torch.jit, 'script', lambda obj=None, *a, **kw: "
+    "(lambda fn: fn) if obj is None else obj) "
+    "if hasattr(torch, 'jit') and not hasattr(torch.jit, 'script') else None)"
+)
+
+
 def _get_verification_code(package_name: str) -> str:
     """Get verification code that tests the package works.
 
@@ -3556,9 +3566,15 @@ def _get_verification_code(package_name: str) -> str:
     elif package_name == "segment-geospatial" or package_name.startswith(
         "segment-geospatial["
     ):
-        code = "import torch; import samgeo; print(samgeo.__version__)"
+        code = (
+            f"import torch; {_TORCH_JIT_SCRIPT_SHIM_CODE}; "
+            "import samgeo; print(samgeo.__version__)"
+        )
     elif package_name == "sam3":
-        code = "import torch; import sam3; import sam3.model_builder; print('ok')"
+        code = (
+            f"import torch; {_TORCH_JIT_SCRIPT_SHIM_CODE}; "
+            "import sam3; import sam3.model_builder; print('ok')"
+        )
     elif package_name == "transformers":
         code = (
             "import transformers; "
@@ -3613,10 +3629,7 @@ def _get_verification_code(package_name: str) -> str:
         code = "import torch; import omniwatermask; print('ok')"
     elif package_name == "torchange":
         code = (
-            "import torch; "
-            "(setattr(torch.jit, 'script', lambda obj=None, *a, **kw: "
-            "(lambda fn: fn) if obj is None else obj) "
-            "if hasattr(torch, 'jit') and not hasattr(torch.jit, 'script') else None); "
+            f"import torch; {_TORCH_JIT_SCRIPT_SHIM_CODE}; "
             "from torchange.models.segment_any_change import AnyChange; "
             "print('ok')"
         )

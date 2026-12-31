@@ -20,6 +20,7 @@ try:
     from .worker_common import (
         HeartbeatThread as _HeartbeatThread,
         emit_metrics_event as _emit_metrics_event,
+        ensure_torch_jit_script as _ensure_torch_jit_script,
         init_heartbeat_stream as _init_heartbeat_stream,
         reset_worker_peak_metrics as _reset_worker_peak_metrics,
     )
@@ -27,6 +28,7 @@ except ImportError:
     from worker_common import (
         HeartbeatThread as _HeartbeatThread,
         emit_metrics_event as _emit_metrics_event,
+        ensure_torch_jit_script as _ensure_torch_jit_script,
         init_heartbeat_stream as _init_heartbeat_stream,
         reset_worker_peak_metrics as _reset_worker_peak_metrics,
     )
@@ -314,6 +316,7 @@ def _resolve_sam3_backend(backend: Any, device: Any) -> tuple[str, str | None]:
 
 def _handle_init(req: dict) -> Any:
     shim_installed = _ensure_pkg_resources_shim()
+    _ensure_torch_jit_script()
 
     model_version = str(req.get("model_version") or "")
     backend = req.get("backend")

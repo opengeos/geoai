@@ -266,14 +266,14 @@ def test_segment_geospatial_verification_bootstraps_torch_before_samgeo():
     code = venv_manager._get_verification_code("segment-geospatial")
 
     assert "add_dll_directory" in code
-    assert "import torch; import samgeo" in code
+    assert code.index("import torch; ") < code.index("import samgeo")
 
 
 def test_samgeo3_extra_verification_bootstraps_torch_before_samgeo():
     code = venv_manager._get_verification_code("segment-geospatial[samgeo3]")
 
     assert "add_dll_directory" in code
-    assert "import torch; import samgeo" in code
+    assert code.index("import torch; ") < code.index("import samgeo")
 
 
 def test_package_dir_name_strips_extras_before_marker_lookup():

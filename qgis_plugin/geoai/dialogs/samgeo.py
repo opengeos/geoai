@@ -272,6 +272,10 @@ class SamGeoModelLoadWorker(QThread):
                     "Installed pkg_resources compatibility shim for runtime imports..."
                 )
 
+            from ..workers.worker_common import ensure_torch_jit_script
+
+            ensure_torch_jit_script()
+
             if "SamGeo3" in self.model_version:
                 from samgeo import SamGeo3
                 from ..workers.samgeo_worker import (
