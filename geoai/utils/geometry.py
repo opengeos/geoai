@@ -491,6 +491,19 @@ def region_groups(
             "The input image must be a file path, xarray DataArray, or numpy array."
         )
 
+    # Nodata pixels are background, not a region
+    nodata = None
+    if not isinstance(image, np.ndarray):
+        try:
+            nodata = da.rio.nodata
+        except (OverflowError, ValueError):
+            # A thresholded raster keeps the nodata attribute of its source, which
+            # may not fit in the dtype of the mask
+            pass
+    if nodata is not None:
+        array = array.copy()
+        array[np.isnan(array) if np.isnan(nodata) else array == nodata] = 0
+
     if threshold is None:
         threshold = min_size
 
@@ -643,6 +656,10 @@ def region_groups(
         return label_image, df
     else:
         da = da.copy()
+        # Labels use 0 as background. Any other nodata value of the input may not
+        # fit in their dtype or may be the label of a region.
+        if nodata != 0:
+            da = da.rio.write_nodata(None, encoded=True).rio.write_nodata(None)
         da.values = label_image
         if out_image is not None:
             da.rio.to_raster(out_image, dtype=dtype)
