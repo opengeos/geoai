@@ -113,6 +113,45 @@ def test_stack_bands_rasterio_fallback_without_gdal_cli(tmp_path: pathlib.Path) 
         assert src.read(4)[0, 0] == 0
 
 
+@pytest.mark.parametrize("resolution", [None, 0.12])
+def test_stack_bands_fallback_decimal_grid(tmp_path: pathlib.Path, resolution) -> None:
+    """Three 0.1 cells fit exactly, while 0.12 needs a partial third cell."""
+    from geoai.utils.raster import stack_bands
+
+    path = tmp_path / "input.tif"
+    output = tmp_path / "stack.tif"
+    transform = rasterio.transform.from_origin(0, 1, 0.1, 0.1)
+    data = np.arange(1, 10, dtype=np.uint8).reshape(3, 3)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        width=3,
+        height=3,
+        count=1,
+        dtype="uint8",
+        transform=transform,
+    ) as dst:
+        dst.write(data, 1)
+
+    with (
+        mock.patch("geoai.utils.raster.subprocess.run", side_effect=FileNotFoundError),
+        mock.patch("geoai.utils.raster.shutil.which", return_value=None),
+    ):
+        stack_bands(
+            [str(path), str(path)],
+            str(output),
+            resolution=resolution,
+            output_format="GTiff",
+        )
+
+    with rasterio.open(output) as src:
+        assert src.shape == (3, 3)
+        if resolution is None:
+            assert src.transform == transform
+            np.testing.assert_array_equal(src.read(), np.stack([data, data]))
+
+
 def test_stack_bands_rasterio_fallback_preserves_resolution_nearest_nodata_and_no_crs(
     tmp_path: pathlib.Path,
 ) -> None:

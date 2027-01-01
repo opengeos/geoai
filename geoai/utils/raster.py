@@ -919,21 +919,23 @@ def raster_to_vector_batch(
     return None
 
 
-def _cell_count(start: float, stop: float, res: float) -> int:
-    """Number of whole cells of size ``res`` from ``start`` to ``stop``.
+def _cell_count(start: float, stop: float, res: float, *, cover: bool = False) -> int:
+    """Count cells of size ``res``, including a partial cell only if ``cover`` is set.
 
     Rounds to the nearest whole number only when the gap is within the
-    floating-point error of the subtraction and division, and floors otherwise.
+    floating-point error of the subtraction and division.
     If that error reaches half a cell, noise can't be told apart from a real
-    remainder, so it floors as well.
+    remainder, so no rounding correction is applied.
     """
     res = abs(res)
-    n = abs(stop - start) / res
+    # The stacking fallback treats a reversed extent as empty.
+    span = stop - start
+    n = (max(0.0, span) if cover else abs(span)) / res
     nearest = round(n)
     tol = 4 * (math.ulp(start) + math.ulp(stop)) / res + 4 * math.ulp(n)
     if tol < 0.5 and abs(n - nearest) <= tol:
         return int(nearest)
-    return math.floor(n)
+    return math.ceil(n) if cover else math.floor(n)
 
 
 def vector_to_raster(
@@ -2006,8 +2008,8 @@ def stack_bands(
 
         res_x = abs(float(resolution_x))
         res_y = abs(float(resolution_y))
-        width = max(1, int(math.ceil((max_x - min_x) / res_x)))
-        height = max(1, int(math.ceil((max_y - min_y) / res_y)))
+        width = max(1, _cell_count(min_x, max_x, res_x, cover=True))
+        height = max(1, _cell_count(min_y, max_y, res_y, cover=True))
         dst_transform = from_origin(min_x, max_y, res_x, res_y)
 
         if dtype:
