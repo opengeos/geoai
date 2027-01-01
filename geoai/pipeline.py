@@ -2498,9 +2498,12 @@ class PansharpenStep(PipelineStep):
     """Fuse a multispectral GeoTIFF with a higher-resolution panchromatic band.
 
     Wraps :func:`geoai.tools.pansharpen.pansharpen_image` lazily. Items sharing
-    an ``output_dir`` should have unique MS input basenames. When checkpointing
-    items that share ``input_path`` with different ``pan_path`` or
-    ``output_dir``, pass a custom ``item_key_fn`` to :class:`Pipeline`.
+    an ``output_dir`` should have unique MS input basenames. Note that
+    :class:`GlobStep` directory discovery does not pair MS and PAN files, so
+    pass explicit item dicts containing both ``input_key`` and ``pan_key``.
+    When checkpointing items that share ``input_path`` with different
+    ``pan_path`` or ``output_dir``, pass a custom ``item_key_fn`` to
+    :class:`Pipeline`.
 
     Args:
         name: Step name.
@@ -2743,14 +2746,17 @@ class PansharpenEvaluateStep(PipelineStep):
 
     Wraps :func:`geoai.tools.pansharpen.evaluate_pansharpening` lazily and
     optionally writes a JSON report. Items sharing an ``output_dir`` should
-    have unique fused basenames. When checkpointing items that share
-    ``input_path`` with different ``fused`` or ``reference`` paths, pass a
-    custom ``item_key_fn`` to :class:`Pipeline`.
+    have unique fused basenames. Note that :class:`GlobStep` directory discovery
+    does not pair fused and reference files. For Wald's protocol, ``fused_key``
+    must be a fused image produced from **degraded** MS and PAN inputs compared
+    against the original untouched MS image, so the full-resolution output of
+    :class:`PansharpenStep` cannot be passed straight to this step. When
+    checkpointing items that share ``input_path`` with different ``fused`` or
+    ``reference`` paths, pass a custom ``item_key_fn`` to :class:`Pipeline`.
 
     Args:
         name: Step name.
         resolution_ratio: Ratio of MS pixel size to PAN pixel size (for ERGAS).
-        nodata: Optional NoData value for NumPy array inputs.
         data_range: Optional dynamic range for PSNR and SSIM.
         bands: Optional 1-based band indices to compare (file inputs only).
         compute_ssim: Whether to compute per-band and mean SSIM.
@@ -2766,7 +2772,6 @@ class PansharpenEvaluateStep(PipelineStep):
         self,
         name: str = "pansharpen_evaluate",
         resolution_ratio: float = 4.0,
-        nodata: Optional[float] = None,
         data_range: Optional[float] = None,
         bands: Optional[Sequence[int]] = None,
         compute_ssim: bool = True,
@@ -2779,7 +2784,6 @@ class PansharpenEvaluateStep(PipelineStep):
     ) -> None:
         super().__init__(name)
         self.resolution_ratio = resolution_ratio
-        self.nodata = nodata
         self.data_range = data_range
         self.bands = list(bands) if isinstance(bands, (list, tuple)) else bands
         self.compute_ssim = compute_ssim
@@ -2800,14 +2804,6 @@ class PansharpenEvaluateStep(PipelineStep):
             self.resolution_ratio,
             min_value=0.0,
             strict_min=True,
-        )
-        _validate_real_param(
-            errors,
-            self.name,
-            "nodata",
-            self.nodata,
-            allow_none=True,
-            allow_nan=True,
         )
         _validate_real_param(
             errors,
@@ -2851,7 +2847,6 @@ class PansharpenEvaluateStep(PipelineStep):
             fused=fused,
             reference=reference,
             resolution_ratio=self.resolution_ratio,
-            nodata=self.nodata,
             data_range=self.data_range,
             bands=self.bands,
             compute_ssim=self.compute_ssim,

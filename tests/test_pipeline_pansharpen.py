@@ -56,8 +56,12 @@ def _make_pair(tmp_path: Path, num_bands: int = 4) -> tuple[str, str, str]:
 
 
 def test_steps_registered():
+    import geoai
+
     assert _STEP_REGISTRY["PansharpenStep"] is PansharpenStep
     assert _STEP_REGISTRY["PansharpenEvaluateStep"] is PansharpenEvaluateStep
+    assert geoai.PansharpenStep is PansharpenStep
+    assert geoai.PansharpenEvaluateStep is PansharpenEvaluateStep
 
 
 def test_pansharpen_step_validation():

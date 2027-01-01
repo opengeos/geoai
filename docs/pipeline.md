@@ -188,6 +188,8 @@ All 18 built-in steps below are pre-registered in the config step registry and c
 | `PansharpenStep` | `PansharpenStep` | Fuse a multispectral raster (`input_path`) with a higher-resolution panchromatic band (`pan_path`) via `geoai.tools.pansharpen.pansharpen_image` (`brovey`, `ihs`, `pca`, `gram_schmidt`). |
 | `PansharpenEvaluateStep` | `PansharpenEvaluateStep` | Evaluate spectral and spatial fidelity (`SAM`, `ERGAS`, `RMSE`, `PSNR`, `CC`, `Q`, `SSIM`) via `geoai.tools.pansharpen.evaluate_pansharpening` and write a JSON report. |
 
+> **Note:** `GlobStep` directory discovery does not pair MS/PAN or fused/reference files — pass explicit item dicts containing the required paths. For Wald's protocol, `PansharpenEvaluateStep` expects a fused image made from **degraded** MS and PAN inputs compared against the original untouched MS image, so the full-resolution output of `PansharpenStep` cannot be passed straight to it.
+
 In Python code, you can also use `FunctionStep` for plain callables or subclass `PipelineStep` and decorate it with `@register_step` to make custom steps loadable from YAML/JSON configs.
 
 ## Checkpointing and Step-Level Resume
