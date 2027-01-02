@@ -2448,6 +2448,20 @@ class AccuracyAssessmentStep(PipelineStep):
 
 _PANSHARPEN_METHODS = ("brovey", "ihs", "pca", "gram_schmidt")
 _PANSHARPEN_RESAMPLING = ("nearest", "bilinear", "cubic", "lanczos", "average")
+_PANSHARPEN_OUTPUT_DTYPES = frozenset(
+    {
+        "int8",
+        "uint8",
+        "int16",
+        "uint16",
+        "int32",
+        "uint32",
+        "int64",
+        "uint64",
+        "float32",
+        "float64",
+    }
+)
 _PANSHARPEN_WEIGHT_PRESET_LENGTHS: Dict[str, Optional[int]] = {
     "uniform": None,
     "landsat8_rgb": 3,
@@ -2459,6 +2473,17 @@ _PANSHARPEN_WEIGHT_PRESET_LENGTHS: Dict[str, Optional[int]] = {
     "landsat8_bgrn": 4,
     "landsat9_bgrn": 4,
 }
+
+
+def _coerce_real(value: Any) -> Any:
+    """Convert non-bool Real scalars (e.g. NumPy floats/ints) to builtin int/float."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        return float(value)
+    return value
 
 
 def _validate_non_empty_key(
@@ -2555,15 +2580,21 @@ class PansharpenStep(PipelineStep):
             else bands
         )
         self.pan_band = _coerce_int(pan_band)
-        self.weights = list(weights) if isinstance(weights, (list, tuple)) else weights
+        self.weights = (
+            [_coerce_real(w) for w in weights]
+            if isinstance(weights, (list, tuple))
+            else weights
+        )
         self.resampling = resampling
         self.match_histogram = match_histogram
         self.window_size = _coerce_int(window_size)
-        self.nodata = nodata
-        self.output_nodata = output_nodata
+        self.nodata = _coerce_real(nodata)
+        self.output_nodata = _coerce_real(output_nodata)
         self.output_dtype = output_dtype
         self.clip_range = (
-            list(clip_range) if isinstance(clip_range, (list, tuple)) else clip_range
+            [_coerce_real(v) for v in clip_range]
+            if isinstance(clip_range, (list, tuple))
+            else clip_range
         )
         self.suffix = suffix
         self.input_key = input_key
@@ -2668,11 +2699,12 @@ class PansharpenStep(PipelineStep):
             allow_nan=True,
         )
         if self.output_dtype is not None and (
-            not isinstance(self.output_dtype, str) or not self.output_dtype.strip()
+            not isinstance(self.output_dtype, str)
+            or self.output_dtype.lower() not in _PANSHARPEN_OUTPUT_DTYPES
         ):
             errors.append(
-                f"Step '{self.name}': output_dtype must be None or a non-empty "
-                f"string, got {self.output_dtype!r}"
+                f"Step '{self.name}': output_dtype must be None or one of "
+                f"{sorted(_PANSHARPEN_OUTPUT_DTYPES)}, got {self.output_dtype!r}"
             )
         if self.clip_range is not None:
             if (
@@ -2791,8 +2823,8 @@ class PansharpenEvaluateStep(PipelineStep):
         report_path_key: str = "pansharpen_report_path",
     ) -> None:
         super().__init__(name)
-        self.resolution_ratio = resolution_ratio
-        self.data_range = data_range
+        self.resolution_ratio = _coerce_real(resolution_ratio)
+        self.data_range = _coerce_real(data_range)
         self.bands = (
             [_coerce_int(b) for b in bands]
             if isinstance(bands, (list, tuple))

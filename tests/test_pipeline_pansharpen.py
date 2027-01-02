@@ -85,6 +85,8 @@ def test_pansharpen_step_validation():
     assert PansharpenStep(clip_range=[0.0]).validate()
     assert PansharpenStep(clip_range=[0.0, 1.0]).validate() == []
     assert PansharpenStep(output_dtype="").validate()
+    assert PansharpenStep(output_dtype="not_a_dtype").validate()
+    assert PansharpenStep(output_dtype="float32").validate() == []
     assert PansharpenStep(suffix=" ").validate()
     assert PansharpenStep(pan_key="").validate()
 
@@ -211,9 +213,15 @@ def test_pansharpen_numpy_bands_json_roundtrip(tmp_path: Path):
             PansharpenStep(
                 method="ihs",
                 bands=[np.int64(1), np.int64(2), np.int64(3)],
+                weights=[np.float32(0.5), np.float32(0.3), np.float32(0.2)],
+                nodata=np.int64(-9999),
+                output_nodata=np.float32(0.0),
+                clip_range=[np.float32(0.0), np.float32(1.0)],
             ),
             PansharpenEvaluateStep(
                 bands=[np.int64(1), np.int64(2), np.int64(3)],
+                resolution_ratio=np.float32(2.0),
+                data_range=np.float32(1.0),
             ),
         ],
     )
@@ -222,8 +230,14 @@ def test_pansharpen_numpy_bands_json_roundtrip(tmp_path: Path):
     loaded = load_pipeline(str(cfg_path))
     assert loaded.steps[0].bands == [1, 2, 3]
     assert all(type(b) is int for b in loaded.steps[0].bands)
+    assert all(type(w) is float for w in loaded.steps[0].weights)
+    assert type(loaded.steps[0].nodata) is int
+    assert type(loaded.steps[0].output_nodata) is float
+    assert all(type(v) is float for v in loaded.steps[0].clip_range)
     assert loaded.steps[1].bands == [1, 2, 3]
     assert all(type(b) is int for b in loaded.steps[1].bands)
+    assert type(loaded.steps[1].resolution_ratio) is float
+    assert type(loaded.steps[1].data_range) is float
 
 
 def test_pansharpen_sidecar_overwrite_guard(tmp_path: Path):
