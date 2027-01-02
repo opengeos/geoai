@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -2921,9 +2922,9 @@ def _parse_optional_weights(raw: str) -> Union[str, List[float], None]:
             raise QgsProcessingException(
                 f"WEIGHTS must be a preset name or comma-separated numbers, got {raw!r}."
             ) from exc
-        if val < 0.0:
+        if not math.isfinite(val) or val < 0.0:
             raise QgsProcessingException(
-                f"WEIGHTS entries must be non-negative, got {raw!r}."
+                f"WEIGHTS entries must be finite and non-negative, got {raw!r}."
             )
         values.append(val)
     if sum(values) <= 0.0:
@@ -2947,6 +2948,8 @@ def _parse_optional_clip_range(raw: str) -> Optional[List[float]]:
         raise QgsProcessingException(
             f"CLIP_RANGE must be 'min,max' (two numbers), got {raw!r}."
         ) from exc
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise QgsProcessingException(f"CLIP_RANGE values must be finite, got {raw!r}.")
     if lo > hi:
         raise QgsProcessingException(
             f"CLIP_RANGE minimum must be <= maximum, got {raw!r}."
@@ -3268,16 +3271,18 @@ class GeoAIPansharpenEvalAlgorithm(_BaseGeoAIAlgorithm):
             raise QgsProcessingException(str(exc)) from exc
 
         ratio = self.parameterAsDouble(parameters, self.RESOLUTION_RATIO, context)
-        if ratio <= 0.0:
+        if not math.isfinite(ratio) or ratio <= 0.0:
             raise QgsProcessingException(
-                f"RESOLUTION_RATIO must be positive, got {ratio}."
+                f"RESOLUTION_RATIO must be finite and positive, got {ratio}."
             )
         data_range = _parse_optional_float(
             self.parameterAsString(parameters, self.DATA_RANGE, context), "DATA_RANGE"
         )
-        if data_range is not None and data_range <= 0.0:
+        if data_range is not None and (
+            not math.isfinite(data_range) or data_range <= 0.0
+        ):
             raise QgsProcessingException(
-                f"DATA_RANGE must be positive, got {data_range}."
+                f"DATA_RANGE must be finite and positive, got {data_range}."
             )
         bands = _parse_optional_int_list(
             self.parameterAsString(parameters, self.BANDS, context), "BANDS"

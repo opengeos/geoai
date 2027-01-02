@@ -1305,9 +1305,7 @@ def _task_evaluate_pansharpening(params: Dict[str, Any]) -> Dict[str, Any]:
     )
     safe = _accuracy_utils.serialize_accuracy_report(result)
     if output_json:
-        with open(output_json, "w", encoding="utf-8") as fh:
-            json.dump(safe, fh, indent=2, allow_nan=False)
-            fh.write("\n")
+        _accuracy_utils.write_accuracy_json(safe, output_json)
         safe["output_json"] = output_json
     _progress(
         f"Pansharpen evaluation complete: SAM={_fmt_metric(safe.get('sam'))}, "

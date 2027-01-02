@@ -91,15 +91,18 @@ def test_pansharpen_build_task_and_validation(tmp_path):
     with pytest.raises(alg_mod.QgsProcessingException):
         alg._build_task({alg.MS: ms, alg.PAN: pan, alg.OUTPUT: ms}, None)
 
-    # Bad weights & clip range rejected.
-    with pytest.raises(alg_mod.QgsProcessingException, match="WEIGHTS"):
-        alg._build_task(
-            {alg.MS: ms, alg.PAN: pan, alg.WEIGHTS: "0,0,0", alg.OUTPUT: out}, None
-        )
-    with pytest.raises(alg_mod.QgsProcessingException, match="CLIP_RANGE"):
-        alg._build_task(
-            {alg.MS: ms, alg.PAN: pan, alg.CLIP_RANGE: "2,1", alg.OUTPUT: out}, None
-        )
+    # Bad weights & clip range rejected (including non-finite values).
+    for bad_w in ("0,0,0", "nan,1", "inf,1"):
+        with pytest.raises(alg_mod.QgsProcessingException, match="WEIGHTS"):
+            alg._build_task(
+                {alg.MS: ms, alg.PAN: pan, alg.WEIGHTS: bad_w, alg.OUTPUT: out}, None
+            )
+    for bad_clip in ("2,1", "nan,1", "0,inf"):
+        with pytest.raises(alg_mod.QgsProcessingException, match="CLIP_RANGE"):
+            alg._build_task(
+                {alg.MS: ms, alg.PAN: pan, alg.CLIP_RANGE: bad_clip, alg.OUTPUT: out},
+                None,
+            )
 
 
 def test_pansharpen_eval_build_task_and_validation(tmp_path):
@@ -138,13 +141,14 @@ def test_pansharpen_eval_build_task_and_validation(tmp_path):
             },
             None,
         )
-    with pytest.raises(alg_mod.QgsProcessingException, match="DATA_RANGE"):
-        alg._build_task(
-            {
-                alg.FUSED: fused,
-                alg.REFERENCE: ref,
-                alg.DATA_RANGE: "-1.0",
-                alg.OUTPUT_JSON: out_json,
-            },
-            None,
-        )
+    for bad_dr in ("-1.0", "nan", "1e309"):
+        with pytest.raises(alg_mod.QgsProcessingException, match="DATA_RANGE"):
+            alg._build_task(
+                {
+                    alg.FUSED: fused,
+                    alg.REFERENCE: ref,
+                    alg.DATA_RANGE: bad_dr,
+                    alg.OUTPUT_JSON: out_json,
+                },
+                None,
+            )

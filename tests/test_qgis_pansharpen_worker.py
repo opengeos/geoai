@@ -103,3 +103,23 @@ def test_worker_pansharpen_and_evaluate(tmp_path: Path):
                 "output_path": ms_path,
             }
         )
+
+    # Atomic JSON write must preserve the existing report if json.dumps fails.
+    sentinel = Path(out_json).read_text(encoding="utf-8")
+    acc_mod = WORKER._accuracy_utils
+    real_dumps = acc_mod.json.dumps
+    acc_mod.json.dumps = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            WORKER._TASKS["evaluate_pansharpening"](
+                {
+                    "fused_path": out_path,
+                    "reference_path": ref_path,
+                    "resolution_ratio": 2.0,
+                    "data_range": 1.0,
+                    "output_json": out_json,
+                }
+            )
+    finally:
+        acc_mod.json.dumps = real_dumps
+    assert Path(out_json).read_text(encoding="utf-8") == sentinel
