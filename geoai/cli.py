@@ -101,6 +101,103 @@ def _parse_bbox(bbox_str):
         sys.exit(1)
 
 
+def _paths_refer_to_same_file(dest, source):
+    """Return True if dest and source resolve to the same path or inode."""
+    if os.path.normcase(os.path.realpath(dest)) == os.path.normcase(
+        os.path.realpath(source)
+    ):
+        return True
+    try:
+        return (
+            os.path.exists(dest)
+            and os.path.exists(source)
+            and os.path.samefile(dest, source)
+        )
+    except OSError:
+        return False
+
+
+def _parse_int_list(raw, option_name):
+    """Parse a comma-separated list of positive 1-based integers."""
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    if not parts or any(not p for p in parts):
+        click.echo(
+            f"Error: {option_name} must be comma-separated positive integers.",
+            err=True,
+        )
+        sys.exit(1)
+    try:
+        values = [int(p) for p in parts]
+    except ValueError:
+        click.echo(
+            f"Error: {option_name} must be comma-separated positive integers.",
+            err=True,
+        )
+        sys.exit(1)
+    if any(v < 1 for v in values):
+        click.echo(
+            f"Error: {option_name} entries must be >= 1.",
+            err=True,
+        )
+        sys.exit(1)
+    return values
+
+
+def _parse_weights(raw):
+    """Parse a weight preset name or comma-separated non-negative floats."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        click.echo("Error: --weights cannot be empty.", err=True)
+        sys.exit(1)
+    if "," not in text:
+        # Either a preset name (e.g., "landsat8_rgbn", "uniform") or a single float.
+        try:
+            float(text)
+        except ValueError:
+            return text
+    try:
+        values = [float(p.strip()) for p in text.split(",")]
+    except ValueError:
+        click.echo(
+            "Error: --weights must be a preset name or comma-separated numbers.",
+            err=True,
+        )
+        sys.exit(1)
+    if not values or any(not math.isfinite(v) or v < 0.0 for v in values):
+        click.echo(
+            "Error: --weights numeric entries must be finite and >= 0.",
+            err=True,
+        )
+        sys.exit(1)
+    if sum(values) <= 0.0:
+        click.echo("Error: --weights must have a positive sum.", err=True)
+        sys.exit(1)
+    return values
+
+
+def _parse_clip_range(raw):
+    """Parse a comma-separated min,max clip range."""
+    if raw is None:
+        return None
+    try:
+        parts = [float(p.strip()) for p in raw.split(",")]
+        if len(parts) != 2 or not all(math.isfinite(v) for v in parts):
+            raise ValueError
+        if parts[0] > parts[1]:
+            raise ValueError
+        return (parts[0], parts[1])
+    except ValueError:
+        click.echo(
+            "Error: --clip-range must be two finite numbers 'min,max' with min <= max.",
+            err=True,
+        )
+        sys.exit(1)
+
+
 def _check_dependency(module_name, dist_names=None):
     """Check whether an optional dependency is installed without heavy imports."""
     dist_names = dist_names or [module_name]
@@ -1503,7 +1600,7 @@ def change_detect(
 
 @main.group()
 def raster():
-    """Raster inspection, clipping, mosaicking, and vectorization."""
+    """Raster inspection, clipping, mosaicking, pansharpening, and vectorization."""
     pass
 
 
@@ -1629,6 +1726,261 @@ def raster_to_vector_cmd(
         _emit_json(payload)
     else:
         click.echo(f"Vectorized raster saved to: {output}")
+
+
+@raster.command("pansharpen")
+@click.argument("ms_path", type=click.Path(exists=True))
+@click.option(
+    "--pan",
+    required=True,
+    type=click.Path(exists=True),
+    help="Path to the higher-resolution panchromatic GeoTIFF.",
+)
+@click.option("--output", "-o", required=True, help="Output pansharpened GeoTIFF path.")
+@click.option(
+    "--method",
+    type=click.Choice(["brovey", "ihs", "pca", "gram_schmidt"], case_sensitive=False),
+    default="gram_schmidt",
+    show_default=True,
+    help="Pansharpening method.",
+)
+@click.option(
+    "--bands",
+    default=None,
+    help="Comma-separated 1-based MS band indices to fuse (e.g. '1,2,3').",
+)
+@click.option(
+    "--pan-band",
+    type=int,
+    default=1,
+    show_default=True,
+    help="1-based band index of the panchromatic raster.",
+)
+@click.option(
+    "--weights",
+    default=None,
+    help="Weight preset (e.g. 'uniform', 'landsat8_rgbn') or comma-separated floats.",
+)
+@click.option(
+    "--resampling",
+    type=click.Choice(
+        ["nearest", "bilinear", "cubic", "lanczos", "average"], case_sensitive=False
+    ),
+    default="cubic",
+    show_default=True,
+    help="Resampling method for aligning MS to PAN.",
+)
+@click.option(
+    "--no-match-histogram",
+    is_flag=True,
+    help="Disable gain/offset histogram matching of PAN to MS statistics.",
+)
+@click.option(
+    "--window-size",
+    type=int,
+    default=1024,
+    show_default=True,
+    help="Tile size in PAN pixels (0 to process in a single pass).",
+)
+@click.option(
+    "--nodata",
+    type=float,
+    default=None,
+    help="Fallback NoData value when input metadata is unset.",
+)
+@click.option(
+    "--output-nodata",
+    type=float,
+    default=None,
+    help="NoData value written to the output raster.",
+)
+@click.option(
+    "--output-dtype",
+    default=None,
+    help="Output data type (e.g. 'float32', 'uint16').",
+)
+@click.option(
+    "--clip-range",
+    default=None,
+    help="Clamp valid output values to 'min,max'.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output result summary as JSON.")
+def raster_pansharpen(
+    ms_path,
+    pan,
+    output,
+    method,
+    bands,
+    pan_band,
+    weights,
+    resampling,
+    no_match_histogram,
+    window_size,
+    nodata,
+    output_nodata,
+    output_dtype,
+    clip_range,
+    as_json,
+):
+    """Fuse a multispectral GeoTIFF with a higher-resolution panchromatic band."""
+    from geoai.tools.pansharpen import pansharpen_image
+
+    parsed_bands = _parse_int_list(bands, "--bands")
+    parsed_weights = _parse_weights(weights)
+    parsed_clip = _parse_clip_range(clip_range)
+    if pan_band < 1:
+        click.echo("Error: --pan-band must be >= 1.", err=True)
+        sys.exit(1)
+    if window_size < 0:
+        click.echo("Error: --window-size must be >= 0.", err=True)
+        sys.exit(1)
+
+    for src in (ms_path, pan):
+        if _paths_refer_to_same_file(output, src):
+            click.echo(
+                f"Error: output path '{output}' would overwrite an input raster.",
+                err=True,
+            )
+            sys.exit(1)
+
+    effective_window = None if window_size == 0 else window_size
+    try:
+        result_path = pansharpen_image(
+            ms=ms_path,
+            pan=pan,
+            output_path=output,
+            method=method.lower(),
+            bands=parsed_bands,
+            pan_band=pan_band,
+            weights=parsed_weights,
+            resampling=resampling.lower(),
+            match_histogram=not no_match_histogram,
+            window_size=effective_window,
+            nodata=nodata,
+            output_nodata=output_nodata,
+            output_dtype=output_dtype,
+            clip_range=parsed_clip,
+        )
+    except Exception as exc:
+        click.echo(f"Error pansharpening raster: {exc}", err=True)
+        sys.exit(1)
+
+    payload = {
+        "ms": os.path.abspath(ms_path),
+        "pan": os.path.abspath(pan),
+        "output": os.path.abspath(result_path),
+        "method": method.lower(),
+        "resampling": resampling.lower(),
+    }
+    if as_json:
+        _emit_json(payload)
+    else:
+        click.echo(f"Pansharpened raster saved to: {result_path}")
+
+
+@raster.command("pansharpen-eval")
+@click.argument("fused_path", type=click.Path(exists=True))
+@click.option(
+    "--reference",
+    "-r",
+    required=True,
+    type=click.Path(exists=True),
+    help="Path to the reference multispectral GeoTIFF.",
+)
+@click.option(
+    "--resolution-ratio",
+    type=float,
+    default=4.0,
+    show_default=True,
+    help="Ratio of MS pixel size to PAN pixel size (used in ERGAS).",
+)
+@click.option(
+    "--bands",
+    default=None,
+    help="Comma-separated 1-based band indices to compare.",
+)
+@click.option(
+    "--data-range",
+    type=float,
+    default=None,
+    help="Dynamic range for PSNR and SSIM.",
+)
+@click.option(
+    "--no-ssim",
+    is_flag=True,
+    help="Skip computing SSIM metrics.",
+)
+@click.option(
+    "--output",
+    "-o",
+    default=None,
+    help="Optional path to save the evaluation report as JSON.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output metrics as JSON.")
+def raster_pansharpen_eval(
+    fused_path,
+    reference,
+    resolution_ratio,
+    bands,
+    data_range,
+    no_ssim,
+    output,
+    as_json,
+):
+    """Evaluate spectral and spatial fidelity of a pansharpened GeoTIFF."""
+    from geoai.tools.pansharpen import evaluate_pansharpening
+
+    parsed_bands = _parse_int_list(bands, "--bands")
+    if resolution_ratio <= 0.0 or not math.isfinite(resolution_ratio):
+        click.echo("Error: --resolution-ratio must be a finite number > 0.", err=True)
+        sys.exit(1)
+    if data_range is not None and (data_range <= 0.0 or not math.isfinite(data_range)):
+        click.echo("Error: --data-range must be a finite number > 0.", err=True)
+        sys.exit(1)
+
+    if output:
+        for src in (fused_path, reference):
+            if _paths_refer_to_same_file(output, src):
+                click.echo(
+                    f"Error: output path '{output}' would overwrite an input file.",
+                    err=True,
+                )
+                sys.exit(1)
+
+    try:
+        report = evaluate_pansharpening(
+            fused=fused_path,
+            reference=reference,
+            resolution_ratio=resolution_ratio,
+            data_range=data_range,
+            bands=parsed_bands,
+            compute_ssim=not no_ssim,
+        )
+    except Exception as exc:
+        click.echo(f"Error evaluating pansharpening: {exc}", err=True)
+        sys.exit(1)
+
+    safe_report = _to_json_value(report)
+    if output:
+        try:
+            parent = os.path.dirname(os.path.abspath(output))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(output, "w", encoding="utf-8") as fh:
+                json.dump(safe_report, fh, indent=2, allow_nan=False)
+                fh.write("\n")
+        except (OSError, ValueError) as exc:
+            click.echo(f"Error writing report: {exc}", err=True)
+            sys.exit(1)
+
+    if as_json:
+        _emit_json(safe_report)
+    else:
+        for key in ("sam", "ergas", "rmse", "psnr", "cc", "q_index", "ssim"):
+            click.echo(f"{key}: {safe_report.get(key)}")
+        click.echo(f"valid_pixels: {safe_report.get('valid_pixels')}")
+        if output:
+            click.echo(f"Report saved to: {output}")
 
 
 @main.group()

@@ -90,7 +90,7 @@ geoai download stac --bbox -84.0,35.9,-83.9,36.0 -o ./s2_data \
 
 ### Raster Operations (`geoai raster`)
 
-Inspect, clip, mosaic, and vectorize geospatial rasters:
+Inspect, clip, mosaic, pansharpen, and vectorize geospatial rasters:
 
 | Subcommand | Description | Key Options |
 | ---------- | ----------- | ----------- |
@@ -98,12 +98,16 @@ Inspect, clip, mosaic, and vectorize geospatial rasters:
 | `geoai raster clip INPUT_RASTER` | Clip a raster to a bounding box. | `-o`/`--output`, `--bbox MINX,MINY,MAXX,MAXY`, `--json` |
 | `geoai raster mosaic INPUT_DIR` | Mosaic GeoTIFF files in a directory into a single GeoTIFF. | `-o`/`--output`, `--json` |
 | `geoai raster to-vector INPUT_PATH` | Convert a raster mask to vector polygons. | `-o`/`--output`, `--threshold FLOAT` (default `0`), `--min-area FLOAT` (default `0`), `--simplify FLOAT`, `--json` |
+| `geoai raster pansharpen MS_PATH` | Fuse a multispectral GeoTIFF with a higher-resolution panchromatic band. | `--pan`, `-o`/`--output`, `--method` (`brovey`/`ihs`/`pca`/`gram_schmidt`), `--bands`, `--pan-band`, `--weights`, `--resampling`, `--no-match-histogram`, `--window-size`, `--nodata`, `--output-nodata`, `--output-dtype`, `--clip-range`, `--json` |
+| `geoai raster pansharpen-eval FUSED_PATH` | Evaluate spectral and spatial fidelity of a pansharpened GeoTIFF (`SAM`, `ERGAS`, `RMSE`, `PSNR`, `CC`, `Q`, `SSIM`). | `-r`/`--reference`, `--resolution-ratio FLOAT` (default `4.0`), `--bands`, `--data-range`, `--no-ssim`, `-o`/`--output`, `--json` |
 
 ```bash
 geoai raster info scene.tif --json
 geoai raster clip scene.tif -o clipped.tif --bbox -84.0,35.9,-83.9,36.0
 geoai raster mosaic ./tiles -o mosaic.tif
 geoai raster to-vector mask.tif -o buildings.geojson --min-area 20 --simplify 1.0
+geoai raster pansharpen ms.tif --pan pan.tif -o fused.tif --method gram_schmidt --weights landsat8_rgbn
+geoai raster pansharpen-eval fused_degraded.tif --reference ms_orig.tif --resolution-ratio 2.0 -o eval.json --json
 ```
 
 ### Vector Operations (`geoai vector`)
