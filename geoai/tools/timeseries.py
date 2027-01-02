@@ -103,6 +103,19 @@ def _nodata_mask(arr: np.ndarray, nodata: Optional[float]) -> np.ndarray:
     return arr == nodata
 
 
+def _scene_nodata(
+    src: Any, nodata: Optional[float], default: Optional[float]
+) -> Optional[float]:
+    """Return the NoData value that applies to one open scene.
+
+    An explicit *nodata* wins. Otherwise the scene's own NoData tag is used,
+    and an untagged scene falls back to *default* (the first input's tag).
+    """
+    if nodata is not None:
+        return nodata
+    return default if src.nodata is None else src.nodata
+
+
 def extract_dates_from_filenames(
     input_paths: List[str],
     date_pattern: Optional[str] = None,
@@ -429,9 +442,11 @@ def create_temporal_composite(
             If None, all bands from the first raster are used.
             Defaults to None.
         nodata (float, optional): Nodata value. Pixels with this value in
-            any input are excluded from compositing. If None, uses the
-            nodata value from the first input file; if none is known, the
-            float32 output uses NaN as nodata. Defaults to None.
+            any input are excluded from compositing. If None, each input
+            uses its own nodata value, and inputs without one use that of
+            the first input file. The output keeps the first input's value;
+            if none is known, the float32 output uses NaN as nodata.
+            Defaults to None.
         verbose (bool): Print progress messages. Defaults to True.
 
     Returns:
@@ -490,10 +505,9 @@ def create_temporal_composite(
     num_bands = len(bands)
     num_scenes = len(input_paths)
 
-    # Determine nodata value
-    if nodata is None:
-        with rasterio.open(input_paths[0]) as src:
-            nodata = src.nodata
+    # The first input's tag is the fallback and the output nodata
+    with rasterio.open(input_paths[0]) as src:
+        default_nodata = src.nodata
 
     if verbose:
         logger.info(
@@ -503,11 +517,13 @@ def create_temporal_composite(
 
     # Read all scenes into a 4D array (num_scenes, num_bands, H, W)
     stack = np.empty((num_scenes, num_bands, height, width), dtype=np.float32)
+    scene_nodatas = []
 
     for i, path in enumerate(input_paths):
         if verbose:
             logger.info(f"  Reading {i + 1}/{num_scenes}: {os.path.basename(path)}")
         with rasterio.open(path) as src:
+            scene_nodatas.append(_scene_nodata(src, nodata, default_nodata))
             for j, band_idx in enumerate(bands):
                 stack[i, j] = src.read(band_idx).astype(np.float32)
 
@@ -515,10 +531,9 @@ def create_temporal_composite(
     valid = np.ones((num_scenes, height, width), dtype=bool)
 
     # Mark nodata pixels as invalid (including NaN nodata)
-    if nodata is not None:
-        for i in range(num_scenes):
-            for j in range(num_bands):
-                valid[i] &= ~_nodata_mask(stack[i, j], nodata)
+    for i, scene_nodata in enumerate(scene_nodatas):
+        for j in range(num_bands):
+            valid[i] &= ~_nodata_mask(stack[i, j], scene_nodata)
 
     # Apply cloud masks
     if cloud_masks is not None:
@@ -553,7 +568,9 @@ def create_temporal_composite(
         composite = _compute_medoid(stack)
 
     # Replace remaining NaN with nodata value
-    output_nodata = nodata if nodata is not None else np.nan
+    output_nodata = nodata if nodata is not None else default_nodata
+    if output_nodata is None:
+        output_nodata = np.nan
     nan_mask = np.isnan(composite)
     composite[nan_mask] = output_nodata
 
@@ -837,8 +854,9 @@ def calculate_spectral_index_timeseries(
         swir1_band (int, optional): Band index for SWIR1 (1-indexed).
             Required for NDBI and MNDWI. Defaults to None.
         nodata (float, optional): Nodata value in the input. Pixels with
-            this value are set to NaN in the output. If None, uses the
-            nodata value from the first input file. Defaults to None.
+            this value are set to NaN in the output. If None, each input
+            uses its own nodata value, and inputs without one use that of
+            the first input file. Defaults to None.
         scale_factor (float): Factor to divide raw pixel values by to
             convert to reflectance (e.g., 10000.0 for Sentinel-2 L2A).
             Defaults to 1.0 (no scaling).
@@ -906,10 +924,9 @@ def calculate_spectral_index_timeseries(
     width = ref_info["width"]
     num_scenes = len(input_paths)
 
-    # Determine nodata
-    if nodata is None:
-        with rasterio.open(input_paths[0]) as src:
-            nodata = src.nodata
+    # The first input's tag is the fallback for untagged inputs
+    with rasterio.open(input_paths[0]) as src:
+        default_nodata = src.nodata
 
     if verbose:
         logger.info(
@@ -937,11 +954,12 @@ def calculate_spectral_index_timeseries(
 
         with rasterio.open(path) as src:
             # Read required bands once and mask nodata before scaling
+            scene_nodata = _scene_nodata(src, nodata, default_nodata)
             band_data = {}
             for band_name in required_bands:
                 bidx = band_map[band_name]
                 raw_data = src.read(bidx)
-                is_nodata = _nodata_mask(raw_data, nodata)
+                is_nodata = _nodata_mask(raw_data, scene_nodata)
                 data = raw_data.astype(np.float32)
                 # Apply offset; dark pixels can fall below zero
                 if offsets[i] != 0.0:
@@ -950,8 +968,7 @@ def calculate_spectral_index_timeseries(
                 if scale_factor != 1.0:
                     data = data / scale_factor
                 # Mask nodata
-                if nodata is not None:
-                    data[is_nodata] = np.nan
+                data[is_nodata] = np.nan
                 band_data[band_name] = data
 
         # Compute the spectral index
@@ -1043,7 +1060,9 @@ def detect_change(
             change detection. If multiple bands are specified, change
             magnitude is computed as the Euclidean norm across bands.
             If None, uses band 1 only. Defaults to None.
-        nodata (float, optional): Nodata value. Defaults to None.
+        nodata (float, optional): Nodata value. If None, each image uses its
+            own nodata value, and an image without one uses that of the
+            first image. Defaults to None.
         absolute (bool): If True, output the absolute value of the change
             metric (for 'difference' and 'normalized_difference' methods).
             Defaults to True.
@@ -1096,10 +1115,9 @@ def detect_change(
             f"{os.path.basename(image2_path)}, bands={bands}"
         )
 
-    # Determine nodata
-    if nodata is None:
-        with rasterio.open(image1_path) as src:
-            nodata = src.nodata
+    # The first image's tag is the fallback for an untagged second image
+    with rasterio.open(image1_path) as src:
+        default_nodata = src.nodata
 
     eps = 1e-10
 
@@ -1111,14 +1129,15 @@ def detect_change(
 
         change_per_band = []
         nodata_mask = np.zeros((height, width), dtype=bool)
+        nodata1 = _scene_nodata(src1, nodata, default_nodata)
+        nodata2 = _scene_nodata(src2, nodata, default_nodata)
 
         for band_idx in bands:
             data1 = src1.read(band_idx).astype(np.float32)
             data2 = src2.read(band_idx).astype(np.float32)
 
             # Track nodata pixels (including NaN nodata)
-            if nodata is not None:
-                nodata_mask |= _nodata_mask(data1, nodata) | _nodata_mask(data2, nodata)
+            nodata_mask |= _nodata_mask(data1, nodata1) | _nodata_mask(data2, nodata2)
 
             # Compute change metric
             if method == "difference":
@@ -1226,7 +1245,9 @@ def calculate_temporal_statistics(
             'median'. If None, computes all. Defaults to None.
         bands (list of int, optional): 1-based band indices to analyze.
             If None, uses band 1 only. Defaults to None.
-        nodata (float, optional): Nodata value. Defaults to None.
+        nodata (float, optional): Nodata value. If None, each input uses its
+            own nodata value, and inputs without one use that of the first
+            input file. Defaults to None.
         verbose (bool): Print progress. Defaults to True.
 
     Returns:
@@ -1268,10 +1289,9 @@ def calculate_temporal_statistics(
     if bands is None:
         bands = [1]
 
-    # Determine nodata
-    if nodata is None:
-        with rasterio.open(input_paths[0]) as src:
-            nodata = src.nodata
+    # The first input's tag is the fallback for untagged inputs
+    with rasterio.open(input_paths[0]) as src:
+        default_nodata = src.nodata
 
     num_output_bands = len(bands) * len(statistics)
 
@@ -1293,10 +1313,9 @@ def calculate_temporal_statistics(
         for i, path in enumerate(input_paths):
             with rasterio.open(path) as src:
                 stack[i] = src.read(band_idx).astype(np.float32)
-
-        # Mask nodata as NaN (including NaN nodata)
-        if nodata is not None:
-            stack[_nodata_mask(stack, nodata)] = np.nan
+                # Mask nodata as NaN (including NaN nodata)
+                scene_nodata = _scene_nodata(src, nodata, default_nodata)
+                stack[i][_nodata_mask(stack[i], scene_nodata)] = np.nan
 
         # Compute each requested statistic
         for stat in statistics:
