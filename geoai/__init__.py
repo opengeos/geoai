@@ -150,6 +150,8 @@ _LAZY_SYMBOL_MAP = {
     "SpeckleFilterStep": ("pipeline", None),
     "SARFloodStep": ("pipeline", None),
     "AccuracyAssessmentStep": ("pipeline", None),
+    "PansharpenStep": ("pipeline", None),
+    "PansharpenEvaluateStep": ("pipeline", None),
     "RegularizeVectorStep": ("pipeline", None),
     "SmoothVectorStep": ("pipeline", None),
     "MosaicStep": ("pipeline", None),
