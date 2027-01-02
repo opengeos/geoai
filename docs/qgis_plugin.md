@@ -105,7 +105,7 @@ Each tool lives inside a dockable panel that can be attached to either side of t
 
 ### QGIS Processing Toolbox Provider
 
-- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 13 algorithms across six groups (**Deep Learning**, **Vector Post-processing**, **Training Data**, **Accuracy Assessment**, **SAR**, and **Time Series**) directly inside the **Processing Toolbox**
+- **Native Processing Integration (`GeoAIProcessingProvider`)**: Registered automatically with QGIS (`hasProcessingProvider=yes`, provider ID `geoai`), exposing 15 algorithms across seven groups (**Deep Learning**, **Vector Post-processing**, **Training Data**, **Accuracy Assessment**, **SAR**, **Time Series**, and **Pansharpening**) directly inside the **Processing Toolbox**
 - **Graphical Modeler, Batch Processing, and PyQGIS**: Chain GeoAI algorithms with native QGIS, GDAL, and GRASS tools in the Graphical Modeler, run them in Batch Processing mode, or invoke them from the QGIS Python Console with `processing.run("geoai:...", ...)`
 - **Isolated Subprocess Execution and Unified Monitoring**: Every Processing algorithm executes inside the managed GeoAI virtual environment subprocess (`~/.qgis_geoai/`), forwards progress and cancellation to `QgsProcessingFeedback`, and appears automatically in the **AI Processing Monitor** panel
 
@@ -728,6 +728,8 @@ When the GeoAI plugin is enabled, `GeoAIProcessingProvider` (`hasProcessingProvi
 | `geoai:sar_indices` | SAR Dual-Pol Indices | SAR | Compute `vv_vh_ratio`, `vh_vv_ratio`, `ndi`, or `rvi` dual-polarization SAR indices in linear power scale. |
 | `geoai:sar_flood_detection` | SAR Flood Detection | SAR | Map open-water and double-bounce flood extent with Otsu, `tiled_otsu`, log-ratio, Z-score, hysteresis/hole fill, dual-pol VV+VH, DEM slope masking, and permanent water exclusion. |
 | `geoai:temporal_gap_fill` | Temporal Cloud Gap-Fill | Time Series | Interpolate cloudy or NoData gaps along an aligned multi-temporal GeoTIFF stack (`linear`, `nearest`). |
+| `geoai:pansharpen` | Pansharpen Multispectral Image | Pansharpening | Fuse a multispectral GeoTIFF with a higher-resolution panchromatic band (`gram_schmidt`, `pca`, `ihs`, `brovey`). |
+| `geoai:evaluate_pansharpening` | Evaluate Pansharpening Fidelity | Pansharpening | Compute Wald's protocol fidelity metrics (`SAM`, `ERGAS`, `RMSE`, `PSNR`, `CC`, `Q`, `SSIM`) and save a JSON report. |
 
 #### Graphical Modeler, Batch Processing, and Python Console
 

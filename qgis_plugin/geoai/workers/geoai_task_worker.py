@@ -1239,6 +1239,82 @@ def _task_interpolate_temporal_stack(params: Dict[str, Any]) -> Dict[str, Any]:
     return {"output_paths": [str(p) for p in out_paths], "output_dir": output_dir}
 
 
+def _task_pansharpen_image(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Fuse a multispectral GeoTIFF with a higher-resolution panchromatic band."""
+    from geoai.tools.pansharpen import pansharpen_image
+
+    ms_path = params["ms_path"]
+    pan_path = params["pan_path"]
+    output_path = params["output_path"]
+    _accuracy_utils.validate_output_paths([ms_path, pan_path], [output_path])
+    parent = os.path.dirname(os.path.abspath(output_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+
+    clip_raw = params.get("clip_range")
+    clip_range = tuple(clip_raw) if clip_raw is not None else None
+    window_raw = params.get("window_size", 1024)
+    window_size = int(window_raw) if window_raw is not None else None
+    method = params.get("method", "gram_schmidt")
+    _progress(f"Running pansharpening (method={method})...")
+    out = _run_cancellable(
+        lambda: pansharpen_image(
+            ms=ms_path,
+            pan=pan_path,
+            output_path=output_path,
+            method=method,
+            bands=params.get("bands") or None,
+            pan_band=int(params.get("pan_band", 1)),
+            weights=params.get("weights"),
+            resampling=params.get("resampling", "cubic"),
+            match_histogram=bool(params.get("match_histogram", True)),
+            window_size=window_size,
+            nodata=params.get("nodata"),
+            output_nodata=params.get("output_nodata"),
+            output_dtype=params.get("output_dtype") or None,
+            clip_range=clip_range,
+        )
+    )
+    _progress(f"Pansharpening complete: {out}")
+    return {"output_path": str(out)}
+
+
+def _task_evaluate_pansharpening(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute spectral and spatial fidelity metrics for a pansharpened GeoTIFF."""
+    from geoai.tools.pansharpen import evaluate_pansharpening
+
+    fused_path = params["fused_path"]
+    reference_path = params["reference_path"]
+    output_json = params.get("output_json") or None
+    _accuracy_utils.validate_output_paths([fused_path, reference_path], [output_json])
+    if output_json:
+        parent = os.path.dirname(os.path.abspath(output_json))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    _progress("Evaluating pansharpening fidelity...")
+    result = _run_cancellable(
+        lambda: evaluate_pansharpening(
+            fused=fused_path,
+            reference=reference_path,
+            resolution_ratio=float(params.get("resolution_ratio", 4.0)),
+            data_range=params.get("data_range"),
+            bands=params.get("bands") or None,
+            compute_ssim=bool(params.get("compute_ssim", True)),
+        )
+    )
+    safe = _accuracy_utils.serialize_accuracy_report(result)
+    if output_json:
+        _accuracy_utils.write_accuracy_json(safe, output_json)
+        safe["output_json"] = output_json
+    _progress(
+        f"Pansharpen evaluation complete: SAM={_fmt_metric(safe.get('sam'))}, "
+        f"ERGAS={_fmt_metric(safe.get('ergas'))}, "
+        f"RMSE={_fmt_metric(safe.get('rmse'))}"
+    )
+    return safe
+
+
 _TASKS = {
     "train_segmentation_model": _task_train_segmentation_model,
     "train_instance_segmentation_model": _task_train_instance_segmentation_model,
@@ -1261,6 +1337,8 @@ _TASKS = {
     "sar_indices": _task_sar_indices,
     "sar_flood_detection": _task_sar_flood_detection,
     "interpolate_temporal_stack": _task_interpolate_temporal_stack,
+    "pansharpen_image": _task_pansharpen_image,
+    "evaluate_pansharpening": _task_evaluate_pansharpening,
     "hf_login": _task_hf_login,
     "hf_whoami": _task_hf_whoami,
 }

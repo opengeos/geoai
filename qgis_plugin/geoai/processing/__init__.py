@@ -7,6 +7,8 @@ from .algorithms import (
     GeoAIInstanceSegmentationAlgorithm,
     GeoAIMaskToVectorAlgorithm,
     GeoAIObjectDetectionAlgorithm,
+    GeoAIPansharpenAlgorithm,
+    GeoAIPansharpenEvalAlgorithm,
     GeoAIRasterAccuracyAlgorithm,
     GeoAISARFloodDetectionAlgorithm,
     GeoAISARIndicesAlgorithm,
@@ -34,4 +36,6 @@ __all__ = [
     "GeoAISARIndicesAlgorithm",
     "GeoAISARFloodDetectionAlgorithm",
     "GeoAITemporalGapFillAlgorithm",
+    "GeoAIPansharpenAlgorithm",
+    "GeoAIPansharpenEvalAlgorithm",
 ]

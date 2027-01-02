@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
@@ -2898,6 +2899,419 @@ class GeoAITemporalGapFillAlgorithm(_BaseGeoAIAlgorithm):
         return {self.OUTPUT_DIR: out_dir}
 
 
+def _parse_optional_weights(raw: str) -> Union[str, List[float], None]:
+    """Parse a preset name or comma-separated non-negative float weights."""
+    text = raw.strip()
+    if not text:
+        return None
+    if "," not in text:
+        try:
+            float(text)
+        except ValueError:
+            return text
+    values: List[float] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            raise QgsProcessingException(
+                f"WEIGHTS must be a preset name or comma-separated numbers, got {raw!r}."
+            )
+        try:
+            val = float(token)
+        except ValueError as exc:
+            raise QgsProcessingException(
+                f"WEIGHTS must be a preset name or comma-separated numbers, got {raw!r}."
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise QgsProcessingException(
+                f"WEIGHTS entries must be finite and non-negative, got {raw!r}."
+            )
+        values.append(val)
+    if sum(values) <= 0.0:
+        raise QgsProcessingException(f"WEIGHTS must have a positive sum, got {raw!r}.")
+    return values
+
+
+def _parse_optional_clip_range(raw: str) -> Optional[List[float]]:
+    """Parse an optional 'min,max' clip range string."""
+    text = raw.strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 2 or any(not p for p in parts):
+        raise QgsProcessingException(
+            f"CLIP_RANGE must be 'min,max' (two numbers), got {raw!r}."
+        )
+    try:
+        lo, hi = float(parts[0]), float(parts[1])
+    except ValueError as exc:
+        raise QgsProcessingException(
+            f"CLIP_RANGE must be 'min,max' (two numbers), got {raw!r}."
+        ) from exc
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        raise QgsProcessingException(f"CLIP_RANGE values must be finite, got {raw!r}.")
+    if lo > hi:
+        raise QgsProcessingException(
+            f"CLIP_RANGE minimum must be <= maximum, got {raw!r}."
+        )
+    return [lo, hi]
+
+
+class GeoAIPansharpenAlgorithm(_BaseGeoAIAlgorithm):
+    """Fuse a multispectral raster with a higher-resolution panchromatic band."""
+
+    _NAME = "pansharpen"
+    _DISPLAY_NAME = "Pansharpen Multispectral Image"
+    _GROUP = "Pansharpening"
+    _GROUP_ID = "pansharpening"
+    _TASK_ACTION = "pansharpen_image"
+    _SHORT_HELP = (
+        "Fuse a multispectral GeoTIFF with a co-registered higher-resolution "
+        "panchromatic band using Gram-Schmidt, PCA, IHS (3 bands), or Brovey "
+        "transform."
+    )
+
+    METHODS = ["gram_schmidt", "pca", "ihs", "brovey"]
+    RESAMPLING_MODES = ["cubic", "bilinear", "nearest", "lanczos", "average"]
+
+    MS = "MS"
+    PAN = "PAN"
+    METHOD = "METHOD"
+    BANDS = "BANDS"
+    PAN_BAND = "PAN_BAND"
+    WEIGHTS = "WEIGHTS"
+    RESAMPLING = "RESAMPLING"
+    MATCH_HISTOGRAM = "MATCH_HISTOGRAM"
+    WINDOW_SIZE = "WINDOW_SIZE"
+    NODATA = "NODATA"
+    OUTPUT_NODATA = "OUTPUT_NODATA"
+    OUTPUT_DTYPE = "OUTPUT_DTYPE"
+    CLIP_RANGE = "CLIP_RANGE"
+    OUTPUT = "OUTPUT"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.MS, self.tr("Multispectral input raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.PAN, self.tr("Panchromatic input raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.METHOD,
+                self.tr("Pansharpening method"),
+                options=self.METHODS,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.BANDS,
+                self.tr("MS band indices to fuse (1-based comma-separated, optional)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.PAN_BAND,
+                self.tr("Panchromatic band index (1-based)"),
+                type=_number_type("Integer"),
+                defaultValue=1,
+                minValue=1,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.WEIGHTS,
+                self.tr(
+                    "Band weights preset (e.g. landsat8_rgbn) or comma-separated floats (optional)"
+                ),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                self.RESAMPLING,
+                self.tr("MS-to-PAN resampling method"),
+                options=self.RESAMPLING_MODES,
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.MATCH_HISTOGRAM,
+                self.tr("Match PAN histogram (gain/offset) to MS intensity"),
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.WINDOW_SIZE,
+                self.tr("Window size in PAN pixels (0 = single pass)"),
+                type=_number_type("Integer"),
+                defaultValue=1024,
+                minValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.NODATA,
+                self.tr("Fallback input NoData value (blank = raster metadata)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.OUTPUT_NODATA,
+                self.tr("Output NoData value (optional)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.OUTPUT_DTYPE,
+                self.tr("Output dtype (e.g. float32, uint16; blank = auto)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.CLIP_RANGE,
+                self.tr("Output clip range as 'min,max' (optional)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterDestination(
+                self.OUTPUT, self.tr("Output pansharpened raster")
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        ms_path = self._resolve_saved_raster_path(parameters, self.MS, context)
+        pan_path = self._resolve_saved_raster_path(parameters, self.PAN, context)
+        output_path = self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        if not ms_path or not pan_path or not output_path:
+            raise QgsProcessingException("MS, PAN, and OUTPUT paths are required.")
+        try:
+            validate_output_paths([ms_path, pan_path], [output_path])
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        method_idx = self.parameterAsEnum(parameters, self.METHOD, context)
+        method = (
+            self.METHODS[method_idx]
+            if 0 <= method_idx < len(self.METHODS)
+            else self.METHODS[0]
+        )
+        resamp_idx = self.parameterAsEnum(parameters, self.RESAMPLING, context)
+        resampling = (
+            self.RESAMPLING_MODES[resamp_idx]
+            if 0 <= resamp_idx < len(self.RESAMPLING_MODES)
+            else self.RESAMPLING_MODES[0]
+        )
+        bands = _parse_optional_int_list(
+            self.parameterAsString(parameters, self.BANDS, context), "BANDS"
+        )
+        if bands is not None and any(b < 1 for b in bands):
+            raise QgsProcessingException(f"BANDS entries must be >= 1, got {bands}.")
+        if method == "ihs" and bands is not None and len(bands) != 3:
+            raise QgsProcessingException(
+                f"IHS pansharpening requires exactly 3 bands, got {len(bands)}."
+            )
+        pan_band = self.parameterAsInt(parameters, self.PAN_BAND, context)
+        if pan_band < 1:
+            raise QgsProcessingException(f"PAN_BAND must be >= 1, got {pan_band}.")
+        raw_window = self.parameterAsInt(parameters, self.WINDOW_SIZE, context)
+        if raw_window < 0:
+            raise QgsProcessingException(f"WINDOW_SIZE must be >= 0, got {raw_window}.")
+        weights = _parse_optional_weights(
+            self.parameterAsString(parameters, self.WEIGHTS, context)
+        )
+        clip_range = _parse_optional_clip_range(
+            self.parameterAsString(parameters, self.CLIP_RANGE, context)
+        )
+        output_dtype = (
+            self.parameterAsString(parameters, self.OUTPUT_DTYPE, context).strip()
+            or None
+        )
+        return self._TASK_ACTION, {
+            "ms_path": ms_path,
+            "pan_path": pan_path,
+            "output_path": output_path,
+            "method": method,
+            "bands": bands,
+            "pan_band": pan_band,
+            "weights": weights,
+            "resampling": resampling,
+            "match_histogram": self.parameterAsBool(
+                parameters, self.MATCH_HISTOGRAM, context
+            ),
+            "window_size": None if raw_window == 0 else raw_window,
+            "nodata": _parse_optional_float(
+                self.parameterAsString(parameters, self.NODATA, context), "NODATA"
+            ),
+            "output_nodata": _parse_optional_float(
+                self.parameterAsString(parameters, self.OUTPUT_NODATA, context),
+                "OUTPUT_NODATA",
+            ),
+            "output_dtype": output_dtype,
+            "clip_range": clip_range,
+        }
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out = (
+            result.get("output_path")
+            if isinstance(result, dict) and result.get("output_path")
+            else self.parameterAsOutputLayer(parameters, self.OUTPUT, context)
+        )
+        return {self.OUTPUT: out}
+
+
+class GeoAIPansharpenEvalAlgorithm(_BaseGeoAIAlgorithm):
+    """Evaluate spectral and spatial fidelity of a pansharpened raster."""
+
+    _NAME = "evaluate_pansharpening"
+    _DISPLAY_NAME = "Evaluate Pansharpening Fidelity"
+    _GROUP = "Pansharpening"
+    _GROUP_ID = "pansharpening"
+    _TASK_ACTION = "evaluate_pansharpening"
+    _SHORT_HELP = (
+        "Compute Wald's protocol spectral and spatial fidelity metrics "
+        "(SAM, ERGAS, RMSE, PSNR, CC, UIQI/Q, and optional SSIM) comparing a "
+        "pansharpened raster against a reference multispectral raster."
+    )
+
+    FUSED = "FUSED"
+    REFERENCE = "REFERENCE"
+    RESOLUTION_RATIO = "RESOLUTION_RATIO"
+    BANDS = "BANDS"
+    DATA_RANGE = "DATA_RANGE"
+    COMPUTE_SSIM = "COMPUTE_SSIM"
+    OUTPUT_JSON = "OUTPUT_JSON"
+
+    def initAlgorithm(self, config: Optional[Dict[str, Any]] = None) -> None:
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.FUSED, self.tr("Pansharpened (fused) raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterRasterLayer(
+                self.REFERENCE, self.tr("Reference multispectral raster")
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.RESOLUTION_RATIO,
+                self.tr("MS-to-PAN resolution ratio (for ERGAS)"),
+                type=_number_type("Double"),
+                defaultValue=4.0,
+                minValue=0.01,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.BANDS,
+                self.tr("Band indices to compare (1-based comma-separated, optional)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.DATA_RANGE,
+                self.tr("Dynamic range for PSNR/SSIM (blank = auto)"),
+                defaultValue="",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.COMPUTE_SSIM,
+                self.tr("Compute SSIM metric"),
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.OUTPUT_JSON,
+                self.tr("Output JSON metrics report"),
+                fileFilter="JSON files (*.json)",
+            )
+        )
+
+    def _build_task(
+        self, parameters: Dict[str, Any], context: Any
+    ) -> Tuple[str, Dict[str, Any]]:
+        fused_path = self._resolve_saved_raster_path(parameters, self.FUSED, context)
+        ref_path = self._resolve_saved_raster_path(parameters, self.REFERENCE, context)
+        output_json = self.parameterAsFileOutput(parameters, self.OUTPUT_JSON, context)
+        if not fused_path or not ref_path or not output_json:
+            raise QgsProcessingException(
+                "FUSED, REFERENCE, and OUTPUT_JSON paths are required."
+            )
+        try:
+            validate_output_paths([fused_path, ref_path], [output_json])
+        except ValueError as exc:
+            raise QgsProcessingException(str(exc)) from exc
+
+        ratio = self.parameterAsDouble(parameters, self.RESOLUTION_RATIO, context)
+        if not math.isfinite(ratio) or ratio <= 0.0:
+            raise QgsProcessingException(
+                f"RESOLUTION_RATIO must be finite and positive, got {ratio}."
+            )
+        data_range = _parse_optional_float(
+            self.parameterAsString(parameters, self.DATA_RANGE, context), "DATA_RANGE"
+        )
+        if data_range is not None and (
+            not math.isfinite(data_range) or data_range <= 0.0
+        ):
+            raise QgsProcessingException(
+                f"DATA_RANGE must be finite and positive, got {data_range}."
+            )
+        bands = _parse_optional_int_list(
+            self.parameterAsString(parameters, self.BANDS, context), "BANDS"
+        )
+        if bands is not None and any(b < 1 for b in bands):
+            raise QgsProcessingException(f"BANDS entries must be >= 1, got {bands}.")
+        return self._TASK_ACTION, {
+            "fused_path": fused_path,
+            "reference_path": ref_path,
+            "resolution_ratio": ratio,
+            "bands": bands,
+            "data_range": data_range,
+            "compute_ssim": self.parameterAsBool(
+                parameters, self.COMPUTE_SSIM, context
+            ),
+            "output_json": output_json,
+        }
+
+    def _format_outputs(
+        self, result: Any, parameters: Dict[str, Any], context: Any
+    ) -> Dict[str, Any]:
+        out_json = (
+            result.get("output_json")
+            if isinstance(result, dict) and result.get("output_json")
+            else self.parameterAsFileOutput(parameters, self.OUTPUT_JSON, context)
+        )
+        return {self.OUTPUT_JSON: out_json}
+
+
 ALL_ALGORITHMS = (
     GeoAISemanticSegmentationAlgorithm,
     GeoAIObjectDetectionAlgorithm,
@@ -2912,4 +3326,6 @@ ALL_ALGORITHMS = (
     GeoAISARIndicesAlgorithm,
     GeoAISARFloodDetectionAlgorithm,
     GeoAITemporalGapFillAlgorithm,
+    GeoAIPansharpenAlgorithm,
+    GeoAIPansharpenEvalAlgorithm,
 )

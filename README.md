@@ -105,7 +105,7 @@ If you find GeoAI useful in your research, please consider citing the following 
 -   [Batch processing pipelines (`geoai.pipeline`)](https://opengeoai.org/pipeline/) with YAML/JSON configs, `validate()`, `dry_run`, step-level checkpoint/resume, and 12 built-in geospatial steps
 -   [AI Agents (`geoai.agents`)](https://opengeoai.org/agents/) including `GeoAIWorkflowAgent` and sandboxed `PipelineTools` for natural-language geospatial workflows, STAC queries, and data operations
 -   [MCP Server (`geoai-mcp-server`) and Agent CLI harness (`cli-anything-geoai`)](https://opengeoai.org/mcp_server/) with bounded LRU model caching, GPU concurrency control, async background jobs, workspace resources, and Overture/pipeline tools
--   [Native QGIS Processing Toolbox Provider](https://opengeoai.org/qgis_plugin/) with 13 algorithms and a unified cross-panel AI Processing Monitor with live worker VRAM telemetry and task cancellation
+-   [Native QGIS Processing Toolbox Provider](https://opengeoai.org/qgis_plugin/) with 15 algorithms and a unified cross-panel AI Processing Monitor with live worker VRAM telemetry and task cancellation
 -   Modular optional dependency extras (`[viz]`, `[download]`, `[caption]`, `[onnx]`, `[all]`, and specialized model stacks)
 
 ## 📦 Installation

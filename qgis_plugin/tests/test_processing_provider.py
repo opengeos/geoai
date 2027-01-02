@@ -39,6 +39,8 @@ from geoai.processing import (
     GeoAIInstanceSegmentationAlgorithm,
     GeoAIMaskToVectorAlgorithm,
     GeoAIObjectDetectionAlgorithm,
+    GeoAIPansharpenAlgorithm,
+    GeoAIPansharpenEvalAlgorithm,
     GeoAIProcessingProvider,
     GeoAIRasterAccuracyAlgorithm,
     GeoAISARFloodDetectionAlgorithm,
@@ -129,8 +131,8 @@ def test_provider_metadata_and_all_seven_algorithms():
 
     provider.loadAlgorithms()
     loaded = provider.algorithms()
-    assert len(loaded) == 13
-    assert len(ALL_ALGORITHMS) == 13
+    assert len(loaded) == 15
+    assert len(ALL_ALGORITHMS) == 15
 
     names = {alg.name() for alg in loaded}
     expected_names = {
@@ -147,6 +149,8 @@ def test_provider_metadata_and_all_seven_algorithms():
         "sar_indices",
         "sar_flood_detection",
         "temporal_gap_fill",
+        "pansharpen",
+        "evaluate_pansharpening",
     }
     assert names == expected_names
 
