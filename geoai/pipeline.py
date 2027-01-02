@@ -2698,14 +2698,26 @@ class PansharpenStep(PipelineStep):
             allow_none=True,
             allow_nan=True,
         )
-        if self.output_dtype is not None and (
-            not isinstance(self.output_dtype, str)
-            or self.output_dtype.lower() not in _PANSHARPEN_OUTPUT_DTYPES
-        ):
-            errors.append(
-                f"Step '{self.name}': output_dtype must be None or one of "
-                f"{sorted(_PANSHARPEN_OUTPUT_DTYPES)}, got {self.output_dtype!r}"
-            )
+        if self.output_dtype is not None:
+            if not isinstance(self.output_dtype, str) or not self.output_dtype.strip():
+                errors.append(
+                    f"Step '{self.name}': output_dtype must be None or one of "
+                    f"{sorted(_PANSHARPEN_OUTPUT_DTYPES)}, got {self.output_dtype!r}"
+                )
+            else:
+                try:
+                    import numpy as np
+
+                    resolved_dtype = np.dtype(self.output_dtype).name
+                except ImportError:
+                    resolved_dtype = self.output_dtype
+                except (TypeError, ValueError):
+                    resolved_dtype = None
+                if resolved_dtype not in _PANSHARPEN_OUTPUT_DTYPES:
+                    errors.append(
+                        f"Step '{self.name}': output_dtype must be None or one of "
+                        f"{sorted(_PANSHARPEN_OUTPUT_DTYPES)}, got {self.output_dtype!r}"
+                    )
         if self.clip_range is not None:
             if (
                 not isinstance(self.clip_range, (list, tuple))

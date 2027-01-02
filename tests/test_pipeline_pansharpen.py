@@ -86,6 +86,10 @@ def test_pansharpen_step_validation():
     assert PansharpenStep(clip_range=[0.0, 1.0]).validate() == []
     assert PansharpenStep(output_dtype="").validate()
     assert PansharpenStep(output_dtype="not_a_dtype").validate()
+    assert PansharpenStep(output_dtype="Float32").validate()
+    assert PansharpenStep(output_dtype="UINT8").validate()
+    assert PansharpenStep(output_dtype="complex128").validate()
+    assert PansharpenStep(output_dtype="f4").validate() == []
     assert PansharpenStep(output_dtype="float32").validate() == []
     assert PansharpenStep(suffix=" ").validate()
     assert PansharpenStep(pan_key="").validate()
