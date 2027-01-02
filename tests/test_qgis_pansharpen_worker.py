@@ -104,11 +104,18 @@ def test_worker_pansharpen_and_evaluate(tmp_path: Path):
             }
         )
 
-    # Atomic JSON write must preserve the existing report if json.dumps fails.
+    # Atomic JSON write must preserve the existing report if replacing fails.
     sentinel = Path(out_json).read_text(encoding="utf-8")
     acc_mod = WORKER._accuracy_utils
-    real_dumps = acc_mod.json.dumps
-    acc_mod.json.dumps = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+    real_replace = acc_mod.os.replace
+    seen_tmp: list[str] = []
+
+    def _fail_replace(src, dst):
+        seen_tmp.append(str(src))
+        assert str(src) != str(dst)
+        raise RuntimeError("boom")
+
+    acc_mod.os.replace = _fail_replace
     try:
         with pytest.raises(RuntimeError, match="boom"):
             WORKER._TASKS["evaluate_pansharpening"](
@@ -121,5 +128,7 @@ def test_worker_pansharpen_and_evaluate(tmp_path: Path):
                 }
             )
     finally:
-        acc_mod.json.dumps = real_dumps
+        acc_mod.os.replace = real_replace
+    assert len(seen_tmp) == 1
+    assert not Path(seen_tmp[0]).exists()
     assert Path(out_json).read_text(encoding="utf-8") == sentinel
