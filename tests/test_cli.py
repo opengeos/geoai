@@ -258,6 +258,51 @@ class TestCLI(unittest.TestCase):
             self.assertNotEqual(overwrite.exit_code, 0)
             self.assertIn("overwrite", overwrite.output)
 
+    def test_raster_pansharpen_eval_hardlink_and_write_error(self):
+        """Test hard-link overwrite guard and clean report write error exit."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ms_path, _, ref_path = self._write_pansharpen_pair(tmpdir)
+            hardlink_path = os.path.join(tmpdir, "ref_hardlink.json")
+            try:
+                os.link(ref_path, hardlink_path)
+            except OSError:
+                self.skipTest("Hard links are not supported on this filesystem")
+
+            res = self.runner.invoke(
+                main,
+                [
+                    "raster",
+                    "pansharpen-eval",
+                    ref_path,
+                    "--reference",
+                    ref_path,
+                    "-o",
+                    hardlink_path,
+                ],
+            )
+            self.assertEqual(res.exit_code, 1)
+            self.assertIn("overwrite", res.output)
+
+            # Unwritable destination directory path (existing directory as file)
+            res_err = self.runner.invoke(
+                main,
+                [
+                    "raster",
+                    "pansharpen-eval",
+                    ref_path,
+                    "--reference",
+                    ref_path,
+                    "-o",
+                    tmpdir,
+                ],
+            )
+            self.assertEqual(res_err.exit_code, 1)
+            self.assertIn("Error writing report", res_err.output)
+            self.assertIsInstance(res_err.exception, SystemExit)
+            # Ensure ref_path and ms_path were untouched.
+            self.assertTrue(os.path.exists(ms_path))
+            self.assertTrue(os.path.exists(ref_path))
+
 
 if __name__ == "__main__":
     unittest.main()

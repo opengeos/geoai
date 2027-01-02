@@ -101,6 +101,22 @@ def _parse_bbox(bbox_str):
         sys.exit(1)
 
 
+def _paths_refer_to_same_file(dest, source):
+    """Return True if dest and source resolve to the same path or inode."""
+    if os.path.normcase(os.path.realpath(dest)) == os.path.normcase(
+        os.path.realpath(source)
+    ):
+        return True
+    try:
+        return (
+            os.path.exists(dest)
+            and os.path.exists(source)
+            and os.path.samefile(dest, source)
+        )
+    except OSError:
+        return False
+
+
 def _parse_int_list(raw, option_name):
     """Parse a comma-separated list of positive 1-based integers."""
     if raw is None:
@@ -1781,9 +1797,8 @@ def raster_pansharpen(
         click.echo("Error: --window-size must be >= 0.", err=True)
         sys.exit(1)
 
-    out_real = os.path.normcase(os.path.realpath(output))
     for src in (ms_path, pan):
-        if out_real == os.path.normcase(os.path.realpath(src)):
+        if _paths_refer_to_same_file(output, src):
             click.echo(
                 f"Error: output path '{output}' would overwrite an input raster.",
                 err=True,
@@ -1886,9 +1901,8 @@ def raster_pansharpen_eval(
         sys.exit(1)
 
     if output:
-        out_real = os.path.normcase(os.path.realpath(output))
         for src in (fused_path, reference):
-            if out_real == os.path.normcase(os.path.realpath(src)):
+            if _paths_refer_to_same_file(output, src):
                 click.echo(
                     f"Error: output path '{output}' would overwrite an input file.",
                     err=True,
@@ -1910,12 +1924,16 @@ def raster_pansharpen_eval(
 
     safe_report = _to_json_value(report)
     if output:
-        parent = os.path.dirname(os.path.abspath(output))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(output, "w", encoding="utf-8") as fh:
-            json.dump(safe_report, fh, indent=2, allow_nan=False)
-            fh.write("\n")
+        try:
+            parent = os.path.dirname(os.path.abspath(output))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(output, "w", encoding="utf-8") as fh:
+                json.dump(safe_report, fh, indent=2, allow_nan=False)
+                fh.write("\n")
+        except (OSError, ValueError) as exc:
+            click.echo(f"Error writing report: {exc}", err=True)
+            sys.exit(1)
 
     if as_json:
         _emit_json(safe_report)
