@@ -2549,7 +2549,11 @@ class PansharpenStep(PipelineStep):
     ) -> None:
         super().__init__(name)
         self.method = method
-        self.bands = list(bands) if isinstance(bands, (list, tuple)) else bands
+        self.bands = (
+            [_coerce_int(b) for b in bands]
+            if isinstance(bands, (list, tuple))
+            else bands
+        )
         self.pan_band = _coerce_int(pan_band)
         self.weights = list(weights) if isinstance(weights, (list, tuple)) else weights
         self.resampling = resampling
@@ -2709,9 +2713,13 @@ class PansharpenStep(PipelineStep):
         os.makedirs(output_dir, exist_ok=True)
         base_name = os.path.splitext(os.path.basename(ms_path))[0]
         output_path = os.path.join(output_dir, f"{base_name}{self.suffix}.tif")
+        self._check_output_path(output_dir, output_path)
 
+        protected_paths = [output_path] + _companion_output_paths(output_path)
         for src in (ms_path, pan_path):
-            if _paths_refer_to_same_file(output_path, os.fspath(src)):
+            if any(
+                _paths_refer_to_same_file(p, os.fspath(src)) for p in protected_paths
+            ):
                 raise ValueError(
                     f"Pansharpen output '{output_path}' would overwrite an input raster."
                 )
@@ -2785,7 +2793,11 @@ class PansharpenEvaluateStep(PipelineStep):
         super().__init__(name)
         self.resolution_ratio = resolution_ratio
         self.data_range = data_range
-        self.bands = list(bands) if isinstance(bands, (list, tuple)) else bands
+        self.bands = (
+            [_coerce_int(b) for b in bands]
+            if isinstance(bands, (list, tuple))
+            else bands
+        )
         self.compute_ssim = compute_ssim
         self.save_json = save_json
         self.suffix = suffix
@@ -2865,6 +2877,7 @@ class PansharpenEvaluateStep(PipelineStep):
             os.makedirs(output_dir, exist_ok=True)
             base_name = os.path.splitext(os.path.basename(fused_str))[0]
             report_path = os.path.join(output_dir, f"{base_name}{self.suffix}.json")
+            self._check_output_path(output_dir, report_path)
 
             for src in (fused, reference):
                 if (

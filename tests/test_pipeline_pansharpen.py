@@ -201,3 +201,43 @@ def test_pansharpen_overwrite_guard_and_array_eval(tmp_path: Path):
     assert out["pansharpen_metrics"]["rmse"] == pytest.approx(0.0)
     assert out["pansharpen_metrics"]["psnr"] is None
     assert "pansharpen_report_path" not in out
+
+
+def test_pansharpen_numpy_bands_json_roundtrip(tmp_path: Path):
+    cfg_path = tmp_path / "ps_np_bands.json"
+    pipe = Pipeline(
+        name="ps_np",
+        steps=[
+            PansharpenStep(
+                method="ihs",
+                bands=[np.int64(1), np.int64(2), np.int64(3)],
+            ),
+            PansharpenEvaluateStep(
+                bands=[np.int64(1), np.int64(2), np.int64(3)],
+            ),
+        ],
+    )
+    assert pipe.validate()["valid"] is True
+    pipe.to_json(str(cfg_path))
+    loaded = load_pipeline(str(cfg_path))
+    assert loaded.steps[0].bands == [1, 2, 3]
+    assert all(type(b) is int for b in loaded.steps[0].bands)
+    assert loaded.steps[1].bands == [1, 2, 3]
+    assert all(type(b) is int for b in loaded.steps[1].bands)
+
+
+def test_pansharpen_sidecar_overwrite_guard(tmp_path: Path):
+    ms_path, pan_path, _ = _make_pair(tmp_path, num_bands=3)
+    # PAN input named like an output GDAL sidecar (.ovr) must be rejected.
+    sidecar_pan = tmp_path / "scene_ms_pansharpened.tif.ovr"
+    sidecar_pan.write_bytes(Path(pan_path).read_bytes())
+    step = PansharpenStep()
+    with pytest.raises(ValueError, match="overwrite"):
+        step.process(
+            {
+                "input_path": ms_path,
+                "pan_path": str(sidecar_pan),
+                "output_dir": str(tmp_path),
+            }
+        )
+    assert sidecar_pan.exists()
