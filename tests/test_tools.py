@@ -256,6 +256,73 @@ class TestTimeseriesModule(unittest.TestCase):
             self.assertEqual(explicit[0, 0], 0)
             self.assertTrue(explicit.mask[1, 0])
 
+    def test_temporal_functions_use_each_scene_nodata(self):
+        """Test that every scene's own nodata is masked, whatever the order."""
+        import tempfile
+
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+
+        from geoai.tools.timeseries import (
+            calculate_spectral_index_timeseries,
+            calculate_temporal_statistics,
+            create_temporal_composite,
+            detect_change,
+        )
+
+        def read(path):
+            with rasterio.open(path) as src:
+                return src.read()
+
+        with tempfile.TemporaryDirectory() as tmp:
+
+            def write(name, values, nodata):
+                path = os.path.join(tmp, name)
+                with rasterio.open(
+                    path,
+                    "w",
+                    driver="GTiff",
+                    height=1,
+                    width=2,
+                    count=2,
+                    dtype="float32",
+                    crs="EPSG:32617",
+                    transform=from_origin(0, 1, 1, 1),
+                    nodata=nodata,
+                ) as dst:
+                    dst.write(np.array(values, dtype="float32").reshape(2, 1, 2))
+                return path
+
+            untagged = write("untagged.tif", [10, 10, 30, 30], None)
+            tagged = write("tagged.tif", [-9999, 20, -9999, 50], -9999)
+            output = os.path.join(tmp, "output.tif")
+
+            for paths in ([untagged, tagged], [tagged, untagged]):
+                create_temporal_composite(paths, output, method="mean", verbose=False)
+                np.testing.assert_allclose(
+                    read(output), [[[10, 15]], [[30, 40]]], err_msg=str(paths)
+                )
+
+                calculate_temporal_statistics(
+                    paths, output, statistics=["mean", "count"], verbose=False
+                )
+                np.testing.assert_allclose(
+                    read(output), [[[10, 15]], [[1, 2]]], err_msg=str(paths)
+                )
+
+                calculate_spectral_index_timeseries(
+                    paths, output, red_band=1, nir_band=2, verbose=False
+                )
+                ndvi = read(output)[paths.index(tagged), 0]
+                self.assertTrue(np.isnan(ndvi[0]), str(paths))
+                self.assertAlmostEqual(float(ndvi[1]), 30 / 70, places=5)
+
+                detect_change(*paths, output, verbose=False)
+                np.testing.assert_allclose(
+                    read(output), [[[np.nan, 10]]], err_msg=str(paths)
+                )
+
     def test_create_cloud_free_composite_exists(self):
         """Test that create_cloud_free_composite function exists."""
         from geoai.tools.timeseries import create_cloud_free_composite
